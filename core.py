@@ -26,7 +26,7 @@ EXCEPTION_MAP: Dict[str, str] = {
     "NotImplementedError": "std::logic_error",
     "OverflowError":       "std::overflow_error",
     "ArithmeticError":     "std::overflow_error",
-    "StopIteration":       "std::runtime_error",
+    "StopIteration":       "_StopIteration_",
     "AttributeError":      "std::runtime_error",
     "ImportError":         "std::runtime_error",
     "NameError":           "std::runtime_error",
@@ -79,6 +79,8 @@ DUNDER_CPP: Dict[str, str] = {
     "__setitem__":  "set_item",
     "__contains__": "contains",
     "__hash__":     "_hash_",
+    "__iter__":     "_iter_",
+    "__next__":     "_next_",
 }
 
 # Conversion operators: explicit operator TYPE() — no return type prefix
@@ -87,6 +89,7 @@ CONVERSION_DUNDERS: Set[str] = {"__bool__", "__int__", "__float__"}
 INPLACE_DUNDERS: Set[str] = {
     "__iadd__", "__isub__", "__imul__", "__itruediv__",
     "__ifloordiv__", "__imod__", "__setitem__",
+    "__iter__", "__next__",
 }
 
 AST_OP_DUNDER: Dict[type, str] = {
@@ -265,6 +268,16 @@ def annotation_to_type(node: ast.expr, known_classes: Optional[Set[str]] = None)
             else:
                 args = [annotation_to_type(node.slice, known_classes)]
             return f"{c}[{','.join(args)}]"
+    # "ClassName" — string forward reference
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        name = node.value
+        mapping = {"None": "void", "int": "int", "float": "float", "bool": "bool", "str": "string",
+                   "bytes": "bytes", "bytearray": "bytes"}
+        if name in mapping:
+            return mapping[name]
+        if known_classes and name in known_classes:
+            return name
+        raise TranspileError(f"Unknown type name (forward reference): '{name}'")
     # X | Y  (Python 3.10+ union syntax in annotations)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         left = annotation_to_type(node.left, known_classes)
@@ -294,7 +307,7 @@ def types_compatible(expected: str, got: str) -> bool:
         return got in parts
     if expected.startswith("optional["):
         inner = expected[9:-1]
-        return got == inner or got == "int" and inner == "float"
+        return got == "nullopt" or got == inner or (got == "int" and inner == "float")
     return False
 
 
@@ -377,6 +390,7 @@ class Transpiler:
         self.type_aliases: Dict[str, str] = {}
         self.type_vars: Set[str] = set()
         self.function_param_names: Dict[str, List[str]] = {}  # func → ordered param names
+        self._needs_stop_iteration: bool = False
 
     # ---- emit ----
 
@@ -548,6 +562,9 @@ class Transpiler:
                     arg_types = [pt for pt, _ in fparams if not pt.startswith("vararg[")]
                     return (name, f"func[{','.join(arg_types)}->{ret}]")
                 raise TranspileError(f"Use of undefined variable '{node.id}'")
+            # `self` → C++ `*this`
+            if name == "self" and self.current_class is not None:
+                return ("*this", self.current_class.name)
             return (name, t)
 
         if isinstance(node, ast.Attribute):
@@ -993,6 +1010,18 @@ class Transpiler:
                     return (f"{cls_name}::{attr}", cv[0])
         # obj.field / obj.property / obj.class_var (including generic instances like Stack[int])
         oc, ot = self.infer_expr(node.value, scope)
+        # optional[T]: auto-dereference when accessing attribute (programmer checks is-not-None)
+        if ot.startswith("optional["):
+            inner_t = ot[9:-1]
+            inner_base = self._class_of(inner_t)
+            if inner_base:
+                sub = self._make_substitution(inner_t)
+                ft = self.lookup_field(inner_base, attr)
+                if ft is not None:
+                    return (f"(*{oc}).{attr}", self._substitute_typevars(ft, sub))
+                pt = self._lookup_property_type(inner_base, attr)
+                if pt is not None:
+                    return (f"(*{oc}).{attr}()", self._substitute_typevars(pt, sub))
         base_cls = self._class_of(ot)
         if base_cls:
             sub = self._make_substitution(ot)
@@ -1368,6 +1397,50 @@ class Transpiler:
                     raise TranspileError(f"bytes() arg must be int or list[int], got '{t}'")
                 raise TranspileError("bytes() requires 1 argument")
 
+            if real == "list":
+                if len(node.args) == 1:
+                    c, t = self.infer_expr(node.args[0], scope)
+                    if t.startswith("list["):
+                        return (c, t)
+                    if t.startswith("set["):
+                        elem_t = t[4:-1]
+                    elif t.startswith("frozenset["):
+                        elem_t = t[10:-1]
+                    elif t.startswith("deque["):
+                        elem_t = t[6:-1]
+                    else:
+                        raise TranspileError(f"list() cannot convert '{t}' to list")
+                    lt = f"list[{elem_t}]"
+                    cpp_et = self.cpp_type(elem_t)
+                    return (
+                        f"[&](){{std::vector<{cpp_et}> _r_({c}.begin(),{c}.end());return _r_;}}()",
+                        lt
+                    )
+                if not node.args:
+                    raise TranspileError("list() with no args needs an annotation: 'x: list[T] = list()'")
+                raise TranspileError("list() takes exactly 1 argument")
+
+            if real == "set":
+                if len(node.args) == 1:
+                    c, t = self.infer_expr(node.args[0], scope)
+                    if t.startswith("set["):
+                        return (c, t)
+                    if t.startswith("list["):
+                        elem_t = t[5:-1]
+                    elif t.startswith("frozenset["):
+                        elem_t = t[10:-1]
+                    else:
+                        raise TranspileError(f"set() cannot convert '{t}' to set")
+                    st = f"set[{elem_t}]"
+                    cpp_et = self.cpp_type(elem_t)
+                    return (
+                        f"[&](){{std::unordered_set<{cpp_et}> _r_({c}.begin(),{c}.end());return _r_;}}()",
+                        st
+                    )
+                if not node.args:
+                    raise TranspileError("set() with no args needs an annotation: 'x: set[T] = set()'")
+                raise TranspileError("set() takes exactly 1 argument")
+
             # Class constructor
             if real in self.classes:
                 info = self.classes[real]
@@ -1472,6 +1545,24 @@ class Transpiler:
                 call_args = ordered
             else:
                 call_args = node.args
+            # Expand starred args: f(*lst) or f(a, *lst) — before length check
+            if any(isinstance(a, ast.Starred) for a in call_args):
+                pre_codes: List[str] = []
+                starred_code = ""
+                for a in call_args:
+                    if isinstance(a, ast.Starred):
+                        sc, st = self.infer_expr(a.value, scope)
+                        if not st.startswith("list["):
+                            raise TranspileError("* unpacking requires a list[T]")
+                        starred_code = sc
+                    else:
+                        c, _ = self.infer_expr(a, scope)
+                        pre_codes.append(c)
+                n_expand = len(params) - len(pre_codes)
+                expand_codes = [f"{starred_code}[{k}]" for k in range(n_expand)]
+                all_codes = pre_codes + expand_codes
+                return (f"{cpp_name}({', '.join(all_codes)})", ret)
+
             if not (n_req <= len(call_args) <= len(params)):
                 raise TranspileError(
                     f"'{real}' expects {n_req}–{len(params)} args, got {len(call_args)}"
@@ -1996,6 +2087,10 @@ class Transpiler:
             if vt == "nullopt" and existing.startswith("optional["):
                 self.emit(f"{name} = std::nullopt;")
                 return
+            # optional[T] assigned to T (after is-not-None check) → implicit dereference
+            if vt.startswith("optional[") and existing == vt[9:-1]:
+                self.emit(f"{name} = *({vc});")
+                return
             if not types_compatible(existing, vt):
                 raise TranspileError(
                     f"Cannot assign '{vt}' to '{name}' of type '{existing}'"
@@ -2046,7 +2141,16 @@ class Transpiler:
                     self.emit(f"for (auto& _cnt_e_ : {lc}) {name}[_cnt_e_]++;")
                     return
         vc, vt = self.infer_expr(node.value, scope)
-        if not (vt == "nullopt" and var_type.startswith("optional[")) and not types_compatible(var_type, vt):
+        if vt == "nullopt" and var_type.startswith("optional["):
+            scope.define(name, var_type)
+            self.emit(f"{self.cpp_type(var_type)} {name} = {vc};")
+            return
+        # optional[T] assigned to T (after is-not-None check) → implicit dereference
+        if vt.startswith("optional[") and var_type == vt[9:-1]:
+            scope.define(name, var_type)
+            self.emit(f"{self.cpp_type(var_type)} {name} = *({vc});")
+            return
+        if not types_compatible(var_type, vt):
             raise TranspileError(f"Annotated type '{var_type}' does not match '{vt}'")
         scope.define(name, var_type)
         self.emit(f"{self.cpp_type(var_type)} {name} = {vc};")
@@ -2377,6 +2481,29 @@ class Transpiler:
             self.emit("}")
             return
 
+        # user-class iterator with __next__
+        base_cls = self._class_of(it)
+        if base_cls and "__next__" in self.classes[base_cls].methods:
+            next_ret = self.classes[base_cls].methods["__next__"][0]
+            cpp_next_t = self.cpp_type(next_ret)
+            scope.define(var, next_ret)
+            self._needs_stop_iteration = True
+            self.emit("{")
+            self.indent()
+            self.emit(f"auto _it_obj_ = {ic};")
+            self.emit("while (true) {")
+            self.indent()
+            self.emit(f"{cpp_next_t} {var};")
+            self.emit(f"try {{ {var} = _it_obj_._next_(); }}")
+            self.emit("catch (const _StopIteration_&) { break; }")
+            for s in node.body:
+                self.transpile_stmt(s, scope, func_return)
+            self.dedent()
+            self.emit("}")
+            self.dedent()
+            self.emit("}")
+            return
+
         raise TranspileError("for must iterate over range(), a list, a dict, a set, enumerate(), or zip()")
 
     def _for_orelse(self, node: ast.For, scope: Scope, func_return: Optional[str] = None):
@@ -2549,7 +2676,8 @@ class Transpiler:
                         )
                     ret, params = m
                     codes = self._check_call_args(method, params, value.args, scope)
-                    self.emit(f"this->{method}({', '.join(codes)});")
+                    cpp_method = DUNDER_CPP.get(method, method)
+                    self.emit(f"this->{cpp_method}({', '.join(codes)});")
                     return
 
                 if isinstance(obj, ast.Name):
@@ -2749,8 +2877,21 @@ class Transpiler:
                             )
                         ret, params = m
                         sub = self._make_substitution(obj_type)
-                        codes = self._check_call_args_generic(method, params, value.args, scope, sub)
-                        self.emit(f"{obj_name}.{method}({', '.join(codes)});")
+                        # keyword arg reordering for method statements
+                        if value.keywords and method in self.classes[base_cls].method_param_names:
+                            pnames = self.classes[base_cls].method_param_names[method]
+                            kw_map = {k.arg: k.value for k in value.keywords}
+                            ordered: list = list(value.args)
+                            for i in range(len(value.args), len(pnames)):
+                                pn = pnames[i]
+                                if pn in kw_map:
+                                    ordered.append(kw_map[pn])
+                            stmt_args = ordered
+                        else:
+                            stmt_args = value.args
+                        codes = self._check_call_args_generic(method, params, stmt_args, scope, sub)
+                        cpp_method = DUNDER_CPP.get(method, method)
+                        self.emit(f"{obj_name}.{cpp_method}({', '.join(codes)});")
                         return
 
             call_code, _ = self.infer_expr(value, scope)
@@ -2804,7 +2945,11 @@ class Transpiler:
         if isinstance(node.exc, ast.Call) and isinstance(node.exc.func, ast.Name):
             exc_name = node.exc.func.id
             cpp_exc = self.exc_cpp_type(exc_name)
-            msg = ""
+            if cpp_exc == "_StopIteration_":
+                self._needs_stop_iteration = True
+                self.emit("throw _StopIteration_{};")
+                return
+            msg = '""'
             if node.exc.args:
                 c, t = self.infer_expr(node.exc.args[0], scope)
                 if t != "string":
@@ -3498,7 +3643,7 @@ class Transpiler:
 
         self.functions[name] = (ret, [(t, None) for t in params])
         param_strs = [f"{self.cpp_type(t)} {a.arg}" for a, t in zip(f.args.args, params)]
-        self.emit(f"auto {name} = [&]({', '.join(param_strs)}) -> {self.cpp_type(ret)} " + "{")
+        self.emit(f"auto {name} = [=]({', '.join(param_strs)}) -> {self.cpp_type(ret)} " + "{")
         self.indent()
 
         inner_scope = Scope(parent=scope)
@@ -3952,6 +4097,8 @@ class Transpiler:
                 info.method_param_names[mname] = [a.arg for a in args] + kw_names
                 if is_abstract:
                     info.abstract_methods.add(mname)
+                if mname == "__next__":
+                    self._needs_stop_iteration = True
 
     def _discover_fields(self, init_def: ast.FunctionDef,
                           param_types: Dict[str, str], fields: Dict[str, str]):
@@ -3985,6 +4132,15 @@ class Transpiler:
         if not (isinstance(func, ast.Attribute) and func.attr == "__init__"): return False
         if not isinstance(func.value, ast.Call): return False
         return isinstance(func.value.func, ast.Name) and func.value.func.id == "super"
+
+    def _is_py2_super_init(self, stmt: ast.stmt) -> bool:
+        """Match ParentClass.__init__(self, ...) — Python 2 / explicit super call."""
+        if not isinstance(stmt, ast.Expr): return False
+        call = stmt.value
+        if not isinstance(call, ast.Call): return False
+        func = call.func
+        if not (isinstance(func, ast.Attribute) and func.attr == "__init__"): return False
+        return isinstance(func.value, ast.Name) and func.value.id in self.classes
 
     def transpile_class(self, node: ast.ClassDef):
         info = self.classes[node.name]
@@ -4123,6 +4279,13 @@ class Transpiler:
                 super_args = [
                     self.infer_expr(a, tmp_scope)[0]
                     for a in stmt.value.args
+                ]
+                init_list.insert(0, f"{info.parent}({', '.join(super_args)})")
+            elif self._is_py2_super_init(stmt) and info.parent:
+                # ParentClass.__init__(self, arg1, arg2, ...) — skip first arg (self)
+                super_args = [
+                    self.infer_expr(a, tmp_scope)[0]
+                    for a in stmt.value.args[1:]
                 ]
                 init_list.insert(0, f"{info.parent}({', '.join(super_args)})")
             else:
@@ -4622,6 +4785,9 @@ class Transpiler:
         for inc in self.extra_includes:
             self.emit(f"#include {inc}")
         self.emit("")
+        if self._needs_stop_iteration:
+            self.emit("struct _StopIteration_ {};")
+            self.emit("")
 
         # --- Module-level global variables (before classes so methods can reference them) ---
         self.transpile_global_vars()

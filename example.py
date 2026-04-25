@@ -1,49 +1,52 @@
-# example.py — Batch 11
+# example.py — Batch 12
 
-# --- 1. list + list (concatenation) ---
-def test_list_concat() -> int:
-    a: list[int] = [1, 2, 3]
-    b: list[int] = [4, 5, 6]
-    c: list[int] = a + b
-    return len(c)  # 6
+# --- 1. *args unpacking in calls ---
+def add3(a: int, b: int, c: int) -> int:
+    return a + b + c
 
-# --- 2. list * n ---
-def test_list_repeat() -> int:
-    a: list[int] = [1, 2]
-    b: list[int] = a * 3
-    return len(b)  # 6
+def test_star_unpack() -> int:
+    nums: list[int] = [10, 20, 30]
+    return add3(*nums)  # 60
 
-# --- 3. str * n ---
-def test_str_repeat() -> int:
-    s: str = "ab" * 3
-    return len(s)  # 6
+# --- 2. *args partial unpack f(x, *lst) ---
+def test_star_partial() -> int:
+    rest: list[int] = [2, 3]
+    return add3(1, *rest)  # 6
 
-# --- 4. str.encode() / bytes.decode() ---
-def test_encode_decode() -> int:
-    s: str = "hello"
-    b: bytes = s.encode()
-    t: str = b.decode()
-    if t == s:
-        return 1
-    return 0
+# --- 3. __iter__ / __next__ user iterator ---
+class Range:
+    cur: int
+    stop: int
+    def __init__(self, stop: int) -> None:
+        self.cur = 0
+        self.stop = stop
+    def __iter__(self) -> "Range":
+        return self
+    def __next__(self) -> int:
+        if self.cur >= self.stop:
+            raise StopIteration()
+        self.cur = self.cur + 1
+        return self.cur
 
-# --- 5. @dataclass ---
-from dataclasses import dataclass
+def test_user_iter() -> int:
+    total: int = 0
+    for x in Range(5):
+        total = total + x
+    return total  # 1+2+3+4+5 = 15
 
-@dataclass
-class Vec2:
-    x: float
-    y: float
-
-def test_dataclass() -> int:
-    v: Vec2 = Vec2(3.0, 4.0)
-    if v.x == 3.0 and v.y == 4.0:
-        return 1
+# --- 4. raise / catch StopIteration ---
+def test_stop_iteration() -> int:
+    r: Range = Range(2)
+    a: int = r.__next__()  # 1
+    b: int = r.__next__()  # 2
+    try:
+        r.__next__()       # raises StopIteration
+    except StopIteration:
+        return a + b       # 3
     return 0
 
 if __name__ == "__main__":
-    print("list_concat:", test_list_concat())
-    print("list_repeat:", test_list_repeat())
-    print("str_repeat:", test_str_repeat())
-    print("encode_decode:", test_encode_decode())
-    print("dataclass:", test_dataclass())
+    print("star_unpack:", test_star_unpack())
+    print("star_partial:", test_star_partial())
+    print("user_iter:", test_user_iter())
+    print("stop_iteration:", test_stop_iteration())
