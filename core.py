@@ -41,7 +41,11 @@ EXCEPTION_MAP: Dict[str, str] = {
 TRANSPARENT_BASES: Set[str] = {
     "object", "ABC", "ABCMeta", "Generic", "Protocol",
     "Enum", "IntEnum", "StrEnum", "Flag", "IntFlag",
+    "NamedTuple",
 }
+
+# Base classes that mark a class as an Enum
+ENUM_BASES: Set[str] = {"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"}
 
 # Dunder methods → C++ names
 DUNDER_CPP: Dict[str, str] = {
@@ -68,11 +72,21 @@ DUNDER_CPP: Dict[str, str] = {
     "__isub__":     "operator-=",
     "__imul__":     "operator*=",
     "__itruediv__": "operator/=",
+    "__bool__":     "operator bool",
+    "__int__":      "operator int",
+    "__float__":    "operator double",
+    "__getitem__":  "operator[]",
+    "__setitem__":  "set_item",
+    "__contains__": "contains",
+    "__hash__":     "_hash_",
 }
+
+# Conversion operators: explicit operator TYPE() — no return type prefix
+CONVERSION_DUNDERS: Set[str] = {"__bool__", "__int__", "__float__"}
 
 INPLACE_DUNDERS: Set[str] = {
     "__iadd__", "__isub__", "__imul__", "__itruediv__",
-    "__ifloordiv__", "__imod__",
+    "__ifloordiv__", "__imod__", "__setitem__",
 }
 
 AST_OP_DUNDER: Dict[type, str] = {
@@ -270,7 +284,7 @@ def annotation_to_type(node: ast.expr, known_classes: Optional[Set[str]] = None)
 
 
 def types_compatible(expected: str, got: str) -> bool:
-    """int→float widening; concrete type assignable to variant that contains it."""
+    """int→float widening; concrete type assignable to variant/optional that contains it."""
     if expected == got:
         return True
     if expected == "float" and got == "int":
@@ -278,6 +292,9 @@ def types_compatible(expected: str, got: str) -> bool:
     if expected.startswith("variant["):
         parts = split_type_args(expected[8:-1])
         return got in parts
+    if expected.startswith("optional["):
+        inner = expected[9:-1]
+        return got == inner or got == "int" and inner == "float"
     return False
 
 
@@ -289,6 +306,7 @@ class ClassInfo:
     def __init__(self, name: str):
         self.name = name
         self.parent: Optional[str] = None
+        self.extra_parents: List[str] = []          # additional bases beyond the first
         self.fields: Dict[str, str] = {}            # field -> type (insertion-ordered)
         self.methods: Dict[str, Tuple[str, list]] = {}  # method -> (ret, params_no_self)
         self.properties: Set[str] = set()           # methods decorated with @property
@@ -297,6 +315,10 @@ class ClassInfo:
         self.type_params: List[str] = []            # TypeVar names from Generic[T, ...]
         self.is_exception: bool = False
         self.is_dataclass: bool = False
+        self.is_enum: bool = False
+        self.enum_members: List[Tuple[str, str]] = []  # (member_name, cpp_value)
+        self.class_vars: Dict[str, Tuple[str, Optional[str]]] = {}  # name → (type, cpp_init)
+        self.method_param_names: Dict[str, List[str]] = {}  # method → param names (no self)
 
 
 # ----------------------------------------
@@ -354,6 +376,7 @@ class Transpiler:
         self._narrow_counter: int = 0
         self.type_aliases: Dict[str, str] = {}
         self.type_vars: Set[str] = set()
+        self.function_param_names: Dict[str, List[str]] = {}  # func → ordered param names
 
     # ---- emit ----
 
@@ -401,7 +424,13 @@ class Transpiler:
         if method in info.methods:
             return info.methods[method]
         if info.parent:
-            return self.lookup_method(info.parent, method)
+            result = self.lookup_method(info.parent, method)
+            if result is not None:
+                return result
+        for extra in info.extra_parents:
+            result = self.lookup_method(extra, method)
+            if result is not None:
+                return result
         return None
 
     def method_is_virtual(self, class_name: str, method: str) -> bool:
@@ -550,9 +579,13 @@ class Transpiler:
                 return (f"(~{c})", "int")
             if isinstance(node.op, ast.Not):
                 c, t = self.infer_expr(node.operand, scope)
-                if t != "bool":
-                    raise TranspileError("'not' only for bool")
-                return (f"(!{c})", "bool")
+                if t == "bool":
+                    return (f"(!{c})", "bool")
+                # User class with __bool__: not obj → !(bool)obj
+                base_cls = self._class_of(t)
+                if base_cls and "__bool__" in self.classes[base_cls].methods:
+                    return (f"(!(bool){c})", "bool")
+                raise TranspileError("'not' only for bool")
 
         if isinstance(node, ast.BinOp):
             lc, lt = self.infer_expr(node.left, scope)
@@ -585,6 +618,9 @@ class Transpiler:
                 if lt == "int" and rt.startswith("list["):
                     ct = self.cpp_type(rt)
                     return (f'[=](){{{ct} _s_={rc};{ct} _r_;for(int _i=0;_i<{lc};++_i)for(auto& _e_:_s_)_r_.push_back(_e_);return _r_;}}()', rt)
+            # list + list  (concatenation)
+            if isinstance(node.op, ast.Add) and lt.startswith("list[") and lt == rt:
+                return (f"[&](){{auto _r_={lc};_r_.insert(_r_.end(),{rc}.begin(),{rc}.end());return _r_;}}()", lt)
             if lt not in ("int", "float") or rt not in ("int", "float"):
                 # Check for user-defined operator on the left operand
                 dunder = AST_OP_DUNDER.get(type(node.op))
@@ -623,9 +659,14 @@ class Transpiler:
             parts = []
             for v in node.values:
                 c, t = self.infer_expr(v, scope)
-                if t != "bool":
-                    raise TranspileError("Boolean ops only on bool")
-                parts.append(c)
+                if t == "bool":
+                    parts.append(c)
+                else:
+                    base_cls = self._class_of(t)
+                    if base_cls and "__bool__" in self.classes[base_cls].methods:
+                        parts.append(f"(bool){c}")
+                    else:
+                        raise TranspileError("Boolean ops only on bool")
             return (f"({f' {op_str} '.join(parts)})", "bool")
 
         if isinstance(node, ast.Compare):
@@ -676,8 +717,16 @@ class Transpiler:
                     if lt != elem_t:
                         raise TranspileError(f"'in' frozenset: element must be '{elem_t}', got '{lt}'")
                     expr = f"({rc}.count({lc}) > 0)"
+                elif rt == "string":
+                    if lt != "string":
+                        raise TranspileError(f"'in' string: element must be 'string', got '{lt}'")
+                    expr = f"({rc}.find({lc}) != std::string::npos)"
                 else:
-                    raise TranspileError(f"'in' not supported for type '{rt}'")
+                    base_cls = self._class_of(rt)
+                    if base_cls and "__contains__" in self.classes[base_cls].methods:
+                        expr = f"({rc}.contains({lc}))"
+                    else:
+                        raise TranspileError(f"'in' not supported for type '{rt}'")
                 return (f"(!{expr})" if negate else expr, "bool")
             op_str = cmp_map.get(type(op))
             if not op_str:
@@ -745,10 +794,87 @@ class Transpiler:
 
         if isinstance(node, ast.Subscript):
             oc, ot = self.infer_expr(node.value, scope)
+
+            # Slicing (ast.Slice: lst[a:b], s[a:b], lst[::-1], etc.)
+            if isinstance(node.slice, ast.Slice):
+                sl = node.slice
+                def _slice_idx(expr_node, default: str, size_expr: str) -> str:
+                    if expr_node is None: return default
+                    c, _ = self.infer_expr(expr_node, scope)
+                    return c
+                # Sentinels for omitted bounds: 1<<30 = "use step-direction default"
+                _SNONE = "1073741824"   # lower omitted
+                _ENONE = "-1073741825"  # upper omitted
+                if ot.startswith("list["):
+                    cpp_t = self.cpp_type(ot)
+                    lc = _SNONE if sl.lower is None else self.infer_expr(sl.lower, scope)[0]
+                    uc = _ENONE if sl.upper is None else self.infer_expr(sl.upper, scope)[0]
+                    if sl.step is None:
+                        # No step: simple contiguous slice
+                        return (
+                            f"[&](){{{cpp_t} _r_;auto& _v={oc};int _n=(int)_v.size();"
+                            f"int _a=({lc}>=1073741824)?0:({lc});"
+                            f"int _b=({uc}<=-1073741825)?_n:({uc});"
+                            f"if(_a<0)_a=std::max(0,_n+_a);else _a=std::min(_a,_n);"
+                            f"if(_b<0)_b=std::max(0,_n+_b);else _b=std::min(_b,_n);"
+                            f"if(_a<_b)_r_.assign(_v.begin()+_a,_v.begin()+_b);return _r_;}}()",
+                            ot
+                        )
+                    sc, _ = self.infer_expr(sl.step, scope)
+                    return (
+                        f"[&](){{{cpp_t} _r_;auto& _v={oc};int _n=(int)_v.size();"
+                        f"int _st=({sc});"
+                        f"int _a=({lc}),_b=({uc});"
+                        f"if(_a>=1073741824)_a=(_st>=0)?0:_n-1;"
+                        f"else{{if(_a<0)_a=std::max(0,_n+_a);else _a=std::min(_a,(_st>=0)?_n:_n-1);}}"
+                        f"if(_b<=-1073741825)_b=(_st>=0)?_n:-1;"
+                        f"else{{if(_b<0)_b=std::max(-1,_n+_b);else _b=std::min(_b,_n);}}"
+                        f"if(_st>0){{for(int _i=_a;_i<_b&&_i<_n;_i+=_st)_r_.push_back(_v[_i]);}}"
+                        f"else if(_st<0){{for(int _i=_a;_i>_b&&_i>=0;_i+=_st)_r_.push_back(_v[_i]);}}"
+                        f"return _r_;}}()",
+                        ot
+                    )
+                if ot == "string":
+                    lc = _SNONE if sl.lower is None else self.infer_expr(sl.lower, scope)[0]
+                    uc = _ENONE if sl.upper is None else self.infer_expr(sl.upper, scope)[0]
+                    if sl.step is None:
+                        return (
+                            f"[&](){{std::string _s={oc};int _n=(int)_s.size();"
+                            f"int _a=({lc}>=1073741824)?0:({lc});"
+                            f"int _b=({uc}<=-1073741825)?_n:({uc});"
+                            f"if(_a<0)_a=std::max(0,_n+_a);else _a=std::min(_a,_n);"
+                            f"if(_b<0)_b=std::max(0,_n+_b);else _b=std::min(_b,_n);"
+                            f"return _a<_b?_s.substr(_a,_b-_a):std::string();}}()",
+                            "string"
+                        )
+                    sc, _ = self.infer_expr(sl.step, scope)
+                    return (
+                        f"[&](){{std::string _src={oc};std::string _r;int _n=(int)_src.size();"
+                        f"int _st=({sc});"
+                        f"int _a=({lc}),_b=({uc});"
+                        f"if(_a>=1073741824)_a=(_st>=0)?0:_n-1;"
+                        f"else{{if(_a<0)_a=std::max(0,_n+_a);else _a=std::min(_a,(_st>=0)?_n:_n-1);}}"
+                        f"if(_b<=-1073741825)_b=(_st>=0)?_n:-1;"
+                        f"else{{if(_b<0)_b=std::max(-1,_n+_b);else _b=std::min(_b,_n);}}"
+                        f"if(_st>0){{for(int _i=_a;_i<_b&&_i<_n;_i+=_st)_r+=_src[_i];}}"
+                        f"else if(_st<0){{for(int _i=_a;_i>_b&&_i>=0;_i+=_st)_r+=_src[_i];}}"
+                        f"return _r;}}()",
+                        "string"
+                    )
+                raise TranspileError(f"Slicing not supported for type '{ot}'")
+
             if ot.startswith("list["):
                 ic, it = self.infer_expr(node.slice, scope)
                 if it != "int": raise TranspileError("List index must be int")
+                if isinstance(node.slice, ast.UnaryOp) and isinstance(node.slice.op, ast.USub):
+                    return (f"{oc}[(int){oc}.size() + ({ic})]", element_type(ot))
                 return (f"{oc}[{ic}]", element_type(ot))
+            if ot == "string":
+                ic, it = self.infer_expr(node.slice, scope)
+                if it != "int": raise TranspileError("String index must be int")
+                if isinstance(node.slice, ast.UnaryOp) and isinstance(node.slice.op, ast.USub):
+                    return (f"std::string(1, {oc}[(int){oc}.size() + ({ic})])", "string")
+                return (f"std::string(1, {oc}[{ic}])", "string")
             if ot.startswith("tuple["):
                 if not isinstance(node.slice, ast.Constant) or not isinstance(node.slice.value, int):
                     raise TranspileError("Tuple index must be an integer literal")
@@ -762,6 +888,18 @@ class Transpiler:
                 k_t, v_t = split_type_args(ot[5:-1])
                 if it != k_t: raise TranspileError(f"Dict key must be '{k_t}', got '{it}'")
                 return (f"{oc}[{ic}]", v_t)
+            if ot.startswith("deque["):
+                ic, it = self.infer_expr(node.slice, scope)
+                if it != "int": raise TranspileError("Deque index must be int")
+                if isinstance(node.slice, ast.UnaryOp) and isinstance(node.slice.op, ast.USub):
+                    return (f"{oc}[(int){oc}.size() + ({ic})]", ot[6:-1])
+                return (f"{oc}[{ic}]", ot[6:-1])
+            # User class with __getitem__
+            base_cls = self._class_of(ot)
+            if base_cls and "__getitem__" in self.classes[base_cls].methods:
+                ic, _ = self.infer_expr(node.slice, scope)
+                ret_t = self.classes[base_cls].methods["__getitem__"][0]
+                return (f"{oc}[{ic}]", ret_t)
             raise TranspileError(f"Subscript not supported for type '{ot}'")
 
         if isinstance(node, ast.JoinedStr):
@@ -830,7 +968,7 @@ class Transpiler:
 
     def _infer_attr(self, node: ast.Attribute, scope: Scope) -> Tuple[str, str]:
         attr = node.attr
-        # self.field / self.property
+        # self.field / self.property / self.class_var
         if isinstance(node.value, ast.Name) and node.value.id == "self":
             if not self.current_class:
                 raise TranspileError("'self' used outside a class method")
@@ -840,8 +978,20 @@ class Transpiler:
             pt = self._lookup_property_type(self.current_class.name, attr)
             if pt is not None:
                 return (f"this->{attr}()", pt)
+            cv = self.current_class.class_vars.get(attr)
+            if cv is not None:
+                return (f"{self.current_class.name}::{attr}", cv[0])
             raise TranspileError(f"Class '{self.current_class.name}' has no field '{attr}'")
-        # obj.field / obj.property (including generic instances like Stack[int])
+        # EnumClass.MEMBER or ClassName.class_var  →  ClassName::name
+        if isinstance(node.value, ast.Name):
+            cls_name = node.value.id
+            if cls_name in self.classes:
+                if self.classes[cls_name].is_enum:
+                    return (f"{cls_name}::{attr}", cls_name)
+                cv = self.classes[cls_name].class_vars.get(attr)
+                if cv is not None:
+                    return (f"{cls_name}::{attr}", cv[0])
+        # obj.field / obj.property / obj.class_var (including generic instances like Stack[int])
         oc, ot = self.infer_expr(node.value, scope)
         base_cls = self._class_of(ot)
         if base_cls:
@@ -852,6 +1002,9 @@ class Transpiler:
             pt = self._lookup_property_type(base_cls, attr)
             if pt is not None:
                 return (f"{oc}.{attr}()", self._substitute_typevars(pt, sub))
+            cv = self.classes[base_cls].class_vars.get(attr)
+            if cv is not None:
+                return (f"{base_cls}::{attr}", cv[0])
         raise TranspileError(f"Attribute '.{attr}' not supported on type '{ot}'")
 
     def _infer_call(self, node: ast.Call, scope: Scope) -> Tuple[str, str]:
@@ -976,6 +1129,11 @@ class Transpiler:
                     if elem_t not in ("int", "float"):
                         raise TranspileError(f"{real}() only for numeric collections")
                     fn = "min_element" if real == "min" else "max_element"
+                    kw_mn = {k.arg: k.value for k in node.keywords}
+                    if "key" in kw_mn:
+                        kc, _ = self.infer_expr(kw_mn["key"], scope)
+                        cmp = f"[&](const auto& _a,const auto& _b){{return {kc}(_a)<{kc}(_b);}}"
+                        return (f"[&](){{auto& _v={c};return *std::{fn}(_v.begin(),_v.end(),{cmp});}}()", elem_t)
                     return (f"(*std::{fn}({c}.begin(), {c}.end()))", elem_t)
                 if len(node.args) == 2:
                     c0, t0 = self.infer_expr(node.args[0], scope)
@@ -989,10 +1147,27 @@ class Transpiler:
 
             if real == "sorted":
                 if len(node.args) != 1:
-                    raise TranspileError("sorted() requires 1 argument")
+                    raise TranspileError("sorted() requires 1 positional argument")
                 c, t = self.infer_expr(node.args[0], scope)
                 if not t.startswith("list["):
                     raise TranspileError(f"sorted() requires a list, got '{t}'")
+                # keyword args: key=, reverse=
+                kw = {k.arg: k.value for k in node.keywords}
+                reverse = False
+                if "reverse" in kw:
+                    rv = kw["reverse"]
+                    if isinstance(rv, ast.Constant) and isinstance(rv.value, bool):
+                        reverse = rv.value
+                if "key" in kw:
+                    kc, kt = self.infer_expr(kw["key"], scope)
+                    cmp_dir = ">" if reverse else "<"
+                    return (
+                        f"[&](){{ auto _v={c}; std::sort(_v.begin(), _v.end(), "
+                        f"[&](const auto& _a, const auto& _b){{return ({kc})(_a) {cmp_dir} ({kc})(_b);}});"
+                        f" return _v; }}()", t
+                    )
+                if reverse:
+                    return (f"[&](){{ auto _v={c}; std::sort(_v.rbegin(), _v.rend()); return _v; }}()", t)
                 return (f"[&](){{ auto _v={c}; std::sort(_v.begin(), _v.end()); return _v; }}()", t)
 
             if real == "round":
@@ -1077,14 +1252,17 @@ class Transpiler:
                 return (f"[&](){{ {self.cpp_type(lt)} _r; for(auto& _e:{lc}) if({cpp_fn}(_e)) _r.push_back(_e); return _r; }}()", lt)
 
             if real == "sum":
-                if len(node.args) != 1:
-                    raise TranspileError("sum() requires 1 argument")
+                if len(node.args) not in (1, 2):
+                    raise TranspileError("sum() requires 1 or 2 arguments")
                 c, t = self.infer_expr(node.args[0], scope)
                 if not t.startswith("list["):
                     raise TranspileError(f"sum() requires a list, got '{t}'")
                 et = element_type(t)
                 if et not in ("int", "float"):
                     raise TranspileError(f"sum() only for numeric lists, got list[{et}]")
+                if len(node.args) == 2:
+                    sc, st = self.infer_expr(node.args[1], scope)
+                    return (f"[&](){{{self.cpp_type(et)} _s={sc};for(auto& _e:{c})_s+=_e;return _s;}}()", et)
                 return (f"[&](){{{self.cpp_type(et)} _s=0;for(auto& _e:{c})_s+=_e;return _s;}}()", et)
 
             if real in ("any", "all"):
@@ -1109,19 +1287,29 @@ class Transpiler:
                 return (f"[&](){{std::string _in; std::getline(std::cin, _in); return _in;}}()", "string")
 
             if real in ("int", "float", "str"):
+                if real == "int" and len(node.args) == 2:
+                    c, t = self.infer_expr(node.args[0], scope)
+                    bc, bt = self.infer_expr(node.args[1], scope)
+                    if t != "string" or bt != "int":
+                        raise TranspileError("int(s, base) requires a string and an int base")
+                    return (f"std::stoi({c}, nullptr, {bc})", "int")
                 if len(node.args) != 1:
                     raise TranspileError(f"{real}() requires 1 argument")
                 c, t = self.infer_expr(node.args[0], scope)
                 if real == "int":
                     if t == "string": return (f"std::stoi({c})", "int")
-                    if t not in ("int","float","bool"):
-                        raise TranspileError(f"Cannot cast '{t}' to int")
-                    return (f"(int)({c})", "int")
+                    if t in ("int","float","bool"): return (f"(int)({c})", "int")
+                    base_cls = self._class_of(t)
+                    if base_cls and "__int__" in self.classes[base_cls].methods:
+                        return (f"(int)({c})", "int")
+                    raise TranspileError(f"Cannot cast '{t}' to int")
                 if real == "float":
                     if t == "string": return (f"std::stod({c})", "float")
-                    if t not in ("int","float","bool"):
-                        raise TranspileError(f"Cannot cast '{t}' to float")
-                    return (f"(double)({c})", "float")
+                    if t in ("int","float","bool"): return (f"(double)({c})", "float")
+                    base_cls = self._class_of(t)
+                    if base_cls and "__float__" in self.classes[base_cls].methods:
+                        return (f"(double)({c})", "float")
+                    raise TranspileError(f"Cannot cast '{t}' to float")
                 # str
                 if t == "string":    return (c, "string")
                 if t == "bool":      return (f"({c} ? std::string(\"true\") : std::string(\"false\"))", "string")
@@ -1207,6 +1395,35 @@ class Transpiler:
                     codes.append(c)
                 return (f"{real}({', '.join(codes)})", real)
 
+            # itertools builtins
+            if real == "chain":
+                if not node.args:
+                    raise TranspileError("chain() needs at least 1 argument")
+                c0, t0 = self.infer_expr(node.args[0], scope)
+                if not t0.startswith("list["):
+                    raise TranspileError("chain() arguments must be lists")
+                cpp_t = self.cpp_type(t0)
+                body = f"[&](){{{cpp_t} _r_={c0};"
+                for extra in node.args[1:]:
+                    ec, _ = self.infer_expr(extra, scope)
+                    body += f"for(auto& _e_:{ec})_r_.push_back(_e_);"
+                body += "return _r_;}()"
+                return (body, t0)
+            if real == "product":
+                if len(node.args) != 2:
+                    raise TranspileError("product() needs exactly 2 arguments")
+                c0, t0 = self.infer_expr(node.args[0], scope)
+                c1, t1 = self.infer_expr(node.args[1], scope)
+                e0 = element_type(t0)
+                e1 = element_type(t1)
+                result_t = f"list[tuple[{e0},{e1}]]"
+                cpp_t = self.cpp_type(result_t)
+                return (
+                    f"[&](){{{cpp_t} _r_;for(auto& _a_:{c0})for(auto& _b_:{c1})"
+                    f"_r_.push_back(std::make_tuple(_a_,_b_));return _r_;}}()",
+                    result_t
+                )
+
             if real not in self.functions:
                 raise TranspileError(f"Call to unknown function '{fname}'")
             ret, params = self.functions[real]
@@ -1239,14 +1456,30 @@ class Transpiler:
                 codes.append("{" + ", ".join(vararg_codes) + "}")
                 return (f"{cpp_name}({', '.join(codes)})", ret)
             n_req = sum(1 for _, d in params if d is None)
-            if not (n_req <= len(node.args) <= len(params)):
+            # Rebuild positional arg list if keyword args are present
+            if node.keywords and real in self.function_param_names:
+                param_names = self.function_param_names[real]
+                kw_map = {k.arg: k.value for k in node.keywords}
+                ordered: list = list(node.args)
+                for i in range(len(node.args), len(params)):
+                    pname = param_names[i] if i < len(param_names) else None
+                    if pname and pname in kw_map:
+                        ordered.append(kw_map[pname])
+                    elif params[i][1] is not None:
+                        ordered.append(params[i][1])  # default AST node
+                    else:
+                        raise TranspileError(f"'{real}': missing required arg '{pname}'")
+                call_args = ordered
+            else:
+                call_args = node.args
+            if not (n_req <= len(call_args) <= len(params)):
                 raise TranspileError(
-                    f"'{real}' expects {n_req}–{len(params)} args, got {len(node.args)}"
+                    f"'{real}' expects {n_req}–{len(params)} args, got {len(call_args)}"
                 )
             # Build TypeVar substitution from actual arg types
             tvar_sub: Dict[str, str] = {}
             codes = []
-            for i, arg in enumerate(node.args):
+            for i, arg in enumerate(call_args):
                 c, t = self.infer_expr(arg, scope)
                 expected = params[i][0]
                 if expected in self.type_vars:
@@ -1316,12 +1549,71 @@ class Transpiler:
                     ret_raw, params = m
                     sub = self._make_substitution(obj_type)
                     ret = self._substitute_typevars(ret_raw, sub)
-                    codes = self._check_call_args_generic(attr, params, node.args, scope, sub)
-                    return (f"{obj_name}.{attr}({', '.join(codes)})", ret)
+                    cpp_attr = DUNDER_CPP.get(attr, attr)
+                    # keyword arg reordering for methods
+                    if node.keywords and attr in self.classes[base_cls].method_param_names:
+                        pnames = self.classes[base_cls].method_param_names[attr]
+                        kw_map = {k.arg: k.value for k in node.keywords}
+                        ordered: list = list(node.args)
+                        for i in range(len(node.args), len(pnames)):
+                            pn = pnames[i]
+                            if pn in kw_map:
+                                ordered.append(kw_map[pn])
+                        codes = self._check_call_args_generic(attr, params, ordered, scope, sub)
+                    else:
+                        codes = self._check_call_args_generic(attr, params, node.args, scope, sub)
+                    return (f"{obj_name}.{cpp_attr}({', '.join(codes)})", ret)
 
                 # string methods
                 if obj_type == "string":
+                    if attr == "format":
+                        return self._string_format(obj, node.args, scope)
                     return self._string_method(obj_name, attr, node.args, scope)
+
+                # set/frozenset method-form operators
+                if obj_type and (obj_type.startswith("set[") or obj_type.startswith("frozenset[")):
+                    elem_t = obj_type[4:-1] if obj_type.startswith("set[") else obj_type[10:-1]
+                    result_t = f"set[{elem_t}]"
+                    cpp_t = self.cpp_type(result_t)
+                    if attr == "union":
+                        if len(node.args) != 1:
+                            raise TranspileError("set.union() needs 1 arg")
+                        c, _ = self.infer_expr(node.args[0], scope)
+                        return (f"[&](){{{cpp_t} _r_={obj_name};for(auto& _e_:{c})_r_.insert(_e_);return _r_;}}()", result_t)
+                    if attr == "intersection":
+                        if len(node.args) != 1:
+                            raise TranspileError("set.intersection() needs 1 arg")
+                        c, _ = self.infer_expr(node.args[0], scope)
+                        return (f"[&](){{{cpp_t} _r_;for(auto& _e_:{obj_name})if({c}.count(_e_))_r_.insert(_e_);return _r_;}}()", result_t)
+                    if attr == "difference":
+                        if len(node.args) != 1:
+                            raise TranspileError("set.difference() needs 1 arg")
+                        c, _ = self.infer_expr(node.args[0], scope)
+                        return (f"[&](){{{cpp_t} _r_={obj_name};for(auto& _e_:{c})_r_.erase(_e_);return _r_;}}()", result_t)
+                    if attr == "symmetric_difference":
+                        if len(node.args) != 1:
+                            raise TranspileError("set.symmetric_difference() needs 1 arg")
+                        c, _ = self.infer_expr(node.args[0], scope)
+                        return (f"[&](){{{cpp_t} _r_;for(auto& _e_:{obj_name})if(!{c}.count(_e_))_r_.insert(_e_);for(auto& _e_:{c})if(!{obj_name}.count(_e_))_r_.insert(_e_);return _r_;}}()", result_t)
+                    if attr == "issubset":
+                        if len(node.args) != 1:
+                            raise TranspileError("set.issubset() needs 1 arg")
+                        c, _ = self.infer_expr(node.args[0], scope)
+                        return (f"[&](){{for(auto& _e_:{obj_name})if(!{c}.count(_e_))return false;return true;}}()", "bool")
+                    if attr == "issuperset":
+                        if len(node.args) != 1:
+                            raise TranspileError("set.issuperset() needs 1 arg")
+                        c, _ = self.infer_expr(node.args[0], scope)
+                        return (f"[&](){{for(auto& _e_:{c})if(!{obj_name}.count(_e_))return false;return true;}}()", "bool")
+                    if attr == "isdisjoint":
+                        if len(node.args) != 1:
+                            raise TranspileError("set.isdisjoint() needs 1 arg")
+                        c, _ = self.infer_expr(node.args[0], scope)
+                        return (f"[&](){{for(auto& _e_:{obj_name})if({c}.count(_e_))return false;return true;}}()", "bool")
+                    if attr == "copy":
+                        if node.args:
+                            raise TranspileError("set.copy() takes no args")
+                        return (f"{cpp_t}({obj_name})", result_t)
 
                 # dict methods
                 if obj_type and obj_type.startswith("dict["):
@@ -1331,14 +1623,25 @@ class Transpiler:
                 if obj_type and obj_type.startswith("list["):
                     elem_t = element_type(obj_type)
                     if attr == "pop":
-                        if node.args:
-                            raise TranspileError("list.pop() with index not supported")
                         cpp_elem = self.cpp_type(elem_t)
+                        if node.args:
+                            ic, it = self.infer_expr(node.args[0], scope)
+                            if it != "int":
+                                raise TranspileError("list.pop() index must be int")
+                            return (
+                                f"[&]() -> {cpp_elem} {{ auto _t = {obj_name}[{ic}]; "
+                                f"{obj_name}.erase({obj_name}.begin() + {ic}); return _t; }}()",
+                                elem_t
+                            )
                         return (
                             f"[&]() -> {cpp_elem} {{ auto _t = {obj_name}.back(); "
                             f"{obj_name}.pop_back(); return _t; }}()",
                             elem_t
                         )
+                    if attr == "copy":
+                        if node.args:
+                            raise TranspileError("list.copy() takes no args")
+                        return (f"{self.cpp_type(obj_type)}({obj_name})", obj_type)
                     if attr == "index":
                         if len(node.args) != 1:
                             raise TranspileError("list.index() needs 1 arg")
@@ -1361,6 +1664,12 @@ class Transpiler:
                         )
                     raise TranspileError(f"list method '.{attr}()' not supported as value")
 
+                # bytes/bytearray methods
+                if obj_type == "bytes":
+                    if attr == "decode":
+                        return (f"std::string({obj_name}.begin(),{obj_name}.end())", "string")
+                    raise TranspileError(f"bytes method '.{attr}()' not supported")
+
                 raise TranspileError(
                     f"Method call '.{attr}()' on type '{obj_type}' not supported as value"
                 )
@@ -1375,12 +1684,110 @@ class Transpiler:
                 ret_raw, params = m
                 sub = self._make_substitution(ot)
                 ret = self._substitute_typevars(ret_raw, sub)
-                codes = self._check_call_args_generic(attr, params, node.args, scope, sub)
-                return (f"{oc}.{attr}({', '.join(codes)})", ret)
+                cpp_attr = DUNDER_CPP.get(attr, attr)
+                if node.keywords and attr in self.classes[base_cls].method_param_names:
+                    pnames = self.classes[base_cls].method_param_names[attr]
+                    kw_map = {k.arg: k.value for k in node.keywords}
+                    ordered: list = list(node.args)
+                    for i in range(len(node.args), len(pnames)):
+                        pn = pnames[i]
+                        if pn in kw_map:
+                            ordered.append(kw_map[pn])
+                    codes = self._check_call_args_generic(attr, params, ordered, scope, sub)
+                else:
+                    codes = self._check_call_args_generic(attr, params, node.args, scope, sub)
+                return (f"{oc}.{cpp_attr}({', '.join(codes)})", ret)
             if ot == "string":
+                if attr == "format":
+                    return self._string_format(obj, node.args, scope)
                 return self._string_method(oc, attr, node.args, scope)
             if ot.startswith("dict["):
                 return self._dict_method(oc, ot, attr, node.args, scope)
+            if ot.startswith("set[") or ot.startswith("frozenset["):
+                elem_t = ot[4:-1] if ot.startswith("set[") else ot[10:-1]
+                result_t = f"set[{elem_t}]"
+                cpp_t = self.cpp_type(result_t)
+                if attr == "union":
+                    if len(node.args) != 1: raise TranspileError("set.union() needs 1 arg")
+                    c, _ = self.infer_expr(node.args[0], scope)
+                    return (f"[&](){{auto _s_={oc};{cpp_t} _r_=_s_;for(auto& _e_:{c})_r_.insert(_e_);return _r_;}}()", result_t)
+                if attr == "intersection":
+                    if len(node.args) != 1: raise TranspileError("set.intersection() needs 1 arg")
+                    c, _ = self.infer_expr(node.args[0], scope)
+                    return (f"[&](){{auto _s_={oc};{cpp_t} _r_;for(auto& _e_:_s_)if({c}.count(_e_))_r_.insert(_e_);return _r_;}}()", result_t)
+                if attr == "difference":
+                    if len(node.args) != 1: raise TranspileError("set.difference() needs 1 arg")
+                    c, _ = self.infer_expr(node.args[0], scope)
+                    return (f"[&](){{auto _s_={oc};{cpp_t} _r_=_s_;for(auto& _e_:{c})_r_.erase(_e_);return _r_;}}()", result_t)
+                if attr == "symmetric_difference":
+                    if len(node.args) != 1: raise TranspileError("set.symmetric_difference() needs 1 arg")
+                    c, _ = self.infer_expr(node.args[0], scope)
+                    return (f"[&](){{auto _s_={oc};{cpp_t} _r_;for(auto& _e_:_s_)if(!{c}.count(_e_))_r_.insert(_e_);for(auto& _e_:{c})if(!_s_.count(_e_))_r_.insert(_e_);return _r_;}}()", result_t)
+                if attr == "issubset":
+                    if len(node.args) != 1: raise TranspileError("set.issubset() needs 1 arg")
+                    c, _ = self.infer_expr(node.args[0], scope)
+                    return (f"[&](){{auto _s_={oc};for(auto& _e_:_s_)if(!{c}.count(_e_))return false;return true;}}()", "bool")
+                if attr == "issuperset":
+                    if len(node.args) != 1: raise TranspileError("set.issuperset() needs 1 arg")
+                    c, _ = self.infer_expr(node.args[0], scope)
+                    return (f"[&](){{auto _s_={oc};for(auto& _e_:{c})if(!_s_.count(_e_))return false;return true;}}()", "bool")
+                if attr == "isdisjoint":
+                    if len(node.args) != 1: raise TranspileError("set.isdisjoint() needs 1 arg")
+                    c, _ = self.infer_expr(node.args[0], scope)
+                    return (f"[&](){{auto _s_={oc};for(auto& _e_:_s_)if({c}.count(_e_))return false;return true;}}()", "bool")
+                if attr == "copy":
+                    if node.args: raise TranspileError("set.copy() takes no args")
+                    return (f"{cpp_t}({oc})", result_t)
+            if ot.startswith("list["):
+                elem_t = ot[5:-1]
+                if attr == "append":
+                    if len(node.args) != 1: raise TranspileError("list.append() needs 1 arg")
+                    c, _ = self.infer_expr(node.args[0], scope)
+                    return (f"{oc}.push_back({c})", "void")
+                if attr == "pop":
+                    if not node.args:
+                        return (f"[&](){{auto _t={oc}.back();{oc}.pop_back();return _t;}}()", elem_t)
+                    ic, _ = self.infer_expr(node.args[0], scope)
+                    return (f"[&](){{auto _t={oc}[{ic}];{oc}.erase({oc}.begin()+({ic}));return _t;}}()", elem_t)
+                if attr in ("clear", "reverse"):
+                    fn = "clear" if attr == "clear" else "reverse"
+                    if attr == "reverse":
+                        return (f"std::reverse({oc}.begin(),{oc}.end())", "void")
+                    return (f"{oc}.{fn}()", "void")
+                if attr == "sort":
+                    return (f"std::sort({oc}.begin(),{oc}.end())", "void")
+                if attr == "extend":
+                    if len(node.args) != 1: raise TranspileError("list.extend() needs 1 arg")
+                    c, _ = self.infer_expr(node.args[0], scope)
+                    return (f"{oc}.insert({oc}.end(),{c}.begin(),{c}.end())", "void")
+                if attr == "insert":
+                    if len(node.args) != 2: raise TranspileError("list.insert() needs 2 args")
+                    ic, _ = self.infer_expr(node.args[0], scope)
+                    vc, _ = self.infer_expr(node.args[1], scope)
+                    return (f"{oc}.insert({oc}.begin()+({ic}),{vc})", "void")
+                if attr == "remove":
+                    if len(node.args) != 1: raise TranspileError("list.remove() needs 1 arg")
+                    c, _ = self.infer_expr(node.args[0], scope)
+                    return (f"{{auto _it_=std::find({oc}.begin(),{oc}.end(),{c});if(_it_!={oc}.end()){oc}.erase(_it_);}}", "void")
+            if ot.startswith("deque["):
+                elem_t = ot[6:-1]
+                if attr == "append":
+                    if len(node.args) != 1: raise TranspileError("deque.append() needs 1 arg")
+                    c, _ = self.infer_expr(node.args[0], scope)
+                    return (f"{oc}.push_back({c})", "void")
+                if attr == "appendleft":
+                    if len(node.args) != 1: raise TranspileError("deque.appendleft() needs 1 arg")
+                    c, _ = self.infer_expr(node.args[0], scope)
+                    return (f"{oc}.push_front({c})", "void")
+                if attr in ("pop", "popleft"):
+                    fn = "back" if attr == "pop" else "front"
+                    rm = "pop_back" if attr == "pop" else "pop_front"
+                    return (f"[&](){{auto _t={oc}.{fn}();{oc}.{rm}();return _t;}}()", elem_t)
+                if attr == "clear":
+                    return (f"{oc}.clear()", "void")
+            if ot == "bytes":
+                if attr == "decode":
+                    return (f"std::string({oc}.begin(),{oc}.end())", "string")
 
         raise TranspileError("Unsupported call expression")
 
@@ -1463,16 +1870,32 @@ class Transpiler:
                 raise TranspileError(
                     f"Class '{self.current_class.name}' has no field '{attr}'"
                 )
+            # Empty collection literals: use field type's default constructor
+            if isinstance(node.value, ast.List) and not node.value.elts:
+                self.emit(f"this->{attr} = {self.cpp_type(ft)}{{}};")
+                return
+            if isinstance(node.value, ast.Dict) and not node.value.keys:
+                self.emit(f"this->{attr} = {self.cpp_type(ft)}{{}};")
+                return
             vc, vt = self.infer_expr(node.value, scope)
-            if vt != ft:
+            if not types_compatible(ft, vt):
                 raise TranspileError(f"Cannot assign '{vt}' to field '{attr}' of type '{ft}'")
             self.emit(f"this->{attr} = {vc};")
             return
 
         # obj.attr = val (non-self attribute assignment, including property setters)
         if isinstance(target, ast.Attribute):
-            oc, ot = self.infer_expr(target.value, scope)
             attr = target.attr
+            # ClassName.class_var = val
+            if isinstance(target.value, ast.Name):
+                cls_name = target.value.id
+                if cls_name in self.classes:
+                    cv = self.classes[cls_name].class_vars.get(attr)
+                    if cv is not None:
+                        vc, vt = self.infer_expr(node.value, scope)
+                        self.emit(f"{cls_name}::{attr} = {vc};")
+                        return
+            oc, ot = self.infer_expr(target.value, scope)
             vc, vt = self.infer_expr(node.value, scope)
             if ot in self.classes:
                 obj_info = self.classes[ot]
@@ -1491,6 +1914,10 @@ class Transpiler:
                             f"Cannot assign '{vt}' to field '{attr}' of type '{ft}'"
                         )
                     self.emit(f"{oc}.{attr} = {vc};")
+                    return
+                cv = obj_info.class_vars.get(attr)
+                if cv is not None:
+                    self.emit(f"{ot}::{attr} = {vc};")
                     return
             raise TranspileError(f"Attribute assignment '.{attr}' not supported on type '{ot}'")
 
@@ -1515,6 +1942,11 @@ class Transpiler:
                 if vt != elem_t:
                     raise TranspileError(f"List element must be '{elem_t}', got '{vt}'")
                 self.emit(f"{oc}[{ic}] = {vc};")
+                return
+            # User class with __setitem__
+            base_cls = self._class_of(ot)
+            if base_cls and "__setitem__" in self.classes[base_cls].methods:
+                self.emit(f"{oc}.set_item({ic}, {vc});")
                 return
             raise TranspileError(f"Subscript assignment not supported for type '{ot}'")
 
@@ -1933,6 +2365,18 @@ class Transpiler:
             self.emit("}")
             return
 
+        # string iteration: for c in "hello"
+        if it == "string":
+            scope.define(var, "string")
+            self.emit(f"for (char _viper_c_ : std::string({ic}))" + " {")
+            self.indent()
+            self.emit(f"std::string {var}(1, _viper_c_);")
+            for s in node.body:
+                self.transpile_stmt(s, scope, func_return)
+            self.dedent()
+            self.emit("}")
+            return
+
         raise TranspileError("for must iterate over range(), a list, a dict, a set, enumerate(), or zip()")
 
     def _for_orelse(self, node: ast.For, scope: Scope, func_return: Optional[str] = None):
@@ -1947,52 +2391,71 @@ class Transpiler:
     def _transpile_for_tuple(self, node: ast.For, scope: Scope,
                               func_return: Optional[str] = None):
         elts = node.target.elts
-        if len(elts) != 2 or not all(isinstance(e, ast.Name) for e in elts):
-            raise TranspileError("for tuple target must be exactly 2 simple names")
-        var0, var1 = elts[0].id, elts[1].id
-
-        # enumerate(lst)
+        if not all(isinstance(e, ast.Name) for e in elts):
+            raise TranspileError("for tuple target must be simple names")
+        # zip(l1, l2, l3, ...) — handle before the len==2 check
         if (isinstance(node.iter, ast.Call) and
                 isinstance(node.iter.func, ast.Name) and
-                node.iter.func.id == "enumerate"):
-            if len(node.iter.args) != 1:
-                raise TranspileError("enumerate() takes 1 argument")
-            lc, lt = self.infer_expr(node.iter.args[0], scope)
-            if not lt.startswith("list["):
-                raise TranspileError("enumerate() requires a list")
-            elem_t = element_type(lt)
-            scope.define(var0, "int")
-            scope.define(var1, elem_t)
-            self.emit(f"for (int {var0} = 0; {var0} < (int){lc}.size(); ++{var0})" + " {")
+                node.iter.func.id == "zip"):
+            zargs = node.iter.args
+            n = len(zargs)
+            if n < 2:
+                raise TranspileError("zip() requires at least 2 iterables")
+            if len(elts) != n:
+                raise TranspileError(f"zip() has {n} iterables but for-target has {len(elts)} vars")
+            arg_codes, arg_elem_ts = [], []
+            for a in zargs:
+                ac, at = self.infer_expr(a, scope)
+                if not at.startswith("list["):
+                    raise TranspileError("zip() requires list iterables")
+                arg_codes.append(ac)
+                arg_elem_ts.append(element_type(at))
+            var_names = [e.id for e in elts]
+            for v, t in zip(var_names, arg_elem_ts):
+                scope.define(v, t)
+            # min of all sizes
+            min_sz = f"(int){arg_codes[0]}.size()"
+            for ac in arg_codes[1:]:
+                min_sz = f"(int)std::min((size_t){min_sz}, {ac}.size())"
+            self.emit(f"for (int _i_ = 0; _i_ < {min_sz}; ++_i_)" + " {")
             self.indent()
-            self.emit(f"{self.cpp_type(elem_t)} {var1} = {lc}[{var0}];")
+            for v, t, ac in zip(var_names, arg_elem_ts, arg_codes):
+                self.emit(f"{self.cpp_type(t)} {v} = {ac}[_i_];")
             for s in node.body:
                 self.transpile_stmt(s, scope, func_return)
             self.dedent()
             self.emit("}")
             return
+        if len(elts) != 2:
+            raise TranspileError("for tuple target must be exactly 2 simple names (use zip for more)")
+        var0, var1 = elts[0].id, elts[1].id
 
-        # zip(l1, l2)
+        # enumerate(lst) / enumerate(lst, start=N)
         if (isinstance(node.iter, ast.Call) and
                 isinstance(node.iter.func, ast.Name) and
-                node.iter.func.id == "zip"):
-            args = node.iter.args
-            if len(args) != 2:
-                raise TranspileError("zip() supports exactly 2 iterables")
-            ac, at = self.infer_expr(args[0], scope)
-            bc, bt = self.infer_expr(args[1], scope)
-            if not at.startswith("list[") or not bt.startswith("list["):
-                raise TranspileError("zip() requires two lists")
-            a_elem = element_type(at)
-            b_elem = element_type(bt)
-            scope.define(var0, a_elem)
-            scope.define(var1, b_elem)
-            self.emit(
-                f"for (int _i_ = 0; _i_ < (int)std::min({ac}.size(), {bc}.size()); ++_i_)" + " {"
-            )
+                node.iter.func.id == "enumerate"):
+            call = node.iter
+            if len(call.args) not in (1, 2):
+                raise TranspileError("enumerate() takes 1 or 2 arguments")
+            lc, lt = self.infer_expr(call.args[0], scope)
+            if not lt.startswith("list["):
+                raise TranspileError("enumerate() requires a list")
+            # start value: second positional arg or start= keyword
+            start = "0"
+            if len(call.args) == 2:
+                sc, _ = self.infer_expr(call.args[1], scope)
+                start = sc
+            else:
+                kw = {k.arg: k.value for k in call.keywords}
+                if "start" in kw:
+                    sc, _ = self.infer_expr(kw["start"], scope)
+                    start = sc
+            elem_t = element_type(lt)
+            scope.define(var0, "int")
+            scope.define(var1, elem_t)
+            self.emit(f"for (int {var0} = {start}; {var0} < (int){lc}.size() + ({start}); ++{var0})" + " {")
             self.indent()
-            self.emit(f"{self.cpp_type(a_elem)} {var0} = {ac}[_i_];")
-            self.emit(f"{self.cpp_type(b_elem)} {var1} = {bc}[_i_];")
+            self.emit(f"{self.cpp_type(elem_t)} {var1} = {lc}[{var0} - ({start})];")
             for s in node.body:
                 self.transpile_stmt(s, scope, func_return)
             self.dedent()
@@ -2018,7 +2481,7 @@ class Transpiler:
             return
 
         raise TranspileError(
-            "for (a, b) in ... requires enumerate(), zip(), or dict.items()"
+            "for (a, b) in ... requires enumerate(), zip(...), or dict.items()"
         )
 
     def transpile_expr_stmt(self, node: ast.Expr, scope: Scope):
@@ -2042,6 +2505,15 @@ class Transpiler:
         if isinstance(value, ast.Call):
             # print(...)
             if isinstance(value.func, ast.Name) and value.func.id == "print":
+                kw = {k.arg: k.value for k in value.keywords}
+                sep = '" "'; end = 'std::endl'
+                if "sep" in kw:
+                    sc, _ = self.infer_expr(kw["sep"], scope)
+                    sep = sc
+                if "end" in kw:
+                    ec, et = self.infer_expr(kw["end"], scope)
+                    end = f'"\\n"' if ec == '"\\n"' else ec
+                    end = f"std::endl" if end in ('"\\n"', r'"\n"') else end
                 pieces = []
                 for i, arg in enumerate(value.args):
                     c, t = self.infer_expr(arg, scope)
@@ -2050,12 +2522,16 @@ class Transpiler:
                     elif t not in ("int", "float", "string"):
                         c = self._to_string_expr(c, t)
                     if i > 0:
-                        pieces.append('" "')
+                        pieces.append(sep)
                     pieces.append(c)
                 if not pieces:
-                    self.emit("std::cout << std::endl;")
+                    if end == "std::endl":
+                        self.emit("std::cout << std::endl;")
+                    else:
+                        self.emit(f"std::cout << {end};")
                 else:
-                    self.emit("std::cout << " + " << ".join(pieces) + " << std::endl;")
+                    tail = " << std::endl" if end == "std::endl" else f" << {end}"
+                    self.emit("std::cout << " + " << ".join(pieces) + tail + ";")
                 return
 
             if isinstance(value.func, ast.Attribute):
@@ -2095,8 +2571,20 @@ class Transpiler:
                             return
                         if method == "pop":
                             if value.args:
-                                raise TranspileError("list.pop() with index not supported")
-                            self.emit(f"{obj_name}.pop_back();")
+                                ic, it = self.infer_expr(value.args[0], scope)
+                                if it != "int":
+                                    raise TranspileError("list.pop() index must be int")
+                                self.emit(f"{obj_name}.erase({obj_name}.begin() + {ic});")
+                            else:
+                                self.emit(f"{obj_name}.pop_back();")
+                            return
+                        if method == "remove":
+                            if len(value.args) != 1:
+                                raise TranspileError("list.remove() needs 1 arg")
+                            c, t = self.infer_expr(value.args[0], scope)
+                            if t != elem_t:
+                                raise TranspileError(f"list.remove(): expected '{elem_t}', got '{t}'")
+                            self.emit(f"{{ auto _it_ = std::find({obj_name}.begin(), {obj_name}.end(), {c}); if (_it_ != {obj_name}.end()) {obj_name}.erase(_it_); }}")
                             return
                         if method == "clear":
                             self.emit(f"{obj_name}.clear();")
@@ -2212,6 +2700,18 @@ class Transpiler:
                                 raise TranspileError(f"deque.remove(): expected '{elem_t}', got '{t}'")
                             self.emit(f"{{ auto _it_ = std::find({obj_name}.begin(), {obj_name}.end(), {c}); if (_it_ != {obj_name}.end()) {obj_name}.erase(_it_); }}")
                             return
+                        if method == "rotate":
+                            if len(value.args) != 1:
+                                raise TranspileError("deque.rotate() needs 1 arg")
+                            nc, nt = self.infer_expr(value.args[0], scope)
+                            if nt != "int":
+                                raise TranspileError("deque.rotate() argument must be int")
+                            self.emit(
+                                f"{{auto _n_={nc};"
+                                f"if(_n_>0)std::rotate({obj_name}.begin(),{obj_name}.end()-_n_,{obj_name}.end());"
+                                f"else if(_n_<0)std::rotate({obj_name}.begin(),{obj_name}.begin()-_n_,{obj_name}.end());}}"
+                            )
+                            return
                         raise TranspileError(f"deque method '.{method}()' not supported")
 
                     # dict methods
@@ -2289,7 +2789,11 @@ class Transpiler:
         if t == "nullopt" and ret_type.startswith("optional["):
             self.emit("return std::nullopt;")
             return
-        if t != ret_type:
+        # optional[T] returned where T expected → dereference
+        if t.startswith("optional[") and t[9:-1] == ret_type:
+            self.emit(f"return *{c};")
+            return
+        if t != ret_type and not types_compatible(ret_type, t):
             raise TranspileError(f"Return type '{t}' does not match declared '{ret_type}'")
         self.emit(f"return {c};")
 
@@ -2324,27 +2828,33 @@ class Transpiler:
 
         for handler in node.handlers:
             if handler.type is None:
-                self.emit("catch (...) {")
+                exc_names = [None]
+            elif isinstance(handler.type, ast.Name):
+                exc_names = [handler.type.id]
+            elif isinstance(handler.type, ast.Tuple):
+                exc_names = [e.id for e in handler.type.elts if isinstance(e, ast.Name)]
             else:
-                if isinstance(handler.type, ast.Name):
-                    exc_name = handler.type.id
-                elif isinstance(handler.type, ast.Tuple):
-                    exc_name = handler.type.elts[0].id
+                raise TranspileError("Unsupported except clause")
+
+            for i, exc_name in enumerate(exc_names):
+                if exc_name is None:
+                    self.emit("catch (...) {")
                 else:
-                    raise TranspileError("Unsupported except clause")
-                cpp_exc = self.exc_cpp_type(exc_name)
-                var_part = f" {handler.name}" if handler.name else ""
-                self.emit(f"catch (const {cpp_exc}&{var_part}) " + "{")
+                    cpp_exc = self.exc_cpp_type(exc_name)
+                    var_part = f" {handler.name}" if handler.name and i == 0 else ""
+                    self.emit(f"catch (const {cpp_exc}&{var_part}) " + "{")
+                self.indent()
+                h_scope = Scope(parent=scope)
+                if handler.name and i == 0:
+                    h_scope.define(handler.name, "exception")
+                for s in handler.body:
+                    self.transpile_stmt(s, h_scope, func_return)
+                self.dedent()
+                self.emit("}")
 
-            self.indent()
-            h_scope = Scope(parent=scope)
-            if handler.name:
-                h_scope.define(handler.name, "exception")
-            for s in handler.body:
-                self.transpile_stmt(s, h_scope, func_return)
-            self.dedent()
-            self.emit("}")
-
+        if node.orelse:
+            for s in node.orelse:
+                self.transpile_stmt(s, scope, func_return)
         if node.finalbody:
             for s in node.finalbody:
                 self.transpile_stmt(s, scope, func_return)
@@ -2520,8 +3030,14 @@ class Transpiler:
                 "string"
             )
         if attr == "split":
+            if not args:
+                return (
+                    f"[&](){{std::vector<std::string> _r_;std::istringstream _iss_({obj});"
+                    f"std::string _tok_;while(_iss_>>_tok_)_r_.push_back(_tok_);return _r_;}}()",
+                    "list[string]"
+                )
             if len(args) != 1:
-                raise TranspileError("str.split() requires 1 separator argument")
+                raise TranspileError("str.split() requires 0 or 1 arguments")
             ac, at = self.infer_expr(args[0], scope)
             if at != "string":
                 raise TranspileError("str.split() separator must be a string")
@@ -2648,11 +3164,69 @@ class Transpiler:
                 f"_s=_s.substr(0,_s.size()-_x.size());return _s;}}()",
                 "string"
             )
+        if attr == "encode":
+            # ignore encoding arg; works for ASCII/UTF-8 round-trips
+            return (
+                f"[&](){{std::vector<uint8_t> _r_;std::string _s_={obj};"
+                f"for(char _c_:_s_)_r_.push_back((uint8_t)_c_);return _r_;}}()",
+                "bytes"
+            )
+        if attr == "format":
+            raise TranspileError("str.format() is only supported on string literals; use f-strings instead")
         raise TranspileError(f"str method '.{attr}()' not supported")
+
+    def _string_format(self, obj_node, args: list, scope: Scope) -> Tuple[str, str]:
+        """Handle 'fmt'.format(*args) — receiver must be a string literal."""
+        import re
+        if not isinstance(obj_node, ast.Constant) or not isinstance(obj_node.value, str):
+            raise TranspileError("str.format() requires a string literal receiver; use f-strings instead")
+        fmt = obj_node.value
+        tokens = re.split(r'\{([^}]*)\}', fmt)
+        auto_idx = 0
+        parts: List[str] = []
+        for i in range(0, len(tokens), 2):
+            literal = tokens[i]
+            if literal:
+                parts.append(f'std::string({json.dumps(literal)})')
+            if i + 1 >= len(tokens):
+                break
+            spec = tokens[i + 1]
+            if spec == "" or (spec.startswith(":") and not spec[1:2].isdigit()):
+                idx = auto_idx; auto_idx += 1
+                fmt_spec = spec[1:] if spec.startswith(":") else ""
+            elif spec.isdigit():
+                idx = int(spec); fmt_spec = ""
+            elif ":" in spec:
+                head, fmt_spec = spec.split(":", 1)
+                idx = int(head) if head.isdigit() else auto_idx
+                if not head.isdigit(): auto_idx += 1
+            else:
+                raise TranspileError(f"str.format(): unsupported placeholder '{{{spec}}}'")
+            if idx >= len(args):
+                raise TranspileError(f"str.format(): index {idx} out of range ({len(args)} args given)")
+            ac, at = self.infer_expr(args[idx], scope)
+            parts.append(self._format_spec_cpp(ac, at, fmt_spec) if fmt_spec else self._to_string_expr(ac, at))
+        return (" + ".join(parts) if parts else 'std::string("")', "string")
 
     def _dict_method(self, obj: str, obj_type: str, attr: str, args: list, scope: Scope) -> Tuple[str, str]:
         parts = split_type_args(obj_type[5:-1])
         k_t, v_t = parts[0], parts[1]
+        if attr == "keys":
+            if args:
+                raise TranspileError("dict.keys() takes no arguments")
+            k_cpp = self.cpp_type(k_t)
+            return (
+                f"[&](){{std::vector<{k_cpp}> _r_;for(auto& [_k_,_v_]:{obj})_r_.push_back(_k_);return _r_;}}()",
+                f"list[{k_t}]"
+            )
+        if attr == "values":
+            if args:
+                raise TranspileError("dict.values() takes no arguments")
+            v_cpp = self.cpp_type(v_t)
+            return (
+                f"[&](){{std::vector<{v_cpp}> _r_;for(auto& [_k_,_v_]:{obj})_r_.push_back(_v_);return _r_;}}()",
+                f"list[{v_t}]"
+            )
         if attr == "get":
             if len(args) == 2:
                 kc, kt = self.infer_expr(args[0], scope)
@@ -2706,16 +3280,12 @@ class Transpiler:
         fn_type = f"func[{','.join(arg_types)}->{body_t}]"
         return (lambda_code, fn_type)
 
-    def _infer_list_comp(self, node: ast.ListComp, scope: Scope) -> Tuple[str, str]:
-        if len(node.generators) != 1:
-            raise TranspileError("Only single-generator list comprehensions supported")
-        gen = node.generators[0]
-        if not isinstance(gen.target, ast.Name):
-            raise TranspileError("List comprehension target must be a simple name")
-
-        var = gen.target.id
+    def _make_comp_loop(self, gen: ast.comprehension, scope: Scope) -> Tuple[str, str, Scope]:
+        """Return (loop_header, filter_code, inner_scope) for one comprehension generator."""
         inner_scope = Scope(parent=scope)
-
+        if not isinstance(gen.target, ast.Name):
+            raise TranspileError("Comprehension target must be a simple name")
+        var = gen.target.id
         if (isinstance(gen.iter, ast.Call) and
                 isinstance(gen.iter.func, ast.Name) and
                 gen.iter.func.id == "range"):
@@ -2739,74 +3309,93 @@ class Transpiler:
             ic, it = self.infer_expr(gen.iter, scope)
             if not it.startswith("list["):
                 raise TranspileError(
-                    f"List comprehension iter must be a list or range(), got '{it}'"
+                    f"Comprehension iter must be a list or range(), got '{it}'"
                 )
             elem_t = element_type(it)
             inner_scope.define(var, elem_t)
             loop = f"for ({self.cpp_type(elem_t)} {var} : {ic})"
-
         filter_code = ""
         if gen.ifs:
-            if len(gen.ifs) != 1:
-                raise TranspileError("List comprehension supports at most 1 condition")
-            cc, ct = self.infer_expr(gen.ifs[0], inner_scope)
-            if ct != "bool":
-                raise TranspileError("List comprehension condition must be bool")
-            filter_code = f"if ({cc}) "
+            parts = []
+            for cond in gen.ifs:
+                cc, ct = self.infer_expr(cond, inner_scope)
+                if ct != "bool":
+                    raise TranspileError("Comprehension condition must be bool")
+                parts.append(cc)
+            filter_code = f"if ({' && '.join(parts)}) "
+        return loop, filter_code, inner_scope
 
-        ec, et = self.infer_expr(node.elt, inner_scope)
+    def _infer_list_comp(self, node: ast.ListComp, scope: Scope) -> Tuple[str, str]:
+        # Build nested loops for multiple generators
+        loops: List[Tuple[str, str]] = []
+        cur_scope = scope
+        for gen in node.generators:
+            loop, flt, cur_scope = self._make_comp_loop(gen, cur_scope)
+            loops.append((loop, flt))
+
+        ec, et = self.infer_expr(node.elt, cur_scope)
         result_t = f"list[{et}]"
         cpp_t = self.cpp_type(result_t)
-        code = (f"[&](){{ {cpp_t} _r; {loop} {filter_code}"
-                f"{{ _r.push_back({ec}); }} return _r; }}()")
+
+        # Build nested loop string (inner-most filter applies to the push_back)
+        body = f"_r.push_back({ec});"
+        for loop, flt in reversed(loops):
+            if flt:
+                body = f"{loop} {{ {flt}{{ {body} }} }}"
+            else:
+                body = f"{loop} {{ {body} }}"
+        code = f"[&](){{ {cpp_t} _r; {body} return _r; }}()"
         return (code, result_t)
 
     def _infer_dict_comp(self, node: ast.DictComp, scope: Scope) -> Tuple[str, str]:
-        if len(node.generators) != 1:
-            raise TranspileError("Only single-generator dict comprehensions supported")
-        gen = node.generators[0]
-        if gen.ifs:
-            raise TranspileError("Dict comprehension conditions not supported")
+        # Multi-generator support: build loops like list comp
+        loops: List[Tuple[str, str]] = []
+        cur_scope = scope
+        for gen in node.generators:
+            # dict comp also supports (k, v) tuple targets in the first generator
+            if (isinstance(gen.target, ast.Tuple) and len(gen.target.elts) == 2 and
+                    all(isinstance(e, ast.Name) for e in gen.target.elts)):
+                kv = [e.id for e in gen.target.elts]
+                ic, it = self.infer_expr(gen.iter, cur_scope)
+                if not it.startswith("list["):
+                    raise TranspileError(f"Dict comprehension iter must be a list, got '{it}'")
+                elem_t = element_type(it)
+                if not elem_t.startswith("tuple["):
+                    raise TranspileError("Dict comprehension (k,v) unpacking requires list[tuple[...]]")
+                tparts = split_type_args(elem_t[6:-1])
+                if len(tparts) != 2:
+                    raise TranspileError("Tuple unpacking in dict comprehension requires 2-tuple")
+                inner_scope = Scope(parent=cur_scope)
+                inner_scope.define(kv[0], tparts[0])
+                inner_scope.define(kv[1], tparts[1])
+                loop = f"for (auto& [{kv[0]}, {kv[1]}] : {ic})"
+                flt = ""
+                if gen.ifs:
+                    parts = []
+                    for cond in gen.ifs:
+                        cc, ct = self.infer_expr(cond, inner_scope)
+                        if ct != "bool":
+                            raise TranspileError("Comprehension condition must be bool")
+                        parts.append(cc)
+                    flt = f"if ({' && '.join(parts)}) "
+                loops.append((loop, flt))
+                cur_scope = inner_scope
+            else:
+                loop, flt, cur_scope = self._make_comp_loop(gen, cur_scope)
+                loops.append((loop, flt))
 
-        inner_scope = Scope(parent=scope)
-
-        # Support both simple var and tuple unpacking (k, v)
-        if isinstance(gen.target, ast.Name):
-            var = gen.target.id
-            ic, it = self.infer_expr(gen.iter, scope)
-            if not it.startswith("list["):
-                raise TranspileError(f"Dict comprehension iter must be a list, got '{it}'")
-            elem_t = element_type(it)
-            inner_scope.define(var, elem_t)
-            loop_header = f"for ({self.cpp_type(elem_t)} {var} : {ic})"
-        elif (isinstance(gen.target, ast.Tuple) and len(gen.target.elts) == 2 and
-              all(isinstance(e, ast.Name) for e in gen.target.elts)):
-            kv = [e.id for e in gen.target.elts]
-            ic, it = self.infer_expr(gen.iter, scope)
-            if not it.startswith("list["):
-                raise TranspileError(f"Dict comprehension iter must be a list, got '{it}'")
-            elem_t = element_type(it)
-            if not elem_t.startswith("tuple["):
-                raise TranspileError(
-                    f"Dict comprehension with (k, v) unpacking requires list[tuple[...]]"
-                )
-            parts = split_type_args(elem_t[6:-1])
-            if len(parts) != 2:
-                raise TranspileError("Tuple unpacking in dict comprehension requires 2-tuple")
-            inner_scope.define(kv[0], parts[0])
-            inner_scope.define(kv[1], parts[1])
-            loop_header = (f"for (auto& [{kv[0]}, {kv[1]}] : {ic})")
-        else:
-            raise TranspileError(
-                "Dict comprehension target must be a name or (k, v) tuple"
-            )
-
-        kc, kt = self.infer_expr(node.key, inner_scope)
-        vc, vt = self.infer_expr(node.value, inner_scope)
+        kc, kt = self.infer_expr(node.key, cur_scope)
+        vc, vt = self.infer_expr(node.value, cur_scope)
         result_t = f"dict[{kt},{vt}]"
         cpp_t = self.cpp_type(result_t)
-        code = (f"[&](){{ {cpp_t} _r; {loop_header} "
-                f"{{ _r[{kc}] = {vc}; }} return _r; }}()")
+
+        body = f"_r[{kc}] = {vc};"
+        for loop, flt in reversed(loops):
+            if flt:
+                body = f"{loop} {{ {flt}{{ {body} }} }}"
+            else:
+                body = f"{loop} {{ {body} }}"
+        code = f"[&](){{ {cpp_t} _r; {body} return _r; }}()"
         return (code, result_t)
 
     def transpile_assert(self, node: ast.Assert, scope: Scope):
@@ -2822,21 +3411,66 @@ class Transpiler:
             self.emit(f"if (!({tc})) throw std::runtime_error(\"AssertionError\");")
 
     def transpile_with(self, node: ast.With, scope: Scope, func_return: Optional[str] = None):
-        if len(node.items) != 1:
-            raise TranspileError("Only single-item 'with' statements supported")
+        # Multiple items: with A() as a, B() as b  → nested scoped blocks
+        if len(node.items) > 1:
+            # Wrap body in nested single-item with statements
+            inner = ast.With(
+                items=[node.items[-1]],
+                body=node.body,
+                type_comment=None,
+            )
+            for item in reversed(node.items[:-1]):
+                inner = ast.With(items=[item], body=[inner], type_comment=None)
+            self.transpile_with(inner, scope, func_return)
+            return
+
         item = node.items[0]
         inner_scope = Scope(parent=scope)
+
+        vc, vt = self.infer_expr(item.context_expr, scope)
+        cls = self._class_of(vt)
+
+        # User-defined context manager (__enter__ / __exit__)
+        if cls and "__enter__" in self.classes[cls].methods and "__exit__" in self.classes[cls].methods:
+            enter_ret, _ = self.classes[cls].methods["__enter__"]
+            self.emit("{")
+            self.indent()
+            self.emit(f"{self.cpp_type(vt)} _ctx_ = {vc};")
+            if item.optional_vars is not None:
+                if not isinstance(item.optional_vars, ast.Name):
+                    raise TranspileError("'with ... as' target must be a simple name")
+                var = item.optional_vars.id
+                inner_scope.define(var, enter_ret)
+                enter_cpp = self.cpp_type(enter_ret)
+                self.emit(f"{enter_cpp} {var} = _ctx_.__enter__();")
+            else:
+                self.emit("_ctx_.__enter__();")
+            self.emit("try {")
+            self.indent()
+            for stmt in node.body:
+                self.transpile_stmt(stmt, inner_scope, func_return)
+            self.dedent()
+            self.emit("} catch (...) {")
+            self.indent()
+            self.emit("_ctx_.__exit__();")
+            self.emit("throw;")
+            self.dedent()
+            self.emit("}")
+            self.emit("_ctx_.__exit__();")
+            self.dedent()
+            self.emit("}")
+            return
+
+        # RAII-style with (plain scoped block)
         self.emit("{")
         self.indent()
         if item.optional_vars is not None:
             if not isinstance(item.optional_vars, ast.Name):
                 raise TranspileError("'with ... as' target must be a simple name")
             var = item.optional_vars.id
-            vc, vt = self.infer_expr(item.context_expr, scope)
             inner_scope.define(var, vt)
             self.emit(f"{self.cpp_type(vt)} {var} = {vc};")
         else:
-            vc, vt = self.infer_expr(item.context_expr, scope)
             self.emit(f"{vc};")
         for stmt in node.body:
             self.transpile_stmt(stmt, inner_scope, func_return)
@@ -3060,9 +3694,6 @@ class Transpiler:
             b.id for b in node.bases
             if isinstance(b, ast.Name) and b.id not in TRANSPARENT_BASES
         ]
-        if len(real_bases) > 1:
-            # Multiple known bases: keep only the first Viper/exception base, drop the rest
-            real_bases = real_bases[:1]
         if real_bases:
             parent_name = real_bases[0]
             if parent_name in EXCEPTION_MAP:
@@ -3072,6 +3703,9 @@ class Transpiler:
                     info.is_exception = True
                 info.parent = parent_name
             # else: unknown base (built-in type, external lib) — skip silently
+            for extra in real_bases[1:]:
+                if extra in self.classes:
+                    info.extra_parents.append(extra)
 
         # Detect Generic[T1, T2, ...] in bases → store type parameters
         for base in node.bases:
@@ -3086,6 +3720,40 @@ class Transpiler:
                     tvars = []
                 info.type_params = [t for t in tvars if t in self.type_vars]
 
+        # Enum detection: class Color(Enum) / class Status(IntEnum)
+        enum_base = next(
+            (b.id for b in node.bases if isinstance(b, ast.Name) and b.id in ENUM_BASES),
+            None
+        )
+        if enum_base:
+            info.is_enum = True
+            for item in node.body:
+                if isinstance(item, ast.Assign) and len(item.targets) == 1:
+                    target = item.targets[0]
+                    if not isinstance(target, ast.Name):
+                        continue
+                    member_name = target.id
+                    val = item.value
+                    if isinstance(val, ast.Constant):
+                        if isinstance(val.value, int):
+                            cpp_val = str(val.value)
+                        elif isinstance(val.value, str):
+                            cpp_val = json.dumps(val.value)
+                        else:
+                            cpp_val = ""
+                    else:
+                        cpp_val = ""
+                    info.enum_members.append((member_name, cpp_val))
+            return  # no methods / fields for enums
+
+        # NamedTuple detection: treat as dataclass with auto-generated init/eq/str
+        namedtuple_base = any(
+            isinstance(b, ast.Name) and b.id == "NamedTuple"
+            for b in node.bases
+        )
+        if namedtuple_base:
+            info.is_dataclass = True
+
         # @dataclass detection
         is_dataclass = any(
             (isinstance(d, ast.Name) and d.id == "dataclass") or
@@ -3095,13 +3763,26 @@ class Transpiler:
         if is_dataclass:
             info.is_dataclass = True
 
-        # Class-level annotated fields
+        # Class-level annotated fields (and ClassVar statics)
         for item in node.body:
             if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-                try:
-                    info.fields[item.target.id] = self.ann_to_type(item.annotation)
-                except TranspileError:
-                    pass  # skip unresolvable field types
+                ann = item.annotation
+                # ClassVar[T] → static member
+                if (isinstance(ann, ast.Subscript) and
+                        isinstance(ann.value, ast.Name) and ann.value.id == "ClassVar"):
+                    try:
+                        inner_t = self.ann_to_type(ann.slice)
+                        init_c = None
+                        if item.value is not None:
+                            init_c, _ = self.infer_expr(item.value, self.global_scope)
+                        info.class_vars[item.target.id] = (inner_t, init_c)
+                    except TranspileError:
+                        pass
+                else:
+                    try:
+                        info.fields[item.target.id] = self.ann_to_type(ann)
+                    except TranspileError:
+                        pass  # skip unresolvable field types
 
         # For dataclasses, auto-generate __init__ / __eq__ / __str__
         # (only for methods NOT already defined by the user in the class body)
@@ -3128,6 +3809,11 @@ class Transpiler:
         # Methods
         for item in node.body:
             if not isinstance(item, ast.FunctionDef):
+                continue
+
+            if any((isinstance(d, ast.Name) and d.id == "overload") or
+                   (isinstance(d, ast.Attribute) and d.attr == "overload")
+                   for d in item.decorator_list):
                 continue
 
             is_static = any(
@@ -3216,8 +3902,10 @@ class Transpiler:
                 info.methods["__del__"] = ("void", [])
 
             else:
-                # Skip methods with *args / **kwargs / keyword-only args
-                if item.args.vararg or item.args.kwarg or item.args.kwonlyargs:
+                # Skip methods with *args / **kwargs / unannotated kwonly
+                if item.args.vararg or item.args.kwarg:
+                    continue
+                if any(a.annotation is None for a in item.args.kwonlyargs):
                     continue
                 # classmethod: drop cls; staticmethod: keep all; else: drop self
                 if is_static:
@@ -3248,7 +3936,20 @@ class Transpiler:
                     params.append((t, item.args.defaults[di] if di >= 0 else None))
                 if not ok:
                     continue
+                # keyword-only args: treated as additional positional C++ params
+                for i, arg in enumerate(item.args.kwonlyargs):
+                    try:
+                        t = self.ann_to_type(arg.annotation)
+                    except TranspileError:
+                        ok = False
+                        break
+                    kw_def = item.args.kw_defaults[i]
+                    params.append((t, kw_def))
+                if not ok:
+                    continue
                 info.methods[mname] = (ret, params)
+                kw_names = [a.arg for a in item.args.kwonlyargs]
+                info.method_param_names[mname] = [a.arg for a in args] + kw_names
                 if is_abstract:
                     info.abstract_methods.add(mname)
 
@@ -3288,6 +3989,18 @@ class Transpiler:
     def transpile_class(self, node: ast.ClassDef):
         info = self.classes[node.name]
 
+        # Enum class
+        if info.is_enum:
+            if not info.enum_members:
+                return
+            members_str = ", ".join(
+                f"{name} = {val}" if val else name
+                for name, val in info.enum_members
+            )
+            self.emit(f"enum class {node.name} {{ {members_str} }};")
+            self.emit("")
+            return
+
         # Exception class
         if info.is_exception:
             if info.parent and info.parent in self.classes:
@@ -3312,13 +4025,20 @@ class Transpiler:
         if info.type_params:
             self.emit(f"template<{', '.join('typename ' + t for t in info.type_params)}>")
         header = f"class {node.name}"
-        if info.parent:
-            header += f" : public {info.parent}"
+        all_parents = ([info.parent] if info.parent else []) + info.extra_parents
+        if all_parents:
+            header += " : " + ", ".join(f"public {p}" for p in all_parents)
         self.emit(header + " {")
         self.emit("public:")
         self.indent()
 
-        # Fields
+        # Static class variables
+        for cvname, (cvtype, _) in info.class_vars.items():
+            self.emit(f"static {self.cpp_type(cvtype)} {cvname};")
+        if info.class_vars:
+            self.emit("")
+
+        # Instance fields
         for fname, ftype in info.fields.items():
             self.emit(f"{self.cpp_type(ftype)} {fname};")
         if info.fields:
@@ -3355,6 +4075,16 @@ class Transpiler:
 
         self.dedent()
         self.emit("};")
+        # Static class variable out-of-class definitions
+        for cvname, (cvtype, cvinit) in info.class_vars.items():
+            init_str = f" = {cvinit}" if cvinit is not None else ""
+            self.emit(f"{self.cpp_type(cvtype)} {node.name}::{cvname}{init_str};")
+        # std::hash specialization for __hash__
+        if "__hash__" in info.methods:
+            n = node.name
+            self.emit(f"namespace std {{ template<> struct hash<{n}> {{")
+            self.emit(f"    size_t operator()(const {n}& _x) const {{ return (size_t)_x._hash_(); }}")
+            self.emit("};}")
         self.emit("")
 
     def _emit_constructor(self, init_def: Optional[ast.FunctionDef],
@@ -3529,6 +4259,8 @@ class Transpiler:
             args = item.args.args
         else:
             args = item.args.args[1:]
+        # append keyword-only args so they appear in the C++ signature
+        args = list(args) + list(item.args.kwonlyargs)
 
         # Pure virtual (@abstractmethod)
         if mname in info.abstract_methods:
@@ -3559,7 +4291,11 @@ class Transpiler:
             else:
                 param_strs.append(f"{cpp_t} {a.arg}")
 
-        if mname in DUNDER_CPP:
+        if mname in CONVERSION_DUNDERS:
+            # explicit operator bool/int/double() const
+            cpp_name = DUNDER_CPP[mname]  # e.g. "operator bool"
+            self.emit(f"explicit {cpp_name}() const " + "{")
+        elif mname in DUNDER_CPP:
             cpp_name = DUNDER_CPP[mname]
             const_suffix = "" if is_inplace else " const"
             self.emit(f"{self.cpp_type(ret)} {cpp_name}({', '.join(param_strs)}){const_suffix} " + "{")
@@ -3671,6 +4407,10 @@ class Transpiler:
                 name = node.name
                 if name in self.functions:
                     continue  # first definition wins; duplicates silently skipped
+                if any((isinstance(d, ast.Name) and d.id == "overload") or
+                       (isinstance(d, ast.Attribute) and d.attr == "overload")
+                       for d in node.decorator_list):
+                    continue  # @overload stubs: only the undecorated impl is transpiled
                 # Skip functions that can't be fully typed:
                 # missing return annotation, missing param annotation, **kwargs
                 if node.returns is None:
@@ -3680,6 +4420,8 @@ class Transpiler:
                 if node.args.vararg and node.args.vararg.annotation is None:
                     continue  # unannotated *args
                 if any(arg.annotation is None for arg in node.args.args):
+                    continue
+                if any(arg.annotation is None for arg in node.args.kwonlyargs):
                     continue
                 try:
                     ret = self.ann_to_type(node.returns)
@@ -3699,6 +4441,17 @@ class Transpiler:
                     params.append((t, node.args.defaults[di] if di >= 0 else None))
                 if not ok:
                     continue
+                # keyword-only args (after *): treated as regular positional C++ params
+                for i, arg in enumerate(node.args.kwonlyargs):
+                    try:
+                        t = self.ann_to_type(arg.annotation)
+                    except TranspileError:
+                        ok = False
+                        break
+                    kw_def = node.args.kw_defaults[i]
+                    params.append((t, kw_def))
+                if not ok:
+                    continue
                 if node.args.vararg and node.args.vararg.annotation is not None:
                     try:
                         elem_t = self.ann_to_type(node.args.vararg.annotation)
@@ -3706,6 +4459,8 @@ class Transpiler:
                     except TranspileError:
                         continue
                 self.functions[name] = (ret, params)
+                all_param_names = [a.arg for a in node.args.args] + [a.arg for a in node.args.kwonlyargs]
+                self.function_param_names[name] = all_param_names
 
                 if is_stub and namespace:
                     self.function_cpp_names[name] = f"{namespace}::{name}"
@@ -3779,6 +4534,10 @@ class Transpiler:
     def transpile_function(self, f: ast.FunctionDef):
         if self._is_stub_function(f):
             return
+        if any((isinstance(d, ast.Name) and d.id == "overload") or
+               (isinstance(d, ast.Attribute) and d.attr == "overload")
+               for d in f.decorator_list):
+            return
         name = f.name
         if name not in self.functions:
             return  # not registered (skipped due to missing types)
@@ -3787,7 +4546,7 @@ class Transpiler:
 
         has_vararg = bool(params) and params[-1][0].startswith("vararg[")
         regular_params = params[:-1] if has_vararg else params
-        regular_args = f.args.args
+        regular_args = list(f.args.args) + list(f.args.kwonlyargs)
 
         param_strs = []
         for arg, (t, default_node) in zip(regular_args, regular_params):

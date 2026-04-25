@@ -60,6 +60,22 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 
 ---
 
+### Indexing & slicing
+
+| Feature | C++ | Status |
+|---------|-----|--------|
+| `lst[i]` (positive index) | `operator[]` | ✅ |
+| `lst[-1]` / `lst[-N]` | negative index | ✅ |
+| `lst[a:b]` / `lst[a:]` / `lst[:b]` | `std::vector` subrange | ✅ |
+| `lst[::-1]` / `lst[a:b:step]` | step slice | ✅ |
+| `s[i]` (string char) | `std::string(1, s[i])` | ✅ |
+| `s[-1]` / `s[-N]` | negative char index | ✅ |
+| `s[a:b]` / `s[a:]` / `s[:b]` | `.substr()` | ✅ |
+| `s[::-1]` (reverse string) | `std::string(rbegin, rend)` | ✅ |
+| `dq[i]` (deque index) | `operator[]` | ✅ |
+
+---
+
 ### Type system — advanced
 
 | Feature | C++ | Status |
@@ -85,6 +101,8 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | Default parameters | direct translation | ✅ |
 | `*args: T` | `std::vector<T>` param | ✅ |
 | `**kwargs` | — | ❌ too dynamic |
+| Keyword-only params (`def f(*, x: int)`) | treated as regular C++ params with defaults | ✅ |
+| Keyword args in calls (`f(x=1, y=2)`) | reordered to positional | ✅ |
 | Nested functions (`def` inside `def`) | `auto f = [&](...) -> T { }` | ✅ |
 | Functions as values (`Callable`) | `std::function<...>` | ✅ |
 | Generator / `yield` → `Iterator[T]` | collects into `std::vector<T>` | ✅ |
@@ -94,6 +112,7 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | `@x.setter` | method `set_x(val)` | ✅ |
 | `@abstractmethod` | `virtual ... = 0` | ✅ |
 | `@dataclass` | auto `__init__`, `operator==`, `to_string()` | ✅ |
+| `@overload` stubs | skipped; actual impl transpiled | ✅ |
 | Lambda (annotated args) | `[&](...) -> T { return ...; }` | ✅ |
 | Lambda (unannotated) | — | ❌ Python has no type annotations in lambdas |
 
@@ -119,10 +138,16 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | `break` / `continue` | direct | ✅ |
 | `match` / `case` (Python 3.10+) | `if` / `else if` chain | ✅ |
 | `with` statement (RAII) | scoped block | ✅ |
-| `with` on user-defined context managers | — | ❌ needs `__enter__`/`__exit__` |
+| `with` on user-defined context managers | `__enter__`/`__exit__` + try/catch | ✅ |
+| `with A() as a, B() as b:` (multiple items) | nested single-item `with` | ✅ |
+| `try` / `except` / `else` | `try` / `catch` / else block | ✅ |
+| `for c in str` | iterate chars | ✅ |
+| `for x in tuple` | iterate tuple | ❌ heterogeneous tuples only |
+| `zip(a, b, c, ...)` (3+ args) | index-based min-size loop | ✅ |
 | Ternary `x if c else y` | `c ? x : y` | ✅ |
 | Walrus `:=` | side-effect + return | ✅ |
 | Chained comparisons `1 < x < 10` | `(1<x && x<10)` | ✅ |
+| List/dict/set comprehension (multi-`for`) | nested loops | ✅ |
 
 ---
 
@@ -132,7 +157,7 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 |---------|-----|--------|
 | Class with fields and methods | `class` with public members | ✅ |
 | Single inheritance | `: public Parent` | ✅ |
-| Multiple inheritance | first base only | ⚠️ |
+| Multiple inheritance | `: public A, public B`; method/field lookup traverses all bases | ✅ |
 | `super().__init__(...)` | `Parent::Parent(...)` in init list | ✅ |
 | `super().method(...)` | `Parent::method(...)` | ✅ |
 | Virtual methods | `virtual` | ✅ |
@@ -146,9 +171,16 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | `__len__` | `size()` | ✅ |
 | `obj.attr = val` (public field) | direct assignment | ✅ |
 | Default constructor (for derived classes) | auto-emitted | ✅ |
-| `Enum` / `IntEnum` | — | ❌ |
-| `NamedTuple` | — | ❌ |
+| `Enum` / `IntEnum` | `enum class` | ✅ |
+| `NamedTuple` | struct with positional fields | ✅ |
 | `Protocol` | transparent base | ⚠️ |
+| Class variables (`typing.ClassVar[T]`) | `static` member + out-of-class def | ✅ |
+| `__bool__` | `explicit operator bool() const` | ✅ |
+| `__int__` / `__float__` | `explicit operator int/double() const` | ✅ |
+| `__getitem__` | `T operator[](K key) const` | ✅ |
+| `__setitem__` | `void set_item(K key, V val)` | ✅ |
+| `__contains__` | `bool contains(T val) const` | ✅ |
+| `__hash__` | `_hash_()` + `std::hash<T>` specialization | ✅ |
 | `__slots__` | — | ❌ |
 
 ---
@@ -160,7 +192,7 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | `try` / `except` / `finally` | `try` / `catch` | ✅ |
 | `raise ExcType(msg)` | `throw cpp_type(msg)` | ✅ |
 | `raise` (re-raise) | `throw` | ✅ |
-| `except (A, B)` | catches first type | ⚠️ |
+| `except (A, B)` | multiple `catch` blocks (body duplicated) | ✅ |
 | `assert cond` / `assert cond, msg` | `if (!cond) throw std::runtime_error(...)` | ✅ |
 | Custom exception classes | inherits from `std::exception` | ✅ |
 
@@ -175,10 +207,12 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | `s1 \| s2`, `s1 & s2`, `s1 - s2`, `s1 ^ s2` (set) | lambda inline | ✅ |
 | `s \|=`, `s &=`, `s -=`, `s ^=` (set) | loop inline | ✅ |
 | `not`, `and`, `or` | `!`, `&&`, `\|\|` | ✅ |
+| `is None` / `is not None` | `.has_value()` check | ✅ |
 | `in` / `not in` list | `std::find` | ✅ |
 | `in` / `not in` dict | `.count()` | ✅ |
 | `in` / `not in` set / frozenset | `.count()` | ✅ |
 | `in` / `not in` deque | `std::find` | ✅ |
+| `in` / `not in` string | `.find() != npos` | ✅ |
 | `str * int` | repeat string | ✅ |
 | `list * int` | repeat list | ✅ |
 | Augmented assign (`+=`, `-=`, …) on numerics | direct | ✅ |
@@ -193,21 +227,28 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | Python | C++ | Status |
 |--------|-----|--------|
 | `print(...)` | `std::cout << ... << std::endl` | ✅ |
+| `print(..., sep=s, end=e)` | sep/end args | ✅ |
 | `len(x)` | `(int)x.size()` | ✅ |
 | `range(n)` / `range(a,b)` / `range(a,b,s)` | `for` loop or `std::vector<int>` | ✅ |
 | `abs(x)` | `std::abs(x)` | ✅ |
 | `min(a, b)` / `max(a, b)` | `std::min` / `std::max` | ✅ |
 | `min(lst)` / `max(lst)` | `*std::min_element` / `*std::max_element` | ✅ |
+| `min(lst, key=...)` / `max(lst, key=...)` | custom comparator lambda | ✅ |
 | `sum(lst)` | accumulate lambda | ✅ |
+| `sum(lst, start)` | start arg | ✅ |
 | `any(lst)` / `all(lst)` | short-circuit lambda | ✅ |
 | `sorted(lst)` | copy + `std::sort` | ✅ |
+| `sorted(lst, key=..., reverse=...)` | key/reverse args | ✅ |
 | `reversed(lst)` | reverse iterators | ✅ |
 | `enumerate(lst)` | index + element loop | ✅ |
+| `enumerate(lst, start=N)` | custom start | ✅ |
 | `zip(l1, l2)` | index-based loop | ✅ |
+| `zip(l1, l2, l3, ...)` (3+ args) | index-based min-size loop | ✅ |
 | `map(f, lst)` | transform lambda | ✅ |
 | `filter(f, lst)` | filter lambda | ✅ |
 | `input(prompt?)` | `std::getline` lambda | ✅ |
 | `int(x)` / `float(x)` / `str(x)` | cast / `std::stoi` / `std::to_string` | ✅ |
+| `int(s, base)` | `std::stoi(s, nullptr, base)` | ✅ |
 | `round(x)` / `round(x, n)` | `std::round` | ✅ |
 | `pow(x, y)` | `std::pow` | ✅ |
 | `chr(n)` | `std::string(1, (char)n)` | ✅ |
@@ -241,9 +282,10 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | `.ljust(n)` / `.rjust(n)` / `.center(n)` | pad with char | ✅ |
 | `.removeprefix(s)` / `.removesuffix(s)` | compare + substr | ✅ |
 | f-strings with `{x}`, `{x:.2f}`, `{x:>10}` | `std::ostringstream` | ✅ |
-| `.format(...)` | — | ❌ |
-| `.split()` (no arg — split on whitespace) | — | ❌ |
-| `.encode()` / `.decode()` | — | ❌ |
+| `.format(...)` (literal receiver) | `+` chain via ostringstream | ✅ |
+| `.split()` (no arg — split on whitespace) | `std::istringstream` lambda | ✅ |
+| `.encode()` | `std::vector<uint8_t>` (ASCII/UTF-8) | ✅ |
+| `.decode()` | `std::string` from bytes | ✅ |
 
 ---
 
@@ -260,9 +302,11 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | `.sort()` | `std::sort` | ✅ |
 | `.index(x)` | `std::find` distance | ✅ |
 | `.count(x)` | `std::count` | ✅ |
-| `.pop(i)` (by index) | — | ❌ |
-| `.remove(x)` | — | ❌ |
-| `.copy()` | — | ❌ |
+| `.pop(i)` (by index) | lambda + `.erase(begin()+i)` | ✅ |
+| `.remove(x)` | `std::find` + `.erase()` | ✅ |
+| `.copy()` | copy constructor | ✅ |
+| `lst1 + lst2` | concatenation lambda | ✅ |
+| `lst * n` / `n * lst` | repeat lambda | ✅ |
 
 ---
 
@@ -282,7 +326,7 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | `for v in d.values()` | structured binding | ✅ |
 | `for k, v in d.items()` | structured binding | ✅ |
 | `k in d` / `k not in d` | `.count()` | ✅ |
-| `.keys()` / `.values()` as values | — | ❌ |
+| `.keys()` / `.values()` as values | lambda → `std::vector` | ✅ |
 
 ---
 
@@ -296,8 +340,9 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | `x in s` / `x not in s` | `.count()` | ✅ |
 | `s1 \| s2`, `s1 & s2`, `s1 - s2`, `s1 ^ s2` | lambda inline | ✅ |
 | `s \|=`, `s &=`, `s -=`, `s ^=` | loop inline | ✅ |
-| `.union()`, `.intersection()` etc. (method form) | — | ❌ |
-| `.issubset()` / `.issuperset()` | — | ❌ |
+| `.union()`, `.intersection()`, `.difference()`, `.symmetric_difference()` | lambda inline | ✅ |
+| `.issubset()` / `.issuperset()` / `.isdisjoint()` | lambda inline | ✅ |
+| `.copy()` | copy constructor | ✅ |
 
 ---
 
@@ -313,7 +358,8 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | `.extendleft(lst)` | push_front loop (reversed) | ✅ |
 | `.remove(x)` | `std::find` + `.erase()` | ✅ |
 | `.clear()` | `.clear()` | ✅ |
-| `.rotate(n)` | — | ❌ |
+| `.rotate(n)` | `std::rotate` | ✅ |
+| `dq[i]` subscript read | `operator[]` | ✅ |
 | `.maxlen` | — | ❌ |
 
 ---
@@ -326,10 +372,11 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 | Recursive import resolution | ✅ |
 | Stubs: `math`, `random`, `time`, `sys`, `os` | ✅ |
 | Stubs: `requests` (GET/POST/PUT, `Response`) | ✅ |
-| Stubs: `typing`, `dataclasses`, `collections` | ✅ |
+| Stubs: `typing`, `dataclasses`, `collections`, `enum`, `itertools` | ✅ |
 | `from x import y as z` aliases | ✅ |
 | Graceful degradation (skip untranslatable items) | ✅ |
-| `itertools` | ❌ stub placeholder only |
+| `itertools.chain(a, b)` | concat lists via lambda | ✅ |
+| `itertools.product(a, b)` | nested loops → `list[tuple[A,B]]` | ✅ |
 | Third-party packages (besides `requests`) | ❌ needs manual stub |
 
 ---
@@ -338,18 +385,6 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported / permanently skipp
 
 | Feature | Notes |
 |---------|-------|
-| `Enum` / `IntEnum` | → `enum class` in C++ |
-| `NamedTuple` | → struct with positional fields |
-| `set.union()`, `.intersection()` (method form) | low priority |
-| `set.issubset()`, `.issuperset()` | low priority |
-| `list.remove(x)`, `list.copy()`, `list.pop(i)` | easy to add |
-| `dict.keys()` / `.values()` as values | medium |
-| `str.split()` (no arg) | split on whitespace |
-| `str.format(...)` | alternative to f-strings |
-| `with` user-defined context manager | needs `__enter__`/`__exit__` |
-| `itertools.chain`, `.product`, etc. | lambda-mappable |
-| Multiple `for` clauses in comprehension | nested loops |
-| `@overload` | template specialization |
 | `**kwargs` | ❌ permanently skipped — too dynamic |
 | `Any` | ❌ permanently skipped — needs type erasure |
 | `async` / `await` | ❌ permanently skipped — needs C++20 coroutines |
