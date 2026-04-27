@@ -963,6 +963,9 @@ class Transpiler:
         if isinstance(node, ast.DictComp):
             return self._infer_dict_comp(node, scope)
 
+        if isinstance(node, ast.SetComp):
+            return self._infer_set_comp(node, scope)
+
         if isinstance(node, ast.Call):
             return self._infer_call(node, scope)
 
@@ -3484,6 +3487,26 @@ class Transpiler:
 
         # Build nested loop string (inner-most filter applies to the push_back)
         body = f"_r.push_back({ec});"
+        for loop, flt in reversed(loops):
+            if flt:
+                body = f"{loop} {{ {flt}{{ {body} }} }}"
+            else:
+                body = f"{loop} {{ {body} }}"
+        code = f"[&](){{ {cpp_t} _r; {body} return _r; }}()"
+        return (code, result_t)
+
+    def _infer_set_comp(self, node: ast.SetComp, scope: Scope) -> Tuple[str, str]:
+        loops: List[Tuple[str, str]] = []
+        cur_scope = scope
+        for gen in node.generators:
+            loop, flt, cur_scope = self._make_comp_loop(gen, cur_scope)
+            loops.append((loop, flt))
+
+        ec, et = self.infer_expr(node.elt, cur_scope)
+        result_t = f"set[{et}]"
+        cpp_t = self.cpp_type(result_t)
+
+        body = f"_r.insert({ec});"
         for loop, flt in reversed(loops):
             if flt:
                 body = f"{loop} {{ {flt}{{ {body} }} }}"
