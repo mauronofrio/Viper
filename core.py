@@ -478,6 +478,31 @@ class Transpiler:
         base = typ[:bracket] if bracket != -1 else typ
         return base if base in self.classes else None
 
+    def _is_subclass(self, child: str, parent: str) -> bool:
+        """Return True if child class is parent or inherits from it (direct or transitive)."""
+        if child == parent:
+            return True
+        if child not in self.classes:
+            return False
+        info = self.classes[child]
+        if info.parent and self._is_subclass(info.parent, parent):
+            return True
+        for ep in info.extra_parents:
+            if self._is_subclass(ep, parent):
+                return True
+        return False
+
+    def _types_compat(self, expected: str, got: str) -> bool:
+        """Like types_compatible() but also allows subclass assignment."""
+        if types_compatible(expected, got):
+            return True
+        # subclass of a user class is assignable to parent type
+        gc = self._class_of(got)
+        ec = self._class_of(expected)
+        if gc and ec and self._is_subclass(gc, ec):
+            return True
+        return False
+
     def _make_substitution(self, typ: str) -> Dict[str, str]:
         """For Stack[int], build {T: int} using the class's type_params list."""
         bracket = typ.find("[")
@@ -631,13 +656,13 @@ class Transpiler:
                 # list * int  or  int * list
                 if lt.startswith("list[") and rt == "int":
                     ct = self.cpp_type(lt)
-                    return (f'[=](){{{ct} _s_={lc};{ct} _r_;for(int _i=0;_i<{rc};++_i)for(auto& _e_:_s_)_r_.push_back(_e_);return _r_;}}()', lt)
+                    return (f'[=](){{{ct} _s_={lc};{ct} _r_;for(int _i=0;_i<{rc};++_i)for(auto _e_:_s_)_r_.push_back(_e_);return _r_;}}()', lt)
                 if lt == "int" and rt.startswith("list["):
                     ct = self.cpp_type(rt)
-                    return (f'[=](){{{ct} _s_={rc};{ct} _r_;for(int _i=0;_i<{lc};++_i)for(auto& _e_:_s_)_r_.push_back(_e_);return _r_;}}()', rt)
+                    return (f'[=](){{{ct} _s_={rc};{ct} _r_;for(int _i=0;_i<{lc};++_i)for(auto _e_:_s_)_r_.push_back(_e_);return _r_;}}()', rt)
             # list + list  (concatenation)
             if isinstance(node.op, ast.Add) and lt.startswith("list[") and lt == rt:
-                return (f"[&](){{auto _r_={lc};_r_.insert(_r_.end(),{rc}.begin(),{rc}.end());return _r_;}}()", lt)
+                return (f"[&](){{auto _r_={lc};auto _rhs_={rc};_r_.insert(_r_.end(),_rhs_.begin(),_rhs_.end());return _r_;}}()", lt)
             if lt not in ("int", "float") or rt not in ("int", "float"):
                 # Check for user-defined operator on the left operand
                 dunder = AST_OP_DUNDER.get(type(node.op))
@@ -1971,8 +1996,15 @@ class Transpiler:
             if isinstance(node.value, ast.Dict) and not node.value.keys:
                 self.emit(f"this->{attr} = {self.cpp_type(ft)}{{}};")
                 return
+            # [[] for _ in iter] when field type provides element context
+            if (isinstance(node.value, ast.ListComp) and
+                    isinstance(node.value.elt, ast.List) and
+                    not node.value.elt.elts and ft.startswith("list[")):
+                vc, vt = self._infer_list_comp_hinted(node.value, scope, ft[5:-1])
+                self.emit(f"this->{attr} = {vc};")
+                return
             vc, vt = self.infer_expr(node.value, scope)
-            if not types_compatible(ft, vt):
+            if not self._types_compat(ft, vt):
                 raise TranspileError(f"Cannot assign '{vt}' to field '{attr}' of type '{ft}'")
             self.emit(f"this->{attr} = {vc};")
             return
@@ -2143,6 +2175,14 @@ class Transpiler:
                     self.emit(f"{self.cpp_type(var_type)} {name};")
                     self.emit(f"for (auto& _cnt_e_ : {lc}) {name}[_cnt_e_]++;")
                     return
+        # [[] for _ in iter] with annotated type providing element context
+        if (isinstance(node.value, ast.ListComp) and
+                isinstance(node.value.elt, ast.List) and
+                not node.value.elt.elts and var_type.startswith("list[")):
+            vc, vt = self._infer_list_comp_hinted(node.value, scope, var_type[5:-1])
+            scope.define(name, var_type)
+            self.emit(f"{self.cpp_type(var_type)} {name} = {vc};")
+            return
         vc, vt = self.infer_expr(node.value, scope)
         if vt == "nullopt" and var_type.startswith("optional["):
             scope.define(name, var_type)
@@ -2153,7 +2193,7 @@ class Transpiler:
             scope.define(name, var_type)
             self.emit(f"{self.cpp_type(var_type)} {name} = *({vc});")
             return
-        if not types_compatible(var_type, vt):
+        if not self._types_compat(var_type, vt):
             raise TranspileError(f"Annotated type '{var_type}' does not match '{vt}'")
         scope.define(name, var_type)
         self.emit(f"{self.cpp_type(var_type)} {name} = {vc};")
@@ -2694,7 +2734,7 @@ class Transpiler:
                             if len(value.args) != 1:
                                 raise TranspileError("list.append() needs 1 arg")
                             c, t = self.infer_expr(value.args[0], scope)
-                            if t != elem_t:
+                            if not self._types_compat(elem_t, t):
                                 raise TranspileError(
                                     f"list.append(): expected '{elem_t}', got '{t}'"
                                 )
@@ -2914,6 +2954,17 @@ class Transpiler:
             if ret_type != "void":
                 raise TranspileError("return without value in non-void function")
             self.emit("return;")
+            return
+        # return [] / return {} — use the declared return type
+        if isinstance(node.value, ast.List) and not node.value.elts:
+            if not ret_type.startswith("list["):
+                raise TranspileError("Cannot return [] from non-list function")
+            self.emit(f"return {self.cpp_type(ret_type)}{{}};")
+            return
+        if isinstance(node.value, ast.Dict) and not node.value.keys:
+            if not ret_type.startswith("dict["):
+                raise TranspileError("Cannot return {{}} from non-dict function")
+            self.emit(f"return {self.cpp_type(ret_type)}{{}};")
             return
         if isinstance(node.value, ast.Tuple) and ret_type.startswith("tuple["):
             parts = split_type_args(ret_type[6:-1])
@@ -3494,6 +3545,25 @@ class Transpiler:
                 body = f"{loop} {{ {body} }}"
         code = f"[&](){{ {cpp_t} _r; {body} return _r; }}()"
         return (code, result_t)
+
+    def _infer_list_comp_hinted(self, node: ast.ListComp, scope: Scope, elem_hint: str) -> Tuple[str, str]:
+        """Like _infer_list_comp but uses elem_hint when the element is an empty list literal."""
+        loops: List[Tuple[str, str]] = []
+        cur_scope = scope
+        for gen in node.generators:
+            loop, flt, cur_scope = self._make_comp_loop(gen, cur_scope)
+            loops.append((loop, flt))
+        if isinstance(node.elt, ast.List) and not node.elt.elts:
+            et = elem_hint
+            ec = f"{self.cpp_type(et)}{{}}"
+        else:
+            ec, et = self.infer_expr(node.elt, cur_scope)
+        result_t = f"list[{et}]"
+        cpp_t = self.cpp_type(result_t)
+        body = f"_r.push_back({ec});"
+        for loop, flt in reversed(loops):
+            body = f"{loop} {{ {flt}{{ {body} }} }}" if flt else f"{loop} {{ {body} }}"
+        return (f"[&](){{ {cpp_t} _r; {body} return _r; }}()", result_t)
 
     def _infer_set_comp(self, node: ast.SetComp, scope: Scope) -> Tuple[str, str]:
         loops: List[Tuple[str, str]] = []
@@ -4835,6 +4905,44 @@ class Transpiler:
         # --- Stub preambles (helper namespaces / global state, can reference emitted classes) ---
         for preamble in self.preamble_lines:
             for line in preamble.strip().splitlines():
+                self.emit(line)
+            self.emit("")
+
+        # --- Forward declarations (allows mutual/out-of-order function calls) ---
+        fwd_lines = []
+        for mod in self.modules:
+            _, _, _, is_stub = self._load_stub_meta(mod)
+            if is_stub:
+                continue
+            for node in mod.body:
+                if not isinstance(node, ast.FunctionDef):
+                    continue
+                if self._is_stub_function(node):
+                    continue
+                if any((isinstance(d, ast.Name) and d.id == "overload") or
+                       (isinstance(d, ast.Attribute) and d.attr == "overload")
+                       for d in node.decorator_list):
+                    continue
+                name = node.name
+                if name not in self.functions:
+                    continue
+                ret, params = self.functions[name]
+                has_vararg = bool(params) and params[-1][0].startswith("vararg[")
+                regular_params = params[:-1] if has_vararg else params
+                regular_args = list(node.args.args) + list(node.args.kwonlyargs)
+                param_strs = []
+                for arg, (t, _) in zip(regular_args, regular_params):
+                    param_strs.append(f"{self.cpp_type(t)} {arg.arg}")
+                if has_vararg and node.args.vararg:
+                    elem_t = params[-1][0][7:-1]
+                    param_strs.append(f"{self.cpp_type(f'list[{elem_t}]')} {node.args.vararg.arg}")
+                all_types = [ret] + [t for t, _ in params]
+                tvars_used = sorted({t for t in all_types if t in self.type_vars})
+                if tvars_used:
+                    fwd_lines.append(f"template<{', '.join('typename ' + t for t in tvars_used)}>")
+                fwd_lines.append(f"{self.cpp_type(ret)} {name}({', '.join(param_strs)});")
+        if fwd_lines:
+            for line in fwd_lines:
                 self.emit(line)
             self.emit("")
 
