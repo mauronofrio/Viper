@@ -57,7 +57,8 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `tuple[A, B, ...]` (heterogeneous) | `std::tuple<A, B, ...>` | ✅ |
 | `tuple[T, ...]` (homogeneous) | `std::vector<T>` | ✅ |
 | `deque[T]` | `std::deque<T>` | ✅ |
-| `defaultdict[K, V]` | `std::unordered_map<K, V>` | ✅ |
+| `defaultdict[K, V]` | `std::unordered_map<K, V>` (C++ `operator[]` provides default) | ✅ |
+| `OrderedDict[K, V]` | `std::map<K, V>` (ordered by key) | ✅ |
 | `Counter[T]` | `std::unordered_map<T, int>` | ✅ |
 
 ---
@@ -70,6 +71,7 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `lst[-1]` / `lst[-N]` | `size() - N` | ✅ |
 | `lst[a:b]` / `lst[a:]` / `lst[:b]` | subrange copy | ✅ |
 | `lst[::-1]` / `lst[a:b:step]` | step-slice lambda | ✅ |
+| `lst[a:b] = new_list` (slice assignment) | erase + insert | ✅ |
 | `s[i]` (string char) | `std::string(1, s[i])` | ✅ |
 | `s[-1]` / `s[-N]` | negative char index | ✅ |
 | `s[a:b]` / `s[a:]` / `s[:b]` | `.substr()` | ✅ |
@@ -120,7 +122,7 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `@property` getter | method `name()` | ✅ |
 | `@x.setter` | method `set_name(val)` | ✅ |
 | `@abstractmethod` | `virtual ... = 0` | ✅ |
-| `@dataclass` | auto `__init__`, `operator==`, `to_string()` from fields; default values supported | ✅ |
+| `@dataclass` | auto `__init__`, `operator==`, `to_string()`; default values, `frozen=True`, `__post_init__` supported | ✅ |
 | `@overload` stubs | skipped; actual implementation transpiled | ✅ |
 | Lambda with annotated args | `[&](T x) -> R { return ...; }` | ✅ |
 | Lambda unannotated (`lambda x: ...`) | Infers types from context (`Callable` annotation, function param) | ⚠️ context-dependent |
@@ -193,7 +195,8 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `IntEnum` → `int` compatibility | `(int)Enum::MEMBER` cast; `IntFlag` also supported | ✅ |
 | `NamedTuple` | struct with positional constructor | ✅ |
 | Inherited constructors | `using Parent::Parent;` when subclass has no `__init__` | ✅ |
-| Polymorphic assignment (`a: Base = Derived(...)`) | `auto a = Derived(...)` to avoid object slicing | ⚠️ value type only |
+| Polymorphic assignment (`a: Base = Derived(...)`) | `auto a = Derived(...)` to avoid slicing | ✅ |
+| Polymorphic parameters (`def f(a: Base)`) | `const Base&` reference; virtual methods auto-marked `const` if they don't mutate `self` | ✅ |
 | `Protocol` | transparent base — structural typing NOT enforced | ⚠️ |
 | `__slots__` | ❌ not needed (all fields declared explicitly) |
 | `@staticmethod` / `@classmethod` | `static` methods; callable as `ClassName::method(...)` | ✅ |
@@ -393,7 +396,7 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 
 ### Skipped features
 
-When a function or class can't be transpiled, Viper now emits a `// [Viper skip]` comment in the C++ output explaining the reason (e.g. `missing parameter type annotation`, `unsupported return type`, `**kwargs not supported` before kwargs support was added). No more silent drops.
+When a function or class can't be transpiled, Viper emits a `// [Viper skip]` comment in the C++ output explaining the reason and the source line number (e.g. `line 5: missing parameter type annotation`). No more silent drops.
 
 Features still not supported:
 
@@ -409,7 +412,6 @@ Features still not supported:
 | `deque.maxlen` | `std::deque` has no capacity limit; needs custom type |
 | `Optional[T]` self-referential (e.g. linked list node pointing to itself) | `std::optional<T>` requires complete type; use raw/smart pointer instead |
 | `**kwargs` with non-string values | Only `dict[str, str]` (string→string) is supported |
-| True dynamic dispatch (`Base* p = new Derived()`) | Viper uses value semantics; `auto` preserves concrete type but no vtable dispatch through pointers |
 | Custom decorators | Only `@dataclass`, `@staticmethod`, `@classmethod`, `@property`, `@abstractmethod` are handled |
 
 ---

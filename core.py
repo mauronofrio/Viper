@@ -4,7 +4,10 @@ import json
 from typing import Dict, Optional, Tuple, List, Set
 
 class TranspileError(Exception):
-    pass
+    def __init__(self, msg: str, node: Optional[ast.AST] = None):
+        if node is not None and hasattr(node, 'lineno'):
+            msg = f"line {node.lineno}: {msg}"
+        super().__init__(msg)
 
 
 # ----------------------------------------
@@ -168,6 +171,11 @@ def to_cpp_type(typ: str, class_names: Optional[Set[str]] = None) -> str:
         if len(parts) != 2:
             raise TranspileError("dict requires exactly 2 type arguments")
         return f"std::unordered_map<{to_cpp_type(parts[0], class_names)}, {to_cpp_type(parts[1], class_names)}>"
+    if typ.startswith("ordereddict["):
+        parts = split_type_args(typ[12:-1])
+        if len(parts) != 2:
+            raise TranspileError("OrderedDict requires exactly 2 type arguments")
+        return f"std::map<{to_cpp_type(parts[0], class_names)}, {to_cpp_type(parts[1], class_names)}>"
     if typ.startswith("set["):
         return f"std::unordered_set<{to_cpp_type(typ[4:-1], class_names)}>"
     if typ.startswith("variant["):
@@ -262,6 +270,12 @@ def annotation_to_type(node: ast.expr, known_classes: Optional[Set[str]] = None)
                 v = annotation_to_type(node.slice.elts[1], known_classes)
                 return f"dict[{k},{v}]"
             raise TranspileError("defaultdict[K, V] requires exactly 2 type arguments")
+        if c == "OrderedDict":
+            if isinstance(node.slice, ast.Tuple) and len(node.slice.elts) == 2:
+                k = annotation_to_type(node.slice.elts[0], known_classes)
+                v = annotation_to_type(node.slice.elts[1], known_classes)
+                return f"ordereddict[{k},{v}]"
+            raise TranspileError("OrderedDict[K, V] requires exactly 2 type arguments")
         if c == "Counter":
             elem = annotation_to_type(node.slice, known_classes)
             return f"dict[{elem},int]"
@@ -347,6 +361,7 @@ class ClassInfo:
         self.type_params: List[str] = []            # TypeVar names from Generic[T, ...]
         self.is_exception: bool = False
         self.is_dataclass: bool = False
+        self.is_frozen: bool = False                        # @dataclass(frozen=True)
         self.is_enum: bool = False
         self.is_int_enum: bool = False                  # IntEnum / IntFlag → values are int-compatible
         self.is_str_enum: bool = False                  # StrEnum / string-valued Enum → struct with constexpr
@@ -425,6 +440,25 @@ class Transpiler:
         """Append '_' to Python identifiers that collide with C++ reserved words."""
         return name + "_" if name in CPP_RESERVED else name
 
+    def _is_map_type(self, typ: str) -> bool:
+        """True for dict[K,V] and ordereddict[K,V] (both map-like)."""
+        return typ.startswith("dict[") or typ.startswith("ordereddict[")
+
+    def _map_cpp_type(self, typ: str) -> str:
+        """Return C++ type for a map type, defaulting to unordered_map."""
+        if typ.startswith("ordereddict["):
+            parts = split_type_args(typ[12:-1])
+            return f"std::map<{to_cpp_type(parts[0], set(self.classes.keys()))}, {to_cpp_type(parts[1], set(self.classes.keys()))}>"
+        return self.cpp_type(typ)
+
+    def _error(self, msg: str, node: Optional[ast.AST] = None) -> str:
+        """Format error message with file:line if node is provided."""
+        if node is not None and hasattr(node, 'lineno'):
+            src = getattr(node, 'end_lineno', None)
+            if src:
+                return f"{node.lineno}: {msg}"
+        return msg
+
     def indent(self):
         self.indent_level += 1
 
@@ -478,6 +512,32 @@ class Transpiler:
     def method_is_virtual(self, class_name: str, method: str) -> bool:
         for other in self.classes.values():
             if other.parent == class_name and method in other.methods:
+                return True
+        return False
+
+    def _method_is_const(self, f: ast.FunctionDef) -> bool:
+        """True if a method body does not assign to self.X (i.e., can be marked const)."""
+        for node in ast.walk(f):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if self._is_self_attr(target):
+                        return False
+            if isinstance(node, ast.AugAssign) and self._is_self_attr(node.target):
+                return False
+        return True
+
+    def _is_self_attr(self, node: ast.expr) -> bool:
+        return (isinstance(node, ast.Attribute) and
+                isinstance(node.value, ast.Name) and node.value.id == "self")
+
+    def _class_is_polymorphic(self, class_name: str) -> bool:
+        """True if any subclass overrides a method of this class."""
+        if class_name not in self.classes:
+            return False
+        for other in self.classes.values():
+            if other.parent == class_name and any(
+                m in other.methods for m in self.classes[class_name].methods
+            ):
                 return True
         return False
 
@@ -774,8 +834,9 @@ class Transpiler:
                 return (f"({lc}.has_value())", "bool")
             if isinstance(op, (ast.In, ast.NotIn)):
                 negate = isinstance(op, ast.NotIn)
-                if rt.startswith("dict["):
-                    k_t = split_type_args(rt[5:-1])[0]
+                if self._is_map_type(rt):
+                    inner = rt[5:-1] if rt.startswith("dict[") else rt[12:-1]
+                    k_t = split_type_args(inner)[0]
                     if lt != k_t:
                         raise TranspileError(f"'in' dict: key must be '{k_t}', got '{lt}'")
                     expr = f"({rc}.count({lc}) > 0)"
@@ -965,9 +1026,10 @@ class Transpiler:
                 if i < 0 or i >= len(parts):
                     raise TranspileError(f"Tuple index {i} out of range")
                 return (f"std::get<{i}>({oc})", parts[i])
-            if ot.startswith("dict["):
+            if self._is_map_type(ot):
                 ic, it = self.infer_expr(node.slice, scope)
-                k_t, v_t = split_type_args(ot[5:-1])
+                inner = ot[5:-1] if ot.startswith("dict[") else ot[12:-1]
+                k_t, v_t = split_type_args(inner)
                 if it != k_t: raise TranspileError(f"Dict key must be '{k_t}', got '{it}'")
                 return (f"{oc}[{ic}]", v_t)
             if ot.startswith("deque["):
@@ -1188,7 +1250,7 @@ class Transpiler:
                 c, t = self.infer_expr(node.args[0], scope)
                 if t in self.classes and "__len__" in self.classes[t].methods:
                     return (f"{c}.size()", "int")
-                if not (t.startswith("list[") or t.startswith("dict[") or
+                if not (t.startswith("list[") or self._is_map_type(t) or
                         t.startswith("set[") or t.startswith("deque[") or
                         t.startswith("frozenset[") or t == "string" or t == "bytes"):
                     raise TranspileError(f"len() not supported for '{t}'")
@@ -1619,7 +1681,7 @@ class Transpiler:
                 codes = []
                 for i, arg in enumerate(node.args[:len(regular_params)]):
                     c, t = self.infer_expr(arg, scope, expected_type=regular_params[i][0])
-                    if not types_compatible(regular_params[i][0], t):
+                    if not self._types_compat(regular_params[i][0], t):
                         raise TranspileError(
                             f"Arg {i+1} of '{real}': expected '{regular_params[i][0]}', got '{t}'"
                         )
@@ -1697,7 +1759,7 @@ class Transpiler:
                 expected = params[i][0]
                 if expected in self.type_vars:
                     tvar_sub[expected] = t  # infer T from first occurrence
-                elif not types_compatible(expected, t):
+                elif not self._types_compat(expected, t):
                     raise TranspileError(
                         f"Arg {i+1} of '{fname}': expected '{expected}', got '{t}'"
                     )
@@ -1922,7 +1984,7 @@ class Transpiler:
                 if attr == "format":
                     return self._string_format(obj, node.args, scope)
                 return self._string_method(oc, attr, node.args, scope)
-            if ot.startswith("dict["):
+            if self._is_map_type(ot):
                 return self._dict_method(oc, ot, attr, node.args, scope)
             if ot.startswith("set[") or ot.startswith("frozenset["):
                 elem_t = ot[4:-1] if ot.startswith("set[") else ot[10:-1]
@@ -2021,7 +2083,7 @@ class Transpiler:
         codes = []
         for i, arg in enumerate(args):
             c, t = self.infer_expr(arg, scope, expected_type=params[i][0])
-            if not types_compatible(params[i][0], t):
+            if not self._types_compat(params[i][0], t):
                 raise TranspileError(
                     f"Arg {i+1} of '{name}': expected '{params[i][0]}', got '{t}'"
                 )
@@ -2040,7 +2102,7 @@ class Transpiler:
         for i, arg in enumerate(args):
             expected = self._substitute_typevars(params[i][0], sub)
             c, t = self.infer_expr(arg, scope, expected_type=expected)
-            if expected not in self.type_vars and not types_compatible(expected, t):
+            if expected not in self.type_vars and not self._types_compat(expected, t):
                 raise TranspileError(
                     f"Arg {i+1} of '{name}': expected '{expected}', got '{t}'"
                 )
@@ -2149,13 +2211,38 @@ class Transpiler:
                     return
             raise TranspileError(f"Attribute assignment '.{attr}' not supported on type '{ot}'")
 
-        # d[k] = v  or  lst[i] = v
+        # d[k] = v  or  lst[i] = v  or  lst[a:b] = new_list
         if isinstance(target, ast.Subscript):
             oc, ot = self.infer_expr(target.value, scope)
-            ic, it = self.infer_expr(target.slice, scope)
+            # Slice assignment: lst[a:b] = new_list
+            if isinstance(target.slice, ast.Slice):
+                if not ot.startswith("list["):
+                    raise TranspileError(f"Slice assignment only supported for lists, got '{ot}'")
+                # Handle empty list literal [] for slice clearing
+                if isinstance(node.value, ast.List) and not node.value.elts:
+                    vc = f"{self.cpp_type(ot)}{{}}"
+                    vt = ot
+                else:
+                    vc, vt = self.infer_expr(node.value, scope)
+                if vt != ot:
+                    raise TranspileError(f"Slice assignment: expected '{ot}', got '{vt}'")
+                lo = "0"; hi = f"(int){oc}.size()"
+                if target.slice.lower:
+                    lo, _ = self.infer_expr(target.slice.lower, scope)
+                if target.slice.upper:
+                    hi, _ = self.infer_expr(target.slice.upper, scope)
+                if target.slice.step:
+                    raise TranspileError("Slice assignment with step not supported")
+                src_ref = f"const auto& _src={vc}" if vt.startswith("list[") else f"auto _src={vc}"
+                self.emit(f"[&](){{ auto& _v={oc}; {src_ref}; int _lo={lo}; int _hi={hi}; ")
+                self.emit(f"  _v.erase(_v.begin()+_lo, _v.begin()+_hi); ")
+                self.emit(f"  _v.insert(_v.begin()+_lo, _src.begin(), _src.end()); }}();")
+                return
             vc, vt = self.infer_expr(node.value, scope)
-            if ot.startswith("dict["):
-                parts = split_type_args(ot[5:-1])
+            ic, it = self.infer_expr(target.slice, scope)
+            if self._is_map_type(ot):
+                inner = ot[5:-1] if ot.startswith("dict[") else ot[12:-1]
+                parts = split_type_args(inner)
                 k_t, v_t = parts[0], parts[1]
                 if it != k_t:
                     raise TranspileError(f"Dict key must be '{k_t}', got '{it}'")
@@ -2261,6 +2348,10 @@ class Transpiler:
                 scope.define(name, var_type)
                 self.emit(f"{self.cpp_type(var_type)} {safe};")
                 return
+            if ctor == "OrderedDict":
+                scope.define(name, var_type)
+                self.emit(f"{self.cpp_type(var_type)} {safe};")
+                return
             if ctor == "defaultdict":
                 # ignore the factory argument, map to an empty dict
                 scope.define(name, var_type)
@@ -2327,8 +2418,9 @@ class Transpiler:
                     raise TranspileError(f"'{op_str}' only for numeric list elements")
                 self.emit(f"{oc}[{ic}] {op_str} {vc};")
                 return
-            if ot.startswith("dict["):
-                k_t, v_t = split_type_args(ot[5:-1])
+            if self._is_map_type(ot):
+                inner = ot[5:-1] if ot.startswith("dict[") else ot[12:-1]
+                k_t, v_t = split_type_args(inner)
                 if it != k_t:
                     raise TranspileError(f"Dict key must be '{k_t}', got '{it}'")
                 if vt not in ("int", "float") or v_t not in ("int", "float"):
@@ -2575,9 +2667,10 @@ class Transpiler:
             self.emit("}")
             return
 
-        # direct dict key iteration: for k in d
-        if it.startswith("dict["):
-            k_t = split_type_args(it[5:-1])[0]
+        # direct map key iteration: for k in d
+        if self._is_map_type(it):
+            inner = it[5:-1] if it.startswith("dict[") else it[12:-1]
+            k_t = split_type_args(inner)[0]
             scope.define(var, k_t)
             self.emit(f"for (auto& [{var}, _viper_val_] : {ic})" + " {")
             self.indent()
@@ -2747,9 +2840,10 @@ class Transpiler:
                 isinstance(node.iter.func, ast.Attribute) and
                 node.iter.func.attr == "items"):
             dc, dt = self.infer_expr(node.iter.func.value, scope)
-            if not dt.startswith("dict["):
-                raise TranspileError(".items() requires a dict")
-            k_t, v_t = split_type_args(dt[5:-1])
+            if not self._is_map_type(dt):
+                raise TranspileError(".items() requires a dict or OrderedDict")
+            inner = dt[5:-1] if dt.startswith("dict[") else dt[12:-1]
+            k_t, v_t = split_type_args(inner)
             scope.define(var0, k_t)
             scope.define(var1, v_t)
             self.emit(f"for (auto& [{var0}, {var1}] : {dc})" + " {")
@@ -3172,9 +3266,10 @@ class Transpiler:
         for target in node.targets:
             if isinstance(target, ast.Subscript):
                 oc, ot = self.infer_expr(target.value, scope)
-                if ot.startswith("dict["):
+                if self._is_map_type(ot):
                     ic, it = self.infer_expr(target.slice, scope)
-                    k_t = split_type_args(ot[5:-1])[0]
+                    inner = ot[5:-1] if ot.startswith("dict[") else ot[12:-1]
+                    k_t = split_type_args(inner)[0]
                     if it != k_t:
                         raise TranspileError(f"del dict: key must be '{k_t}', got '{it}'")
                     self.emit(f"{oc}.erase({ic});")
@@ -4127,6 +4222,12 @@ class Transpiler:
         )
         if is_dataclass:
             info.is_dataclass = True
+            # Check for frozen=True
+            for d in node.decorator_list:
+                if isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "dataclass":
+                    for kw in d.keywords:
+                        if kw.arg == "frozen" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                            info.is_frozen = True
 
         # Class-level annotated fields (and ClassVar statics)
         for item in node.body:
@@ -4430,8 +4531,9 @@ class Transpiler:
             self.emit("")
 
         # Instance fields
+        const = "const " if info.is_frozen else ""
         for fname, ftype in info.fields.items():
-            self.emit(f"{self.cpp_type(ftype)} {fname};")
+            self.emit(f"{const}{self.cpp_type(ftype)} {fname};")
         if info.fields:
             self.emit("")
 
@@ -4571,14 +4673,15 @@ class Transpiler:
                 param_strs.append(f"{cpp_t} {fname} = {dc}")
             else:
                 param_strs.append(f"{cpp_t} {fname}")
-        # Only emit empty default ctor if not all params have defaults
+        # Only emit empty default ctor if not all params have defaults and not frozen
         all_have_defaults = all(d is not None for _, d in params)
-        if not all_have_defaults:
+        if not all_have_defaults and not info.is_frozen:
             self.emit(f"{class_name}() " + "{}")
             self.emit("")
         if param_strs:
             init_list = ", ".join(f"{f}({f})" for f in field_names)
-            self.emit(f"{class_name}({', '.join(param_strs)}) : {init_list} " + "{}")
+            post_init = " this->__post_init__();" if "__post_init__" in info.methods else ""
+            self.emit(f"{class_name}({', '.join(param_strs)}) : {init_list} {{ {post_init} }}")
             self.emit("")
 
     def _emit_dataclass_methods(self, info: ClassInfo, class_name: str, user_methods: Set[str]):
@@ -4714,8 +4817,9 @@ class Transpiler:
                 "virtual " if self.method_is_virtual(class_name, mname) else ""
             )
             suffix = " override" if (not is_static and self.method_overrides(class_name, mname)) else ""
+            const_s = " const" if (not is_static and not is_classmethod and self._method_is_const(item)) else ""
             self.emit(
-                f"{prefix}{self.cpp_type(ret)} {mname}({', '.join(param_strs)}){suffix} " + "{"
+                f"{prefix}{self.cpp_type(ret)} {mname}({', '.join(param_strs)}){const_s}{suffix} " + "{"
             )
         self.indent()
 
@@ -4980,6 +5084,9 @@ class Transpiler:
         for arg, (t, default_node) in zip(regular_args, regular_params):
             scope.define(arg.arg, t)
             cpp_t = self.cpp_type(t)
+            # Use const& for polymorphic class types to prevent slicing
+            if t in self.classes and self._class_is_polymorphic(t):
+                cpp_t = f"const {cpp_t}&"
             if default_node is not None:
                 dc, _ = self.infer_expr(default_node, scope)
                 param_strs.append(f"{cpp_t} {arg.arg} = {dc}")
@@ -5047,6 +5154,7 @@ class Transpiler:
             "#include <deque>", "#include <tuple>", "#include <optional>",
             "#include <variant>", "#include <functional>",
             "#include <unordered_map>", "#include <unordered_set>",
+            "#include <map>",
             "#include <stdexcept>", "#include <cmath>",
             "#include <algorithm>", "#include <cctype>",
             "#include <sstream>", "#include <iomanip>",
@@ -5079,7 +5187,7 @@ class Transpiler:
                         del self.lines[saved_len:]
                         self.indent_level = saved_indent
                         self.current_class = saved_class
-                        self._skipped_classes[node.name] = str(e)
+                        self._skipped_classes[node.name] = f"line {node.lineno}: {e}"
 
         # --- Stub preambles (helper namespaces / global state, can reference emitted classes) ---
         for preamble in self.preamble_lines:
@@ -5113,7 +5221,10 @@ class Transpiler:
                 regular_args = list(node.args.args) + list(node.args.kwonlyargs)
                 param_strs = []
                 for arg, (t, _) in zip(regular_args, regular_params):
-                    param_strs.append(f"{self.cpp_type(t)} {arg.arg}")
+                    cpp_t = self.cpp_type(t)
+                    if t in self.classes and self._class_is_polymorphic(t):
+                        cpp_t = f"const {cpp_t}&"
+                    param_strs.append(f"{cpp_t} {arg.arg}")
                 if has_vararg and node.args.vararg:
                     vararg_idx = -(1 + n_extra)
                     elem_t = params[vararg_idx][0][7:-1]
@@ -5137,7 +5248,7 @@ class Transpiler:
                     except TranspileError as e:
                         del self.lines[saved_len:]
                         self.indent_level = saved_indent
-                        self._skipped_functions[node.name] = str(e)
+                        self._skipped_functions[node.name] = f"line {node.lineno}: {e}"
 
         # --- Emit forward declarations (skip functions that failed to transpile) ---
         if fwd_lines:
