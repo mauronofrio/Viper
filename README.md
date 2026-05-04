@@ -491,5 +491,5 @@ int main() {
 
 ## License
 
-Dual-licensed: **AGPL v3** (open source) and a **commercial license** for proprietary use.  
-See `LICENSE` for details.
+**AGPL v3**. If you use Viper in a network service or distribute it, you must release your source code.  
+Commercial licenses for proprietary use available upon request — contact **mauronofrio** (GitHub).
