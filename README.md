@@ -109,6 +109,7 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `*args: T` (variadic) | `std::vector<T>` param | ✅ |
 | `f(*lst)` call unpacking | expands to `lst[0], lst[1], ...` | ✅ |
 | `**kwargs` | `std::unordered_map<string,string>` with empty default `{}` | ⚠️ basic (string values only) |
+| `f(**dict)` call unpacking | Passes dict as kwargs argument to functions with `**kwargs` param | ✅ |
 | Keyword-only params (`def f(*, x: int = 0)`) | regular C++ param with default | ✅ |
 | Keyword args in calls (`f(y=3, x=4)`) | reordered to positional at compile-time | ✅ |
 | Nested functions (`def` inside `def`) | `auto f = [=](...) -> T { }` (captures by value for safe return) | ✅ |
@@ -119,7 +120,7 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `@property` getter | method `name()` | ✅ |
 | `@x.setter` | method `set_name(val)` | ✅ |
 | `@abstractmethod` | `virtual ... = 0` | ✅ |
-| `@dataclass` | auto `__init__`, `operator==`, `to_string()` from fields | ✅ |
+| `@dataclass` | auto `__init__`, `operator==`, `to_string()` from fields; default values supported | ✅ |
 | `@overload` stubs | skipped; actual implementation transpiled | ✅ |
 | Lambda with annotated args | `[&](T x) -> R { return ...; }` | ✅ |
 | Lambda unannotated (`lambda x: ...`) | Infers types from context (`Callable` annotation, function param) | ⚠️ context-dependent |
@@ -188,6 +189,7 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `__hash__` | `_hash_()` + `std::hash<T>` specialization | ✅ |
 | `__iter__` / `__next__` | `_iter_()` / `_next_()` + sentinel loop | ✅ |
 | `Enum` / `IntEnum` | `enum class` | ✅ |
+| `StrEnum` / string-valued `Enum` | `struct` with `static constexpr const char*` members | ✅ |
 | `IntEnum` → `int` compatibility | `(int)Enum::MEMBER` cast; `IntFlag` also supported | ✅ |
 | `NamedTuple` | struct with positional constructor | ✅ |
 | Inherited constructors | `using Parent::Parent;` when subclass has no `__init__` | ✅ |
@@ -407,7 +409,6 @@ Features still not supported:
 | `deque.maxlen` | `std::deque` has no capacity limit; needs custom type |
 | `Optional[T]` self-referential (e.g. linked list node pointing to itself) | `std::optional<T>` requires complete type; use raw/smart pointer instead |
 | `**kwargs` with non-string values | Only `dict[str, str]` (string→string) is supported |
-| `StrEnum` (string-valued enums) | C++ `enum class` only supports integer values |
 | True dynamic dispatch (`Base* p = new Derived()`) | Viper uses value semantics; `auto` preserves concrete type but no vtable dispatch through pointers |
 | Custom decorators | Only `@dataclass`, `@staticmethod`, `@classmethod`, `@property`, `@abstractmethod` are handled |
 

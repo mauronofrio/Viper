@@ -349,6 +349,7 @@ class ClassInfo:
         self.is_dataclass: bool = False
         self.is_enum: bool = False
         self.is_int_enum: bool = False                  # IntEnum / IntFlag → values are int-compatible
+        self.is_str_enum: bool = False                  # StrEnum / string-valued Enum → struct with constexpr
         self.enum_members: List[Tuple[str, str]] = []  # (member_name, cpp_value)
         self.class_vars: Dict[str, Tuple[str, Optional[str]]] = {}  # name → (type, cpp_init)
         self.method_param_names: Dict[str, List[str]] = {}  # method → param names (no self)
@@ -533,6 +534,11 @@ class Transpiler:
             return True
         # int is compatible with IntEnum parameter/variable
         if got == "int" and ec and self.classes[ec].is_int_enum:
+            return True
+        # StrEnum values are compatible with string
+        if expected == "string" and gc and self.classes[gc].is_str_enum:
+            return True
+        if got == "string" and ec and self.classes[ec].is_str_enum:
             return True
         return False
 
@@ -1068,6 +1074,8 @@ class Transpiler:
                 if self.classes[cls_name].is_enum:
                     if self.classes[cls_name].is_int_enum:
                         return (f"(int)({cls_name}::{attr})", "int")
+                    if self.classes[cls_name].is_str_enum:
+                        return (f"{cls_name}::{attr}", "string")
                     return (f"{cls_name}::{attr}", cls_name)
                 cv = self.classes[cls_name].class_vars.get(attr)
                 if cv is not None:
@@ -1627,8 +1635,24 @@ class Transpiler:
                 codes.append("{" + ", ".join(vararg_codes) + "}")
                 return (f"{cpp_name}({', '.join(codes)})", ret)
             n_req = sum(1 for _, d in params if d is None)
-            # Rebuild positional arg list if keyword args are present
-            if node.keywords and real in self.function_param_names:
+            # Handle **kwargs unpacking: f(**some_dict) → pass dict as kwargs arg
+            has_kwargs = self._has_kwargs.get(real, False)
+            double_starred = [k for k in node.keywords if k.arg is None]
+            if double_starred:
+                if not has_kwargs:
+                    raise TranspileError(f"'{real}' does not accept **kwargs")
+                if len(double_starred) > 1:
+                    raise TranspileError("Only one ** unpacking per call is supported")
+                kw_dict_c, kw_dict_t = self.infer_expr(double_starred[0].value, scope)
+                if not types_compatible("dict[string,string]", kw_dict_t):
+                    raise TranspileError(f"** unpacking requires dict[str,str], got '{kw_dict_t}'")
+                # Pass kwargs dict as the last argument
+                regular_kw = {k.arg: k.value for k in node.keywords if k.arg is not None}
+                if regular_kw:
+                    raise TranspileError("Cannot mix ** unpacking with keyword arguments")
+                call_args = list(node.args) + [double_starred[0].value]
+                # Skip the regular keyword handling below, go straight to arg check
+            elif node.keywords and real in self.function_param_names:
                 param_names = self.function_param_names[real]
                 kw_map = {k.arg: k.value for k in node.keywords}
                 ordered: list = list(node.args)
@@ -4066,6 +4090,7 @@ class Transpiler:
         if enum_base:
             info.is_enum = True
             info.is_int_enum = enum_base in ("IntEnum", "IntFlag")
+            info.is_str_enum = enum_base in ("StrEnum",)
             for item in node.body:
                 if isinstance(item, ast.Assign) and len(item.targets) == 1:
                     target = item.targets[0]
@@ -4078,6 +4103,7 @@ class Transpiler:
                             cpp_val = str(val.value)
                         elif isinstance(val.value, str):
                             cpp_val = json.dumps(val.value)
+                            info.is_str_enum = True  # auto-detect string-valued enums
                         else:
                             cpp_val = ""
                     else:
@@ -4350,6 +4376,14 @@ class Transpiler:
         if info.is_enum:
             if not info.enum_members:
                 return
+            # StrEnum: generate struct with static constexpr const char* members
+            if info.is_str_enum:
+                self.emit(f"struct {node.name} {{")
+                for name, val in info.enum_members:
+                    self.emit(f"    static constexpr const char* {name} = {val};")
+                self.emit("};")
+                self.emit("")
+                return
             members_str = ", ".join(
                 f"{name} = {val}" if val else name
                 for name, val in info.enum_members
@@ -4500,7 +4534,9 @@ class Transpiler:
                 body_stmts.append(stmt)
 
         # Emit default constructor so derived classes can omit super().__init__()
-        if param_strs:
+        # Skip if all params have defaults (parametrized ctor already handles no-arg case)
+        all_have_defaults = all(d is not None for _, d in params)
+        if param_strs and not all_have_defaults:
             self.emit(f"{class_name}() " + "{}")
             self.emit("")
 
@@ -4535,8 +4571,11 @@ class Transpiler:
                 param_strs.append(f"{cpp_t} {fname} = {dc}")
             else:
                 param_strs.append(f"{cpp_t} {fname}")
-        self.emit(f"{class_name}() " + "{}")
-        self.emit("")
+        # Only emit empty default ctor if not all params have defaults
+        all_have_defaults = all(d is not None for _, d in params)
+        if not all_have_defaults:
+            self.emit(f"{class_name}() " + "{}")
+            self.emit("")
         if param_strs:
             init_list = ", ".join(f"{f}({f})" for f in field_names)
             self.emit(f"{class_name}({', '.join(param_strs)}) : {init_list} " + "{}")
