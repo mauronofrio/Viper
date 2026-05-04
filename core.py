@@ -329,6 +329,7 @@ class ClassInfo:
         self.is_exception: bool = False
         self.is_dataclass: bool = False
         self.is_enum: bool = False
+        self.is_int_enum: bool = False                  # IntEnum / IntFlag → values are int-compatible
         self.enum_members: List[Tuple[str, str]] = []  # (member_name, cpp_value)
         self.class_vars: Dict[str, Tuple[str, Optional[str]]] = {}  # name → (type, cpp_init)
         self.method_param_names: Dict[str, List[str]] = {}  # method → param names (no self)
@@ -501,6 +502,12 @@ class Transpiler:
         ec = self._class_of(expected)
         if gc and ec and self._is_subclass(gc, ec):
             return True
+        # IntEnum / IntFlag values are compatible with int
+        if expected == "int" and gc and self.classes[gc].is_int_enum:
+            return True
+        # int is compatible with IntEnum parameter/variable
+        if got == "int" and ec and self.classes[ec].is_int_enum:
+            return True
         return False
 
     def _make_substitution(self, typ: str) -> Dict[str, str]:
@@ -563,7 +570,8 @@ class Transpiler:
 
     # ---- expression inference ----
 
-    def infer_expr(self, node: ast.expr, scope: Scope) -> Tuple[str, str]:
+    def infer_expr(self, node: ast.expr, scope: Scope,
+                    expected_type: Optional[str] = None) -> Tuple[str, str]:
         if isinstance(node, ast.Constant):
             v = node.value
             if v is None:            return ("std::nullopt", "nullopt")
@@ -980,7 +988,7 @@ class Transpiler:
             return (f"({tc} ? {bc} : {oc})", bt)
 
         if isinstance(node, ast.Lambda):
-            return self._infer_lambda(node, scope)
+            return self._infer_lambda(node, scope, expected_type)
 
         if isinstance(node, ast.ListComp):
             return self._infer_list_comp(node, scope)
@@ -1000,14 +1008,13 @@ class Transpiler:
             existing = scope.lookup(name)
             if existing is None:
                 scope.define(name, et)
-                self.emit(f"{self.cpp_type(et)} {name} = {ec};")
             else:
                 if not types_compatible(existing, et):
                     raise TranspileError(
                         f"Walrus: cannot assign '{et}' to '{name}' of type '{existing}'"
                     )
-                self.emit(f"{name} = {ec};")
-            return (name, et if existing is None else existing)
+            # Return assignment as an inline expression for use in conditions etc.
+            return (f"({name} = {ec})", et if existing is None else existing)
 
         raise TranspileError(f"Unsupported expression: {type(node).__name__}")
 
@@ -1032,6 +1039,8 @@ class Transpiler:
             cls_name = node.value.id
             if cls_name in self.classes:
                 if self.classes[cls_name].is_enum:
+                    if self.classes[cls_name].is_int_enum:
+                        return (f"(int)({cls_name}::{attr})", "int")
                     return (f"{cls_name}::{attr}", cls_name)
                 cv = self.classes[cls_name].class_vars.get(attr)
                 if cv is not None:
@@ -1188,7 +1197,8 @@ class Transpiler:
                     fn = "min_element" if real == "min" else "max_element"
                     kw_mn = {k.arg: k.value for k in node.keywords}
                     if "key" in kw_mn:
-                        kc, _ = self.infer_expr(kw_mn["key"], scope)
+                        key_expected = f"func[{elem_t}->int]"
+                        kc, _ = self.infer_expr(kw_mn["key"], scope, expected_type=key_expected)
                         cmp = f"[&](const auto& _a,const auto& _b){{return {kc}(_a)<{kc}(_b);}}"
                         return (f"[&](){{auto& _v={c};return *std::{fn}(_v.begin(),_v.end(),{cmp});}}()", elem_t)
                     return (f"(*std::{fn}({c}.begin(), {c}.end()))", elem_t)
@@ -1216,7 +1226,9 @@ class Transpiler:
                     if isinstance(rv, ast.Constant) and isinstance(rv.value, bool):
                         reverse = rv.value
                 if "key" in kw:
-                    kc, kt = self.infer_expr(kw["key"], scope)
+                    # Pass element type as expected input type for key lambda
+                    key_expected = f"func[{t[5:-1]}->int]"
+                    kc, kt = self.infer_expr(kw["key"], scope, expected_type=key_expected)
                     cmp_dir = ">" if reverse else "<"
                     return (
                         f"[&](){{ auto _v={c}; std::sort(_v.begin(), _v.end(), "
@@ -1649,8 +1661,16 @@ class Transpiler:
                 obj_name = obj.id
                 obj_type = scope.lookup(obj_name)
 
-                # Unknown name → cross-module function
+                # Unknown name → cross-module function or static/class method
                 if obj_type is None:
+                    # Check if it's a static/class method on a known class
+                    if obj_name in self.classes:
+                        m = self.lookup_method(obj_name, attr)
+                        if m is not None:
+                            ret, params = m
+                            cpp_attr = DUNDER_CPP.get(attr, attr)
+                            codes = self._check_call_args(attr, params, node.args, scope)
+                            return (f"{obj_name}::{cpp_attr}({', '.join(codes)})", ret)
                     real = self.function_aliases.get(attr, attr)
                     if real not in self.functions:
                         raise TranspileError(f"Unknown function '{obj_name}.{attr}'")
@@ -1918,7 +1938,7 @@ class Transpiler:
             )
         codes = []
         for i, arg in enumerate(args):
-            c, t = self.infer_expr(arg, scope)
+            c, t = self.infer_expr(arg, scope, expected_type=params[i][0])
             if not types_compatible(params[i][0], t):
                 raise TranspileError(
                     f"Arg {i+1} of '{name}': expected '{params[i][0]}', got '{t}'"
@@ -1936,8 +1956,8 @@ class Transpiler:
             )
         codes = []
         for i, arg in enumerate(args):
-            c, t = self.infer_expr(arg, scope)
             expected = self._substitute_typevars(params[i][0], sub)
+            c, t = self.infer_expr(arg, scope, expected_type=expected)
             if expected not in self.type_vars and not types_compatible(expected, t):
                 raise TranspileError(
                     f"Arg {i+1} of '{name}': expected '{expected}', got '{t}'"
@@ -2183,7 +2203,7 @@ class Transpiler:
             scope.define(name, var_type)
             self.emit(f"{self.cpp_type(var_type)} {name} = {vc};")
             return
-        vc, vt = self.infer_expr(node.value, scope)
+        vc, vt = self.infer_expr(node.value, scope, expected_type=var_type)
         if vt == "nullopt" and var_type.startswith("optional["):
             scope.define(name, var_type)
             self.emit(f"{self.cpp_type(var_type)} {name} = {vc};")
@@ -2988,7 +3008,7 @@ class Transpiler:
         if t.startswith("optional[") and t[9:-1] == ret_type:
             self.emit(f"return *{c};")
             return
-        if t != ret_type and not types_compatible(ret_type, t):
+        if t != ret_type and not self._types_compat(ret_type, t):
             raise TranspileError(f"Return type '{t}' does not match declared '{ret_type}'")
         self.emit(f"return {c};")
 
@@ -3457,25 +3477,37 @@ class Transpiler:
             )
         raise TranspileError(f"dict method '.{attr}()' not supported")
 
-    def _infer_lambda(self, node: ast.Lambda, scope: Scope) -> Tuple[str, str]:
-        """Lambda with all args annotated → typed std::function."""
+    def _infer_lambda(self, node: ast.Lambda, scope: Scope,
+                       expected_type: Optional[str] = None) -> Tuple[str, str]:
+        """Lambda → typed std::function. Infers arg types from expected_type if unannotated."""
         args = node.args.args
         if node.args.vararg or node.args.kwarg or node.args.kwonlyargs:
             raise TranspileError("Lambda with *args/**kwargs not supported")
-        if any(a.annotation is None for a in args):
-            raise TranspileError("Lambda arguments must be annotated")
+        # Try to infer arg types from expected func[...] type if args are unannotated
+        arg_types: List[str] = []
+        needs_infer = any(a.annotation is None for a in args)
+        if needs_infer and expected_type and expected_type.startswith("func["):
+            inner = expected_type[5:-1]
+            arrow = inner.rfind("->")
+            if arrow != -1:
+                inferred_args = [a.strip() for a in split_type_args(inner[:arrow])]
+                if inferred_args and inferred_args[0]:
+                    if len(inferred_args) == len(args):
+                        arg_types = inferred_args
+        # Fall back to explicit annotations
+        if not arg_types:
+            if any(a.annotation is None for a in args):
+                raise TranspileError("Lambda arguments must be annotated")
+            arg_types = [self.ann_to_type(a.annotation) for a in args]
         inner_scope = Scope(parent=scope)
         param_strs = []
-        for a in args:
-            t = self.ann_to_type(a.annotation)
+        for a, t in zip(args, arg_types):
             inner_scope.define(a.arg, t)
             param_strs.append(f"{self.cpp_type(t)} {a.arg}")
         body_c, body_t = self.infer_expr(node.body, inner_scope)
         ret_cpp = self.cpp_type(body_t)
         params_cpp = ", ".join(param_strs)
         lambda_code = f"[&]({params_cpp}) -> {ret_cpp} {{ return {body_c}; }}"
-        # Build std::function type string for the transpiler's type system
-        arg_types = [self.ann_to_type(a.annotation) for a in args]
         fn_type = f"func[{','.join(arg_types)}->{body_t}]"
         return (lambda_code, fn_type)
 
@@ -3965,6 +3997,7 @@ class Transpiler:
         )
         if enum_base:
             info.is_enum = True
+            info.is_int_enum = enum_base in ("IntEnum", "IntFlag")
             for item in node.body:
                 if isinstance(item, ast.Assign) and len(item.targets) == 1:
                     target = item.targets[0]
@@ -4193,6 +4226,13 @@ class Transpiler:
                 if mname == "__next__":
                     self._needs_stop_iteration = True
 
+        # Inherit __init__ from parent if not defined
+        if "__init__" not in info.methods and info.parent:
+            parent_info = self.classes.get(info.parent)
+            if parent_info and "__init__" in parent_info.methods:
+                info.methods["__init__"] = parent_info.methods["__init__"]
+                info.method_param_names["__init__"] = parent_info.method_param_names.get("__init__", [])
+
     def _discover_fields(self, init_def: ast.FunctionDef,
                           param_types: Dict[str, str], fields: Dict[str, str]):
         for stmt in init_def.body:
@@ -4339,6 +4379,13 @@ class Transpiler:
     def _emit_constructor(self, init_def: Optional[ast.FunctionDef],
                            info: ClassInfo, class_name: str):
         if init_def is None or "__init__" not in info.methods:
+            # Inherit constructors from parent via using-declaration
+            if init_def is None and info.parent and info.parent in self.classes:
+                parent_info = self.classes[info.parent]
+                if "__init__" in parent_info.methods:
+                    self.emit(f"using {info.parent}::{info.parent};")
+                    self.emit("")
+                    return
             self.emit(f"{class_name}() " + "{}")
             self.emit("")
             return
