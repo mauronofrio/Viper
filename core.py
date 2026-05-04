@@ -135,6 +135,7 @@ def to_cpp_type(typ: str, class_names: Optional[Set[str]] = None) -> str:
     if typ == "string":  return "std::string"
     if typ == "void":    return "void"
     if typ == "bytes":   return "std::vector<uint8_t>"
+    if typ == "any":     return "std::any"
     if typ.startswith("list["):
         return f"std::vector<{to_cpp_type(typ[5:-1], class_names)}>"
     if typ.startswith("deque["):
@@ -193,7 +194,7 @@ def annotation_to_type(node: ast.expr, known_classes: Optional[Set[str]] = None)
     if isinstance(node, ast.Name):
         mapping = {
             "None": "void", "int": "int", "float": "float", "bool": "bool",
-            "str": "string", "bytes": "bytes", "bytearray": "bytes",
+            "str": "string", "bytes": "bytes", "bytearray": "bytes", "Any": "any",
         }
         if node.id in mapping:
             return mapping[node.id]
@@ -299,6 +300,8 @@ def annotation_to_type(node: ast.expr, known_classes: Optional[Set[str]] = None)
 def types_compatible(expected: str, got: str) -> bool:
     """int→float widening; concrete type assignable to variant/optional that contains it."""
     if expected == got:
+        return True
+    if expected == "any" or got == "any":
         return True
     if expected == "float" and got == "int":
         return True
@@ -1188,6 +1191,17 @@ class Transpiler:
                 if t not in ("int", "float"):
                     raise TranspileError(f"abs() requires int or float, got '{t}'")
                 return (f"std::abs({c})", t)
+
+            if real == "cast":
+                if len(node.args) != 2:
+                    raise TranspileError("cast() requires 2 arguments (type, value)")
+                if not isinstance(node.args[0], ast.Name):
+                    raise TranspileError("cast() first argument must be a type name")
+                target_type = self.ann_to_type(node.args[0])
+                c, t = self.infer_expr(node.args[1], scope)
+                if t != "any":
+                    raise TranspileError(f"cast() second argument must be 'Any', got '{t}'")
+                return (f"std::any_cast<{self.cpp_type(target_type)}>({c})", target_type)
 
             if real in ("min", "max"):
                 if len(node.args) == 1:
@@ -2219,7 +2233,12 @@ class Transpiler:
         if not self._types_compat(var_type, vt):
             raise TranspileError(f"Annotated type '{var_type}' does not match '{vt}'")
         scope.define(name, var_type)
-        self.emit(f"{self.cpp_type(var_type)} {name} = {vc};")
+        # Use auto for polymorphic assignment to avoid object slicing
+        if (var_type in self.classes and vt in self.classes
+                and self._is_subclass(vt, var_type) and var_type != vt):
+            self.emit(f"auto {name} = {vc};")
+        else:
+            self.emit(f"{self.cpp_type(var_type)} {name} = {vc};")
 
     def transpile_aug_assign(self, node: ast.AugAssign, scope: Scope):
         op_map = {ast.Add:"+=", ast.Sub:"-=", ast.Mult:"*=",
@@ -3003,7 +3022,7 @@ class Transpiler:
                 codes.append(c)
             self.emit(f"return std::make_tuple({', '.join(codes)});")
             return
-        c, t = self.infer_expr(node.value, scope)
+        c, t = self.infer_expr(node.value, scope, expected_type=ret_type)
         if t == "nullopt" and ret_type.startswith("optional["):
             self.emit("return std::nullopt;")
             return
@@ -3510,7 +3529,9 @@ class Transpiler:
         body_c, body_t = self.infer_expr(node.body, inner_scope)
         ret_cpp = self.cpp_type(body_t)
         params_cpp = ", ".join(param_strs)
-        lambda_code = f"[&]({params_cpp}) -> {ret_cpp} {{ return {body_c}; }}"
+        # Use [=] when lambda may escape (stored as std::function), [&] otherwise
+        capture = "[=]" if (expected_type and expected_type.startswith("func[")) else "[&]"
+        lambda_code = f"{capture}({params_cpp}) -> {ret_cpp} {{ return {body_c}; }}"
         fn_type = f"func[{','.join(arg_types)}->{body_t}]"
         return (lambda_code, fn_type)
 

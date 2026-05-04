@@ -96,7 +96,7 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `isinstance(x, T)` on `Union`/`variant` | `std::holds_alternative<T>` | ✅ |
 | `isinstance(x, T)` on ordinary classes | compile-time type walk | ✅ |
 | `isinstance(x, T)` runtime polymorphism | ❌ needs virtual dispatch / RTTI |
-| `Any` | ❌ needs type erasure |
+| `Any` | `std::any` + `std::any_cast` via `cast(T, val)` | ⚠️ basic |
 
 ---
 
@@ -108,7 +108,7 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | Default parameters | direct translation | ✅ |
 | `*args: T` (variadic) | `std::vector<T>` param | ✅ |
 | `f(*lst)` call unpacking | expands to `lst[0], lst[1], ...` | ✅ |
-| `**kwargs` | ❌ permanently skipped — too dynamic |
+| `**kwargs` | `std::unordered_map<string,string>` with empty default `{}` | ⚠️ basic (string values only) |
 | Keyword-only params (`def f(*, x: int = 0)`) | regular C++ param with default | ✅ |
 | Keyword args in calls (`f(y=3, x=4)`) | reordered to positional at compile-time | ✅ |
 | Nested functions (`def` inside `def`) | `auto f = [=](...) -> T { }` (captures by value for safe return) | ✅ |
@@ -122,7 +122,8 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `@dataclass` | auto `__init__`, `operator==`, `to_string()` from fields | ✅ |
 | `@overload` stubs | skipped; actual implementation transpiled | ✅ |
 | Lambda with annotated args | `[&](T x) -> R { return ...; }` | ✅ |
-| Lambda unannotated (`lambda x: ...`) | ❌ Python lambdas carry no type annotations |
+| Lambda unannotated (`lambda x: ...`) | Infers types from context (`Callable` annotation, function param) | ⚠️ context-dependent |
+| Lambda capture mode | `[&]` for inline; `[=]` when stored as `std::function` (avoids dangle) | ✅ |
 
 ---
 
@@ -185,9 +186,13 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `__hash__` | `_hash_()` + `std::hash<T>` specialization | ✅ |
 | `__iter__` / `__next__` | `_iter_()` / `_next_()` + sentinel loop | ✅ |
 | `Enum` / `IntEnum` | `enum class` | ✅ |
+| `IntEnum` → `int` compatibility | `(int)Enum::MEMBER` cast; `IntFlag` also supported | ✅ |
 | `NamedTuple` | struct with positional constructor | ✅ |
+| Inherited constructors | `using Parent::Parent;` when subclass has no `__init__` | ✅ |
+| Polymorphic assignment (`a: Base = Derived(...)`) | `auto a = Derived(...)` to avoid object slicing | ⚠️ value type only |
 | `Protocol` | transparent base — structural typing NOT enforced | ⚠️ |
 | `__slots__` | ❌ not needed (all fields declared explicitly) |
+| `@staticmethod` / `@classmethod` | `static` methods; callable as `ClassName::method(...)` | ✅ |
 
 ---
 
@@ -382,17 +387,16 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 
 ---
 
-### Permanently skipped features
+### Skipped features
 
-These features are structurally incompatible with static C++17 and will never be supported:
+When a function or class can't be transpiled, Viper now emits a `// [Viper skip]` comment in the C++ output explaining the reason (e.g. `missing parameter type annotation`, `unsupported return type`, `**kwargs not supported` before kwargs support was added). No more silent drops.
+
+Features still not supported:
 
 | Feature | Reason |
 |---------|--------|
-| `**kwargs` | Requires a dynamic string→value map at runtime |
-| `Any` | Requires type erasure (e.g. `std::any`) — defeats the purpose |
 | `async` / `await` | Requires C++20 coroutines or a scheduler |
 | `isinstance()` on runtime-polymorphic objects | Requires virtual dispatch / RTTI |
-| Lambda unannotated (`lambda x: x+1`) | Python lambdas carry no type info |
 | `for x in heterogeneous tuple` | `std::tuple` is not runtime-iterable |
 | `type(x)` | Requires RTTI |
 | `hasattr` / `getattr` / `setattr` | Fully dynamic — no static equivalent |
@@ -401,6 +405,10 @@ These features are structurally incompatible with static C++17 and will never be
 | `deque.maxlen` | `std::deque` has no capacity limit; needs custom type |
 | `Optional[T]` self-referential (e.g. linked list node pointing to itself) | `std::optional<T>` requires complete type; use raw/smart pointer instead |
 | Identifier names that are C++ reserved words (`union`, `double`, etc.) | Cause compile errors — avoid as Python identifiers |
+| `**kwargs` with non-string values | Only `dict[str, str]` (string→string) is supported |
+| `StrEnum` (string-valued enums) | C++ `enum class` only supports integer values |
+| True dynamic dispatch (`Base* p = new Derived()`) | Viper uses value semantics; `auto` preserves concrete type but no vtable dispatch through pointers |
+| Custom decorators | Only `@dataclass`, `@staticmethod`, `@classmethod`, `@property`, `@abstractmethod` are handled |
 
 ---
 

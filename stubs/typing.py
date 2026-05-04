@@ -1,4 +1,4 @@
-CPP_INCLUDE = []
+CPP_INCLUDE = ["<any>"]
 CPP_NAMESPACE = ""
 CPP_PREAMBLE = ""
 
