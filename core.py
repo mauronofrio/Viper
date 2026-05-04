@@ -392,6 +392,9 @@ class Transpiler:
         self.type_vars: Set[str] = set()
         self.function_param_names: Dict[str, List[str]] = {}  # func → ordered param names
         self._needs_stop_iteration: bool = False
+        self._skipped_functions: Dict[str, str] = {}   # name → reason
+        self._skipped_classes: Dict[str, str] = {}     # name → reason
+        self._has_kwargs: Dict[str, bool] = {}          # name → has **kwargs param
 
     # ---- emit ----
 
@@ -1552,7 +1555,7 @@ class Transpiler:
                     )
                 codes = []
                 for i, arg in enumerate(node.args[:len(regular_params)]):
-                    c, t = self.infer_expr(arg, scope)
+                    c, t = self.infer_expr(arg, scope, expected_type=regular_params[i][0])
                     if not types_compatible(regular_params[i][0], t):
                         raise TranspileError(
                             f"Arg {i+1} of '{real}': expected '{regular_params[i][0]}', got '{t}'"
@@ -1611,7 +1614,7 @@ class Transpiler:
             tvar_sub: Dict[str, str] = {}
             codes = []
             for i, arg in enumerate(call_args):
-                c, t = self.infer_expr(arg, scope)
+                c, t = self.infer_expr(arg, scope, expected_type=params[i][0])
                 expected = params[i][0]
                 if expected in self.type_vars:
                     tvar_sub[expected] = t  # infer T from first occurrence
@@ -4716,20 +4719,33 @@ class Transpiler:
                     continue  # @overload stubs: only the undecorated impl is transpiled
                 # Skip functions that can't be fully typed:
                 # missing return annotation, missing param annotation, **kwargs
+                is_stub = self._is_stub_function(node)
                 if node.returns is None:
+                    if not is_stub:
+                        self._skipped_functions[name] = "missing return type annotation"
                     continue
                 if node.args.kwarg:
-                    continue
+                    if not is_stub:
+                        # Basic **kwargs → std::unordered_map<std::string, std::string>
+                        pass  # fall through, will be handled below
                 if node.args.vararg and node.args.vararg.annotation is None:
-                    continue  # unannotated *args
+                    if not is_stub:
+                        self._skipped_functions[name] = "unannotated *args"
+                    continue
                 if any(arg.annotation is None for arg in node.args.args):
+                    if not is_stub:
+                        self._skipped_functions[name] = "missing parameter type annotation"
                     continue
                 if any(arg.annotation is None for arg in node.args.kwonlyargs):
+                    if not is_stub:
+                        self._skipped_functions[name] = "missing keyword-only argument type annotation"
                     continue
                 try:
                     ret = self.ann_to_type(node.returns)
-                except TranspileError:
-                    continue  # unsupported return type annotation
+                except TranspileError as e:
+                    if not is_stub:
+                        self._skipped_functions[name] = f"unsupported return type: {e}"
+                    continue
                 n_args = len(node.args.args)
                 n_defaults = len(node.args.defaults)
                 params = []
@@ -4761,6 +4777,10 @@ class Transpiler:
                         params.append((f"vararg[{elem_t}]", None))
                     except TranspileError:
                         continue
+                # **kwargs → dict[str, string] with empty default
+                if node.args.kwarg:
+                    params.append(("dict[string,string]", "{}"))
+                    self._has_kwargs[name] = True
                 self.functions[name] = (ret, params)
                 all_param_names = [a.arg for a in node.args.args] + [a.arg for a in node.args.kwonlyargs]
                 self.function_param_names[name] = all_param_names
@@ -4847,8 +4867,9 @@ class Transpiler:
         ret, params = self.functions[name]
         scope = Scope(parent=self.global_scope)
 
-        has_vararg = bool(params) and params[-1][0].startswith("vararg[")
-        regular_params = params[:-1] if has_vararg else params
+        n_extra = (1 if f.args.kwarg else 0)
+        has_vararg = bool(params) and params[-(1 + n_extra)][0].startswith("vararg[") if n_extra else bool(params) and params[-1][0].startswith("vararg[")
+        regular_params = params[:len(params) - (1 if has_vararg else 0) - n_extra]
         regular_args = list(f.args.args) + list(f.args.kwonlyargs)
 
         param_strs = []
@@ -4867,6 +4888,12 @@ class Transpiler:
             list_t = f"list[{elem_t}]"
             scope.define(vararg_node.arg, list_t)
             param_strs.append(f"{self.cpp_type(list_t)} {vararg_node.arg}")
+
+        # **kwargs
+        if f.args.kwarg:
+            kwarg_name = f.args.kwarg.arg
+            scope.define(kwarg_name, "dict[string,string]")
+            param_strs.append(f"std::unordered_map<std::string, std::string> {kwarg_name} = {{}}")
 
         # Emit template prefix if any param or return type is a TypeVar
         all_types = [ret] + [t for t, _ in params]
@@ -4944,10 +4971,11 @@ class Transpiler:
                     saved_class = self.current_class
                     try:
                         self.transpile_class(node)
-                    except TranspileError:
+                    except TranspileError as e:
                         del self.lines[saved_len:]
                         self.indent_level = saved_indent
                         self.current_class = saved_class
+                        self._skipped_classes[node.name] = str(e)
 
         # --- Stub preambles (helper namespaces / global state, can reference emitted classes) ---
         for preamble in self.preamble_lines:
@@ -4955,8 +4983,8 @@ class Transpiler:
                 self.emit(line)
             self.emit("")
 
-        # --- Forward declarations (allows mutual/out-of-order function calls) ---
-        fwd_lines = []
+        # --- Build forward declaration list (emitted after function transpilation) ---
+        fwd_lines: List[str] = []
         for mod in self.modules:
             _, _, _, is_stub = self._load_stub_meta(mod)
             if is_stub:
@@ -4974,24 +5002,25 @@ class Transpiler:
                 if name not in self.functions:
                     continue
                 ret, params = self.functions[name]
-                has_vararg = bool(params) and params[-1][0].startswith("vararg[")
-                regular_params = params[:-1] if has_vararg else params
+                n_extra = (1 if node.args.kwarg else 0)
+                has_vararg = bool(params) and params[-(1 + n_extra)][0].startswith("vararg[") if n_extra else bool(params) and params[-1][0].startswith("vararg[")
+                # regular_params excludes both vararg and kwargs trailing params
+                regular_params = params[:len(params) - (1 if has_vararg else 0) - n_extra]
                 regular_args = list(node.args.args) + list(node.args.kwonlyargs)
                 param_strs = []
                 for arg, (t, _) in zip(regular_args, regular_params):
                     param_strs.append(f"{self.cpp_type(t)} {arg.arg}")
                 if has_vararg and node.args.vararg:
-                    elem_t = params[-1][0][7:-1]
+                    vararg_idx = -(1 + n_extra)
+                    elem_t = params[vararg_idx][0][7:-1]
                     param_strs.append(f"{self.cpp_type(f'list[{elem_t}]')} {node.args.vararg.arg}")
+                if node.args.kwarg:
+                    param_strs.append(f"std::unordered_map<std::string, std::string> {node.args.kwarg.arg}")
                 all_types = [ret] + [t for t, _ in params]
                 tvars_used = sorted({t for t in all_types if t in self.type_vars})
                 if tvars_used:
                     fwd_lines.append(f"template<{', '.join('typename ' + t for t in tvars_used)}>")
                 fwd_lines.append(f"{self.cpp_type(ret)} {name}({', '.join(param_strs)});")
-        if fwd_lines:
-            for line in fwd_lines:
-                self.emit(line)
-            self.emit("")
 
         # --- Functions (stubs are skipped inside transpile_function) ---
         for mod in self.modules:
@@ -5001,9 +5030,41 @@ class Transpiler:
                     saved_indent = self.indent_level
                     try:
                         self.transpile_function(node)
-                    except TranspileError:
+                    except TranspileError as e:
                         del self.lines[saved_len:]
                         self.indent_level = saved_indent
+                        self._skipped_functions[node.name] = str(e)
+
+        # --- Emit forward declarations (skip functions that failed to transpile) ---
+        if fwd_lines:
+            i = 0
+            while i < len(fwd_lines):
+                line = fwd_lines[i]
+                # Skip template line + declaration line if either contains a skipped function name
+                any_skip = any(name in line for name in self._skipped_functions)
+                if any_skip:
+                    # Remove preceding template<...> line if present
+                    i += 1
+                    continue
+                # Check if next line is a declaration after a template and should be skipped
+                if line.startswith("template"):
+                    next_i = i + 1
+                    if next_i < len(fwd_lines) and any(
+                        name in fwd_lines[next_i] for name in self._skipped_functions
+                    ):
+                        i += 2
+                        continue
+                self.emit(line)
+                i += 1
+            self.emit("")
+
+        # --- Warnings for skipped items ---
+        for name, reason in self._skipped_classes.items():
+            self.lines.append(f"// [Viper skip] Class '{name}' skipped: {reason}")
+        for name, reason in self._skipped_functions.items():
+            self.lines.append(f"// [Viper skip] Function '{name}' skipped: {reason}")
+        if self._skipped_classes or self._skipped_functions:
+            self.lines.append("")
 
         # --- main() ---
         if self.main_guard_body is not None:
