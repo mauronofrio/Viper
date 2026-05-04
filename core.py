@@ -515,8 +515,9 @@ class Transpiler:
                 return True
         return False
 
-    def _method_is_const(self, f: ast.FunctionDef) -> bool:
-        """True if a method body does not assign to self.X (i.e., can be marked const)."""
+    def _method_is_const(self, f: ast.FunctionDef, class_name: str = "") -> bool:
+        """True if a method body does not mutate self (can be marked const)."""
+        info = self.classes.get(class_name)
         for node in ast.walk(f):
             if isinstance(node, ast.Assign):
                 for target in node.targets:
@@ -524,6 +525,15 @@ class Transpiler:
                         return False
             if isinstance(node, ast.AugAssign) and self._is_self_attr(node.target):
                 return False
+            # self.X.method() or self.method() calls that likely mutate
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                func_val = node.func.value
+                # self.X.method() — mutating through field
+                if self._is_self_attr(func_val):
+                    return False
+                # self.method() — calling own non-const method
+                if isinstance(func_val, ast.Name) and func_val.id == "self":
+                    return False
         return True
 
     def _is_self_attr(self, node: ast.expr) -> bool:
@@ -890,6 +900,8 @@ class Transpiler:
 
         if isinstance(node, ast.List):
             if not node.elts:
+                if expected_type and expected_type.startswith("list["):
+                    return (f"{self.cpp_type(expected_type)}{{}}", expected_type)
                 raise TranspileError("Empty list literals need an explicit type annotation")
             codes, elem_t = [], None
             for elt in node.elts:
@@ -2364,6 +2376,27 @@ class Transpiler:
             self.emit(f"{safe} = {vc};")
 
     def transpile_ann_assign(self, node: ast.AnnAssign, scope: Scope):
+        # self.attr: T = expr in __init__ — treat as field init and auto-register field
+        if isinstance(node.target, ast.Attribute) and isinstance(node.target.value, ast.Name) and node.target.value.id == "self":
+            attr = node.target.attr
+            if node.value is None:
+                return  # self.attr: T (declaration only, field already declared at class level)
+            # Use annotation type for empty collection inference
+            try:
+                ann_type = self.ann_to_type(node.annotation)
+            except TranspileError:
+                ann_type = None
+            vc, vt = self.infer_expr(node.value, scope, expected_type=ann_type)
+            if self.current_class:
+                ft = self.lookup_field(self.current_class.name, attr)
+                if ft is None and ann_type:
+                    # Auto-register field discovered in __init__
+                    self.current_class.fields[attr] = ann_type
+                    ft = ann_type
+                if ft and not self._types_compat(ft, vt):
+                    raise TranspileError(f"Cannot assign '{vt}' to field '{attr}' of type '{ft}'")
+            self.emit(f"this->{attr} = {vc};")
+            return
         if not isinstance(node.target, ast.Name):
             raise TranspileError("Only 'x: T = expr' supported")
         name = node.target.id
@@ -4472,6 +4505,21 @@ class Transpiler:
     def _discover_fields(self, init_def: ast.FunctionDef,
                           param_types: Dict[str, str], fields: Dict[str, str]):
         for stmt in init_def.body:
+            # self.x: T = expr (annotated assignment in __init__)
+            if isinstance(stmt, ast.AnnAssign):
+                t = stmt.target
+                if not (isinstance(t, ast.Attribute) and
+                        isinstance(t.value, ast.Name) and t.value.id == "self"):
+                    continue
+                fname = t.attr
+                if fname in fields:
+                    continue
+                if stmt.annotation:
+                    try:
+                        fields[fname] = self.ann_to_type(stmt.annotation)
+                    except TranspileError:
+                        pass
+                continue
             if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
                 continue
             t = stmt.targets[0]
@@ -4858,7 +4906,7 @@ class Transpiler:
                 "virtual " if self.method_is_virtual(class_name, mname) else ""
             )
             suffix = " override" if (not is_static and self.method_overrides(class_name, mname)) else ""
-            const_s = " const" if (not is_static and not is_classmethod and self._method_is_const(item)) else ""
+            const_s = " const" if (not is_static and not is_classmethod and self._method_is_const(item, class_name)) else ""
             self.emit(
                 f"{prefix}{self.cpp_type(ret)} {mname}({', '.join(param_strs)}){const_s}{suffix} " + "{"
             )

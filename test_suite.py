@@ -481,6 +481,55 @@ def f() -> int:
     return result
 if __name__ == "__main__": print(f())
 """, "6"),
+
+    ("for else", """
+def f() -> str:
+    for i in range(3):
+        if i == 99:
+            break
+    else:
+        return "not found"
+    return "??"
+if __name__ == "__main__": print(f())
+""", "not found"),
+
+    ("list repeat", """
+def f() -> list[int]:
+    return [1, 2] * 3
+if __name__ == "__main__": print(f())
+""", "[1, 2, 1, 2, 1, 2]"),
+
+    ("list reverse slice", """
+def f() -> list[int]:
+    lst: list[int] = [1, 2, 3, 4, 5]
+    return lst[::-1]
+if __name__ == "__main__": print(f())
+""", "[5, 4, 3, 2, 1]"),
+
+    ("negative index", """
+def f() -> int:
+    nums: list[int] = [10, 20, 30, 40]
+    return nums[-1] + nums[-2]
+if __name__ == "__main__": print(f())
+""", "70"),
+
+    ("match or pattern", """
+def f(x: int) -> str:
+    match x:
+        case 1 | 2:
+            return "one or two"
+        case _:
+            return "other"
+if __name__ == "__main__": print(f(2))
+""", "one or two"),
+
+    ("string split", """
+def f() -> int:
+    s: str = "a,b,c"
+    parts: list[str] = s.split(",")
+    return len(parts)
+if __name__ == "__main__": print(f())
+""", "3"),
 ]
 
 
