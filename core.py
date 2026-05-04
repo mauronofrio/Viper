@@ -11,6 +11,22 @@ class TranspileError(Exception):
 # Exception mapping
 # ----------------------------------------
 
+CPP_RESERVED: Set[str] = {
+    "auto", "break", "case", "char", "const", "continue", "default", "do",
+    "double", "else", "enum", "extern", "float", "for", "goto", "if", "int",
+    "long", "register", "return", "short", "signed", "sizeof", "static",
+    "struct", "switch", "typedef", "union", "unsigned", "void", "volatile",
+    "while", "class", "new", "delete", "virtual", "override", "final",
+    "template", "typename", "namespace", "using", "public", "private",
+    "protected", "friend", "operator", "bool", "true", "false", "catch",
+    "throw", "try", "typeid", "mutable", "explicit", "export", "inline",
+    "this", "and", "or", "not", "bitand", "bitor", "xor", "compl",
+    "nullptr", "alignas", "alignof", "constexpr", "decltype", "noexcept",
+    "static_assert", "thread_local", "wchar_t", "char16_t", "char32_t",
+    "dynamic_cast", "static_cast", "reinterpret_cast", "const_cast",
+    "concept", "requires", "co_await", "co_return", "co_yield",
+}
+
 EXCEPTION_MAP: Dict[str, str] = {
     "BaseException":       "std::exception",
     "Exception":           "std::runtime_error",
@@ -404,6 +420,10 @@ class Transpiler:
     def emit(self, line: str = ""):
         self.lines.append("    " * self.indent_level + line)
 
+    def _safe_name(self, name: str) -> str:
+        """Append '_' to Python identifiers that collide with C++ reserved words."""
+        return name + "_" if name in CPP_RESERVED else name
+
     def indent(self):
         self.indent_level += 1
 
@@ -604,7 +624,7 @@ class Transpiler:
             # `self` → C++ `*this`
             if name == "self" and self.current_class is not None:
                 return ("*this", self.current_class.name)
-            return (name, t)
+            return (self._safe_name(name), t)
 
         if isinstance(node, ast.Attribute):
             return self._infer_attr(node, scope)
@@ -1011,6 +1031,7 @@ class Transpiler:
         if isinstance(node, ast.NamedExpr):
             ec, et = self.infer_expr(node.value, scope)
             name = node.target.id
+            safe = self._safe_name(name)
             existing = scope.lookup(name)
             if existing is None:
                 scope.define(name, et)
@@ -1020,7 +1041,7 @@ class Transpiler:
                         f"Walrus: cannot assign '{et}' to '{name}' of type '{existing}'"
                     )
             # Return assignment as an inline expression for use in conditions etc.
-            return (f"({name} = {ec})", et if existing is None else existing)
+            return (f"({safe} = {ec})", et if existing is None else existing)
 
         raise TranspileError(f"Unsupported expression: {type(node).__name__}")
 
@@ -1302,17 +1323,30 @@ class Transpiler:
             if real == "map":
                 if len(node.args) != 2:
                     raise TranspileError("map() requires 2 arguments")
+                lc, lt = self.infer_expr(node.args[1], scope)
+                if not lt.startswith("list["):
+                    raise TranspileError(f"map() second argument must be a list, got '{lt}'")
+                elem_t = element_type(lt)
+                # Lambda: infer arg type from list element type
+                if isinstance(node.args[0], ast.Lambda):
+                    lambda_expected = f"func[{elem_t}->?]"  # return type unknown
+                    fc, ft = self.infer_expr(node.args[0], scope, expected_type=lambda_expected)
+                    # Extract return type from func[T->R]
+                    inner = ft[5:-1]
+                    arrow = inner.rfind("->")
+                    ret_t = inner[arrow + 2:] if arrow != -1 else "int"
+                    result_t = f"list[{ret_t}]"
+                    cpp_rt = self.cpp_type(result_t)
+                    return (f"[&](){{ {cpp_rt} _r; for(auto& _e:{lc}) _r.push_back({fc}(_e)); return _r; }}()", result_t)
+                # Named function
                 if not isinstance(node.args[0], ast.Name):
-                    raise TranspileError("map() function argument must be a named function")
+                    raise TranspileError("map() function argument must be a named function or lambda")
                 fname = node.args[0].id
                 if fname not in self.functions:
                     raise TranspileError(f"map(): unknown function '{fname}'")
                 f_ret, f_params = self.functions[fname]
                 if len(f_params) != 1:
                     raise TranspileError(f"map(): '{fname}' must take exactly 1 argument")
-                lc, lt = self.infer_expr(node.args[1], scope)
-                if not lt.startswith("list["):
-                    raise TranspileError(f"map() second argument must be a list, got '{lt}'")
                 result_t = f"list[{f_ret}]"
                 cpp_rt = self.cpp_type(result_t)
                 cpp_fn = self.function_cpp_names.get(fname, fname)
@@ -1321,8 +1355,18 @@ class Transpiler:
             if real == "filter":
                 if len(node.args) != 2:
                     raise TranspileError("filter() requires 2 arguments")
+                lc, lt = self.infer_expr(node.args[1], scope)
+                if not lt.startswith("list["):
+                    raise TranspileError(f"filter() second argument must be a list, got '{lt}'")
+                elem_t = element_type(lt)
+                # Lambda: infer arg type from list element type, return must be bool
+                if isinstance(node.args[0], ast.Lambda):
+                    lambda_expected = f"func[{elem_t}->bool]"
+                    fc, _ = self.infer_expr(node.args[0], scope, expected_type=lambda_expected)
+                    return (f"[&](){{ {self.cpp_type(lt)} _r; for(auto& _e:{lc}) if({fc}(_e)) _r.push_back(_e); return _r; }}()", lt)
+                # Named function
                 if not isinstance(node.args[0], ast.Name):
-                    raise TranspileError("filter() function argument must be a named function")
+                    raise TranspileError("filter() function argument must be a named function or lambda")
                 fname = node.args[0].id
                 if fname not in self.functions:
                     raise TranspileError(f"filter(): unknown function '{fname}'")
@@ -1331,9 +1375,6 @@ class Transpiler:
                     raise TranspileError(f"filter(): '{fname}' must return bool")
                 if len(f_params) != 1:
                     raise TranspileError(f"filter(): '{fname}' must take exactly 1 argument")
-                lc, lt = self.infer_expr(node.args[1], scope)
-                if not lt.startswith("list["):
-                    raise TranspileError(f"filter() second argument must be a list, got '{lt}'")
                 cpp_fn = self.function_cpp_names.get(fname, fname)
                 return (f"[&](){{ {self.cpp_type(lt)} _r; for(auto& _e:{lc}) if({cpp_fn}(_e)) _r.push_back(_e); return _r; }}()", lt)
 
@@ -2150,67 +2191,69 @@ class Transpiler:
         if not isinstance(target, ast.Name):
             raise TranspileError("Only simple assignments x = expr supported")
         name = target.id
+        safe = self._safe_name(name)
         vc, vt = self.infer_expr(node.value, scope)
         existing = scope.lookup(name)
         if existing is None:
             scope.define(name, vt)
-            self.emit(f"{self.cpp_type(vt)} {name} = {vc};")
+            self.emit(f"{self.cpp_type(vt)} {safe} = {vc};")
         else:
             if vt == "nullopt" and existing.startswith("optional["):
-                self.emit(f"{name} = std::nullopt;")
+                self.emit(f"{safe} = std::nullopt;")
                 return
             # optional[T] assigned to T (after is-not-None check) → implicit dereference
             if vt.startswith("optional[") and existing == vt[9:-1]:
-                self.emit(f"{name} = *({vc});")
+                self.emit(f"{safe} = *({vc});")
                 return
             if not types_compatible(existing, vt):
                 raise TranspileError(
                     f"Cannot assign '{vt}' to '{name}' of type '{existing}'"
                 )
-            self.emit(f"{name} = {vc};")
+            self.emit(f"{safe} = {vc};")
 
     def transpile_ann_assign(self, node: ast.AnnAssign, scope: Scope):
         if not isinstance(node.target, ast.Name):
             raise TranspileError("Only 'x: T = expr' supported")
         name = node.target.id
+        safe = self._safe_name(name)
         var_type = self.ann_to_type(node.annotation)
         if node.value is None:
             scope.define(name, var_type)
-            self.emit(f"{self.cpp_type(var_type)} {name};")
+            self.emit(f"{self.cpp_type(var_type)} {safe};")
             return
         # Empty collection literals: [] {} need type annotation context
         if isinstance(node.value, ast.List) and not node.value.elts:
             scope.define(name, var_type)
-            self.emit(f"{self.cpp_type(var_type)} {name};")
+            self.emit(f"{self.cpp_type(var_type)} {safe};")
             return
         if isinstance(node.value, ast.Dict) and not node.value.keys:
             scope.define(name, var_type)
-            self.emit(f"{self.cpp_type(var_type)} {name};")
+            self.emit(f"{self.cpp_type(var_type)} {safe};")
             return
         # Special-case container constructors that can't be inferred standalone
         if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
             ctor = self.function_aliases.get(node.value.func.id, node.value.func.id)
             if ctor == "deque" and not node.value.args:
                 scope.define(name, var_type)
-                self.emit(f"{self.cpp_type(var_type)} {name};")
+                self.emit(f"{self.cpp_type(var_type)} {safe};")
                 return
             if ctor == "defaultdict":
                 # ignore the factory argument, map to an empty dict
                 scope.define(name, var_type)
-                self.emit(f"{self.cpp_type(var_type)} {name};")
+                self.emit(f"{self.cpp_type(var_type)} {safe};")
                 return
             if ctor == "Counter":
                 if not node.value.args:
                     scope.define(name, var_type)
-                    self.emit(f"{self.cpp_type(var_type)} {name};")
+                    self.emit(f"{self.cpp_type(var_type)} {safe};")
                     return
                 if len(node.value.args) == 1:
                     lc, lt = self.infer_expr(node.value.args[0], scope)
                     if not lt.startswith("list["):
                         raise TranspileError(f"Counter() argument must be a list, got '{lt}'")
                     scope.define(name, var_type)
-                    self.emit(f"{self.cpp_type(var_type)} {name};")
-                    self.emit(f"for (auto& _cnt_e_ : {lc}) {name}[_cnt_e_]++;")
+                    self.emit(f"{self.cpp_type(var_type)} {safe};")
+                    self.emit(f"for (auto& _cnt_e_ : {lc}) {safe}[_cnt_e_]++;")
                     return
         # [[] for _ in iter] with annotated type providing element context
         if (isinstance(node.value, ast.ListComp) and
@@ -2218,17 +2261,17 @@ class Transpiler:
                 not node.value.elt.elts and var_type.startswith("list[")):
             vc, vt = self._infer_list_comp_hinted(node.value, scope, var_type[5:-1])
             scope.define(name, var_type)
-            self.emit(f"{self.cpp_type(var_type)} {name} = {vc};")
+            self.emit(f"{self.cpp_type(var_type)} {safe} = {vc};")
             return
         vc, vt = self.infer_expr(node.value, scope, expected_type=var_type)
         if vt == "nullopt" and var_type.startswith("optional["):
             scope.define(name, var_type)
-            self.emit(f"{self.cpp_type(var_type)} {name} = {vc};")
+            self.emit(f"{self.cpp_type(var_type)} {safe} = {vc};")
             return
         # optional[T] assigned to T (after is-not-None check) → implicit dereference
         if vt.startswith("optional[") and var_type == vt[9:-1]:
             scope.define(name, var_type)
-            self.emit(f"{self.cpp_type(var_type)} {name} = *({vc});")
+            self.emit(f"{self.cpp_type(var_type)} {safe} = *({vc});")
             return
         if not self._types_compat(var_type, vt):
             raise TranspileError(f"Annotated type '{var_type}' does not match '{vt}'")
@@ -2236,9 +2279,9 @@ class Transpiler:
         # Use auto for polymorphic assignment to avoid object slicing
         if (var_type in self.classes and vt in self.classes
                 and self._is_subclass(vt, var_type) and var_type != vt):
-            self.emit(f"auto {name} = {vc};")
+            self.emit(f"auto {safe} = {vc};")
         else:
-            self.emit(f"{self.cpp_type(var_type)} {name} = {vc};")
+            self.emit(f"{self.cpp_type(var_type)} {safe} = {vc};")
 
     def transpile_aug_assign(self, node: ast.AugAssign, scope: Scope):
         op_map = {ast.Add:"+=", ast.Sub:"-=", ast.Mult:"*=",
@@ -2273,27 +2316,28 @@ class Transpiler:
         if not isinstance(node.target, ast.Name):
             raise TranspileError("Only 'x op= expr' and 'obj[i] op= expr' supported")
         name = node.target.id
+        safe = self._safe_name(name)
         existing = scope.lookup(name)
         if existing is None:
             raise TranspileError(f"Augmented assignment to undefined '{name}'")
         vc, vt = self.infer_expr(node.value, scope)
         op = node.op
         if isinstance(op, ast.Add) and existing == "string" and vt == "string":
-            self.emit(f"{name} += {vc};")
+            self.emit(f"{safe} += {vc};")
             return
         # Set in-place operators: |= &= -= ^=
         if existing.startswith("set[") or existing.startswith("frozenset["):
             if isinstance(op, ast.BitOr):
-                self.emit(f"for (auto& _e_ : {vc}) {name}.insert(_e_);")
+                self.emit(f"for (auto& _e_ : {vc}) {safe}.insert(_e_);")
                 return
             if isinstance(op, ast.BitAnd):
-                self.emit(f"{{ {self.cpp_type(existing)} _tmp_; for (auto& _e_ : {name}) if ({vc}.count(_e_)) _tmp_.insert(_e_); {name} = std::move(_tmp_); }}")
+                self.emit(f"{{ {self.cpp_type(existing)} _tmp_; for (auto& _e_ : {safe}) if ({vc}.count(_e_)) _tmp_.insert(_e_); {safe} = std::move(_tmp_); }}")
                 return
             if isinstance(op, ast.Sub):
-                self.emit(f"for (auto& _e_ : {vc}) {name}.erase(_e_);")
+                self.emit(f"for (auto& _e_ : {vc}) {safe}.erase(_e_);")
                 return
             if isinstance(op, ast.BitXor):
-                self.emit(f"for (auto& _e_ : {vc}) {{ if ({name}.count(_e_)) {name}.erase(_e_); else {name}.insert(_e_); }}")
+                self.emit(f"for (auto& _e_ : {vc}) {{ if ({safe}.count(_e_)) {safe}.erase(_e_); else {safe}.insert(_e_); }}")
                 return
         op_str = op_map.get(type(op))
         if not op_str:
@@ -2311,16 +2355,16 @@ class Transpiler:
                 }
                 dn = inplace_dunder.get(op_str)
                 if dn and self.lookup_method(existing, dn):
-                    self.emit(f"{name} {op_str} {vc};")
+                    self.emit(f"{safe} {op_str} {vc};")
                     return
                 fb = binary_dunder.get(op_str)
                 if fb:
                     m = self.lookup_method(existing, fb)
                     if m and m[1] and m[1][0][0] == vt:
-                        self.emit(f"{name} = {name} {op_str[0]} {vc};")
+                        self.emit(f"{safe} = {safe} {op_str[0]} {vc};")
                         return
             raise TranspileError(f"'{op_str}' only for numeric types")
-        self.emit(f"{name} {op_str} {vc};")
+        self.emit(f"{safe} {op_str} {vc};")
 
     def transpile_if(self, node: ast.If, scope: Scope, func_return: Optional[str] = None):
         # Detect isinstance(x, T) where x: variant[...] → scope-narrowing

@@ -124,6 +124,8 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | Lambda with annotated args | `[&](T x) -> R { return ...; }` | ✅ |
 | Lambda unannotated (`lambda x: ...`) | Infers types from context (`Callable` annotation, function param) | ⚠️ context-dependent |
 | Lambda capture mode | `[&]` for inline; `[=]` when stored as `std::function` (avoids dangle) | ✅ |
+| Lambda in `map()` / `filter()` | Infers arg type from list element type | ✅ |
+| C++ keyword collision | `double` → `double_`, `auto` → `auto_`, etc. (appends `_`) | ✅ |
 
 ---
 
@@ -254,8 +256,8 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `reversed(lst)` | reverse iterators | ✅ |
 | `enumerate(lst)` / `enumerate(lst, start=N)` | index + element | ✅ |
 | `zip(l1, l2)` / `zip(l1, l2, l3, ...)` | min-size index loop | ✅ |
-| `map(f, lst)` | transform lambda | ✅ |
-| `filter(f, lst)` | filter lambda | ✅ |
+| `map(f, lst)` | transform lambda (named function or inline lambda) | ✅ |
+| `filter(f, lst)` | filter lambda (named function or inline lambda) | ✅ |
 | `input(prompt?)` | `std::getline` | ✅ |
 | `int(x)` / `float(x)` / `str(x)` | cast / `std::stoi` / `std::to_string` | ✅ |
 | `int(s, base)` | `std::stoi(s, nullptr, base)` | ✅ |
@@ -404,7 +406,6 @@ Features still not supported:
 | `__slots__` | Irrelevant — Viper declares all fields explicitly |
 | `deque.maxlen` | `std::deque` has no capacity limit; needs custom type |
 | `Optional[T]` self-referential (e.g. linked list node pointing to itself) | `std::optional<T>` requires complete type; use raw/smart pointer instead |
-| Identifier names that are C++ reserved words (`union`, `double`, etc.) | Cause compile errors — avoid as Python identifiers |
 | `**kwargs` with non-string values | Only `dict[str, str]` (string→string) is supported |
 | `StrEnum` (string-valued enums) | C++ `enum class` only supports integer values |
 | True dynamic dispatch (`Base* p = new Derived()`) | Viper uses value semantics; `auto` preserves concrete type but no vtable dispatch through pointers |
