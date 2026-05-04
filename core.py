@@ -671,6 +671,9 @@ class Transpiler:
             if isinstance(v, int):   return (str(v), "int")
             if isinstance(v, float): return (repr(v), "float")
             if isinstance(v, str):   return (json.dumps(v), "string")
+            if isinstance(v, bytes):
+                elems = ", ".join(str(b) for b in v)
+                return (f"std::vector<uint8_t>{{{elems}}}", "bytes")
             raise TranspileError(f"Unsupported constant: {v!r}")
 
         if isinstance(node, ast.Name):
@@ -763,6 +766,15 @@ class Transpiler:
             # list + list  (concatenation)
             if isinstance(node.op, ast.Add) and lt.startswith("list[") and lt == rt:
                 return (f"[&](){{auto _r_={lc};auto _rhs_={rc};_r_.insert(_r_.end(),_rhs_.begin(),_rhs_.end());return _r_;}}()", lt)
+            # bytes + bytes (concatenation)
+            if lt == rt == "bytes" and isinstance(node.op, ast.Add):
+                return (f"[&](){{auto _r_={lc};_r_.insert(_r_.end(),{rc}.begin(),{rc}.end());return _r_;}}()", "bytes")
+            # bytes * int / int * bytes (repetition)
+            if isinstance(node.op, ast.Mult):
+                if lt == "bytes" and rt == "int":
+                    return (f"[&](){{decltype({lc}) _r_;for(int _i=0;_i<{rc};++_i)_r_.insert(_r_.end(),{lc}.begin(),{lc}.end());return _r_;}}()", "bytes")
+                if lt == "int" and rt == "bytes":
+                    return (f"[&](){{decltype({rc}) _r_;for(int _i=0;_i<{lc};++_i)_r_.insert(_r_.end(),{rc}.begin(),{rc}.end());return _r_;}}()", "bytes")
             if lt not in ("int", "float") or rt not in ("int", "float"):
                 # Check for user-defined operator on the left operand
                 dunder = AST_OP_DUNDER.get(type(node.op))
@@ -1018,6 +1030,12 @@ class Transpiler:
                 if isinstance(node.slice, ast.UnaryOp) and isinstance(node.slice.op, ast.USub):
                     return (f"std::string(1, {oc}[(int){oc}.size() + ({ic})])", "string")
                 return (f"std::string(1, {oc}[{ic}])", "string")
+            if ot == "bytes":
+                ic, it = self.infer_expr(node.slice, scope)
+                if it != "int": raise TranspileError("Bytes index must be int")
+                if isinstance(node.slice, ast.UnaryOp) and isinstance(node.slice.op, ast.USub):
+                    return (f"{oc}[(int){oc}.size() + ({ic})]", "int")
+                return (f"{oc}[{ic}]", "int")
             if ot.startswith("tuple["):
                 if not isinstance(node.slice, ast.Constant) or not isinstance(node.slice.value, int):
                     raise TranspileError("Tuple index must be an integer literal")
@@ -1104,7 +1122,7 @@ class Transpiler:
             if existing is None:
                 scope.define(name, et)
             else:
-                if not types_compatible(existing, et):
+                if not self._types_compat(existing, et):
                     raise TranspileError(
                         f"Walrus: cannot assign '{et}' to '{name}' of type '{existing}'"
                     )
@@ -1216,7 +1234,7 @@ class Transpiler:
                     codes = []
                     for arg, expected_t in zip(node.args, arg_types):
                         c, t = self.infer_expr(arg, scope)
-                        if not types_compatible(expected_t, t):
+                        if not self._types_compat(expected_t, t):
                             raise TranspileError(
                                 f"Callable '{fname}' arg: expected '{expected_t}', got '{t}'"
                             )
@@ -1282,6 +1300,19 @@ class Transpiler:
                 if t not in ("int", "float"):
                     raise TranspileError(f"abs() requires int or float, got '{t}'")
                 return (f"std::abs({c})", t)
+
+            if real == "Counter":
+                # Counter(iterable) → unordered_map<T, int>
+                if len(node.args) == 0:
+                    raise TranspileError("Counter() with no args needs an annotation: 'x: dict[T,int] = Counter()'")
+                if len(node.args) == 1:
+                    lc, lt = self.infer_expr(node.args[0], scope)
+                    if not lt.startswith("list["):
+                        raise TranspileError(f"Counter() argument must be a list, got '{lt}'")
+                    elem_t = element_type(lt)
+                    result_t = f"dict[{elem_t},int]"
+                    return (f"[&](){{ {self.cpp_type(result_t)} _r; for(auto& _e:{lc}) _r[_e]++; return _r; }}()", result_t)
+                raise TranspileError("Counter() requires 0 or 1 arguments")
 
             if real == "cast":
                 if len(node.args) != 2:
@@ -1629,7 +1660,7 @@ class Transpiler:
                 codes = []
                 for i, arg in enumerate(node.args):
                     c, t = self.infer_expr(arg, scope)
-                    if not types_compatible(params[i][0], t):
+                    if not self._types_compat(params[i][0], t):
                         raise TranspileError(
                             f"Constructor arg {i+1} of '{real}': expected '{params[i][0]}', got '{t}'"
                         )
@@ -1689,7 +1720,7 @@ class Transpiler:
                 vararg_codes = []
                 for arg in node.args[len(regular_params):]:
                     c, t = self.infer_expr(arg, scope)
-                    if not types_compatible(vararg_elem_t, t):
+                    if not self._types_compat(vararg_elem_t, t):
                         raise TranspileError(
                             f"Vararg of '{real}': expected '{vararg_elem_t}', got '{t}'"
                         )
@@ -2142,7 +2173,7 @@ class Transpiler:
             if attr in self.current_class.property_setters:
                 vc, vt = self.infer_expr(node.value, scope)
                 expected = self.current_class.property_setters[attr]
-                if not types_compatible(expected, vt):
+                if not self._types_compat(expected, vt):
                     raise TranspileError(
                         f"Property setter '{attr}': expected '{expected}', got '{vt}'"
                     )
@@ -2191,7 +2222,7 @@ class Transpiler:
                 obj_info = self.classes[ot]
                 if attr in obj_info.property_setters:
                     expected = obj_info.property_setters[attr]
-                    if not types_compatible(expected, vt):
+                    if not self._types_compat(expected, vt):
                         raise TranspileError(
                             f"Property setter '{attr}': expected '{expected}', got '{vt}'"
                         )
@@ -2199,7 +2230,7 @@ class Transpiler:
                     return
                 ft = self.lookup_field(ot, attr)
                 if ft is not None:
-                    if not types_compatible(ft, vt):
+                    if not self._types_compat(ft, vt):
                         raise TranspileError(
                             f"Cannot assign '{vt}' to field '{attr}' of type '{ft}'"
                         )
@@ -2232,7 +2263,17 @@ class Transpiler:
                 if target.slice.upper:
                     hi, _ = self.infer_expr(target.slice.upper, scope)
                 if target.slice.step:
-                    raise TranspileError("Slice assignment with step not supported")
+                    step_c, _ = self.infer_expr(target.slice.step, scope)
+                    src_ref = f"const auto& _src={vc}" if vt.startswith("list[") else f"auto _src={vc}"
+                    self.emit(f"[&](){{ auto& _v={oc}; {src_ref}; ")
+                    self.emit(f"  int _lo={lo}; int _hi={hi}; int _st={step_c}; ")
+                    self.emit(f"  int _n=(int)_v.size(); ")
+                    self.emit(f"  if(_lo<0)_lo=std::max(0,_n+_lo); else _lo=std::min(_lo,_n); ")
+                    self.emit(f"  if(_hi<0)_hi=std::max(0,_n+_hi); else _hi=std::min(_hi,_n); ")
+                    self.emit(f"  if(_st>0){{ for(int _i=_lo,_j=0;_i<_hi&&_j<(int)_src.size();_i+=_st,_j++) _v[_i]=_src[_j]; }}")
+                    self.emit(f"  else if(_st<0){{ for(int _i=_lo,_j=0;_i>_hi&&_i>=0&&_j<(int)_src.size();_i+=_st,_j++) _v[_i]=_src[_j]; }}")
+                    self.emit(f" }}();")
+                    return
                 src_ref = f"const auto& _src={vc}" if vt.startswith("list[") else f"auto _src={vc}"
                 self.emit(f"[&](){{ auto& _v={oc}; {src_ref}; int _lo={lo}; int _hi={hi}; ")
                 self.emit(f"  _v.erase(_v.begin()+_lo, _v.begin()+_hi); ")
@@ -2316,7 +2357,7 @@ class Transpiler:
             if vt.startswith("optional[") and existing == vt[9:-1]:
                 self.emit(f"{safe} = *({vc});")
                 return
-            if not types_compatible(existing, vt):
+            if not self._types_compat(existing, vt):
                 raise TranspileError(
                     f"Cannot assign '{vt}' to '{name}' of type '{existing}'"
                 )
@@ -2869,7 +2910,7 @@ class Transpiler:
             if value.value is None:
                 raise TranspileError("bare yield not supported; use 'yield expr'")
             c, t = self.infer_expr(value.value, scope)
-            if not types_compatible(self._generator_yield_type, t):
+            if not self._types_compat(self._generator_yield_type, t):
                 raise TranspileError(
                     f"yield type '{t}' does not match generator type '{self._generator_yield_type}'"
                 )
