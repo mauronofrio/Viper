@@ -1711,11 +1711,14 @@ class Transpiler:
             if real not in self.functions:
                 raise TranspileError(f"Call to unknown function '{fname}'")
             ret, params = self.functions[real]
-            has_vararg = bool(params) and params[-1][0].startswith("vararg[")
+            n_extra_call = (1 if self._has_kwargs.get(real, False) else 0)
+            has_vararg = bool(params) and len(params) > n_extra_call and params[-(1 + n_extra_call)][0].startswith("vararg[")
+            has_kwargs = self._has_kwargs.get(real, False)
             cpp_name = self.function_cpp_names.get(real, real)
             if has_vararg:
-                regular_params = params[:-1]
-                vararg_elem_t = params[-1][0][7:-1]
+                vararg_idx = -(1 + n_extra_call)
+                regular_params = params[:len(params) - 1 - n_extra_call]
+                vararg_elem_t = params[vararg_idx][0][7:-1]
                 n_req = sum(1 for _, d in regular_params if d is None)
                 if len(node.args) < n_req:
                     raise TranspileError(
@@ -1738,10 +1741,17 @@ class Transpiler:
                         )
                     vararg_codes.append(c)
                 codes.append("{" + ", ".join(vararg_codes) + "}")
+                # Handle keyword args as kwargs dict for functions with **kwargs
+                if has_kwargs and node.keywords:
+                    kw_val_type = params[-1][0][12:-1] if params[-1][0].startswith("dict[") else "string"
+                    kw_pairs = []
+                    for k in node.keywords:
+                        vc, vt = self.infer_expr(k.value, scope)
+                        kw_pairs.append(f'{{"{k.arg}", {vc}}}')
+                    codes.append(f"{self.cpp_type(f'dict[string,{kw_val_type}]')}{{{', '.join(kw_pairs)}}}")
                 return (f"{cpp_name}({', '.join(codes)})", ret)
             n_req = sum(1 for _, d in params if d is None)
             # Handle **kwargs unpacking: f(**some_dict) → pass dict as kwargs arg
-            has_kwargs = self._has_kwargs.get(real, False)
             double_starred = [k for k in node.keywords if k.arg is None]
             if double_starred:
                 if not has_kwargs:
@@ -1749,14 +1759,30 @@ class Transpiler:
                 if len(double_starred) > 1:
                     raise TranspileError("Only one ** unpacking per call is supported")
                 kw_dict_c, kw_dict_t = self.infer_expr(double_starred[0].value, scope)
-                if not types_compatible("dict[string,string]", kw_dict_t):
-                    raise TranspileError(f"** unpacking requires dict[str,str], got '{kw_dict_t}'")
+                kw_val_type = params[-1][0][12:-1] if params[-1][0].startswith("dict[") else "string"
+                expected_kw_t = f"dict[string,{kw_val_type}]"
+                if not types_compatible(expected_kw_t, kw_dict_t):
+                    raise TranspileError(f"** unpacking requires {expected_kw_t}, got '{kw_dict_t}'")
                 # Pass kwargs dict as the last argument
                 regular_kw = {k.arg: k.value for k in node.keywords if k.arg is not None}
                 if regular_kw:
                     raise TranspileError("Cannot mix ** unpacking with keyword arguments")
                 call_args = list(node.args) + [double_starred[0].value]
                 # Skip the regular keyword handling below, go straight to arg check
+            # If function has **kwargs and regular keyword args, build kwargs dict inline
+            elif has_kwargs and node.keywords:
+                kw_val_type = params[-1][0][12:-1] if params[-1][0].startswith("dict[") else "string"
+                kw_cpp_type = self.cpp_type(f"dict[string,{kw_val_type}]")
+                codes = [self.infer_expr(a, scope)[0] for a in node.args]
+                kw_pairs = []
+                for k in node.keywords:
+                    vc, vt = self.infer_expr(k.value, scope)
+                    if not types_compatible(kw_val_type, vt):
+                        raise TranspileError(f"kwargs '{k.arg}': expected '{kw_val_type}', got '{vt}'")
+                    kw_pairs.append(f'{{"{k.arg}", {vc}}}')
+                codes.append(f"{kw_cpp_type}{{{', '.join(kw_pairs)}}}")
+                cpp_name = self.function_cpp_names.get(real, real)
+                return (f"{cpp_name}({', '.join(codes)})", ret)
             elif node.keywords and real in self.function_param_names:
                 param_names = self.function_param_names[real]
                 kw_map = {k.arg: k.value for k in node.keywords}
@@ -4442,8 +4468,8 @@ class Transpiler:
                 info.methods["__del__"] = ("void", [])
 
             else:
-                # Skip methods with *args / **kwargs / unannotated kwonly
-                if item.args.vararg or item.args.kwarg:
+                # Skip methods with unannotated *args; **kwargs needs annotation or defaults to string
+                if item.args.vararg and item.args.vararg.annotation is None:
                     continue
                 if any(a.annotation is None for a in item.args.kwonlyargs):
                     continue
@@ -4487,6 +4513,23 @@ class Transpiler:
                     params.append((t, kw_def))
                 if not ok:
                     continue
+                # *args: T → vararg[T]
+                if item.args.vararg and item.args.vararg.annotation is not None:
+                    try:
+                        elem_t = self.ann_to_type(item.args.vararg.annotation)
+                        params.append((f"vararg[{elem_t}]", None))
+                    except TranspileError:
+                        pass
+                # **kwargs → dict[string, V]
+                if item.args.kwarg:
+                    val_type = "string"
+                    if item.args.kwarg.annotation is not None:
+                        try:
+                            val_type = self.ann_to_type(item.args.kwarg.annotation)
+                        except TranspileError:
+                            pass
+                    params.append((f"dict[string,{val_type}]", "{}"))
+                    self._has_kwargs[mname] = True
                 info.methods[mname] = (ret, params)
                 kw_names = [a.arg for a in item.args.kwonlyargs]
                 info.method_param_names[mname] = [a.arg for a in args] + kw_names
@@ -4881,17 +4924,32 @@ class Transpiler:
         is_operator = mname in DUNDER_CPP and DUNDER_CPP[mname].startswith("operator")
         is_inplace = mname in INPLACE_DUNDERS
 
+        # Separate regular params from vararg/kwargs
+        n_extra = (1 if item.args.kwarg else 0)
+        has_vararg = bool(params) and len(params) > n_extra and params[-(1 + n_extra)][0].startswith("vararg[")
+        regular_params = params[:len(params) - (1 if has_vararg else 0) - n_extra]
+
         param_strs = []
-        for a, (t, default_node) in zip(args, params):
+        for a, (t, default_node) in zip(args, regular_params):
             cpp_t = self.cpp_type(t)
-            # pass user-class params by const-ref for non-inplace operators
             if is_operator and not is_inplace and t in self.classes:
+                cpp_t = f"const {cpp_t}&"
+            if t in self.classes and self._class_is_polymorphic(t):
                 cpp_t = f"const {cpp_t}&"
             if default_node is not None:
                 dc, _ = self.infer_expr(default_node, self.global_scope)
                 param_strs.append(f"{cpp_t} {a.arg} = {dc}")
             else:
                 param_strs.append(f"{cpp_t} {a.arg}")
+
+        if has_vararg and item.args.vararg:
+            vararg_idx = -(1 + n_extra)
+            elem_t = params[vararg_idx][0][7:-1]
+            param_strs.append(f"{self.cpp_type(f'list[{elem_t}]')} {item.args.vararg.arg}")
+
+        if item.args.kwarg:
+            kwarg_type = params[-1][0]
+            param_strs.append(f"{self.cpp_type(kwarg_type)} {item.args.kwarg.arg} = {{}}")
 
         if mname in CONVERSION_DUNDERS:
             # explicit operator bool/int/double() const
@@ -4917,8 +4975,14 @@ class Transpiler:
         scope = Scope(parent=self.global_scope)
         if not is_static:
             scope.define("self", class_name)
-        for a, (t, _) in zip(args, params):
+        for a, (t, _) in zip(args, regular_params):
             scope.define(a.arg, t)
+        if has_vararg and item.args.vararg:
+            vararg_idx = -(1 + n_extra)
+            elem_t = params[vararg_idx][0][7:-1]
+            scope.define(item.args.vararg.arg, f"list[{elem_t}]")
+        if item.args.kwarg:
+            scope.define(item.args.kwarg.arg, params[-1][0])
         for stmt in item.body:
             self.transpile_stmt(stmt, scope, func_return=ret)
         self.current_class = prev
@@ -5074,9 +5138,15 @@ class Transpiler:
                         params.append((f"vararg[{elem_t}]", None))
                     except TranspileError:
                         continue
-                # **kwargs → dict[str, string] with empty default
+                # **kwargs → dict[str, V] with empty default
                 if node.args.kwarg:
-                    params.append(("dict[string,string]", "{}"))
+                    val_type = "string"  # default
+                    if node.args.kwarg.annotation is not None:
+                        try:
+                            val_type = self.ann_to_type(node.args.kwarg.annotation)
+                        except TranspileError:
+                            pass
+                    params.append((f"dict[string,{val_type}]", "{}"))
                     self._has_kwargs[name] = True
                 self.functions[name] = (ret, params)
                 all_param_names = [a.arg for a in node.args.args] + [a.arg for a in node.args.kwonlyargs]
@@ -5165,7 +5235,7 @@ class Transpiler:
         scope = Scope(parent=self.global_scope)
 
         n_extra = (1 if f.args.kwarg else 0)
-        has_vararg = bool(params) and params[-(1 + n_extra)][0].startswith("vararg[") if n_extra else bool(params) and params[-1][0].startswith("vararg[")
+        has_vararg = bool(params) and len(params) > n_extra and params[-(1 + n_extra)][0].startswith("vararg[")
         regular_params = params[:len(params) - (1 if has_vararg else 0) - n_extra]
         regular_args = list(f.args.args) + list(f.args.kwonlyargs)
 
@@ -5184,7 +5254,8 @@ class Transpiler:
 
         if has_vararg and f.args.vararg:
             vararg_node = f.args.vararg
-            elem_t = params[-1][0][7:-1]      # "vararg[T]" → T
+            vararg_idx = -(1 + n_extra)
+            elem_t = params[vararg_idx][0][7:-1]      # "vararg[T]" → T
             list_t = f"list[{elem_t}]"
             scope.define(vararg_node.arg, list_t)
             param_strs.append(f"{self.cpp_type(list_t)} {vararg_node.arg}")
@@ -5192,8 +5263,10 @@ class Transpiler:
         # **kwargs
         if f.args.kwarg:
             kwarg_name = f.args.kwarg.arg
-            scope.define(kwarg_name, "dict[string,string]")
-            param_strs.append(f"std::unordered_map<std::string, std::string> {kwarg_name} = {{}}")
+            # kwargs type is the last param in params
+            kwarg_type = params[-1][0] if params else "dict[string,string]"
+            scope.define(kwarg_name, kwarg_type)
+            param_strs.append(f"{self.cpp_type(kwarg_type)} {kwarg_name} = {{}}")
 
         # Emit template prefix if any param or return type is a TypeVar
         all_types = [ret] + [t for t, _ in params]
@@ -5304,7 +5377,7 @@ class Transpiler:
                     continue
                 ret, params = self.functions[name]
                 n_extra = (1 if node.args.kwarg else 0)
-                has_vararg = bool(params) and params[-(1 + n_extra)][0].startswith("vararg[") if n_extra else bool(params) and params[-1][0].startswith("vararg[")
+                has_vararg = bool(params) and len(params) > n_extra and params[-(1 + n_extra)][0].startswith("vararg[")
                 # regular_params excludes both vararg and kwargs trailing params
                 regular_params = params[:len(params) - (1 if has_vararg else 0) - n_extra]
                 regular_args = list(node.args.args) + list(node.args.kwonlyargs)
@@ -5319,7 +5392,8 @@ class Transpiler:
                     elem_t = params[vararg_idx][0][7:-1]
                     param_strs.append(f"{self.cpp_type(f'list[{elem_t}]')} {node.args.vararg.arg}")
                 if node.args.kwarg:
-                    param_strs.append(f"std::unordered_map<std::string, std::string> {node.args.kwarg.arg}")
+                    kwarg_type = params[-1][0] if params else "dict[string,string]"
+                    param_strs.append(f"{self.cpp_type(kwarg_type)} {node.args.kwarg.arg}")
                 all_types = [ret] + [t for t, _ in params]
                 tvars_used = sorted({t for t in all_types if t in self.type_vars})
                 if tvars_used:
