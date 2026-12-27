@@ -20,13 +20,13 @@ Seconds, lower is better. The Python source is the same for the first three colu
 
 | Program | CPython 3.13 | **Viper** | Nuitka 4.4 | Node.js 24 | Go 1.25 | C++ `-O2` |
 |---|---:|---:|---:|---:|---:|---:|
-| `fib`: recursive calls | 0.85 | **0.21** | 1.46 | 0.16 | 0.04 | 0.02 |
-| `loops`: integer arithmetic | 1.82 | **0.14** | 1.51 | 0.50 | 0.08 | 0.08 |
-| `nbody`: objects and floats | 0.77 | **0.48** | 0.82 | 0.06 | 0.02 | 0.01 |
-| `words`: strings and dicts | 0.60 | **0.57** | 0.51 | 0.36 | 0.11 | 0.13 |
+| `fib`: recursive calls | 0.94 | **0.15** | 0.91 | 0.11 | 0.04 | 0.02 |
+| `loops`: integer arithmetic | 1.69 | **0.10** | 1.41 | 0.51 | 0.08 | 0.08 |
+| `nbody`: objects and floats | 0.64 | **0.21** | 0.89 | 0.05 | 0.02 | 0.01 |
+| `words`: strings and dicts | 0.40 | **0.20** | 0.35 | 0.25 | 0.08 | 0.12 |
 
-Ryzen 9 7950X, Windows 11, best of 5 runs, start-up included. Repeat with `python benchmarks/run.py`.
-Numeric code gains the most; code made of strings, dicts and objects runs about as fast as in CPython.
+Ryzen 9 7950X, Windows 11, best of 10 runs, start-up included. Repeat with `python benchmarks/run.py`.
+Numeric code gains the most; code made of objects, strings and dicts runs 1.5 to 3 times as fast as in CPython.
 
 | | Viper | Nuitka | PyInstaller | Go, C++ |
 |---|---|---|---|---|

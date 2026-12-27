@@ -90,6 +90,7 @@ static double lgamma(double x) {
     return r;
 }
 }
+#include "rt_alloc.inc"
 namespace vp {
 static std::vector<std::string>& names() { static auto* n = new std::vector<std::string>(); return *n; }
 static std::string tname(const V& v);

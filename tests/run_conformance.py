@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.path[:0] = [str(HERE.parent), str(HERE / "net")]
 import build  # noqa: E402
 import server  # noqa: E402

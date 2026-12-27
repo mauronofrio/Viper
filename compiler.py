@@ -28,7 +28,7 @@ UNSUPPORTED_BUILTINS = {"eval", "exec", "compile", "globals", "locals", "__impor
 OPS = {ast.Add: "ADD", ast.Sub: "SUB", ast.Mult: "MUL", ast.Div: "DIV", ast.FloorDiv: "FDIV", ast.Mod: "MOD",
        ast.Pow: "POW", ast.LShift: "LSH", ast.RShift: "RSH", ast.BitAnd: "AND", ast.BitOr: "OR",
        ast.BitXor: "XOR", ast.MatMult: "MATMUL"}
-FAST = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "fdiv", ast.Mod: "mod"}
+FAST = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.Div: "div_", ast.FloorDiv: "fdiv", ast.Mod: "mod"}
 CMP = {ast.Lt: ("LT", "lt"), ast.LtE: ("LE", "le"), ast.Eq: ("EQ", "eq_"), ast.NotEq: ("NE", "ne_"),
        ast.Gt: ("GT", "gt"), ast.GtE: ("GE", "ge")}
 FUNCS = (ast.FunctionDef, ast.Lambda, ast.GeneratorExp)
@@ -693,6 +693,12 @@ class Compiler:
             self.name_ids[name] = "n_" + cname(name)
         return self.name_ids[name]
 
+    def site(self):
+        """Inline cache for one attribute access."""
+        name = f"at_{self.uid()}"
+        self.infos.append(f"static Site {name};")
+        return name
+
     def const(self, v):
         if v is None:
             return "Nil_"
@@ -1069,7 +1075,7 @@ class Compiler:
         return self.tmp(f"str({self.fmt(n)})")
 
     def x_Attribute(self, n):
-        return self.tmp(f"getattr({self.expr(n.value)}, {self.nid(self.mg(n.attr))})")
+        return self.tmp(f"getattr({self.expr(n.value)}, {self.nid(self.mg(n.attr))}, {self.site()})")
 
     def x_Subscript(self, n):
         a, b = self.operands([n.value, n.slice])
@@ -1385,7 +1391,7 @@ class Compiler:
         if isinstance(t, ast.Name):
             self.store_name(self.mg(t.id), v)
         elif isinstance(t, ast.Attribute):
-            self.emit(f"setattr({self.expr(t.value)}, {self.nid(self.mg(t.attr))}, {v});")
+            self.emit(f"setattr({self.expr(t.value)}, {self.nid(self.mg(t.attr))}, {v}, {self.site()});")
         elif isinstance(t, ast.Subscript):
             a, b = self.operands([t.value, t.slice])
             self.emit(f"setitem({a}, {b}, {v});")
@@ -1423,9 +1429,9 @@ class Compiler:
                 apply(lv, self.expr(n.value))
         elif isinstance(t, ast.Attribute):
             o, i = self.tmp(self.expr(t.value)), self.nid(self.mg(t.attr))
-            tv = self.tmp(f"getattr({o}, {i})")
+            tv = self.tmp(f"getattr({o}, {i}, {self.site()})")
             apply(tv, self.expr(n.value))
-            self.emit(f"setattr({o}, {i}, {tv});")
+            self.emit(f"setattr({o}, {i}, {tv}, {self.site()});")
         else:
             o, k = self.tmp(self.expr(t.value)), self.tmp(self.expr(t.slice))
             tv = self.tmp(f"getitem({o}, {k})")
@@ -1509,9 +1515,18 @@ class Compiler:
                 self.nested(n.body)
         self.loop(n, run)
 
+    def loop_range(self, n):
+        """Arguments of ForIter for a call of the builtin range()."""
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "range" and 1 <= len(n.args) <= 3 \
+                and not n.keywords and not any(isinstance(a, ast.Starred) for a in n.args) \
+                and resolve(self.scope, "range") is None and "range" not in self.mod.scope.bound:
+            f = self.expr(n.func)
+            return f"{f}, {{{', '.join(self.operands(n.args))}}}"
+        return None
+
     def s_For(self, n):
         it = f"it{self.uid()}"
-        self.emit(f"ForIter {it}({self.expr(n.iter)});")
+        self.emit(f"ForIter {it}({self.loop_range(n.iter) or self.expr(n.iter)});")
         lv = self.lvalue(self.mg(n.target.id)) if isinstance(n.target, ast.Name) else None
 
         def run():

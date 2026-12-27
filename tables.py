@@ -3,6 +3,7 @@
 Taking them from the host keeps the repository small and makes the results match that Python version.
 """
 import encodings.aliases
+import sys
 import unicodedata
 
 CJK = ["big5", "big5hkscs", "cp932", "cp949", "cp950", "euc_jis_2004", "euc_jisx0213", "euc_jp", "euc_kr", "gb18030",
@@ -152,4 +153,17 @@ def ucd():
         "static const char NAMES[] =\n" + lit(text.encode()) + ";", ""])
 
 
-TABLES = {"gen_charmap.inc": charmaps, "gen_cjk.inc": cjk, "gen_ucd.inc": ucd}
+def unprintable():
+    """Ranges of the non-ASCII characters that str.isprintable() refuses and repr() escapes."""
+    rows, first = [], None
+    for c in range(128, sys.maxunicode + 2):
+        bad = c <= sys.maxunicode and not chr(c).isprintable()
+        if bad and first is None:
+            first = c
+        elif not bad and first is not None:
+            rows.append(f"{{{first},{c - 1}}}")
+            first = None
+    return "static const uint32_t UNPRINTABLE[][2] = {" + ",".join(rows) + "};\n"
+
+
+TABLES = {"gen_print.inc": unprintable, "gen_charmap.inc": charmaps, "gen_cjk.inc": cjk, "gen_ucd.inc": ucd}

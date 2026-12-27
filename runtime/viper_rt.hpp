@@ -20,6 +20,8 @@ enum Kind : uint8_t {
     K_CLASSM, K_SUPER, K_NOTIMPL, K_ELLIPSIS, K_FILE, K_VIEW, K_MEM, K_COUNT
 };
 
+extern int64_t class_ver;                          // grows whenever a class is created or changed
+
 struct Obj {
     int64_t rc = 0;
     Kind kind;
@@ -76,12 +78,13 @@ typedef V (*NF)(const Args&);
 struct StrObj : Obj {
     std::string s; int64_t len; int64_t h = 0; bool hashed = false;
     explicit StrObj(std::string x);
+    ~StrObj() override { delete marks; }
     bool ascii() const { return len == (int64_t)s.size(); }
     size_t off(int64_t i) const;                   // character index -> byte offset
     int64_t chr_at(size_t p) const;                // byte offset -> character index
     void append(const StrObj& o);                  // only while nobody else holds this string
 private:
-    mutable std::vector<size_t> marks;             // byte offset of every 64th character, built on first use
+    mutable std::vector<size_t>* marks = nullptr;  // byte offset of every 64th character, built on first use
     const std::vector<size_t>& index() const;
 };
 struct BigObj : Obj {
@@ -162,10 +165,14 @@ struct ClassObj : Obj {
     bool native_scalar = false;                    // payload is int/float
     bool is_exc = false; bool builtin = false;
     NF ctor = nullptr; V meta; V module;
+    size_t nattr = 0;                              // attributes of the largest instance so far
     static std::vector<ClassObj*>& all() { static auto* v = new std::vector<ClassObj*>(); return *v; }   // for __subclasses__
     ClassObj() : Obj(K_CLASS) { all().push_back(this); }
     ~ClassObj() override { auto& v = all(); for (size_t i = v.size(); i--;) if (v[i] == this) { v.erase(v.begin() + i); break; } }
     const V* lookup(int id);
+    struct Core { int64_t ver = -1; const V *init, *neu, *del, *seta; bool abs; } core_;   // what creating and dropping instances needs
+    const Core& core() { if (__builtin_expect(core_.ver != class_ver, 0)) fill_core(); return core_; }
+    void fill_core();
     bool subof(const ClassObj* c) const { for (auto m : mro) if (m == c) return true; return false; }
 };
 struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) {} ClassObj* c() const { return cls.as<ClassObj>(); } };
@@ -289,6 +296,10 @@ inline V mod(const V& a, const V& b) {
     if (a.t == INT && b.t == INT && b.i > 0) { int64_t r = a.i % b.i; return V::Int(r < 0 ? r + b.i : r); }
     return binop(MOD, a, b);
 }
+inline V div_(const V& a, const V& b) {
+    if (a.t == FLOAT && b.t == FLOAT && b.f != 0) return V::Flt(a.f / b.f);
+    return binop(DIV, a, b);
+}
 inline V fdiv(const V& a, const V& b) {
     if (a.t == INT && b.t == INT && b.i > 0) { int64_t q = a.i / b.i; return V::Int(a.i % b.i < 0 ? q - 1 : q); }
     return binop(FDIV, a, b);
@@ -303,8 +314,18 @@ inline void iadd(V& a, const V& b) {
         if (a.t == INT && b.t == INT) return a.i sym b.i; \
         if (a.t == FLOAT && b.t == FLOAT) return a.f sym b.f; \
         return truth(compare(OP, a, b)); }
-VP_CMP(lt, LT, <) VP_CMP(le, LE, <=) VP_CMP(gt, GT, >) VP_CMP(ge, GE, >=) VP_CMP(eq_, EQ, ==) VP_CMP(ne_, NE, !=)
+VP_CMP(lt, LT, <) VP_CMP(le, LE, <=) VP_CMP(gt, GT, >) VP_CMP(ge, GE, >=) VP_CMP(eq_num, EQ, ==)
 #undef VP_CMP
+inline bool eq_(const V& a, const V& b) {
+    if (a.is(K_STR) && b.is(K_STR)) { auto &x = a.as<StrObj>()->s, &y = b.as<StrObj>()->s; return x.size() == y.size() && (a.o == b.o || __builtin_memcmp(x.data(), y.data(), x.size()) == 0); }
+    return eq_num(a, b);
+}
+inline bool ne_(const V& a, const V& b) {
+    if (a.t == INT && b.t == INT) return a.i != b.i;
+    if (a.t == FLOAT && b.t == FLOAT) return a.f != b.f;
+    if (a.is(K_STR) && b.is(K_STR)) return !eq_(a, b);
+    return truth(compare(NE, a, b));                // not the opposite of ==: classes may define __ne__
+}
 
 V getitem_slow(const V& c, const V& k);
 void setitem_slow(const V& c, const V& k, const V& v);
@@ -324,27 +345,48 @@ inline void setitem(const V& c, const V& k, const V& x) {
     setitem_slow(c, k, x);
 }
 V getattr(const V& o, int id);
-bool try_getattr(const V& o, int id, V& out);
 void setattr(const V& o, int id, const V& v);
+// One per `x.name` in the source: where the attribute was found last time. Valid while the instance has the same
+// class and no class has changed; it never caches properties, descriptors or anything found in the class.
+struct Site { const Obj* cls = nullptr; int64_t ver = -1; size_t slot = 0; };
+V getattr_miss(const V& o, int id, Site& s);
+void setattr_miss(const V& o, int id, const V& v, Site& s);
+inline V* site_hit(const V& o, int id, const Site& s) {
+    if (!o.is(K_INST)) return nullptr;
+    auto i = o.as<InstObj>(); if (i->cls.o != s.cls || s.ver != class_ver || s.slot >= i->attrs.v.size()) return nullptr;
+    auto& e = i->attrs.v[s.slot]; return e.first == id ? &e.second : nullptr;
+}
+inline V getattr(const V& o, int id, Site& s) { if (V* p = site_hit(o, id, s)) return *p; return getattr_miss(o, id, s); }
+inline void setattr(const V& o, int id, const V& v, Site& s) { if (V* p = site_hit(o, id, s)) { V old = v; std::swap(*p, old); return; } setattr_miss(o, id, v, s); }
+bool try_getattr(const V& o, int id, V& out);
 void delattr(const V& o, int id);
 
 // ---------- iteration ----------
 V iter(const V& v);
 bool iter_next(const V& it, V& out);
 std::vector<V> to_vec(const V& v);
+V call(const V& f, const Args& a);
+bool str_next(const V& s, int64_t& byte, V& out);   // next character
 struct ForIter {
     int mode; int64_t cur = 0, step = 0, left = 0; V src;
-    explicit ForIter(const V& v) {
+    explicit ForIter(const V& v) { start(v); }
+    ForIter(const V& range, std::initializer_list<V> a) {      // for ... in range(...), without building the range
+        const V* p = a.begin(); bool ints = true; for (auto& x : a) ints &= x.t == INT;
+        if (ints && !(a.size() == 3 && !p[2].i)) { RangeObj r(a.size() > 1 ? p[0].i : 0, a.size() > 1 ? p[1].i : p[0].i, a.size() > 2 ? p[2].i : 1); mode = 0; cur = r.a; step = r.s; left = r.n; }
+        else start(call(range, Args{p, (int)a.size(), nullptr}));
+    }
+    void start(const V& v) {
         if (v.is(K_RANGE)) { auto r = v.as<RangeObj>(); mode = 0; cur = r->a; step = r->s; left = r->n; }
         else if (v.is(K_LIST)) { mode = 1; src = v; }
         else if (v.is(K_TUPLE)) { mode = 2; src = v; }
+        else if (v.is(K_STR)) { mode = 4; src = v; }
         else { mode = 3; src = iter(v); }
     }
     bool next(V& out) {
-        if (mode == 0) { if (left <= 0) return false; --left; if (out.t == INT) out.i = cur; else out = V::Int(cur); cur += step; return true; }
+        if (mode == 0) { if (left <= 0) return false; --left; if (out.t == INT) out.i = cur; else out = V::Int(cur); cur = (int64_t)((uint64_t)cur + (uint64_t)step); return true; }
         if (mode == 1) { auto& v = src.as<ListObj>()->v; if (cur >= (int64_t)v.size()) return false; out = v[cur++]; return true; }
         if (mode == 2) { auto& v = src.as<TupleObj>()->v; if (cur >= (int64_t)v.size()) return false; out = v[cur++]; return true; }
-        return iter_next(src, out);
+        return mode == 3 ? iter_next(src, out) : str_next(src, cur, out);
     }
 };
 std::vector<V> unpack(const V& v, int n);

@@ -170,31 +170,54 @@ static void init_builtins() {
     def("dir", FN { a.need(0, 1, "dir"); if (!a.n) return list({}); /* names of the current scope are not tracked */ std::vector<std::string> n; auto addm = [&](AttrMap& m) { if (m.d.set()) for (auto& e : m.d.as<DictObj>()->es) if (e.k.is(K_STR)) n.push_back(S(e.k)); for (auto& e : m.v) n.push_back(name_str(e.first)); }; if (a[0].is(K_INST)) addm(a[0].as<InstObj>()->attrs); if (a[0].is(K_MODULE)) { addm(a[0].as<ModuleObj>()->attrs); for (auto& e : a[0].as<ModuleObj>()->ext) if (e.second->set()) n.push_back(name_str(e.first)); } else { ClassObj* c = a[0].is(K_CLASS) ? a[0].as<ClassObj>() : class_of(a[0]); for (auto k : c->mro) addm(k->attrs); } std::sort(n.begin(), n.end()); n.erase(std::unique(n.begin(), n.end()), n.end()); std::vector<V> r; for (auto& s : n) r.push_back(str(s)); return list(r); });
     def("open", py_open); NF ex = FN { throw_exc(mkexc(E_SystemExit, a.n ? std::vector<V>{a[0]} : std::vector<V>{})); }; def("exit", ex); def("quit", ex);
 }
-bool is_ws(uint32_t c) { return c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f; }
+bool is_ws(uint32_t c) { return c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xA0 || c == 0x3000 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f; }
 static uint32_t cup(uint32_t c) { if (c < 128) return c >= 'a' && c <= 'z' ? c - 32 : c; if (c == 0xFF) return 0x178; if (c == 0xB5) return 0x39C; if (c < 256) return c >= 0xE0 && c != 0xF7 ? c - 32 : c; return (uint32_t)std::towupper((wint_t)c); }
 uint32_t clow(uint32_t c) { if (c < 128) return c >= 'A' && c <= 'Z' ? c + 32 : c; if (c < 256) return c >= 0xC0 && c <= 0xDE && c != 0xD7 ? c + 32 : c; return (uint32_t)std::towlower((wint_t)c); }
 bool calpha(uint32_t c) { if (c < 128) return std::isalpha((int)c); if (c < 256) return c == 0xAA || c == 0xB5 || c == 0xBA || (c >= 0xC0 && c != 0xD7 && c != 0xF7); return c < 65536 ? std::iswalpha((wint_t)c) : (c >= 0x20000 && c < 0x32000); }
 static bool cupper(uint32_t c) { return calpha(c) && clow(c) != c; } static bool clower(uint32_t c) { return c == 0xDF || (calpha(c) && cup(c) != c); }
-static std::string casemap(const std::string& s, bool up) { std::string o; for (size_t p = 0; p < s.size();) { uint32_t c = get_u8(s, p); if (up && c == 0xDF) o += "SS"; else put_u8(o, up ? cup(c) : clow(c)); } return o; }
+static std::string casemap(const std::string& s, bool up) { std::string o; if (u8len(s) == (int64_t)s.size()) { o = s; for (char& c : o) if (up ? c >= 'a' && c <= 'z' : c >= 'A' && c <= 'Z') c ^= 32; return o; } for (size_t p = 0; p < s.size();) { uint32_t c = get_u8(s, p); if (up && c == 0xDF) o += "SS"; else put_u8(o, up ? cup(c) : clow(c)); } return o; }
 static V strip(const Args& a, int side, const char* nm) {
     a.need(1, 2, nm); if (a[0].is(K_BYTES)) { std::string s = a[0].as<BytesObj>()->s, w = a.n > 1 && !a[1].none() ? to_bytes(a[1]) : " \t\n\r\f\v"; size_t b = side & 1 ? s.find_first_not_of(w) : 0; if (b == std::string::npos) return bytes(""); size_t e = side & 2 ? s.find_last_not_of(w) : s.size() - 1; return bytes(s.substr(b, e - b + 1)); }
+    if (a[0].as<StrObj>()->ascii() && (a.n < 2 || a[1].none())) {
+        auto& s = S(a[0]); size_t b = 0, e = s.size(); if (side & 1) while (b < e && is_ws((unsigned char)s[b])) ++b; if (side & 2) while (e > b && is_ws((unsigned char)s[e - 1])) --e;
+        return b == 0 && e == s.size() ? a[0] : str(s.substr(b, e - b));
+    }
     auto& s = S(a[0]); auto u = cps(s); std::vector<uint32_t> w; bool def = a.n < 2 || a[1].none(); if (!def) w = cps(SA(a[1], "strip arg")); auto in = [&](uint32_t c) { return def ? is_ws(c) : std::find(w.begin(), w.end(), c) != w.end(); };
     size_t b = 0, e = u.size(); if (side & 1) while (b < e && in(u[b])) ++b; if (side & 2) while (e > b && in(u[e - 1])) --e; if (b == 0 && e == u.size()) return a[0]; std::string o; for (; b < e; ++b) put_u8(o, u[b]); return str(o);
 }
 static const std::string& raw(const V& v) { if (v.is(K_MEM)) return uw(v).as<BytesObj>()->s; return v.is(K_BYTES) ? v.as<BytesObj>()->s : SA(v); }
 static V same(const V& like, std::string s) { return like.is(K_BYTES) ? bytes(std::move(s)) : str(std::move(s)); }
 static V split(const Args& a, bool right) {
-    V sep = a.opt(1, "sep"), mx = a.opt(2, "maxsplit"); int64_t m = mx.set() ? index_of(mx) : -1; if (m < 0) m = INT64_MAX; const std::string& s = raw(a[0]); std::vector<std::string> r;
+    V sep = a.opt(1, "sep"), mx = a.opt(2, "maxsplit"); int64_t m = mx.set() ? index_of(mx) : -1; if (m < 0) m = INT64_MAX; const std::string& s = raw(a[0]);
+    bool by = a[0].is(K_BYTES); std::vector<V> r; auto piece = [&](size_t p, size_t q) { r.push_back(by ? bytes(s.substr(p, q - p)) : str(s.substr(p, q - p))); };
     if (!sep.set() || sep.none()) {
-        size_t p = 0; auto ws = [&](size_t q) { return is_ws((unsigned char)s[q]) && (unsigned char)s[q] < 128; };
-        if (!right) { for (;;) { while (p < s.size() && ws(p)) ++p; if (p >= s.size()) break; if (m-- <= 0) { size_t e = s.size(); while (e > p && ws(e - 1)) --e; r.push_back(s.substr(p)); break; } size_t q = p; while (q < s.size() && !ws(q)) ++q; r.push_back(s.substr(p, q - p)); p = q; } }
-        else { size_t e = s.size(); for (;;) { while (e > 0 && ws(e - 1)) --e; if (!e) break; if (m-- <= 0) { r.push_back(s.substr(0, e)); break; } size_t q = e; while (q > 0 && !ws(q - 1)) --q; r.push_back(s.substr(q, e - q)); e = q; } std::reverse(r.begin(), r.end()); }
+        // length of the space that starts at / ends before a position, 0 if there is none
+        auto after = [&](size_t p) -> size_t { unsigned char c = s[p]; if (c < 128) return c == ' ' || (c >= 9 && c <= 13) || (!by && c >= 28 && c <= 31); if (by) return 0; size_t q = p; return is_ws(get_u8(s, q)) ? q - p : 0; };
+        auto start = [&](size_t e) { size_t p = e - 1; if (!by) while (p > 0 && (s[p] & 0xC0) == 0x80) --p; return p; };
+        size_t p = 0, e = s.size();
+        if (!right) for (;;) {
+            while (p < e) { size_t w = after(p); if (!w) break; p += w; }
+            if (p >= e) break;
+            if (m-- <= 0) { piece(p, e); break; }
+            size_t q = p; while (q < e && !after(q)) ++q;
+            piece(p, q); p = q;
+        }
+        else {
+            for (;;) {
+                while (e > 0 && after(start(e))) e = start(e);
+                if (!e) break;
+                if (m-- <= 0) { piece(0, e); break; }
+                size_t q = e; while (q > 0 && !after(start(q))) q = start(q);
+                piece(q, e); e = q;
+            }
+            std::reverse(r.begin(), r.end());
+        }
     } else {
         const std::string& d = raw(sep); if (d.empty()) raise(E_ValueError, "empty separator");
-        if (!right) { size_t p = 0, q; while (m-- > 0 && (q = s.find(d, p)) != std::string::npos) { r.push_back(s.substr(p, q - p)); p = q + d.size(); } r.push_back(s.substr(p)); }
-        else { size_t e = s.size(), q; while (m-- > 0 && e >= d.size() && (q = s.rfind(d, e - d.size())) != std::string::npos) { r.push_back(s.substr(q + d.size(), e - q - d.size())); e = q; } r.push_back(s.substr(0, e)); std::reverse(r.begin(), r.end()); }
+        if (!right) { size_t p = 0, q; while (m-- > 0 && (q = s.find(d, p)) != std::string::npos) { piece(p, q); p = q + d.size(); } piece(p, s.size()); }
+        else { size_t e = s.size(), q; while (m-- > 0 && e >= d.size() && (q = s.rfind(d, e - d.size())) != std::string::npos) { piece(q + d.size(), e); e = q; } piece(0, e); std::reverse(r.begin(), r.end()); }
     }
-    std::vector<V> o; o.reserve(r.size()); for (auto& x : r) o.push_back(same(a[0], x)); return list(std::move(o));
+    return list(std::move(r));
 }
 static int64_t sfind(const Args& a, bool right, const char* nm) {      // code point index or -1
     a.need(2, 4, nm); bool by = a[0].is(K_BYTES); if (!by) SA(a[1], "must be str, not"); std::string one; if (by && is_int(a[1])) one = std::string(1, (char)index_of(a[1]));
@@ -230,7 +253,7 @@ static void init_str() {
     reg(K_STR, "isalpha", FN { return all_cp(a[0], calpha); }); reg(K_STR, "isalnum", FN { return all_cp(a[0], [](uint32_t c) { return calpha(c) || (c >= '0' && c <= '9'); }); }); reg(K_STR, "isspace", FN { return all_cp(a[0], is_ws); });
     reg(K_STR, "isupper", FN { bool any = false; for (auto c : cps(S(a[0]))) { if (clower(c)) return V::Bool(false); any |= cupper(c); } return V::Bool(any); }); reg(K_STR, "islower", FN { bool any = false; for (auto c : cps(S(a[0]))) { if (cupper(c)) return V::Bool(false); any |= clower(c); } return V::Bool(any); });
     reg(K_STR, "istitle", FN { bool any = false, in = false; for (auto c : cps(S(a[0]))) { if (cupper(c)) { if (in) return V::Bool(false); in = any = true; } else if (clower(c)) { if (!in) return V::Bool(false); } else in = false; } return V::Bool(any); });
-    reg(K_STR, "isidentifier", FN { auto u = cps(S(a[0])); if (u.empty() || (u[0] < 128 && std::isdigit((int)u[0]))) return V::Bool(false); return all_cp(a[0], [](uint32_t c) { return c == '_' || calpha(c) || (c >= '0' && c <= '9'); }); }); reg(K_STR, "isascii", FN { return V::Bool(a[0].as<StrObj>()->ascii()); }); reg(K_STR, "isprintable", FN { for (auto c : cps(S(a[0]))) if (c < 32 || c == 127) return V::Bool(false); return V::Bool(true); });
+    reg(K_STR, "isidentifier", FN { auto u = cps(S(a[0])); if (u.empty() || (u[0] < 128 && std::isdigit((int)u[0]))) return V::Bool(false); return all_cp(a[0], [](uint32_t c) { return c == '_' || calpha(c) || (c >= '0' && c <= '9'); }); }); reg(K_STR, "isascii", FN { return V::Bool(a[0].as<StrObj>()->ascii()); }); reg(K_STR, "isprintable", FN { auto& s = S(a[0]); for (size_t p = 0; p < s.size();) if (!printable(get_u8(s, p))) return V::Bool(false); return V::Bool(true); });
     reg(K_STR, "format", FN { int i = 0; return str(str_format(S(a[0]), a, i)); }); reg(K_STR, "format_map", FN { KW k; for (auto& e : uw(a[1]).as<DictObj>()->es) if (e.k.set()) k.v.emplace_back(id_of(e.k), e.v); int i = 0; return str(str_format(S(a[0]), Args{a.a, 1, &k}, i)); });
     reg(K_STR, "expandtabs", FN { int64_t t = a.n > 1 ? index_of(a[1]) : 8, col = 0; std::string o; for (char c : S(a[0])) { if (c == '\t') { int64_t n = t > 0 ? t - col % t : 0; o.append(n, ' '); col += n; } else { o += c; col = c == '\n' ? 0 : col + 1; } } return str(o); });
     reg(K_STR, "encode", FN { return codec_encode(a[0], enc_arg(a, 1), err_arg(a, 2)); });

@@ -1,8 +1,9 @@
 """Compare Viper with CPython, Nuitka and hand-written C++, Go and JavaScript: python benchmarks/run.py
 
-Tools that are not installed are skipped. Every program must print the same as CPython. Times are the best of 5
+Tools that are not installed are skipped. Every program must print the same as CPython. Times are the best of 10
 runs of the whole process, start-up included.
 """
+import ctypes
 import platform
 import shutil
 import subprocess
@@ -31,20 +32,31 @@ def build(tool, src, out):
         "C++": ["g++", "-O2", "-static", f"{src}.cpp", "-o", exe],
         "Go": ["go", "build", "-o", exe, f"{src}.go"],
     }[tool]
-    if command is None:
-        return [sys.executable, f"{src}.py"] if tool == "CPython" else ["node", f"{src}.js"]
+    if command is None:         # in a virtual environment sys.executable only launches the real interpreter
+        return [sys._base_executable, f"{src}.py"] if tool == "CPython" else ["node", f"{src}.js"]
     r = subprocess.run(command, capture_output=True, text=True, errors="replace")
     if r.returncode:
         sys.exit(f"{tool}: build of {src.name} failed\n{r.stdout[-1500:]}{r.stderr[-1500:]}")
     return [out / f"{src.name}.dist" / exe.name] if tool == "Nuitka" else [exe]
 
 
+def full_speed(process):
+    """Windows may run background processes at a low clock speed: ask it not to, for every tool alike."""
+    if sys.platform == "win32":
+        state = (ctypes.c_ulong * 3)(1, 1, 0)       # PROCESS_POWER_THROTTLING_STATE: never throttle execution speed
+        ctypes.windll.kernel32.SetProcessInformation(ctypes.c_void_p(int(process._handle)), 4, state, ctypes.sizeof(state))
+
+
 def measure(command):
     best, text = 1e9, ""
-    for _ in range(5):
+    for _ in range(10):
         t = time.perf_counter()
-        text = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+        p = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+        full_speed(p)
+        text = p.communicate()[0]
         best = min(best, time.perf_counter() - t)
+        if p.returncode:
+            sys.exit(f"{command[0]}: exit code {p.returncode}")
     return best, text.strip()
 
 

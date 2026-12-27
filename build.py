@@ -113,7 +113,7 @@ def cached(cxx, name, content, command):
 
 
 def cached_object(cxx, source, deps):
-    content = " ".join(FLAGS).encode() + b"".join(f.read_bytes() for f in sorted([source, *deps]))
+    content = " ".join([*FLAGS, table_dir().name]).encode() + b"".join(f.read_bytes() for f in sorted([source, *deps]))
     return cached(cxx, source.stem, content, lambda out: [cxx, *FLAGS, "-I", table_dir(), "-c", source, "-o", out])
 
 

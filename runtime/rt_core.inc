@@ -19,9 +19,15 @@ static int id_of(const V& s) {
     return intern(s.as<StrObj>()->s);
 }
 
-static int64_t u8len(const std::string& s) { int64_t n = 0; for (unsigned char c : s) n += (c & 0xC0) != 0x80; return n; }
+static int64_t u8len(const std::string& s) {
+    const char* p = s.data(); size_t n = s.size(), i = 0; uint64_t w;
+    for (; i + 8 <= n; i += 8) { std::memcpy(&w, p + i, 8); if (w & 0x8080808080808080ull) break; }
+    if (i + 8 > n && n - i >= 4) { uint32_t x, y; std::memcpy(&x, p + i, 4); std::memcpy(&y, p + n - 4, 4); if (!((x | y) & 0x80808080u)) return (int64_t)n; }
+    int64_t r = (int64_t)i; for (; i < n; ++i) r += (p[i] & 0xC0) != 0x80;
+    return r;
+}
 StrObj::StrObj(std::string x) : Obj(K_STR), s(std::move(x)), len(u8len(s)) {}
-void StrObj::append(const StrObj& o) { int64_t n = o.len; s += o.s; len += n; hashed = false; marks.clear(); }
+void StrObj::append(const StrObj& o) { int64_t n = o.len; s += o.s; len += n; hashed = false; delete marks; marks = nullptr; }
 V str(std::string s) { return V(new StrObj(std::move(s))); }
 V bytes(std::string s) { return V(new BytesObj(std::move(s))); }
 V list(std::vector<V> v) { auto l = new ListObj; l->v = std::move(v); return V(l); }
@@ -35,6 +41,7 @@ V set_const(std::vector<V> v) {
 }
 V slice(const V& a, const V& b, const V& s) { auto o = new SliceObj; o->a = a; o->b = b; o->s = s; return V(o); }
 RangeObj::RangeObj(int64_t x, int64_t y, int64_t z) : Obj(K_RANGE), a(x), b(y), s(z) {
+    if (z == 1 && !__builtin_sub_overflow(y, x, &n)) { if (n < 0) n = 0; return; }
     __int128 d = z > 0 ? (__int128)y - x : (__int128)x - y; uint64_t st = z > 0 ? (uint64_t)z : 0 - (uint64_t)z;
     n = d <= 0 ? 0 : (int64_t)((d - 1) / st + 1);
 }
@@ -61,8 +68,8 @@ static uint32_t get_u8(const std::string& s, size_t& p) {
 static std::vector<uint32_t> cps(const std::string& s) { std::vector<uint32_t> r; for (size_t p = 0; p < s.size();) r.push_back(get_u8(s, p)); return r; }
 static size_t u8off(const std::string& s, int64_t i) { size_t p = 0; while (i > 0 && p < s.size()) { ++p; while (p < s.size() && (s[p] & 0xC0) == 0x80) ++p; --i; } return p; }
 const std::vector<size_t>& StrObj::index() const {
-    if (marks.empty()) { marks.reserve((size_t)len / 64 + 1); int64_t n = 0; for (size_t p = 0; p < s.size(); ++p) if ((s[p] & 0xC0) != 0x80 && (n++ & 63) == 0) marks.push_back(p); }
-    return marks;
+    if (!marks) { marks = new std::vector<size_t>; marks->reserve((size_t)len / 64 + 1); int64_t n = 0; for (size_t p = 0; p < s.size(); ++p) if ((s[p] & 0xC0) != 0x80 && (n++ & 63) == 0) marks->push_back(p); }
+    return *marks;
 }
 size_t StrObj::off(int64_t i) const {
     if (ascii()) return (size_t)std::min(i, len);
@@ -77,6 +84,12 @@ int64_t StrObj::chr_at(size_t p) const {
     if (p >= 64) { auto& m = index(); size_t k = std::upper_bound(m.begin(), m.end(), p) - m.begin() - 1; b = m[k]; n = (int64_t)k * 64; }
     for (; b < p; ++b) n += (s[b] & 0xC0) != 0x80;
     return n;
+}
+#include "gen_print.inc"
+static bool printable(uint32_t c) {
+    if (c < 128) return c >= 32 && c != 127;
+    auto e = std::end(UNPRINTABLE), r = std::lower_bound(std::begin(UNPRINTABLE), e, c, [](const uint32_t (&x)[2], uint32_t v) { return x[1] < v; });
+    return r == e || c < (*r)[0];
 }
 static V chr_v(uint32_t c) {
     static V cache[128];
@@ -260,7 +273,7 @@ static std::string str_repr(const std::string& s) {
         size_t st = p; uint32_t c = get_u8(s, p); char t[16];
         if (c == (uint32_t)q || c == '\\') { o += '\\'; o += (char)c; }
         else if (c == '\n') o += "\\n"; else if (c == '\r') o += "\\r"; else if (c == '\t') o += "\\t";
-        else if (c < 32 || (c >= 127 && c < 161) || c == 173) { std::snprintf(t, 16, "\\x%02x", c); o += t; }
+        else if (!printable(c)) { std::snprintf(t, 16, c < 256 ? "\\x%02x" : c < 65536 ? "\\u%04x" : "\\U%08x", c); o += t; }
         else o += s.substr(st, p - st);
     }
     return o + q;

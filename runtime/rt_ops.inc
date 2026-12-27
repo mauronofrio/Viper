@@ -64,7 +64,7 @@ static bool is_seqk(const V& v) { Kind k = v.kind(); return k == K_STR || k == K
 static V builtin_op(Op op, const V& a, const V& b) {
     if (is_num(a) && is_num(b)) return num_op(op, a, b);
     if (op == ADD && a.kind() == b.kind()) {
-        if (a.is(K_STR)) return str(S(a) + S(b));
+        if (a.is(K_STR)) { std::string r; r.reserve(S(a).size() + S(b).size()); r += S(a); r += S(b); return str(std::move(r)); }
         if (a.is(K_LIST)) { std::vector<V> r; r.reserve(L(a).size() + L(b).size()); r = L(a); r.insert(r.end(), L(b).begin(), L(b).end()); return list(std::move(r)); }
         if (a.is(K_TUPLE)) { std::vector<V> r = T(a); r.insert(r.end(), T(b).begin(), T(b).end()); return tuple(std::move(r)); }
         if (a.is(K_BYTES)) return bytes(a.as<BytesObj>()->s + b.as<BytesObj>()->s);
@@ -109,8 +109,12 @@ static V try_binop(Op op, const V& a, const V& b) {
     }
     return builtin_op(op, a, b);
 }
-V binop(Op op, const V& a, const V& b) { if (op == ADD && b.is(K_MEM) && a.is(K_BYTES)) return binop(op, a, uw(b)); V r = try_binop(op, a, b); if (!r.set()) bad_op(op, a, b, false); return r; }
+V binop(Op op, const V& a, const V& b) {
+    if ((a.t == INT || a.t == FLOAT) && (b.t == INT || b.t == FLOAT)) { V r = num_op(op, a, b); if (r.set()) return r; }
+    else if (op == ADD && a.is(K_STR) && b.is(K_STR)) return builtin_op(op, a, b);
+    if (op == ADD && b.is(K_MEM) && a.is(K_BYTES)) return binop(op, a, uw(b)); V r = try_binop(op, a, b); if (!r.set()) bad_op(op, a, b, false); return r; }
 void iop(Op op, V& a, const V& b) {
+    if ((a.t == INT || a.t == FLOAT) && (b.t == INT || b.t == FLOAT)) { a = binop(op, a, b); return; }
     if (a.t == OBJ) {
         if (op == ADD && a.is(K_STR) && b.is(K_STR)) {
             if (a.o->rc == 1) { a.as<StrObj>()->append(*b.as<StrObj>()); return; }
@@ -397,6 +401,7 @@ static V pct_format(const std::string& f, const V& args) {
         if (f[i] == '.') { ++i; pr = 0; if (f[i] == '*') { pr = (int)index_of(next()); ++i; } else while (std::isdigit((unsigned char)f[i])) pr = pr * 10 + (f[i++] - '0'); }
         if (!v.set()) v = next();
         char c = f[i]; std::string b;
+        if (v.t == INT && (c == 'd' || c == 's' || c == 'i') && !w && pr < 0 && !plus && !sp && !alt) { o += std::to_string(v.i); continue; }
         if (c == 's' || c == 'r') { b = c == 's' ? to_str(v) : repr(v); if (pr >= 0) b = b.substr(0, u8off(b, pr)); zero = false; }
         else if (c == 'c') b = v.is(K_STR) ? S(v) : S(chr_v((uint32_t)index_of(v)));
         else {

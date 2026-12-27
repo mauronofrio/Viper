@@ -22,3 +22,11 @@ print(t); print(str(t) == repr(t)); print([1, 2, 3].__len__(), "x".__add__("y"))
 class Ob:
     def __str__(self): return "ob"
 print("%s|%r" % (ValueError("v"), KeyError("k")), "%s" % ValueError("solo"), "%s" % Ob(), "%s %s" % ("a", Ob()), "%(k)s" % {"k": Ob()})
+print("a\xa0b\u3000c d\x1ce".split(), "\u3000x\xa0".split(), "a\u2003b c".rsplit(None, 1), " è  à ".split(None, 1), b"a\x1cb \xa0c".split(), "\u3000è \xa0".strip(), "x  y z".split(maxsplit=1), " a b  c ".rsplit(None, 1), "".split(), "  ".split(), b" a b ".rsplit(None, 1))
+print("ÀÈ aB".lower(), "àß x".upper(), "AbC".lower(), "AbC1".upper(), " \t\x1c a \n".strip(), "xxaxx".strip("x"), "èaè".strip("è"), "  a ".lstrip() + "|", "  a ".rstrip() + "|", "abc".strip("cba") == "", b"\x1ca ".strip())
+import unicodedata
+print(ascii("".join(c for c in map(chr, range(0x3100)) if c.isprintable() != (repr(c)[1] != "\\" or c == "\\") )), repr("\u200b\u0378\ue000\U000e0001é日😀\ufeff\u1680"), "\u1680x".split(), "é日".isprintable(), "a\u2028".isprintable())
+print(sum(c.isprintable() for c in map(chr, range(0xD800))) > 0, 7.5 / 2.5, 7 / 2.0, 1.5 - 2, 3 * 0.5, 7.0 // 2, -7.5 % 2)
+x = 5; x -= 2.5; x *= 4; x /= 3; x **= 2; x //= 1; print(x); y = 2**62; y *= 4; y -= 1; print(y)
+try: print(1.0 / 0.0)
+except ZeroDivisionError as e: print(e)
