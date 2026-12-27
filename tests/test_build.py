@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import build
+import compiler
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -31,6 +32,23 @@ class Cache(unittest.TestCase):
                     del os.environ["VIPER_CACHE"]
                 else:
                     os.environ["VIPER_CACHE"] = old
+
+
+class Units(unittest.TestCase):
+    def test_program_called_main_has_its_own_source_file(self):
+        """The unit of main.py and the one with the C++ main() have the same name and are compiled at the same time."""
+        used, real = [], build.run
+        build.run = lambda command: used.append(Path(command[command.index("-c") + 1]).name)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                units, _ = compiler.translate(ROOT / "tests" / "cases" / "main.py")
+                for u in units:
+                    if not u.library:
+                        build.unit_object(build.find_compiler(), u, d)
+        finally:
+            build.run = real
+        self.assertGreaterEqual(len(used), 2)
+        self.assertEqual(len({n.lower() for n in used}), len(used))
 
 
 class Standalone(unittest.TestCase):

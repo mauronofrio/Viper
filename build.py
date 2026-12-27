@@ -138,7 +138,7 @@ def unit_object(cxx, unit, tmp):
     name = re.sub(r"\W", "_", unit.name)
 
     def command(out):
-        src = Path(tmp) / f"{name}_{hashlib.sha256(unit.name.encode()).hexdigest()[:8]}{'' if unit.library else '_main'}.cpp"
+        src = Path(tmp) / f"{name}_{hashlib.sha256((unit.name + unit.code).encode()).hexdigest()[:12]}{'' if unit.library else '_main'}.cpp"
         src.write_text(code, encoding="utf-8")
         return [cxx, *flags, "-I", header_dir(cxx, flags), "-c", src, "-o", out]
     if unit.library:
