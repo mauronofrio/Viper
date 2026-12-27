@@ -1,0 +1,424 @@
+// Operators, comparison, indexing, text formatting.
+static const char* OPSYM[] = {"+", "-", "*", "/", "//", "%", "** or pow()", "<<", ">>", "&", "|", "^", "@"};
+static const char* OPN[] = {"add", "sub", "mul", "truediv", "floordiv", "mod", "pow", "lshift", "rshift", "and", "or", "xor", "matmul"};
+static Big ipow(Big b, uint64_t e) { Big r = big_i(1); while (e) { if (e & 1) r = bmul(r, b); e >>= 1; if (e) b = bmul(b, b); } return r; }
+static Big bshl(const Big& a, int64_t n) { Big r; r.neg = a.neg; r.d.assign(n / 32, 0); uint64_t c = 0; for (auto x : a.d) { c |= (uint64_t)x << (n % 32); r.d.push_back((uint32_t)c); c >>= 32; } if (c) r.d.push_back((uint32_t)c); trim(r); return r; }
+static Big bbit(Op op, const Big& a, const Big& b) {
+    size_t n = std::max(a.d.size(), b.d.size()) + 1;
+    auto tc = [n](const Big& x) { std::vector<uint32_t> r = x.d; r.resize(n); if (x.neg) { uint64_t c = 1; for (auto& w : r) { c += (uint32_t)~w; w = (uint32_t)c; c >>= 32; } } return r; };
+    auto x = tc(a), y = tc(b); for (size_t i = 0; i < n; ++i) x[i] = op == AND ? x[i] & y[i] : op == OR ? x[i] | y[i] : x[i] ^ y[i];
+    Big r; r.neg = x.back() >> 31; if (r.neg) { uint64_t c = 1; for (auto& w : x) { c += (uint32_t)~w; w = (uint32_t)c; c >>= 32; } } r.d = x; trim(r); return r;
+}
+static double pyfmod(double a, double b) { double r = std::fmod(a, b); if (r != 0) { if ((r < 0) != (b < 0)) r += b; } else r = std::copysign(0.0, b); return r; }
+static V num_op(Op op, const V& a, const V& b) {
+    if (a.t == FLOAT || b.t == FLOAT) {
+        double x = num(a), y = num(b);
+        switch (op) {
+            case ADD: return V::Flt(x + y); case SUB: return V::Flt(x - y); case MUL: return V::Flt(x * y);
+            case DIV: if (y == 0) raise(E_ZeroDivisionError, "float division by zero"); return V::Flt(x / y);
+            case MOD: if (y == 0) raise(E_ZeroDivisionError, "float modulo"); return V::Flt(pyfmod(x, y));
+            case FDIV: { if (y == 0) raise(E_ZeroDivisionError, "float floor division by zero"); double m = std::fmod(x, y), d = (x - m) / y; if (m != 0 && (m < 0) != (y < 0)) d -= 1; if (d != 0) { double f = std::floor(d); if (d - f > 0.5) f += 1; return V::Flt(f); } return V::Flt(std::copysign(0.0, x / y)); }
+            case POW: if (x == 0 && y < 0) raise(E_ZeroDivisionError, "0.0 cannot be raised to a negative power"); if (x < 0 && y != std::floor(y) && std::isfinite(y)) raise(E_ValueError, "complex numbers are not supported by Viper"); { double r = std::pow(x, y); if (std::isinf(r) && std::isfinite(x) && std::isfinite(y)) raise(E_OverflowError, "(34, 'Numerical result out of range')"); return V::Flt(r); }
+            default: return V();
+        }
+    }
+    bool sm = !a.is(K_BIG) && !b.is(K_BIG); int64_t x = sm ? small(a) : 0, y = sm ? small(b) : 0, r;
+    if (a.t == BOOL && b.t == BOOL) { if (op == AND) return V::Bool(x & y); if (op == OR) return V::Bool(x | y); if (op == XOR) return V::Bool(x ^ y); }
+    switch (op) {
+        case ADD: if (sm && !__builtin_add_overflow(x, y, &r)) return V::Int(r); return from_big(badd(to_big(a), to_big(b)));
+        case SUB: if (sm && !__builtin_sub_overflow(x, y, &r)) return V::Int(r); return from_big(badd(to_big(a), bneg(to_big(b))));
+        case MUL: if (sm && !__builtin_mul_overflow(x, y, &r)) return V::Int(r); return from_big(bmul(to_big(a), to_big(b)));
+        case DIV: {
+            if (!truth(b)) raise(E_ZeroDivisionError, "division by zero");
+            if (sm && std::llabs(x) < (1ll << 53) && std::llabs(y) < (1ll << 53)) return V::Flt((double)x / (double)y);
+            Big A = to_big(a), B = to_big(b); if (A.d.empty()) return V::Flt(0.0);
+            bool ng = A.neg != B.neg; A.neg = B.neg = false; int64_t sh = 66 - ((int64_t)bbits(A) - (int64_t)bbits(B));   // correctly rounded quotient
+            if (sh > 0) A = bshl(A, sh); else B = bshl(B, -sh);
+            Big q, m; bdivmod(A, B, q, m); if (!m.d.empty()) q.d[0] |= 1;
+            double d = std::ldexp(bdbl(q), (int)-sh); if (std::isinf(d)) raise(E_OverflowError, "integer division result too large for a float"); return V::Flt(ng ? -d : d);
+        }
+        case FDIV: case MOD: {
+            if (!truth(b)) raise(E_ZeroDivisionError, op == MOD ? "integer modulo by zero" : "integer division or modulo by zero");
+            if (sm && !(x == INT64_MIN && y == -1)) { int64_t q = x / y, m = x % y; if (m && (m < 0) != (y < 0)) { --q; m += y; } return V::Int(op == MOD ? m : q); }
+            Big q, m; bdivmod(to_big(a), to_big(b), q, m); return from_big(op == MOD ? m : q);
+        }
+        case POW: {
+            if (num_neg(b)) { if (!truth(a)) raise(E_ZeroDivisionError, "0.0 cannot be raised to a negative power"); return V::Flt(std::pow(num(a), num(b))); }
+            if (b.is(K_BIG)) { if (sm || a.is(K_BIG)) raise(E_MemoryError, ""); if (small(a) == 1 || small(a) == 0) return V::Int(small(a)); if (small(a) == -1) return V::Int(to_big(b).d[0] & 1 ? -1 : 1); raise(E_MemoryError, ""); }
+            return from_big(ipow(to_big(a), (uint64_t)small(b)));
+        }
+        case LSH: if (num_neg(b)) raise(E_ValueError, "negative shift count"); if (sm && y < 62 && std::llabs(x) < (1ll << (62 - y))) return V::Int(x * (1ll << y)); return from_big(bshl(to_big(a), index_of(b)));
+        case RSH: { if (num_neg(b)) raise(E_ValueError, "negative shift count"); if (sm) return V::Int(x >> std::min<int64_t>(y, 63)); int64_t n = index_of(b); if (n > (int64_t)bbits(to_big(a))) return V::Int(num_neg(a) ? -1 : 0); Big q, m; bdivmod(to_big(a), bshl(big_i(1), n), q, m); return from_big(q); }
+        case AND: case OR: case XOR: if (sm) return V::Int(op == AND ? x & y : op == OR ? x | y : x ^ y); return from_big(bbit(op, to_big(a), to_big(b)));
+        default: return V();
+    }
+}
+static V repeat(const V& s, int64_t n) {
+    if (n < 0) n = 0;
+    if (s.is(K_STR) || s.is(K_BYTES)) { const std::string& x = s.is(K_STR) ? S(s) : s.as<BytesObj>()->s; std::string r; r.reserve(x.size() * n); for (int64_t i = 0; i < n; ++i) r += x; return s.is(K_STR) ? str(r) : bytes(r); }
+    auto& v = s.is(K_LIST) ? L(s) : T(s); std::vector<V> r; r.reserve(v.size() * n); for (int64_t i = 0; i < n; ++i) r.insert(r.end(), v.begin(), v.end());
+    return s.is(K_LIST) ? list(std::move(r)) : tuple(std::move(r));
+}
+static bool is_seqk(const V& v) { Kind k = v.kind(); return k == K_STR || k == K_BYTES || k == K_LIST || k == K_TUPLE; }
+static V builtin_op(Op op, const V& a, const V& b) {
+    if (is_num(a) && is_num(b)) return num_op(op, a, b);
+    if (op == ADD && a.kind() == b.kind()) {
+        if (a.is(K_STR)) return str(S(a) + S(b));
+        if (a.is(K_LIST)) { std::vector<V> r; r.reserve(L(a).size() + L(b).size()); r = L(a); r.insert(r.end(), L(b).begin(), L(b).end()); return list(std::move(r)); }
+        if (a.is(K_TUPLE)) { std::vector<V> r = T(a); r.insert(r.end(), T(b).begin(), T(b).end()); return tuple(std::move(r)); }
+        if (a.is(K_BYTES)) return bytes(a.as<BytesObj>()->s + b.as<BytesObj>()->s);
+    }
+    if (op == MUL) { if (is_seqk(a) && is_int(b)) return repeat(a, index_of(b)); if (is_int(a) && is_seqk(b)) return repeat(b, index_of(a)); }
+    if (op == MOD && a.is(K_STR)) return pct_format(S(a), b);
+    if (op == OR && a.is(K_DICT) && b.is(K_DICT)) { V r = dict(); merge_dict(r, a); merge_dict(r, b); return r; }
+    if ((op == OR || op == AND || op == SUB || op == XOR)) {
+        V x = a, y = b; if (x.is(K_VIEW)) x = mkset(x, false); if (y.is(K_VIEW)) y = mkset(y, false);
+        if (x.is(K_SET) && y.is(K_SET)) return set_op(op, x, y);
+    }
+    if (op == OR && (a.is(K_CLASS) || a.none()) && (b.is(K_CLASS) || b.none())) return tuple({a, b});   // X | Y used in isinstance / aliases
+    return V();
+}
+[[noreturn]] static void bad_op(Op op, const V& a, const V& b, bool inplace) {
+    if (op == ADD && a.is(K_STR)) raise(E_TypeError, "can only concatenate str (not \"" + tname(b) + "\") to str");
+    if (op == ADD && a.is(K_LIST)) raise(E_TypeError, "can only concatenate list (not \"" + tname(b) + "\") to list");
+    if (op == ADD && a.is(K_TUPLE)) raise(E_TypeError, "can only concatenate tuple (not \"" + tname(b) + "\") to tuple");
+    if (op == MUL && (is_seqk(a) || is_seqk(b))) raise(E_TypeError, "can't multiply sequence by non-int of type '" + tname(is_seqk(a) ? b : a) + "'");
+    std::string s = OPSYM[op]; if (inplace) s = op == POW ? "**=" : s + "=";
+    raise(E_TypeError, "unsupported operand type(s) for " + s + ": '" + tname(a) + "' and '" + tname(b) + "'");
+}
+static bool dunder2(const V& a, int id, const V& b, V& out) {
+    const V* f = class_lookup(a, id); if (!f || f->none()) return false;
+    out = call_unbound(*f, a, b); return !(out.is(K_NOTIMPL));
+}
+static V try_binop(Op op, const V& a, const V& b) {
+    static int ids[13], rids[13]; static bool init = false;
+    if (!init) { for (int i = 0; i < 13; ++i) { ids[i] = intern(std::string("__") + OPN[i] + "__"); rids[i] = intern(std::string("__r") + OPN[i] + "__"); } init = true; }
+    bool ia = has_class(a), ib = has_class(b); V r;
+    if (ia || ib) {
+        bool rfirst = ia && ib && a.is(K_INST) && b.is(K_INST) && a.as<InstObj>()->c() != b.as<InstObj>()->c() && b.as<InstObj>()->c()->subof(a.as<InstObj>()->c()) && class_lookup(b, rids[op]) != nullptr;
+        if (rfirst && dunder2(b, rids[op], a, r)) return r;
+        if (ia && dunder2(a, ids[op], b, r)) return r;
+        if (!rfirst && ib && dunder2(b, rids[op], a, r)) return r;
+        const V &x = uw(a), &y = uw(b); if (&x != &a || &y != &b) return builtin_op(op, x, y);
+        return V();
+    }
+    return builtin_op(op, a, b);
+}
+V binop(Op op, const V& a, const V& b) { V r = try_binop(op, a, b); if (!r.set()) bad_op(op, a, b, false); return r; }
+void iop(Op op, V& a, const V& b) {
+    if (a.t == OBJ) {
+        if (op == ADD && a.is(K_STR) && b.is(K_STR)) {
+            if (a.o->rc == 1) { auto s = a.as<StrObj>(); int64_t bl = b.as<StrObj>()->len; s->s += S(b); s->len += bl; s->hashed = false; return; }
+            a = str(S(a) + S(b)); return;
+        }
+        if (has_class(a)) { static int ids[13]; if (!ids[0]) for (int i = 0; i < 13; ++i) ids[i] = intern(std::string("__i") + OPN[i] + "__"); V r; if (dunder2(a, ids[op], b, r)) { a = r; return; } }
+        const V& x = uw(a); const V& y = uw(b);
+        if (x.is(K_LIST) && op == ADD) { auto v = to_vec(b); L(x).insert(L(x).end(), v.begin(), v.end()); return; }
+        if (x.is(K_LIST) && op == MUL && is_int(y)) { V r = repeat(x, index_of(y)); L(x).swap(L(r)); return; }
+        if (x.is(K_DICT) && op == OR) { merge_dict(x, b); return; }
+        if (x.is(K_SET) && !x.as<SetObj>()->frozen && (y.is(K_SET) || y.is(K_VIEW))) {
+            if (op == OR) { set_update(x, y); return; }
+            if (op == AND || op == SUB || op == XOR) { V r = set_op(op, x, y); auto s = x.as<SetObj>(); auto n = r.as<SetObj>(); s->tab.swap(n->tab); s->used = n->used; s->fill = n->fill; return; }
+        }
+    }
+    V r = try_binop(op, a, b); if (!r.set()) bad_op(op, a, b, true); a = r;
+}
+V neg(const V& a) { if (a.t == INT && a.i != INT64_MIN) return V::Int(-a.i); if (a.t == FLOAT) return V::Flt(-a.f); if (is_int(a)) return from_big(bneg(to_big(a))); V r; if (user_dunder(a, "__neg__", r)) return r; if (&uw(a) != &a) return neg(uw(a)); raise(E_TypeError, "bad operand type for unary -: '" + tname(a) + "'"); }
+V pos(const V& a) { if (a.t == BOOL) return V::Int(a.b); if (is_num(a)) return a; V r; if (user_dunder(a, "__pos__", r)) return r; if (&uw(a) != &a) return pos(uw(a)); raise(E_TypeError, "bad operand type for unary +: '" + tname(a) + "'"); }
+V invert(const V& a) { if (a.t == INT || a.t == BOOL) return V::Int(~small(a)); if (is_int(a)) return from_big(badd(bneg(to_big(a)), big_i(-1))); V r; if (user_dunder(a, "__invert__", r)) return r; if (&uw(a) != &a) return invert(uw(a)); raise(E_TypeError, "bad operand type for unary ~: '" + tname(a) + "'"); }
+
+static bool cmp_ok(Cmp op, int c) { switch (op) { case LT: return c < 0; case LE: return c <= 0; case EQ: return c == 0; case NE: return c != 0; case GT: return c > 0; default: return c >= 0; } }
+static V seq_cmp(Cmp op, const std::vector<V>& a, const std::vector<V>& b) {
+    if ((op == EQ || op == NE) && a.size() != b.size()) return V::Bool(op == NE);
+    size_t i = 0; while (i < a.size() && i < b.size()) { V x = a[i], y = b[i]; if (!(is_same(x, y) || eq(x, y))) break; ++i; }
+    if (i >= a.size() || i >= b.size()) return V::Bool(cmp_ok(op, a.size() < b.size() ? -1 : a.size() > b.size()));
+    if (op == EQ) return V::Bool(false);
+    if (op == NE) return V::Bool(true);
+    return compare(op, a[i], b[i]);
+}
+static bool subset(const SetObj* a, const SetObj* b) { if (a->used > b->used) return false; for (auto& e : a->tab) if (e.k.set() && b->find(e.k, e.h) < 0) return false; return true; }
+static V builtin_cmp(Cmp op, const V& a, const V& b) {
+    if (is_num(a) && is_num(b)) { bool nan; int c = num_cmp(a, b, nan); if (nan) return V::Bool(op == NE); return V::Bool(cmp_ok(op, c)); }
+    Kind ka = a.kind(), kb = b.kind();
+    if (ka == kb) switch (ka) {
+        case K_STR: { int c = S(a).compare(S(b)); return V::Bool(cmp_ok(op, c)); }
+        case K_BYTES: return V::Bool(cmp_ok(op, a.as<BytesObj>()->s.compare(b.as<BytesObj>()->s)));
+        case K_LIST: return seq_cmp(op, L(a), L(b));
+        case K_TUPLE: return seq_cmp(op, T(a), T(b));
+        case K_DICT: if (op == EQ || op == NE) { auto x = a.as<DictObj>(), y = b.as<DictObj>(); bool e = x->live == y->live; if (e) for (size_t i = 0; i < x->es.size() && e; ++i) if (x->es[i].k.set()) { int64_t j = y->find(x->es[i].k, x->es[i].h); e = j >= 0 && eq(x->es[i].v, y->es[j].v); } return V::Bool(e == (op == EQ)); } break;
+        case K_RANGE: if (op == EQ || op == NE) { auto x = a.as<RangeObj>(), y = b.as<RangeObj>(); bool e = x->n == y->n && (!x->n || (x->a == y->a && (x->n == 1 || x->s == y->s))); return V::Bool(e == (op == EQ)); } break;
+        case K_BOUND: if (op == EQ || op == NE) return V::Bool((is_same(a.as<BoundObj>()->self, b.as<BoundObj>()->self) && eq(a.as<BoundObj>()->fn, b.as<BoundObj>()->fn)) == (op == EQ)); break;
+        default: break;
+    }
+    if ((ka == K_SET || ka == K_VIEW) && (kb == K_SET || kb == K_VIEW) && !(ka == K_VIEW && a.as<ViewObj>()->what == 1) && !(kb == K_VIEW && b.as<ViewObj>()->what == 1)) {
+        V x = ka == K_SET ? a : mkset(a, false), y = kb == K_SET ? b : mkset(b, false); auto p = x.as<SetObj>(), q = y.as<SetObj>();
+        switch (op) { case EQ: return V::Bool(p->used == q->used && subset(p, q)); case NE: return V::Bool(!(p->used == q->used && subset(p, q))); case LE: return V::Bool(subset(p, q)); case LT: return V::Bool(p->used < q->used && subset(p, q)); case GE: return V::Bool(subset(q, p)); case GT: return V::Bool(q->used < p->used && subset(q, p)); }
+    }
+    return V();
+}
+V compare(Cmp op, const V& a, const V& b) {
+    static const char* N[] = {"__lt__", "__le__", "__eq__", "__ne__", "__gt__", "__ge__"}; static int ids[6]; static bool init = false;
+    if (!init) { for (int i = 0; i < 6; ++i) ids[i] = intern(N[i]); init = true; }
+    static const Cmp SW[] = {GT, GE, EQ, NE, LT, LE};
+    bool ia = has_class(a), ib = has_class(b);
+    if (ia || ib) {
+        V r;
+        bool rfirst = a.is(K_INST) && b.is(K_INST) && a.as<InstObj>()->c() != b.as<InstObj>()->c() && b.as<InstObj>()->c()->subof(a.as<InstObj>()->c());
+        if (rfirst && dunder2(b, ids[SW[op]], a, r)) return r;
+        if (ia) { if (dunder2(a, ids[op], b, r)) return r; if (op == NE && dunder2(a, ids[EQ], b, r)) return V::Bool(!truth(r)); }
+        if (ib && !rfirst) { if (dunder2(b, ids[SW[op]], a, r)) return r; if (op == NE && dunder2(b, ids[EQ], a, r)) return V::Bool(!truth(r)); }
+        const V &x = uw(a), &y = uw(b); if (&x != &a || &y != &b) { r = builtin_cmp(op, x, y); if (r.set()) return r; }
+    } else { V r = builtin_cmp(op, a, b); if (r.set()) return r; }
+    if (op == EQ) return V::Bool(is_same(a, b));
+    if (op == NE) return V::Bool(!is_same(a, b));
+    static const char* SY[] = {"<", "<=", "==", "!=", ">", ">="};
+    raise(E_TypeError, std::string("'") + SY[op] + "' not supported between instances of '" + tname(a) + "' and '" + tname(b) + "'");
+}
+bool truth_slow(const V& v) {
+    if (v.t == FLOAT) return v.f != 0;
+    switch (v.kind()) {
+        case K_STR: return !S(v).empty(); case K_BYTES: return !v.as<BytesObj>()->s.empty(); case K_LIST: return !L(v).empty(); case K_TUPLE: return !T(v).empty();
+        case K_DICT: return v.as<DictObj>()->live != 0; case K_SET: return v.as<SetObj>()->used != 0; case K_RANGE: return v.as<RangeObj>()->n != 0; case K_VIEW: return len(v) != 0;
+        case K_INST: { V r; if (user_dunder(v, "__bool__", r)) return truth(r); if (user_dunder(v, "__len__", r)) return truth(r); const V& p = uw(v); return &p == &v ? true : truth(p); }
+        default: return v.t != UNDEF;
+    }
+}
+int64_t len(const V& v) {
+    switch (v.kind()) {
+        case K_STR: return v.as<StrObj>()->len; case K_BYTES: return (int64_t)v.as<BytesObj>()->s.size(); case K_LIST: return (int64_t)L(v).size(); case K_TUPLE: return (int64_t)T(v).size();
+        case K_DICT: return v.as<DictObj>()->live; case K_SET: return v.as<SetObj>()->used; case K_RANGE: return v.as<RangeObj>()->n; case K_VIEW: return v.as<ViewObj>()->d.as<DictObj>()->live;
+        case K_INST: case K_CLASS: { V r; if (user_dunder(v, "__len__", r)) { int64_t n = index_of(r); if (n < 0) raise(E_ValueError, "__len__() should return >= 0"); return n; } const V& p = uw(v); if (&p != &v) return len(p); break; }
+        default: break;
+    }
+    raise(E_TypeError, "object of type '" + tname(v) + "' has no len()");
+}
+static void slice_idx(const SliceObj* s, int64_t n, int64_t& a, int64_t& st, int64_t& cnt) {
+    const char* m = "slice indices must be integers or None or have an __index__ method";
+    st = s->s.none() ? 1 : index_of(s->s, m); if (!st) raise(E_ValueError, "slice step cannot be zero"); if (st == INT64_MIN) ++st;
+    auto fix = [&](const V& v, int64_t def) { if (v.none()) return def; int64_t i = index_of(v, m); if (i < 0) { i = i < -n ? -1 : i + n; if (i < 0) return st < 0 ? (int64_t)-1 : (int64_t)0; return i; } return i >= n ? (st < 0 ? n - 1 : n) : i; };
+    a = fix(s->a, st < 0 ? n - 1 : 0); int64_t b = fix(s->b, st < 0 ? -1 : n);
+    cnt = st > 0 ? (a < b ? (b - a - 1) / st + 1 : 0) : (b < a ? (a - b - 1) / (-st) + 1 : 0);
+}
+template <class C> static C pick(const C& v, int64_t a, int64_t st, int64_t n) { C r; if (st == 1) { if (n > 0) r.assign(v.begin() + a, v.begin() + a + n); return r; } for (int64_t i = 0; i < n; ++i) r.push_back(v[a + i * st]); return r; }
+V getitem_slow(const V& c, const V& k0) {
+    if (c.is(K_INST)) {
+        static int gid = intern("__getitem__"), mid = intern("__missing__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0);
+        const V& p = uw(c); if (&p != &c) { if (p.is(K_DICT)) { V* x = p.as<DictObj>()->get(k0); if (x) return *x; f = class_lookup(c, mid); if (f) return call_unbound(*f, c, k0); raise_key(k0); } return getitem_slow(p, k0); }
+        raise(E_TypeError, "'" + tname(c) + "' object is not subscriptable");
+    }
+    if (c.is(K_CLASS)) { static int gid = intern("__getitem__"), cid = intern("__class_getitem__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0); V m; if (try_getattr(c, cid, m)) return callv(m, k0); return c; }  // Generic[T], list[int]
+    if (c.is(K_DICT)) { V* x = c.as<DictObj>()->get(k0); if (!x) raise_key(k0); return *x; }
+    const V& k = uw(k0);
+    if (k.is(K_SLICE) && (is_seqk(c) || c.is(K_RANGE))) {
+        int64_t a, st, n; slice_idx(k.as<SliceObj>(), len(c), a, st, n);
+        switch (c.kind()) {
+            case K_LIST: return list(pick(L(c), a, st, n)); case K_TUPLE: return tuple(pick(T(c), a, st, n)); case K_BYTES: return bytes(pick(c.as<BytesObj>()->s, a, st, n));
+            case K_RANGE: { auto r = c.as<RangeObj>(); return V(new RangeObj(r->a + a * r->s, r->a + (a + n * st) * r->s, r->s * st)); }
+            default: { auto s = c.as<StrObj>(); if (st == 1) return str(substr_u(s, a, a + n)); if (s->ascii()) return str(pick(s->s, a, st, n)); auto u = cps(s->s); std::string o; for (int64_t i = 0; i < n; ++i) put_u8(o, u[a + i * st]); return str(o); }
+        }
+    }
+    if (is_seqk(c) || c.is(K_RANGE)) {
+        std::string tn = tname(c); if (c.is(K_STR)) tn = "string"; if (c.is(K_RANGE)) tn = "range object";
+        if (!is_int(k) && !k.is(K_INST)) raise(E_TypeError, (c.is(K_STR) ? "string indices must be integers, not '" + tname(k) + "'" : c.is(K_BYTES) ? "byte indices must be integers or slices, not " + tname(k) : tname(c) + " indices must be integers or slices, not " + tname(k)));
+        int64_t n = len(c), i = index_of(k); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, c.is(K_BYTES) ? "index out of range" : tn + " index out of range");
+        switch (c.kind()) {
+            case K_LIST: return L(c)[i]; case K_TUPLE: return T(c)[i]; case K_BYTES: return V::Int((unsigned char)c.as<BytesObj>()->s[i]); case K_RANGE: return V::Int(c.as<RangeObj>()->a + i * c.as<RangeObj>()->s);
+            default: { auto s = c.as<StrObj>(); if (s->ascii()) return chr_v((unsigned char)s->s[i]); size_t p = u8off(s->s, i); return chr_v(get_u8(s->s, p)); }
+        }
+    }
+    raise(E_TypeError, "'" + tname(c) + "' object is not subscriptable");
+}
+void setitem_slow(const V& c, const V& k0, const V& v) {
+    if (has_class(c)) { static int id = intern("__setitem__"); const V* f = class_lookup(c, id); if (f) { V a[] = {c, k0, v}; call(*f, Args{a, 3, nullptr}); return; } const V& p = uw(c); if (&p != &c) { setitem_slow(p, k0, v); return; } }
+    if (c.is(K_DICT)) { c.as<DictObj>()->put(k0, v); return; }
+    const V& k = uw(k0);
+    if (c.is(K_LIST)) {
+        auto& l = L(c);
+        if (k.is(K_SLICE)) {
+            std::vector<V> src = to_vec(v); int64_t a, st, n; slice_idx(k.as<SliceObj>(), (int64_t)l.size(), a, st, n);
+            if (st == 1) { std::vector<V> old(l.begin() + a, l.begin() + a + n); l.erase(l.begin() + a, l.begin() + a + n); l.insert(l.begin() + a, src.begin(), src.end()); return; }
+            if ((int64_t)src.size() != n) raise(E_ValueError, "attempt to assign sequence of size " + std::to_string(src.size()) + " to extended slice of size " + std::to_string(n));
+            for (int64_t i = 0; i < n; ++i) l[a + i * st] = src[i];
+            return;
+        }
+        if (!is_int(k) && !k.is(K_INST)) raise(E_TypeError, "list indices must be integers or slices, not " + tname(k));
+        int64_t n = (int64_t)l.size(), i = index_of(k); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "list assignment index out of range"); l[i] = v; return;
+    }
+    if (c.is(K_BYTES) && c.as<BytesObj>()->mut) { auto& s = c.as<BytesObj>()->s; int64_t n = (int64_t)s.size(), i = index_of(k); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "bytearray index out of range"); int64_t x = index_of(v); if (x < 0 || x > 255) raise(E_ValueError, "byte must be in range(0, 256)"); s[i] = (char)x; return; }
+    raise(E_TypeError, "'" + tname(c) + "' object does not support item assignment");
+}
+void delitem(const V& c, const V& k0) {
+    if (has_class(c)) { static int id = intern("__delitem__"); const V* f = class_lookup(c, id); if (f) { call_unbound(*f, c, k0); return; } const V& p = uw(c); if (&p != &c) { delitem(p, k0); return; } }
+    if (c.is(K_DICT)) { if (!c.as<DictObj>()->erase(k0)) raise_key(k0); return; }
+    if (c.is(K_LIST)) {
+        auto& l = L(c);
+        if (k0.is(K_SLICE)) { int64_t a, st, n; slice_idx(k0.as<SliceObj>(), (int64_t)l.size(), a, st, n); if (st < 0) { a += (n - 1) * st; st = -st; } std::vector<V> keep, gone; int64_t nx = a, j = 0; for (int64_t i = 0; i < (int64_t)l.size(); ++i) if (j < n && i == nx) { gone.push_back(l[i]); nx += st; ++j; } else keep.push_back(l[i]); l.swap(keep); return; }
+        int64_t n = (int64_t)l.size(), i = index_of(k0); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "list assignment index out of range"); V old = l[i]; l.erase(l.begin() + i); return;
+    }
+    raise(E_TypeError, "'" + tname(c) + "' object doesn't support item deletion");
+}
+bool contains(const V& c, const V& x) {
+    switch (c.kind()) {
+        case K_STR: if (!uw(x).is(K_STR)) raise(E_TypeError, "'in <string>' requires string as left operand, not " + tname(x)); return S(c).find(S(uw(x))) != std::string::npos;
+        case K_BYTES: if (is_int(x)) return c.as<BytesObj>()->s.find((char)index_of(x)) != std::string::npos; return c.as<BytesObj>()->s.find(x.as<BytesObj>()->s) != std::string::npos;
+        case K_LIST: { for (size_t i = 0; i < L(c).size(); ++i) { V y = L(c)[i]; if (is_same(y, x) || eq(y, x)) return true; } return false; }
+        case K_TUPLE: for (auto& y : T(c)) if (is_same(y, x) || eq(y, x)) return true; return false;
+        case K_DICT: return c.as<DictObj>()->get(x) != nullptr; case K_SET: return c.as<SetObj>()->has(x);
+        case K_RANGE: if (is_int(x) && !x.is(K_BIG)) { auto r = c.as<RangeObj>(); int64_t d = small(x) - r->a; return d % r->s == 0 && d / r->s >= 0 && d / r->s < r->n; } break;
+        case K_VIEW: if (c.as<ViewObj>()->what == 0) return contains(c.as<ViewObj>()->d, x); break;
+        case K_INST: case K_CLASS: { static int id = intern("__contains__"), iid = intern("__iter__"); const V* f = class_lookup(c, id); if (f) return truth(call_unbound(*f, c, x)); const V& p = uw(c); if (&p != &c && !class_lookup(c, iid)) return contains(p, x); break; }
+        default: break;
+    }
+    ForIter it(c); V y; while (it.next(y)) if (is_same(y, x) || eq(y, x)) return true; return false;
+}
+
+// ---------- str / repr / format ----------
+struct ReprGuard { static std::vector<Obj*>& st() { static std::vector<Obj*> s; return s; } bool again; ReprGuard(Obj* o) { again = std::find(st().begin(), st().end(), o) != st().end(); st().push_back(o); } ~ReprGuard() { st().pop_back(); } };
+static std::string join_repr(const std::vector<V>& v) { std::string s; for (size_t i = 0; i < v.size(); ++i) { if (i) s += ", "; V k = v[i]; s += repr(k); } return s; }
+static std::string addr(const V& v) { char b[32]; std::snprintf(b, 32, "0x%016llX", (unsigned long long)(uintptr_t)v.o); return b; }
+std::string repr(const V& v) {
+    switch (v.t) { case NONE: return "None"; case BOOL: return v.b ? "True" : "False"; case INT: return std::to_string(v.i); case FLOAT: return float_repr(v.f); case UNDEF: return "<undef>"; default: break; }
+    ReprGuard g(v.o); Kind k = v.kind();
+    switch (k) {
+        case K_STR: return str_repr(S(v)); case K_BIG: return int_str(v);
+        case K_BYTES: return v.as<BytesObj>()->mut ? "bytearray(" + bytes_repr(v.as<BytesObj>()->s) + ")" : bytes_repr(v.as<BytesObj>()->s);
+        case K_LIST: return g.again ? "[...]" : "[" + join_repr(L(v)) + "]"; case K_TUPLE: return g.again ? "(...)" : "(" + join_repr(T(v)) + (T(v).size() == 1 ? ",)" : ")");
+        case K_DICT: { if (g.again) return "{...}"; std::string s = "{"; bool first = true; for (auto& e : v.as<DictObj>()->es) if (e.k.set()) { if (!first) s += ", "; first = false; s += repr(e.k) + ": " + repr(e.v); } return s + "}"; }
+        case K_SET: { auto o = v.as<SetObj>(); if (!o->used) return o->frozen ? "frozenset()" : "set()"; std::string s; for (auto& e : o->tab) if (e.k.set()) { if (!s.empty()) s += ", "; s += repr(e.k); } return o->frozen ? "frozenset({" + s + "})" : "{" + s + "}"; }
+        case K_RANGE: { auto r = v.as<RangeObj>(); return "range(" + std::to_string(r->a) + ", " + std::to_string(r->b) + (r->s != 1 ? ", " + std::to_string(r->s) : "") + ")"; }
+        case K_SLICE: { auto s = v.as<SliceObj>(); return "slice(" + repr(s->a) + ", " + repr(s->b) + ", " + repr(s->s) + ")"; }
+        case K_FUNC: { V q; static int id = intern("__name__"); V* p = v.as<FuncObj>()->attrs.get(id); return "<function " + (p ? to_str(*p) : std::string(v.as<FuncObj>()->fi->name)) + " at " + addr(v) + ">"; }
+        case K_NATIVE: return std::string("<built-in function ") + v.as<NativeObj>()->name + ">";
+        case K_BOUND: return "<bound method at " + addr(v) + ">";
+        case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); auto c = v.as<ClassObj>(); return "<class '" + (c->builtin ? "" : (c->module.set() ? to_str(c->module) : std::string("__main__")) + ".") + c->name + "'>"; }
+        case K_NOTIMPL: return "NotImplemented"; case K_ELLIPSIS: return "Ellipsis"; case K_MODULE: return "<module '" + v.as<ModuleObj>()->name + "'>";
+        case K_VIEW: { static const char* N[] = {"dict_keys([", "dict_values([", "dict_items(["}; return N[v.as<ViewObj>()->what] + join_repr(to_vec(v)) + "])"; }
+        case K_INST: {
+            V r; if (user_dunder(v, "__repr__", r)) { if (!r.is(K_STR)) raise(E_TypeError, "__repr__ returned non-string (type " + tname(r) + ")"); return S(r); }
+            auto c = v.as<InstObj>()->c(); const V& p = v.as<InstObj>()->payload;
+            if (c->is_exc) return c->name + "(" + join_repr(T(p)) + ")";
+            if (p.set()) return p.is(K_SET) ? c->name + "(" + (p.as<SetObj>()->used ? repr(copy_set(p, false)) : "") + ")" : repr(p);
+            return "<" + (c->module.set() ? to_str(c->module) : std::string("__main__")) + "." + c->name + " object at " + addr(v) + ">";
+        }
+        default: return "<" + tname(v) + " object at " + addr(v) + ">";
+    }
+}
+std::string to_str(const V& v) {
+    if (v.is(K_STR)) return S(v);
+    if (v.is(K_INST)) {
+        V r; if (user_dunder(v, "__str__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__str__ returned non-string (type " + tname(r) + ")"); return S(uw(r)); }
+        auto o = v.as<InstObj>(); if (o->c()->is_exc) { auto& a = T(o->payload); if (a.empty()) return ""; if (a.size() == 1) return o->c()->subof(E_KeyError.as<ClassObj>()) ? repr(a[0]) : to_str(a[0]); if (a.size() == 2 && o->c()->subof(E_OSError.as<ClassObj>())) return "[Errno " + to_str(a[0]) + "] " + to_str(a[1]); return repr(o->payload); }
+        static int rid = intern("__repr__"); if (o->payload.set() && !class_lookup(v, rid)) return to_str(o->payload);
+    }
+    return repr(v);
+}
+static void group(std::string& digits, char sep, int every) { for (int64_t i = (int64_t)digits.size() - every; i > 0; i -= every) digits.insert(i, 1, sep); }
+static std::string fmt_float(double d, char ty, int prec, bool alt) {
+    if (std::isnan(d)) return "nan"; if (std::isinf(d)) return "inf";
+    char f[16]; std::snprintf(f, 16, alt ? "%%#.*%c" : "%%.*%c", ty); int n = std::snprintf(nullptr, 0, f, prec, d); std::string s(n + 1, 0); std::snprintf(&s[0], n + 1, f, prec, d); s.resize(n); return s;
+}
+std::string format(const V& v0, const std::string& spec) {
+    if (has_class(v0)) { static int id = intern("__format__"); const V* f = class_lookup(v0, id); if (f) return to_str(call_unbound(*f, v0, str(spec))); }
+    if (spec.empty()) return to_str(v0);
+    const V& v = uw(v0); static int sid = intern("__str__"); bool as_str = v0.is(K_INST) && (&v == &v0);
+    if (as_str) { (void)sid; raise(E_TypeError, "unsupported format string passed to " + tname(v0) + ".__format__"); }
+    auto u = cps(spec); size_t p = 0; uint32_t fill = ' '; char al = 0, sign = '-', sep = 0, ty = 0; bool alt = false, zero = false; int64_t width = 0; int prec = -1;
+    auto isal = [](uint32_t c) { return c == '<' || c == '>' || c == '^' || c == '='; };
+    if (u.size() > 1 && isal(u[1])) { fill = u[0]; al = (char)u[1]; p = 2; } else if (!u.empty() && isal(u[0])) { al = (char)u[0]; p = 1; }
+    if (p < u.size() && (u[p] == '+' || u[p] == '-' || u[p] == ' ')) sign = (char)u[p++];
+    if (p < u.size() && u[p] == '#') { alt = true; ++p; }
+    if (p < u.size() && u[p] == '0') { zero = true; ++p; }
+    while (p < u.size() && u[p] >= '0' && u[p] <= '9') width = width * 10 + (u[p++] - '0');
+    if (p < u.size() && (u[p] == ',' || u[p] == '_')) sep = (char)u[p++];
+    if (p < u.size() && u[p] == '.') { ++p; prec = 0; if (p >= u.size() || u[p] < '0' || u[p] > '9') raise(E_ValueError, "Format specifier missing precision"); while (p < u.size() && u[p] >= '0' && u[p] <= '9') prec = prec * 10 + (int)(u[p++] - '0'); }
+    if (p < u.size()) ty = (char)u[p++];
+    if (p < u.size()) raise(E_ValueError, "Invalid format specifier '" + spec + "' for object of type '" + tname(v0) + "'");
+    if (zero && !al) { al = is_num(v) ? '=' : '<'; fill = '0'; }
+    auto unk = [&]() { raise(E_ValueError, std::string("Unknown format code '") + ty + "' for object of type '" + tname(v0) + "'"); };
+    std::string sg, body, pre;
+    if (is_num(v) && !(v.t == BOOL && !ty && false)) {
+        bool isf = v.t == FLOAT || (ty && std::strchr("eEfFgG%", ty)); if (ty == 's') unk();
+        if (!isf) {
+            if (ty && !std::strchr("bcdnoxX", ty)) unk();
+            if (v.t == BOOL && !ty) body = std::to_string((int)v.b);
+            else if (ty == 'c') put_u8(body, (uint32_t)index_of(v));
+            else { int base = ty == 'b' ? 2 : ty == 'o' ? 8 : ty == 'x' || ty == 'X' ? 16 : 10; body = int_str(v, base); if (body[0] == '-') { sg = "-"; body.erase(0, 1); } if (alt && base != 10) pre = base == 2 ? "0b" : base == 8 ? "0o" : "0x"; if (ty == 'X') { for (auto& c : body) c = (char)std::toupper(c); if (alt) pre = "0X"; } if (sep) group(body, sep, base == 10 ? 3 : 4); }
+            if (prec >= 0) raise(E_ValueError, "Precision not allowed in integer format specifier");
+        } else {
+            if (ty && !std::strchr("eEfFgGn%", ty)) unk();
+            double d = num(v); if (std::signbit(d) && !std::isnan(d)) { sg = "-"; d = -d; }
+            if (!ty && prec < 0) body = float_repr(d);
+            else if (!ty) { body = fmt_float(d, 'g', prec ? prec : 1, alt); if (body.find_first_of(".en") == std::string::npos) body += ".0"; }
+            else if (ty == '%') body = fmt_float(d * 100, 'f', prec < 0 ? 6 : prec, alt) + "%";
+            else body = fmt_float(d, ty == 'n' ? 'g' : ty, prec < 0 ? 6 : prec, alt);
+            if (sep && std::isfinite(d)) { size_t e = body.find_first_not_of("0123456789"); std::string ip = body.substr(0, e), rest = e == std::string::npos ? "" : body.substr(e); group(ip, sep, 3); body = ip + rest; }
+        }
+        if (sg.empty() && sign != '-') sg = std::string(1, sign);
+        if (!al) al = '>';
+        int64_t tot = (int64_t)sg.size() + (int64_t)pre.size() + u8len(body);
+        if (al == '=') {
+            if (sep && fill == '0' && width > tot) { size_t e = body.find_first_not_of("0123456789_,"); std::string ip = body.substr(0, e), rest = e == std::string::npos ? "" : body.substr(e); ip.erase(std::remove(ip.begin(), ip.end(), sep), ip.end()); for (;;) { std::string t = ip; group(t, sep, 3); if ((int64_t)(t.size() + rest.size() + sg.size()) >= width) { ip = t; break; } ip = "0" + ip; } return sg + pre + ip + rest; }
+            std::string pad; for (int64_t i = tot; i < width; ++i) put_u8(pad, fill); return sg + pre + pad + body;
+        }
+        body = sg + pre + body;
+    } else {
+        if (!v.is(K_STR)) raise(E_TypeError, "unsupported format string passed to " + tname(v0) + ".__format__");
+        if (ty && ty != 's') unk();
+        if (al == '=') raise(E_ValueError, "'=' alignment not allowed in string format specifier");
+        body = prec >= 0 ? substr_u(v.as<StrObj>(), 0, std::min<int64_t>(prec, v.as<StrObj>()->len)) : S(v); if (!al) al = '<';
+    }
+    int64_t pad = width - u8len(body); if (pad <= 0) return body;
+    int64_t l = al == '<' ? 0 : al == '>' ? pad : pad / 2; std::string o; for (int64_t i = 0; i < l; ++i) put_u8(o, fill); o += body; for (int64_t i = l; i < pad; ++i) put_u8(o, fill); return o;
+}
+V fstr(std::initializer_list<V> parts) { std::string s; for (auto& p : parts) s += S(p); return str(std::move(s)); }
+static V pct_format(const std::string& f, const V& args) {
+    std::string o; size_t ai = 0; auto next = [&]() -> V { if (args.is(K_TUPLE)) { if (ai >= T(args).size()) raise(E_TypeError, "not enough arguments for format string"); return T(args)[ai++]; } if (ai++) raise(E_TypeError, "not enough arguments for format string"); return args; };
+    bool mapped = false;
+    for (size_t i = 0; i < f.size(); ++i) {
+        if (f[i] != '%') { o += f[i]; continue; }
+        if (++i >= f.size()) raise(E_ValueError, "incomplete format");
+        if (f[i] == '%') { o += '%'; continue; }
+        V v; if (f[i] == '(') { size_t e = f.find(')', i); v = getitem(args, str(f.substr(i + 1, e - i - 1))); i = e + 1; mapped = true; }
+        bool left = false, zero = false, plus = false, sp = false, alt = false; for (; i < f.size(); ++i) { if (f[i] == '-') left = true; else if (f[i] == '0') zero = true; else if (f[i] == '+') plus = true; else if (f[i] == ' ') sp = true; else if (f[i] == '#') alt = true; else break; }
+        int64_t w = 0; int pr = -1; if (f[i] == '*') { w = index_of(next()); ++i; } else while (std::isdigit((unsigned char)f[i])) w = w * 10 + (f[i++] - '0');
+        if (f[i] == '.') { ++i; pr = 0; if (f[i] == '*') { pr = (int)index_of(next()); ++i; } else while (std::isdigit((unsigned char)f[i])) pr = pr * 10 + (f[i++] - '0'); }
+        if (!v.set()) v = next();
+        char c = f[i]; std::string b;
+        if (c == 's' || c == 'r') { b = c == 's' ? to_str(v) : repr(v); if (pr >= 0) b = b.substr(0, u8off(b, pr)); zero = false; }
+        else if (c == 'c') b = v.is(K_STR) ? S(v) : S(chr_v((uint32_t)index_of(v)));
+        else {
+            if (!is_num(uw(v))) raise(E_TypeError, std::string("%") + c + " format: a real number is required, not " + tname(v));
+            std::string sp2 = plus ? "+" : sp ? " " : ""; if (alt) sp2 += "#";
+            if (c == 'd' || c == 'i' || c == 'u') b = format(v.t == FLOAT ? int_from_double(v.f) : v, sp2 + "d"); else if (std::strchr("xXo", c)) b = format(v, sp2 + c); else b = format(v, sp2 + (pr >= 0 ? "." + std::to_string(pr) : "") + c);
+        }
+        int64_t pad = w - u8len(b); if (pad > 0) { if (left) b += std::string(pad, ' '); else if (zero) b.insert(b[0] == '-' || b[0] == '+' ? 1 : 0, pad, '0'); else b.insert(0, pad, ' '); }
+        o += b;
+    }
+    if (args.is(K_TUPLE) && !mapped && ai < T(args).size()) raise(E_TypeError, "not all arguments converted during string formatting");
+    return str(o);
+}
+static std::string str_format(const std::string& f, const Args& a, int& ai) {      // a[0] is the template
+    std::string o;
+    for (size_t i = 0; i < f.size(); ++i) {
+        if (f[i] == '}') { if (i + 1 < f.size() && f[i + 1] == '}') { o += '}'; ++i; continue; } raise(E_ValueError, "Single '}' encountered in format string"); }
+        if (f[i] != '{') { o += f[i]; continue; }
+        if (i + 1 < f.size() && f[i + 1] == '{') { o += '{'; ++i; continue; }
+        size_t st = i + 1, j = st; int depth = 1; while (j < f.size() && depth) { if (f[j] == '{') ++depth; if (f[j] == '}') --depth; ++j; }
+        if (depth) raise(E_ValueError, "expected '}' before end of string");
+        std::string in = f.substr(st, j - st - 1), spec, conv; i = j - 1;
+        int br = 0; size_t c = std::string::npos; for (size_t q = 0; q < in.size(); ++q) { if (in[q] == '[') ++br; if (in[q] == ']') --br; if (!br && (in[q] == ':' || in[q] == '!')) { c = q; break; } }
+        std::string fld = in.substr(0, c); if (c != std::string::npos) { if (in[c] == '!') { conv = in.substr(c + 1, 1); c += 2; } if (c < in.size() && in[c] == ':') spec = in.substr(c + 1); }
+        size_t e = fld.find_first_of(".["); std::string head = fld.substr(0, e); V v;
+        if (head.empty()) { if (ai + 1 >= a.n) raise(E_IndexError, "Replacement index " + std::to_string(ai) + " out of range for positional args tuple"); v = a[++ai]; }
+        else if (std::isdigit((unsigned char)head[0])) { int n = std::atoi(head.c_str()); if (n + 1 >= a.n) raise(E_IndexError, "Replacement index " + std::to_string(n) + " out of range for positional args tuple"); v = a[n + 1]; }
+        else { v = a.kwget(head.c_str()); if (!v.set()) raise_key(str(head)); }
+        while (e != std::string::npos && e < fld.size()) {
+            if (fld[e] == '.') { size_t q = fld.find_first_of(".[", e + 1); v = getattr(v, intern(fld.substr(e + 1, q == std::string::npos ? q : q - e - 1))); e = q; }
+            else { size_t q = fld.find(']', e); std::string k = fld.substr(e + 1, q - e - 1); v = getitem(v, !k.empty() && std::isdigit((unsigned char)k[0]) ? V::Int(std::atoll(k.c_str())) : str(k)); e = q + 1; }
+        }
+        if (conv == "r") v = str(repr(v)); else if (conv == "s") v = str(to_str(v));
+        if (spec.find('{') != std::string::npos) spec = str_format(spec, a, ai);
+        o += format(v, spec);
+    }
+    return o;
+}

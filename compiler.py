@@ -1,0 +1,1529 @@
+"""Viper's Python-semantics backend: Python AST -> C++20 on top of runtime/viper_rt.
+
+Every expression is lowered to a sequence of C++ statements that leave the result
+in a temporary, so evaluation order, short-circuiting and `yield` behave exactly
+as in Python. Type annotations are never required and never trusted.
+"""
+import ast
+import builtins as _builtins
+import json
+import sys
+import sysconfig
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+PYLIB = ROOT / "pylib"
+NATIVE_MODULES = {"math", "sys", "time", "os", "os.path", "_random"}
+UNSUPPORTED_BUILTINS = {"eval", "exec", "compile", "globals", "locals", "__import__", "breakpoint",
+                        "complex", "memoryview", "aiter", "anext", "help"}
+OPS = {ast.Add: "ADD", ast.Sub: "SUB", ast.Mult: "MUL", ast.Div: "DIV", ast.FloorDiv: "FDIV", ast.Mod: "MOD",
+       ast.Pow: "POW", ast.LShift: "LSH", ast.RShift: "RSH", ast.BitAnd: "AND", ast.BitOr: "OR",
+       ast.BitXor: "XOR", ast.MatMult: "MATMUL"}
+FAST = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "fdiv", ast.Mod: "mod"}
+CMP = {ast.Lt: ("LT", "lt"), ast.LtE: ("LE", "le"), ast.Eq: ("EQ", "eq_"), ast.NotEq: ("NE", "ne_"),
+       ast.Gt: ("GT", "gt"), ast.GtE: ("GE", "ge")}
+FUNCS = (ast.FunctionDef, ast.Lambda, ast.GeneratorExp)
+COMPS = (ast.ListComp, ast.SetComp, ast.DictComp)
+
+
+class CompileError(Exception):
+    pass
+
+
+def cname(s):
+    return "".join(c if c.isascii() and (c.isalnum() or c == "_") else f"_u{ord(c):x}_" for c in s)
+
+
+def cstr(s):
+    out = []
+    for b in s.encode("utf-8", "surrogatepass"):
+        c = chr(b)
+        out.append(c if 32 <= b < 127 and c not in '"\\?' else f"\\{b:03o}")
+    return '"' + "".join(out) + '"'
+
+
+class Scope:
+    def __init__(self, kind, node, parent, uid):
+        self.kind, self.node, self.parent, self.uid = kind, node, parent, uid
+        self.bound, self.globals, self.nonlocals = {}, set(), set()
+        self.params, self.deleted, self.cells = [], set(), set()
+        self.free = {}              # (def scope, name) -> None, ordered
+        self.is_gen = kind == "genexp"
+        self.class_cell = False
+
+    @property
+    def owner(self):
+        s = self
+        while s.kind in ("comp", "class"):
+            s = s.parent
+        return s
+
+    def bind(self, name):
+        self.bound[name] = self.bound.get(name, 0) + 1
+
+
+class Module:
+    def __init__(self, name, path, src, mid, is_pkg):
+        self.name, self.path, self.mid, self.is_pkg = name, path, mid, is_pkg
+        self.tree = ast.parse(src, filename=str(path))
+        self.scopes, self.uses = {}, []
+        self.direct = {}
+        self.scope = None
+
+    @property
+    def package(self):
+        return self.name if self.is_pkg else self.name.rpartition(".")[0]
+
+
+class Analyzer(ast.NodeVisitor):
+    """Builds the scope tree of a module and finds captured variables."""
+
+    def __init__(self, mod, comp):
+        self.m, self.c, self.cls = mod, comp, None
+        self.s = mod.scope = Scope("module", mod.tree, None, comp.uid())
+        for n in ("__name__", "__file__", "__doc__"):
+            self.s.bind(n)
+        for st in mod.tree.body:
+            self.visit(st)
+        for scope, name in mod.uses:
+            self.capture(scope, name)
+
+    def mangle(self, n):
+        return mangle(n, self.cls)
+
+    def use(self, name):
+        self.m.uses.append((self.s, name))
+
+    def store(self, name):
+        s = self.s
+        if name in s.globals:
+            self.m.scope.bind(name)
+        elif name not in s.nonlocals:
+            s.bind(name)
+        self.use(name)
+
+    def capture(self, scope, name):
+        d = resolve(scope, name)
+        if d is None or (d.kind == "class" and name != "__class__"):
+            if d is not None:
+                self.capture_from(d.parent, name)
+            return
+        o = scope.owner
+        while o is not d.owner:
+            o.free[(d, name)] = None
+            d.cells.add(name)
+            o = o.parent.owner
+
+    def capture_from(self, scope, name):
+        if scope is not None and scope.kind != "module":
+            d = resolve(scope, name, skip_class=True)
+            if d is not None:
+                o = scope.owner
+                while o is not d.owner:
+                    o.free[(d, name)] = None
+                    d.cells.add(name)
+                    o = o.parent.owner
+
+    def enter(self, kind, node):
+        s = Scope(kind, node, self.s, self.c.uid())
+        self.m.scopes[node] = s
+        self.s = s
+        return s
+
+    def prescan(self, body, s):
+        """global/nonlocal declarations apply to the whole scope."""
+        stack = list(body)
+        while stack:
+            n = stack.pop()
+            if isinstance(n, ast.Global):
+                s.globals.update(self.mangle(x) for x in n.names)
+            elif isinstance(n, ast.Nonlocal):
+                s.nonlocals.update(self.mangle(x) for x in n.names)
+            elif not isinstance(n, (ast.FunctionDef, ast.ClassDef, ast.Lambda, ast.AsyncFunctionDef)):
+                stack.extend(ast.iter_child_nodes(n))
+
+    def func_args(self, a):
+        for d in a.defaults + [d for d in a.kw_defaults if d]:
+            self.visit(d)
+
+    def visit_FunctionDef(self, n):
+        for d in n.decorator_list:
+            self.visit(d)
+        self.func_args(n.args)
+        self.store(self.mangle(n.name))
+        s = self.enter("function", n)
+        self.prescan(n.body, s)
+        self.params(n.args, s)
+        for st in n.body:
+            self.visit(st)
+        self.s = s.parent
+
+    def params(self, a, s):
+        for p in a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]:
+            s.params.append(self.mangle(p.arg))
+            s.bind(self.mangle(p.arg))
+
+    def visit_Lambda(self, n):
+        self.func_args(n.args)
+        s = self.enter("function", n)
+        self.params(n.args, s)
+        self.visit(n.body)
+        self.s = s.parent
+
+    def visit_AsyncFunctionDef(self, n):
+        self.c.err(self.m, n, "async/await is not supported yet")
+
+    def visit_ClassDef(self, n):
+        for e in n.decorator_list + n.bases + [k.value for k in n.keywords]:
+            self.visit(e)
+        self.store(self.mangle(n.name))
+        s = self.enter("class", n)
+        self.prescan(n.body, s)
+        old, self.cls = self.cls, n.name
+        for st in n.body:
+            self.visit(st)
+        self.cls = old
+        self.s = s.parent
+
+    def comp(self, n, elts):
+        gens = n.generators
+        self.visit(gens[0].iter)
+        s = self.enter("genexp" if isinstance(n, ast.GeneratorExp) else "comp", n)
+        for i, g in enumerate(gens):
+            if g.is_async:
+                self.c.err(self.m, n, "async comprehensions are not supported yet")
+            if i:
+                self.visit(g.iter)
+            self.visit(g.target)
+            for c in g.ifs:
+                self.visit(c)
+        for e in elts:
+            self.visit(e)
+        self.s = s.parent
+
+    def visit_ListComp(self, n): self.comp(n, [n.elt])
+    def visit_SetComp(self, n): self.comp(n, [n.elt])
+    def visit_GeneratorExp(self, n): self.comp(n, [n.elt])
+    def visit_DictComp(self, n): self.comp(n, [n.key, n.value])
+
+    def visit_NamedExpr(self, n):
+        self.visit(n.value)
+        old = self.s
+        while self.s.kind in ("comp", "genexp"):
+            self.s = self.s.parent
+        self.store(self.mangle(n.target.id))
+        self.s = old
+        self.use(self.mangle(n.target.id))
+
+    def visit_Name(self, n):
+        name = self.mangle(n.id)
+        if isinstance(n.ctx, ast.Load):
+            self.use(name)
+            if name in ("super", "__class__"):
+                s = self.s
+                while s and s.kind != "class":
+                    s = s.parent
+                if s:
+                    s.class_cell = True
+                    self.use("__class__")
+        else:
+            self.store(name)
+            if isinstance(n.ctx, ast.Del):
+                self.s.deleted.add(name)
+
+    def visit_Attribute(self, n):
+        if not isinstance(n.ctx, ast.Load):
+            self.c.attr_stores.add(n.attr)
+        self.visit(n.value)
+
+    def visit_AnnAssign(self, n):            # annotations are not evaluated
+        if n.value:
+            self.visit(n.value)
+        if n.value or not isinstance(n.target, ast.Name):
+            self.visit(n.target)
+        else:
+            self.s.bound.setdefault(self.mangle(n.target.id), 1)
+
+    def visit_ExceptHandler(self, n):
+        if n.type:
+            self.visit(n.type)
+        if n.name:
+            self.store(self.mangle(n.name))
+            self.s.deleted.add(self.mangle(n.name))
+        for st in n.body:
+            self.visit(st)
+
+    def visit_Import(self, n):
+        for a in n.names:
+            self.store(self.mangle(a.asname or a.name.split(".")[0]))
+
+    def visit_ImportFrom(self, n):
+        for a in n.names:
+            if a.name == "*":
+                for x in self.c.star_names(self.m, n):
+                    self.store(x)
+            else:
+                self.store(self.mangle(a.asname or a.name))
+
+    def visit_MatchAs(self, n):
+        if n.pattern:
+            self.visit(n.pattern)
+        if n.name:
+            self.store(self.mangle(n.name))
+
+    def visit_MatchStar(self, n):
+        if n.name:
+            self.store(self.mangle(n.name))
+
+    def visit_MatchMapping(self, n):
+        self.generic_visit(n)
+        if n.rest:
+            self.store(self.mangle(n.rest))
+
+    def visit_Yield(self, n):
+        self.generic_visit(n)
+        self.s.owner.is_gen = True
+
+    visit_YieldFrom = visit_Yield
+
+    def visit_If(self, n):
+        if is_type_checking(n.test):
+            for st in n.orelse:
+                self.visit(st)
+        else:
+            self.generic_visit(n)
+
+    def visit_AsyncFor(self, n): self.visit_AsyncFunctionDef(n)
+    def visit_AsyncWith(self, n): self.visit_AsyncFunctionDef(n)
+    def visit_Await(self, n): self.visit_AsyncFunctionDef(n)
+
+
+def is_type_checking(t):
+    return (isinstance(t, ast.Name) and t.id == "TYPE_CHECKING") or \
+           (isinstance(t, ast.Attribute) and t.attr == "TYPE_CHECKING")
+
+
+def mangle(n, cls):
+    if cls and n.startswith("__") and not n.endswith("__") and "." not in n and cls.strip("_"):
+        return "_" + cls.lstrip("_") + n
+    return n
+
+
+def resolve(scope, name, skip_class=False):
+    """Scope defining `name` as a local/cell/class variable, or None for globals."""
+    s = scope
+    while s.kind != "module":
+        if s.kind == "class" and (s is not scope or skip_class):
+            if name == "__class__" and s.class_cell:
+                return s
+        elif name in s.globals:
+            return None
+        elif name in s.bound and name not in s.nonlocals:
+            return s
+        s = s.parent
+    return None
+
+
+class Fn:
+    """State of the C++ function being emitted."""
+
+    def __init__(self, scope):
+        self.scope, self.lines, self.ind = scope, [], 1
+        self.ctx, self.sure, self.line = [], set(), None
+
+
+class Compiler:
+    def __init__(self, main_path, search=None):
+        self.main_path = Path(main_path).resolve()
+        self.search = [self.main_path.parent] + [Path(p).resolve() for p in (search or [])]
+        self.external = [Path(p) for p in dict.fromkeys(
+            [sysconfig.get_path("purelib"), sysconfig.get_path("platlib"), sysconfig.get_path("stdlib")]) if p]
+        self.modules, self.order = {}, []
+        self.n = 0
+        self.attr_stores = set()
+        self.consts, self.const_lines, self.name_ids = {}, [], {}
+        self.protos, self.bodies, self.infos = [], [], []
+        self.warnings = []
+        self.loading = []
+
+    def uid(self):
+        self.n += 1
+        return self.n
+
+    def err(self, mod, node, msg):
+        raise CompileError(f"{mod.path}:{getattr(node, 'lineno', '?')}: {msg}")
+
+    # ---- module loading ----
+    def find(self, name):
+        rel = name.replace(".", "/")
+        for base in self.search + [PYLIB] + self.external:
+            if base in self.external and name in NATIVE_MODULES:
+                continue
+            for p, pkg in ((base / rel / "__init__.py", True), (base / (rel + ".py"), False)):
+                if p.is_file():
+                    return p, pkg
+        return None
+
+    def load(self, name, path=None, is_pkg=False):
+        if name in self.modules:
+            return self.modules[name]
+        if path is None:
+            path, is_pkg = self.find(name)
+        self.loading.append(name)
+        try:
+            src = path.read_text(encoding="utf-8-sig")
+            mod = Module(name, path, src, len(self.modules), is_pkg)
+            self.modules[name] = mod
+            self.load_imports(mod)
+            Analyzer(mod, self)
+            self.order.append(mod)
+        finally:
+            self.loading.pop()
+        return mod
+
+    def load_imports(self, mod):
+        """Load every module reachable from `mod`; missing ones are fatal unless guarded by try."""
+        def walk(nodes, guarded):
+            for n in nodes:
+                if isinstance(n, ast.If) and is_type_checking(n.test):
+                    walk(n.orelse, guarded)
+                    continue
+                names = []
+                if isinstance(n, ast.Import):
+                    names = [a.name for a in n.names]
+                elif isinstance(n, ast.ImportFrom):
+                    names = [self.absname(mod, n)]
+                for name in names:
+                    try:
+                        self.require(name)
+                        if isinstance(n, ast.ImportFrom):
+                            for a in n.names:
+                                sub = f"{name}.{a.name}"
+                                if a.name != "*" and name not in NATIVE_MODULES and self.modules[name].is_pkg and self.find(sub):
+                                    self.require(sub)
+                    except CompileError as e:
+                        if not guarded:
+                            if "\n" in str(e) or ": " in str(e):
+                                raise
+                            self.err(mod, n, str(e))
+                        self.warnings.append(f"{mod.path}:{n.lineno}: optional import '{name}' disabled")
+                        n.viper_missing = name
+                if isinstance(n, ast.Try):
+                    walk(n.body, True)
+                    walk(n.handlers + n.orelse + n.finalbody, guarded)
+                else:
+                    walk(ast.iter_child_nodes(n), guarded)
+        walk(mod.tree.body, False)
+
+    def require(self, name):
+        if name in NATIVE_MODULES and not any((b / f"{name}.py").is_file() for b in self.search):
+            return
+        parts = name.split(".")
+        for i in range(1, len(parts) + 1):
+            sub = ".".join(parts[:i])
+            if sub in NATIVE_MODULES or sub in self.modules:
+                continue
+            if self.find(sub) is None:
+                chain = " -> ".join(self.loading[1:] + [name])
+                raise CompileError(f"module '{name}' has no Python source that Viper can translate"
+                                   + (f" (needed by {chain})" if len(self.loading) > 1 else ""))
+            self.load(sub)
+
+    def absname(self, mod, n):
+        if not n.level:
+            return n.module
+        parts = mod.package.split(".") if mod.package else []
+        parts = parts[:len(parts) - (n.level - 1)]
+        return ".".join(parts + ([n.module] if n.module else []))
+
+    def star_names(self, mod, n):
+        name = self.absname(mod, n)
+        if name in NATIVE_MODULES:
+            import importlib
+            return [x for x in dir(importlib.import_module(name)) if not x.startswith("_")]
+        tree = self.modules[name].tree
+        for st in tree.body:
+            if isinstance(st, ast.Assign) and isinstance(st.targets[0], ast.Name) and st.targets[0].id == "__all__" \
+                    and isinstance(st.value, (ast.List, ast.Tuple)):
+                return [e.value for e in st.value.elts]
+        scope = self.modules[name].scope
+        return [x for x in (scope.bound if scope else ()) if not x.startswith("_")]
+
+    # ---- constants ----
+    def nid(self, name):
+        if name not in self.name_ids:
+            self.name_ids[name] = "n_" + cname(name)
+        return self.name_ids[name]
+
+    def const(self, v):
+        if v is None:
+            return "Nil_"
+        if v is True or v is False:
+            return "True_" if v else "False_"
+        if v is ...:
+            return "EllipsisV"
+        key = (type(v), repr(v))
+        if key in self.consts:
+            return self.consts[key]
+        if isinstance(v, int):
+            code = f"V::Int({v}ll)" if abs(v) < 2 ** 63 else f"bigint(\"{v}\")"
+        elif isinstance(v, float):
+            code = "V::Flt(INFINITY)" if v == float("inf") else f"V::Flt({v!r})"
+        elif isinstance(v, str):
+            code = f"str(std::string({cstr(v)}, {len(v.encode('utf-8', 'surrogatepass'))}))"
+        elif isinstance(v, bytes):
+            code = "bytes(std::string(\"" + "".join(f"\\{b:03o}" for b in v) + f"\", {len(v)}))"
+        else:
+            raise CompileError(f"{self.mod.path}: {type(v).__name__} constants are not supported")
+        if isinstance(v, (int, float)) and "bigint" not in code:
+            return code
+        name = f"k_{len(self.consts)}"
+        self.consts[key] = name
+        self.const_lines.append(f"    {name} = {code};")
+        return name
+
+    # ---- emission helpers ----
+    def emit(self, s):
+        self.f.lines.append("    " * self.f.ind + s)
+
+    def tmp(self, code, typ="V"):
+        t = f"t{self.uid()}"
+        self.emit(f"{typ} {t} = {code};")
+        return t
+
+    class _Block:
+        def __init__(self, c, head):
+            self.c, self.head = c, head
+
+        def __enter__(self):
+            self.c.emit(self.head + " {")
+            self.c.f.ind += 1
+
+        def __exit__(self, *a):
+            self.c.f.ind -= 1
+            self.c.emit("}")
+
+    def block(self, head=""):
+        return self._Block(self, head)
+
+    # ---- variables ----
+    def var(self, d, name):
+        """C++ lvalue holding the variable `name` defined in scope d."""
+        v = f"v_{cname(name)}" + (f"_{d.uid}" if d.kind in ("comp", "class") else "")
+        return f"(*{v})" if name in d.cells else v
+
+    def gvar(self, name):
+        return f"g{self.mod.mid}_{cname(name)}"
+
+    def load_name(self, name, scope=None, skip=False):
+        scope = scope or self.scope
+        d = resolve(scope, name, skip)
+        if d is None:
+            if name in self.mod.scope.bound:
+                return f"ckg({self.gvar(name)}, {cstr(name)})"
+            if name in UNSUPPORTED_BUILTINS:
+                raise CompileError(f"{self.mod.path}:{self.f.line}: builtin '{name}' is not supported")
+            if hasattr(_builtins, name):
+                self.builtins_used.add(name)
+                return f"b_{name}"
+            self.warnings.append(f"{self.mod.path}:{self.f.line}: undefined name '{name}'")
+            return f"ckg(Undef_, {cstr(name)})"
+        if d.kind == "class" and name != "__class__":
+            t = f"t{self.uid()}"
+            self.emit(f"V {t};")
+            self.emit(f"if (V* p = ns_{d.uid}.get({self.nid(name)})) {t} = *p;")
+            with self.block("else"):
+                self.emit(f"{t} = {self.load_name(name, d.parent, True)};")
+            return t
+        v = self.var(d, name)
+        if (d, name) in self.f.sure or d.kind == "comp":
+            return v
+        return f"ck({v}, {cstr(name)})" if d.owner is self.f.scope else f"ckg({v}, {cstr(name)})"
+
+    def store_name(self, name, val):
+        d = resolve(self.scope, name)
+        if d is None:
+            self.emit(f"{self.gvar(name)} = {val};")
+        elif d.kind == "class":
+            self.emit(f"ns_{d.uid}.put({self.nid(name)}, {val});")
+        else:
+            self.emit(f"{self.var(d, name)} = {val};")
+            if name not in d.deleted:
+                self.f.sure.add((d, name))
+
+    def lvalue(self, name):
+        d = resolve(self.scope, name)
+        if d is None:
+            return self.gvar(name)
+        return None if d.kind == "class" else self.var(d, name)
+
+    def mg(self, n):
+        return mangle(n, self.cls)
+
+    # ---- expressions ----
+    def operands(self, nodes):
+        """Evaluate left to right; copy variables a later operand could rebind."""
+        out = []
+        for i, n in enumerate(nodes):
+            a = self.expr(n)
+            if isinstance(n, ast.Name):
+                rest = nodes[i + 1:]
+                d = resolve(self.scope, self.mg(n.id))
+                local = d is not None and d.kind != "class" and self.mg(n.id) not in d.cells
+                if local:
+                    risky = any(isinstance(x, ast.NamedExpr) for r in rest for x in ast.walk(r))
+                else:
+                    risky = any(not isinstance(r, (ast.Name, ast.Constant)) for r in rest)
+                if risky:
+                    a = self.tmp(a)
+            out.append(a)
+        return out
+
+    def expr(self, n):
+        m = getattr(self, "x_" + type(n).__name__, None)
+        if m is None:
+            self.err(self.mod, n, f"{type(n).__name__} is not supported")
+        return m(n)
+
+    def x_Constant(self, n):
+        return self.const(n.value)
+
+    def x_Name(self, n):
+        return self.load_name(self.mg(n.id))
+
+    def x_BinOp(self, n):
+        a, b = self.operands([n.left, n.right])
+        op = type(n.op)
+        return self.tmp(f"{FAST[op]}({a}, {b})" if op in FAST else f"binop({OPS[op]}, {a}, {b})")
+
+    def x_UnaryOp(self, n):
+        if isinstance(n.op, ast.Not):
+            return self.tmp(f"V::Bool(!{self.cond(n.operand)})")
+        if isinstance(n.op, ast.USub) and isinstance(n.operand, ast.Constant) and type(n.operand.value) in (int, float) and n.operand.value:
+            return self.const(-n.operand.value)
+        f = {ast.USub: "neg", ast.UAdd: "pos", ast.Invert: "invert"}[type(n.op)]
+        return self.tmp(f"{f}({self.expr(n.operand)})")
+
+    def x_BoolOp(self, n):
+        t = self.tmp(self.expr(n.values[0]))
+        opened = 0
+        for v in n.values[1:]:
+            self.emit(f"if ({'' if isinstance(n.op, ast.And) else '!'}truth({t})) {{")
+            self.f.ind += 1
+            opened += 1
+            sure = set(self.f.sure)
+            self.emit(f"{t} = {self.expr(v)};")
+            self.f.sure = sure
+        for _ in range(opened):
+            self.f.ind -= 1
+            self.emit("}")
+        return t
+
+    def cmp1(self, op, a, b):
+        """C++ bool expression for one comparison."""
+        t = type(op)
+        if t in CMP:
+            return f"{CMP[t][1]}({a}, {b})"
+        if t in (ast.Is, ast.IsNot):
+            return f"{'!' if t is ast.IsNot else ''}is_({a}, {b})"
+        return f"{'!' if t is ast.NotIn else ''}contains({b}, {a})"
+
+    def x_Compare(self, n):
+        if len(n.ops) == 1:
+            a, b = self.operands([n.left, n.comparators[0]])
+            if type(n.ops[0]) in CMP:
+                return self.tmp(f"compare({CMP[type(n.ops[0])][0]}, {a}, {b})")
+            return self.tmp(f"V::Bool({self.cmp1(n.ops[0], a, b)})")
+        return self.tmp(f"V::Bool({self.chain(n)})")
+
+    def chain(self, n):
+        r = self.tmp("false", "bool")
+        with self.block():
+            a = self.tmp(self.expr(n.left))
+            opened = 0
+            for i, (op, c) in enumerate(zip(n.ops, n.comparators)):
+                b = self.expr(c)
+                if i + 1 < len(n.ops):
+                    b = self.tmp(b)
+                    self.emit(f"if ({self.cmp1(op, a, b)}) {{")
+                    self.f.ind += 1
+                    opened += 1
+                else:
+                    self.emit(f"{r} = {self.cmp1(op, a, b)};")
+                a = b
+            for _ in range(opened):
+                self.f.ind -= 1
+                self.emit("}")
+        return r
+
+    def cond(self, n):
+        """Emit code for `n` and return a C++ bool expression, to be used immediately."""
+        if isinstance(n, ast.Compare):
+            if len(n.ops) > 1:
+                return self.chain(n)
+            a, b = self.operands([n.left, n.comparators[0]])
+            return self.cmp1(n.ops[0], a, b)
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+            return f"!{self.cond(n.operand)}"
+        if isinstance(n, ast.BoolOp):
+            r = self.tmp(self.cond(n.values[0]), "bool")
+            opened = 0
+            for v in n.values[1:]:
+                self.emit(f"if ({'' if isinstance(n.op, ast.And) else '!'}{r}) {{")
+                self.f.ind += 1
+                opened += 1
+                sure = set(self.f.sure)
+                self.emit(f"{r} = {self.cond(v)};")
+                self.f.sure = sure
+            for _ in range(opened):
+                self.f.ind -= 1
+                self.emit("}")
+            return r
+        if isinstance(n, ast.Constant):
+            return "true" if n.value else "false"
+        return f"truth({self.expr(n)})"
+
+    def x_IfExp(self, n):
+        t = f"t{self.uid()}"
+        self.emit(f"V {t};")
+        c = self.cond(n.test)
+        sure = set(self.f.sure)
+        with self.block(f"if ({c})"):
+            self.emit(f"{t} = {self.expr(n.body)};")
+        self.f.sure = set(sure)
+        with self.block("else"):
+            self.emit(f"{t} = {self.expr(n.orelse)};")
+        self.f.sure = sure
+        return t
+
+    def x_NamedExpr(self, n):
+        v = self.tmp(self.expr(n.value))
+        old = self.scope
+        while self.scope.kind in ("comp", "genexp"):
+            self.scope = self.scope.parent
+        self.store_name(self.mg(n.target.id), v)
+        self.scope = old
+        return v
+
+    def seq(self, elts):
+        """C++ expression for a std::vector<V> of the evaluated elements."""
+        if any(isinstance(e, ast.Starred) for e in elts):
+            v = f"t{self.uid()}"
+            self.emit(f"std::vector<V> {v};")
+            for e in elts:
+                if isinstance(e, ast.Starred):
+                    x = f"x{self.uid()}"
+                    self.emit(f"{{ auto {x} = to_vec({self.expr(e.value)}); {v}.insert({v}.end(), {x}.begin(), {x}.end()); }}")
+                else:
+                    self.emit(f"{v}.push_back({self.expr(e)});")
+            return v
+        return "std::vector<V>{" + ", ".join(self.operands(elts)) + "}"
+
+    def x_List(self, n):
+        return self.tmp(f"list({self.seq(n.elts)})")
+
+    def x_Tuple(self, n):
+        return self.tmp(f"tuple({self.seq(n.elts)})")
+
+    def x_Set(self, n):
+        if all(isinstance(e, ast.Constant) for e in n.elts):
+            return self.tmp(f"set_const({self.seq(n.elts)})")
+        v = self.tmp(self.seq(n.elts), "std::vector<V>")
+        t = self.tmp("set_()")
+        self.emit(f"for (auto& e : {v}) {t}.as<SetObj>()->add(e);")
+        return t
+
+    def x_Dict(self, n):
+        t = self.tmp("dict()")
+        for k, v in zip(n.keys, n.values):
+            if k is None:
+                self.emit(f"merge_dict({t}, {self.expr(v)});")
+            else:
+                a, b = self.operands([k, v])
+                self.emit(f"{t}.as<DictObj>()->put({a}, {b});")
+        return t
+
+    def x_JoinedStr(self, n):
+        s = f"s{self.uid()}"
+        self.emit(f"std::string {s};")
+        for p in n.values:
+            if isinstance(p, ast.Constant):
+                self.emit(f"{s} += std::string({cstr(p.value)}, {len(p.value.encode())});")
+            else:
+                self.emit(f"{s} += {self.fmt(p)};")
+        return self.tmp(f"str(std::move({s}))")
+
+    def fmt(self, p):
+        v = self.expr(p.value)
+        if p.conversion == 114:
+            v = self.tmp(f"str(repr({v}))")
+        elif p.conversion == 115:
+            v = self.tmp(f"str(to_str({v}))")
+        elif p.conversion == 97:
+            self.builtins_used.add("ascii")
+            v = self.tmp(f"callv(b_ascii, {v})")
+        if p.format_spec is None:
+            return f"format({v}, std::string())"
+        v = self.tmp(v)
+        return f"format({v}, to_str({self.expr(p.format_spec)}))"
+
+    def x_FormattedValue(self, n):
+        return self.tmp(f"str({self.fmt(n)})")
+
+    def x_Attribute(self, n):
+        return self.tmp(f"getattr({self.expr(n.value)}, {self.nid(self.mg(n.attr))})")
+
+    def x_Subscript(self, n):
+        a, b = self.operands([n.value, n.slice])
+        return self.tmp(f"getitem({a}, {b})")
+
+    def x_Slice(self, n):
+        none = ast.Constant(None)
+        a = self.operands([n.lower or none, n.upper or none, n.step or none])
+        return self.tmp(f"slice({', '.join(a)})")
+
+    def x_Starred(self, n):
+        self.err(self.mod, n, "starred expression not allowed here")
+
+    def x_Yield(self, n):
+        v = self.expr(n.value) if n.value else "Nil_"
+        return self.tmp(f"co_yield {v}")
+
+    def x_YieldFrom(self, n):
+        it = self.tmp(f"iter({self.expr(n.value)})")
+        s, o, r = self.tmp("V::Nil()"), f"t{self.uid()}", f"t{self.uid()}"
+        self.emit(f"V {o}, {r};")
+        self.emit(f"while (gen_step({it}, {s}, {o}, {r})) {s} = co_yield {o};")
+        return r
+
+    # calls
+    def x_Call(self, n):
+        fn, args = n.func, n.args
+        plain = not n.keywords and not any(isinstance(a, ast.Starred) for a in args)
+        if isinstance(fn, ast.Name):
+            name = self.mg(fn.id)
+            d = resolve(self.scope, name)
+            is_bi = d is None and name not in self.mod.scope.bound
+            if is_bi and name == "super" and not args:
+                s = self.scope
+                while s.kind != "function":
+                    s = s.parent
+                    if s is None:
+                        self.err(self.mod, n, "super(): no arguments")
+                return self.tmp(f"super_({self.load_name('__class__')}, {self.load_name(s.params[0])})")
+            if is_bi and plain:
+                if name == "len" and len(args) == 1:
+                    return self.tmp(f"V::Int(len({self.expr(args[0])}))")
+                if name == "isinstance" and len(args) == 2:
+                    a, b = self.operands(args)
+                    return self.tmp(f"V::Bool(isinstance({a}, {b}))")
+            t = self.mod.direct.get(name) if d is None else None
+            if t and plain and name not in self.attr_stores and len(args) == len(t.args.args):
+                a = self.operands(args)
+                call = f"f{self.mod.scopes[t].uid}_{cname(name)}({', '.join(a)})"
+                return self.tmp(f"(ckg({self.gvar(name)}, {cstr(name)}), {call})")
+        if isinstance(fn, ast.Attribute):
+            if plain:
+                a = self.operands([fn.value] + args)
+                return self.tmp(f"callm({a[0]}, {self.nid(self.mg(fn.attr))}{''.join(', ' + x for x in a[1:])})")
+            o = self.tmp(self.expr(fn.value))
+            b = self.callbuf(args, n.keywords, o)
+            return self.tmp(f"{b}.gom({self.nid(self.mg(fn.attr))})")
+        if plain:
+            a = self.operands([fn] + args)
+            return self.tmp(f"callv({', '.join(a)})")
+        f = self.tmp(self.expr(fn))
+        return self.tmp(f"{self.callbuf(args, n.keywords)}.go({f})")
+
+    def callbuf(self, args, kws, first=None):
+        b = f"cb{self.uid()}"
+        self.emit(f"CallBuf {b};")
+        if first:
+            self.emit(f"{b}.add({first});")
+        for a in args:
+            if isinstance(a, ast.Starred):
+                self.emit(f"{b}.star({self.expr(a.value)});")
+            else:
+                self.emit(f"{b}.add({self.expr(a)});")
+        for k in kws:
+            v = self.expr(k.value)
+            self.emit(f"{b}.kw({self.nid(k.arg)}, {v});" if k.arg else f"{b}.dstar({v});")
+        return b
+
+    # comprehensions
+    def comp(self, n, init, add):
+        s = self.mod.scopes[n]
+        t = self.tmp(init)
+        first = self.tmp(self.expr(n.generators[0].iter))
+        old = self.scope
+        with self.block():
+            self.declare(s)
+            self.scope = s
+            self.comp_loops(n.generators, 0, first, lambda: add(t))
+            self.scope = old
+        return t
+
+    def comp_loops(self, gens, i, it, body):
+        if i == len(gens):
+            body()
+            return
+        g = gens[i]
+        it = it or self.tmp(self.expr(g.iter))
+        f = f"it{self.uid()}"
+        self.emit(f"ForIter {f}({it});")
+        x = f"x{self.uid()}"
+        self.emit(f"V {x};")
+        with self.block(f"while ({f}.next({x}))"):
+            self.assign(g.target, x)
+            for c in g.ifs:
+                self.emit(f"if (!{self.cond(c)}) continue;")
+            self.comp_loops(gens, i + 1, None, body)
+
+    def x_ListComp(self, n):
+        return self.comp(n, "list({})", lambda t: self.emit(f"{t}.as<ListObj>()->v.push_back({self.expr(n.elt)});"))
+
+    def x_SetComp(self, n):
+        return self.comp(n, "set_()", lambda t: self.emit(f"{t}.as<SetObj>()->add({self.expr(n.elt)});"))
+
+    def x_DictComp(self, n):
+        def add(t):
+            k, v = self.operands([n.key, n.value])
+            self.emit(f"{t}.as<DictObj>()->put({k}, {v});")
+        return self.comp(n, "dict()", add)
+
+    def x_GeneratorExp(self, n):
+        first = self.tmp(f"iter({self.expr(n.generators[0].iter)})")
+        s = self.mod.scopes[n]
+
+        def body():
+            self.comp_loops(n.generators, 0, "p_iter", lambda: self.emit(f"co_yield {self.expr(n.elt)};"))
+        self.function(s, "genexpr", ["p_iter"], body)
+        free = [self.cell_ref(d, x) for d, x in s.free]
+        return self.tmp(f"mkgen(f{s.uid}_genexpr({self.cell_array(free)}, &{first}), \"genexpr\")")
+
+    def cell_array(self, cells):
+        if not cells:
+            return "nullptr"
+        c = f"cs{self.uid()}"
+        self.emit(f"const Cell {c}[] = {{{', '.join(cells)}}};")
+        return c
+
+    def x_Lambda(self, n):
+        return self.make_function(n, "<lambda>", lambda: self.emit(f"{self.ret_kw()} {self.expr(n.body)};"))
+
+    # ---- functions ----
+    def cell_ref(self, d, name):
+        return self.var(d, name)[2:-1]
+
+    def ret_kw(self):
+        return "co_return" if self.f.scope.is_gen else "return"
+
+    def declare(self, s):
+        """Declare the C++ variables of a function or comprehension scope."""
+        for name in s.bound:
+            if name in s.nonlocals or name in s.globals:
+                continue
+            v = self.var(s, name)
+            if name in s.params and s.kind == "function":
+                if name in s.cells:
+                    self.emit(f"Cell {v[2:-1]}(p_{cname(name)});")
+                if name not in s.deleted:
+                    self.f.sure.add((s, name))
+            elif name in s.cells:
+                self.emit(f"Cell {v[2:-1]};")
+            else:
+                self.emit(f"V {v};")
+
+    def function(self, s, name, params, body):
+        """Emit the C++ function for scope s."""
+        old, old_scope = self.f, self.scope
+        self.f, self.scope = Fn(s), s
+        cells = [self.cell_ref(d, x) for d, x in s.free]
+        if s.is_gen:
+            for i, c in enumerate(cells):
+                self.emit(f"Cell {c} = c_[{i}];")
+            for i, p in enumerate(params):
+                self.emit(f"V {p} = a_[{i}];")
+            self.emit("co_await std::suspend_always{};")
+        else:
+            self.emit("Frame fr;")
+        self.declare(s)
+        body()
+        self.emit(f"{self.ret_kw()} V::Nil();")
+        if s.is_gen:
+            head = f"static GenCo f{s.uid}_{cname(name)}(const Cell* c_, const V* a_)"
+        else:
+            ps = ", ".join([f"Cell {c}" for c in cells] + [f"V {p}" for p in params])
+            head = f"static V f{s.uid}_{cname(name)}({ps})"
+        self.protos.append(head + ";")
+        self.bodies.append(head + " {\n" + "\n".join(self.f.lines) + "\n}\n")
+        self.f, self.scope = old, old_scope
+
+    def make_function(self, n, name, body):
+        a, s = n.args, self.mod.scopes[n]
+        defs = self.operands(a.defaults)
+        kwd = [self.tmp(self.expr(d)) if d else "V()" for d in a.kw_defaults]
+        params = [("p_" if p in s.cells else "v_") + cname(p) for p in s.params]
+        cpp = "lambda" if name == "<lambda>" else name
+        self.function(s, cpp, params, body)
+        pos = a.posonlyargs + a.args
+        names = [self.mg(p.arg) for p in pos + a.kwonlyargs]
+        info = f"fi_{s.uid}"
+        b = lambda x: "true" if x else "false"
+        # A plain array: GCC 15 miscompiles static std::vector members here
+        self.infos.append(f"static const int fn_{s.uid}[] = {{{', '.join([self.nid(x) for x in names] + ['0'])}}};")
+        self.infos.append(f"static const FuncInfo {info}{{{cstr(name)}, fn_{s.uid}, {len(pos)}, "
+                          f"{len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, {b(s.is_gen)}}};")
+        cells = [self.cell_ref(d, x) for d, x in s.free]
+        # s.params order: positional, keyword-only, *args, **kwargs = runtime slot order
+        call = f"f{s.uid}_{cname(cpp)}({', '.join(cells + [f'a[{i}]' for i in range(len(params))])})"
+        code = f"return {call};"
+        if s.is_gen:
+            arr = f"const Cell cs[] = {{{', '.join(cells)}}}; " if cells else ""
+            code = f"{arr}return mkgen(f{s.uid}_{cname(cpp)}({'cs' if cells else 'nullptr'}, a), {cstr(name)});"
+        return self.tmp(f"mkfunc(&{info}, [{', '.join(dict.fromkeys(cells))}](const V* a) -> V {{ {code} }}, "
+                        f"{{{', '.join(defs)}}}, {{{', '.join(kwd)}}})")
+
+    def s_FunctionDef(self, n):
+        decs = [self.tmp(self.expr(d)) for d in n.decorator_list]
+        f = self.make_function(n, n.name, lambda: self.stmts(n.body))
+        doc = ast.get_docstring(n, clean=True)
+        if doc is not None and self.uses_doc:
+            self.emit(f"setattr({f}, {self.nid('__doc__')}, {self.const(doc)});")
+        for d in reversed(decs):
+            f = self.tmp(f"callv({d}, {f})")
+        self.store_name(self.mg(n.name), f)
+
+    def s_ClassDef(self, n):
+        s = self.mod.scopes[n]
+        decs = [self.tmp(self.expr(d)) for d in n.decorator_list]
+        bases = self.tmp(self.seq(n.bases), "std::vector<V>")
+        kw = f"kw{self.uid()}"
+        self.emit(f"KW {kw};")
+        for k in n.keywords:
+            if k.arg is None:
+                self.err(self.mod, n, "** in class arguments is not supported")
+            self.emit(f"{kw}.v.emplace_back({self.nid(k.arg)}, {self.expr(k.value)});")
+        ns = f"ns_{s.uid}"
+        self.emit(f"AttrMap {ns};")
+        cell = None
+        if s.class_cell:
+            s.cells.add("__class__")
+            cell = self.cell_ref(s, "__class__")
+            self.emit(f"Cell {cell};")
+        self.emit(f"{ns}.put({self.nid('__module__')}, {self.const(self.modname(self.mod))});")
+        doc = ast.get_docstring(n, clean=True)
+        if doc is not None and self.uses_doc:
+            self.emit(f"{ns}.put({self.nid('__doc__')}, {self.const(doc)});")
+        anns = [st for st in n.body if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name)]
+        if anns:
+            d = self.tmp("dict()")
+            for st in anns:
+                self.emit(f"{d}.as<DictObj>()->put({self.const(st.target.id)}, {self.const(ast.unparse(st.annotation))});")
+            self.emit(f"{ns}.put({self.nid('__annotations__')}, {d});")
+        old_scope, old_cls, old_ctx = self.scope, self.cls, self.f.ctx
+        self.scope, self.cls, self.f.ctx = s, n.name, []
+        self.stmts(n.body)
+        self.scope, self.cls, self.f.ctx = old_scope, old_cls, old_ctx
+        c = self.tmp(f"make_class({cstr(n.name)}, {bases}, {ns}, {'&' + cell if cell else 'nullptr'}, {kw})")
+        for d in reversed(decs):
+            c = self.tmp(f"callv({d}, {c})")
+        self.store_name(self.mg(n.name), c)
+
+    # ---- statements ----
+    def stmts(self, body):
+        for n in body:
+            self.stmt(n)
+
+    def stmt(self, n):
+        if isinstance(n, (ast.Pass, ast.Global, ast.Nonlocal)):
+            return
+        m = getattr(self, "s_" + type(n).__name__, None)
+        if m is None:
+            self.err(self.mod, n, f"{type(n).__name__} is not supported")
+        if n.lineno != self.f.line or not isinstance(n, (ast.Return, ast.Expr)):
+            self.f.line = n.lineno
+            self.emit(f"cur_line = {self.mod.mid << 20 | n.lineno};")
+        # Each statement gets its own block so temporaries die as early as in Python
+        with self.block():
+            m(n)
+
+    def nested(self, body):
+        """Statements that may not execute: names they bind are not certainly bound afterwards."""
+        sure = set(self.f.sure)
+        self.stmts(body)
+        after, self.f.sure = self.f.sure, sure
+        return after
+
+    def s_Expr(self, n):
+        if isinstance(n.value, ast.Constant):
+            return
+        v = self.expr(n.value)
+        if isinstance(n.value, ast.Name):    # may still raise NameError
+            self.emit(f"(void){v};")
+
+    def s_Assign(self, n):
+        t = n.targets[0]
+        if len(n.targets) == 1 and isinstance(t, (ast.Tuple, ast.List)) and isinstance(n.value, (ast.Tuple, ast.List)) \
+                and len(t.elts) == len(n.value.elts) and not any(isinstance(e, ast.Starred) for e in t.elts + n.value.elts):
+            vals = [self.tmp(self.expr(e)) for e in n.value.elts]
+            for e, v in zip(t.elts, vals):
+                self.assign(e, v)
+            return
+        v = self.expr(n.value)
+        if len(n.targets) > 1 or not isinstance(t, ast.Name):
+            v = self.tmp(v)
+        for t in n.targets:
+            self.assign(t, v)
+
+    def assign(self, t, v):
+        if isinstance(t, ast.Name):
+            self.store_name(self.mg(t.id), v)
+        elif isinstance(t, ast.Attribute):
+            self.emit(f"setattr({self.expr(t.value)}, {self.nid(self.mg(t.attr))}, {v});")
+        elif isinstance(t, ast.Subscript):
+            a, b = self.operands([t.value, t.slice])
+            self.emit(f"setitem({a}, {b}, {v});")
+        elif isinstance(t, (ast.Tuple, ast.List)):
+            star = [i for i, e in enumerate(t.elts) if isinstance(e, ast.Starred)]
+            if star:
+                u = self.tmp(f"unpack_star({v}, {star[0]}, {len(t.elts) - star[0] - 1})", "auto")
+            else:
+                u = self.tmp(f"unpack({v}, {len(t.elts)})", "auto")
+            for i, e in enumerate(t.elts):
+                self.assign(e.value if isinstance(e, ast.Starred) else e, f"{u}[{i}]")
+        else:
+            self.err(self.mod, t, "unsupported assignment target")
+
+    def s_AnnAssign(self, n):
+        if n.value:
+            self.assign(n.target, self.tmp(self.expr(n.value)))
+
+    def s_AugAssign(self, n):
+        t, op = n.target, type(n.op)
+
+        def apply(lv, v):
+            self.emit(f"iadd({lv}, {v});" if op is ast.Add else f"iop({OPS[op]}, {lv}, {v});")
+        if isinstance(t, ast.Name):
+            name = self.mg(t.id)
+            lv = self.lvalue(name)
+            cur = self.load_name(name)
+            if lv is None:
+                tv = self.tmp(cur)
+                apply(tv, self.expr(n.value))
+                self.store_name(name, tv)
+            else:
+                if cur != lv:
+                    self.emit(f"{cur};")
+                apply(lv, self.expr(n.value))
+        elif isinstance(t, ast.Attribute):
+            o, i = self.tmp(self.expr(t.value)), self.nid(self.mg(t.attr))
+            tv = self.tmp(f"getattr({o}, {i})")
+            apply(tv, self.expr(n.value))
+            self.emit(f"setattr({o}, {i}, {tv});")
+        else:
+            o, k = self.tmp(self.expr(t.value)), self.tmp(self.expr(t.slice))
+            tv = self.tmp(f"getitem({o}, {k})")
+            apply(tv, self.expr(n.value))
+            self.emit(f"setitem({o}, {k}, {tv});")
+
+    def s_Delete(self, n):
+        for t in n.targets:
+            if isinstance(t, ast.Name):
+                name = self.mg(t.id)
+                cur, lv = self.load_name(name), self.lvalue(name)
+                self.emit(f"{cur};")
+                self.emit(f"{lv} = V();" if lv else f"ns_{self.scope.uid}.erase({self.nid(name)});")
+            elif isinstance(t, ast.Attribute):
+                self.emit(f"delattr({self.expr(t.value)}, {self.nid(self.mg(t.attr))});")
+            elif isinstance(t, ast.Subscript):
+                a, b = self.operands([t.value, t.slice])
+                self.emit(f"delitem({a}, {b});")
+            else:
+                for e in t.elts:
+                    self.s_Delete(ast.Delete([e]))
+
+    def s_If(self, n):
+        if is_type_checking(n.test):
+            self.stmts(n.orelse)
+            return
+        c = self.cond(n.test)
+        with self.block(f"if ({c})"):
+            a = self.nested(n.body)
+        if n.orelse:
+            with self.block("else"):
+                b = self.nested(n.orelse)
+            self.f.sure |= a & b
+
+    # Control flow context: ("loop", break flag or None) or ("fin", id, set of exit codes used)
+    def jump(self, kind, val=None):
+        """Emit return/break/continue, routing through enclosing finally/with blocks."""
+        for c in reversed(self.f.ctx):
+            if c[0] == "fin":
+                code = {"return": 1, "break": 2, "continue": 3}[kind]
+                c[2].add(code)
+                if val:
+                    self.emit(f"r_{c[1]} = {val};")
+                self.emit(f"fl_{c[1]} = {code};")
+                self.emit(f"goto fin_{c[1]};")
+                return
+            if kind != "return":
+                if kind == "break" and c[1]:
+                    self.emit(f"{c[1]} = true;")
+                self.emit(kind + ";")
+                return
+        self.emit(f"{self.ret_kw()} {val};")
+
+    def s_Return(self, n):
+        self.jump("return", self.expr(n.value) if n.value else "V::Nil()")
+
+    def s_Break(self, n):
+        self.jump("break")
+
+    def s_Continue(self, n):
+        self.jump("continue")
+
+    def loop(self, n, run):
+        flag = None
+        if n.orelse:
+            flag = f"brk{self.uid()}"
+            self.emit(f"bool {flag} = false;")
+        self.f.ctx.append(("loop", flag))
+        run()
+        self.f.ctx.pop()
+        if n.orelse:
+            with self.block(f"if (!{flag})"):
+                self.nested(n.orelse)
+
+    def s_While(self, n):
+        def run():
+            with self.block("for (;;)"):
+                c = self.cond(n.test)
+                if c != "true":
+                    self.emit(f"if (!({c})) break;")
+                self.nested(n.body)
+        self.loop(n, run)
+
+    def s_For(self, n):
+        it = f"it{self.uid()}"
+        self.emit(f"ForIter {it}({self.expr(n.iter)});")
+        lv = self.lvalue(self.mg(n.target.id)) if isinstance(n.target, ast.Name) else None
+
+        def run():
+            x = lv
+            if x is None:
+                x = f"x{self.uid()}"
+                self.emit(f"V {x};")
+            with self.block(f"while ({it}.next({x}))"):
+                sure = set(self.f.sure)
+                if lv is None:
+                    self.assign(n.target, x)
+                else:
+                    d = resolve(self.scope, self.mg(n.target.id))
+                    if d is not None and self.mg(n.target.id) not in d.deleted:
+                        self.f.sure.add((d, self.mg(n.target.id)))
+                self.stmts(n.body)
+                self.f.sure = sure
+        self.loop(n, run)
+
+    def s_Assert(self, n):
+        with self.block(f"if (!{self.cond(n.test)})"):
+            m = self.expr(n.msg) if n.msg else None
+            self.emit(f"raise_stmt(callv(E_AssertionError{', ' + m if m else ''}));")
+
+    def s_Raise(self, n):
+        if n.exc is None:
+            self.emit("reraise();")
+        elif n.cause:
+            a, b = self.operands([n.exc, n.cause])
+            self.emit(f"raise_from({a}, {b});")
+        else:
+            self.emit(f"raise_stmt({self.expr(n.exc)});")
+
+    def protected(self, body, cleanup):
+        """Run body; then cleanup(k) on every exit path; then resume the pending exit."""
+        k = self.uid()
+        self.emit(f"int fl_{k} = 0; V r_{k}, ex_{k}; int ln_{k} = 0;")
+        ctx = ("fin", k, set())
+        self.f.ctx.append(ctx)
+        with self.block("try"):
+            body()
+        self.emit(f"catch (PyExc& e) {{ ex_{k} = e.v; ln_{k} = e.line; }}")
+        self.f.ctx.pop()
+        self.emit(f"fin_{k}:;" if ctx[2] else ";")
+        with self.block():
+            cleanup(k)
+        for code, kind in ((1, "return"), (2, "break"), (3, "continue")):
+            if code in ctx[2]:
+                with self.block(f"if (fl_{k} == {code})"):
+                    self.jump(kind, f"r_{k}" if code == 1 else None)
+
+    def s_Try(self, n):
+        if not n.finalbody:
+            self.try_except(n)
+            return
+
+        def cleanup(k):
+            self.stmts(n.finalbody)
+            self.emit(f"if (ex_{k}.set()) throw PyExc(ex_{k}, ln_{k});")
+        self.protected(lambda: self.try_except(n) if n.handlers else self.nested(n.body), cleanup)
+
+    s_TryStar = lambda self, n: self.err(self.mod, n, "except* is not supported yet")
+
+    def try_except(self, n):
+        k = self.uid()
+        self.emit(f"V ex_{k}; int ln_{k} = 0;")
+        with self.block("try"):
+            self.nested(n.body)
+        self.emit(f"catch (PyExc& e) {{ ex_{k} = e.v; ln_{k} = e.line; }}")
+        with self.block(f"if (ex_{k}.set())"):
+            self.emit(f"ExcScope sc_{k}(ex_{k}); bool hd_{k} = false;")
+            for h in n.handlers:
+                self.emit(f"if (!hd_{k}) {{")
+                self.f.ind += 1
+                c = f"exc_match(ex_{k}, {self.expr(h.type)})" if h.type else "true"
+                with self.block(f"if ({c})"):
+                    self.emit(f"hd_{k} = true;")
+                    sure = set(self.f.sure)
+                    if h.name:
+                        self.store_name(self.mg(h.name), f"ex_{k}")
+                    self.stmts(h.body)
+                    if h.name:
+                        lv = self.lvalue(self.mg(h.name))
+                        if lv:
+                            self.emit(f"{lv} = V();")
+                    self.f.sure = sure
+                self.f.ind -= 1
+                self.emit("}")
+            self.emit(f"if (!hd_{k}) throw PyExc(ex_{k}, ln_{k});")
+        if n.orelse:
+            with self.block("else"):
+                self.nested(n.orelse)
+
+    def s_With(self, n, i=0):
+        item = n.items[i]
+        cm = self.tmp(self.expr(item.context_expr))
+        en = self.tmp(f"callm({cm}, {self.nid('__enter__')})")
+        ex = self.nid("__exit__")
+
+        def body():
+            sure = set(self.f.sure)
+            if item.optional_vars:
+                self.assign(item.optional_vars, en)
+            if i + 1 < len(n.items):
+                with self.block():
+                    self.s_With(n, i + 1)
+            else:
+                self.stmts(n.body)
+            self.f.sure = sure
+
+        def cleanup(k):
+            with self.block(f"if (ex_{k}.set())"):
+                self.emit(f"ExcScope sc(ex_{k});")
+                self.emit(f"if (!truth(callm({cm}, {ex}, type_of(ex_{k}), ex_{k}, Nil_))) throw PyExc(ex_{k}, ln_{k});")
+            self.emit(f"else callm({cm}, {ex}, Nil_, Nil_, Nil_);")
+        self.protected(body, cleanup)
+
+    # ---- imports ----
+    def modname(self, m):
+        return "__main__" if m is self.main else m.name
+
+    def modref(self, name):
+        return f"native_module({cstr(name)})" if name in NATIVE_MODULES and name not in self.modules \
+            else f"imp_{self.modules[name].mid}()"
+
+    def import_module(self, name):
+        parts = name.split(".")
+        top = self.tmp(self.modref(parts[0]))
+        cur = top
+        for i in range(1, len(parts)):
+            sub = self.tmp(self.modref(".".join(parts[:i + 1])))
+            if parts[0] not in NATIVE_MODULES:
+                self.emit(f"setattr({cur}, {self.nid(parts[i])}, {sub});")
+            cur = sub
+        return top, cur
+
+    def missing(self, n):
+        name = getattr(n, "viper_missing", None)
+        if name:
+            self.emit(f"raise(E_ModuleNotFoundError, {cstr(f'No module named {name!r}')});")
+        return name
+
+    def s_Import(self, n):
+        if self.missing(n):
+            return
+        for a in n.names:
+            top, leaf = self.import_module(a.name)
+            self.store_name(self.mg(a.asname or a.name.split(".")[0]), leaf if a.asname else top)
+
+    def s_ImportFrom(self, n):
+        if self.missing(n):
+            return
+        name = self.absname(self.mod, n)
+        if name == "__future__":
+            for a in n.names:
+                self.store_name(a.asname or a.name, "Nil_")
+            return
+        _, m = self.import_module(name)
+        names = [(a.name, a.asname or a.name) for a in n.names]
+        if names[0][0] == "*":
+            names = [(x, x) for x in self.star_names(self.mod, n)]
+        for src, dst in names:
+            sub = f"{name}.{src}"
+            if sub in self.modules:
+                s = self.tmp(self.modref(sub))
+                self.emit(f"{{ V o; if (!try_getattr({m}, {self.nid(src)}, o)) setattr({m}, {self.nid(src)}, {s}); }}")
+            t = f"t{self.uid()}"
+            self.emit(f"V {t};")
+            msg = cstr(f"cannot import name {src!r} from {name!r}")
+            fail = ";" if n.names[0].name == "*" else f"raise(E_ImportError, {msg});"
+            self.emit(f"if (!try_getattr({m}, {self.nid(src)}, {t})) {fail}")
+            self.store_name(self.mg(dst), t)
+
+    # ---- match ----
+    def s_Match(self, n):
+        subj = self.tmp(self.expr(n.subject))
+        done = self.tmp("false", "bool")
+        for c in n.cases:
+            with self.block(f"if (!{done})"):
+                sure = set(self.f.sure)
+                ok = self.tmp("true", "bool")
+                self.pattern(c.pattern, subj, ok)
+                if c.guard:
+                    with self.block(f"if ({ok})"):
+                        self.emit(f"{ok} = {self.cond(c.guard)};")
+                with self.block(f"if ({ok})"):
+                    self.emit(f"{done} = true;")
+                    self.stmts(c.body)
+                self.f.sure = sure
+
+    def test(self, ok, code):
+        self.emit(f"if ({ok}) {ok} = {code};")
+
+    def pattern(self, p, v, ok):
+        """Clear `ok` if the pattern does not match; bind captures as it goes."""
+        if isinstance(p, ast.MatchValue):
+            with self.block(f"if ({ok})"):
+                self.emit(f"{ok} = eq({v}, {self.expr(p.value)});")
+        elif isinstance(p, ast.MatchSingleton):
+            self.test(ok, f"is_({v}, {self.const(p.value)})")
+        elif isinstance(p, ast.MatchAs):
+            if p.pattern:
+                self.pattern(p.pattern, v, ok)
+            if p.name:
+                with self.block(f"if ({ok})"):
+                    self.store_name(self.mg(p.name), v)
+                self.f.sure.discard((resolve(self.scope, self.mg(p.name)), self.mg(p.name)))
+        elif isinstance(p, ast.MatchOr):
+            r = self.tmp("false", "bool")
+            for q in p.patterns:
+                with self.block(f"if ({ok} && !{r})"):
+                    o = self.tmp("true", "bool")
+                    self.pattern(q, v, o)
+                    self.emit(f"{r} = {o};")
+            self.test(ok, r)
+        elif isinstance(p, ast.MatchSequence):
+            star = [i for i, q in enumerate(p.patterns) if isinstance(q, ast.MatchStar)]
+            k = len(p.patterns)
+            self.test(ok, f"is_seq({v}) && len({v}) {'>=' if star else '=='} {k - len(star)}")
+            with self.block(f"if ({ok})"):
+                u = self.tmp(f"unpack_star({v}, {star[0]}, {k - star[0] - 1})" if star else f"to_vec({v})", "auto")
+                for i, q in enumerate(p.patterns):
+                    if isinstance(q, ast.MatchStar):
+                        if q.name:
+                            with self.block(f"if ({ok})"):
+                                self.store_name(self.mg(q.name), f"{u}[{i}]")
+                            self.f.sure.discard((resolve(self.scope, self.mg(q.name)), self.mg(q.name)))
+                    else:
+                        self.pattern(q, f"{u}[{i}]", ok)
+        elif isinstance(p, ast.MatchMapping):
+            self.test(ok, f"is_map({v})")
+            with self.block(f"if ({ok})"):
+                keys = [self.tmp(self.expr(k)) for k in p.keys]
+                for k, q in zip(keys, p.patterns):
+                    x = f"t{self.uid()}"
+                    self.emit(f"V {x};")
+                    self.test(ok, f"map_get({v}, {k}, {x})")
+                    self.pattern(q, x, ok)
+                if p.rest:
+                    with self.block(f"if ({ok})"):
+                        self.store_name(self.mg(p.rest), f"map_rest({v}, {{{', '.join(keys)}}})")
+                    self.f.sure.discard((resolve(self.scope, self.mg(p.rest)), self.mg(p.rest)))
+        elif isinstance(p, ast.MatchClass):
+            with self.block(f"if ({ok})"):
+                c = self.tmp(self.expr(p.cls))
+                self.emit(f"{ok} = match_class({v}, {c});")
+                builtin = isinstance(p.cls, ast.Name) and p.cls.id in (
+                    "bool", "bytearray", "bytes", "dict", "float", "frozenset", "int", "list", "set", "str", "tuple")
+                if p.patterns and builtin:
+                    self.pattern(p.patterns[0], v, ok)
+                elif p.patterns:
+                    a = self.tmp(f"match_args({c})")
+                    self.emit(f"if ({ok} && len({a}) < {len(p.patterns)}) raise(E_TypeError, \"too many positional sub-patterns\");")
+                    for i, q in enumerate(p.patterns):
+                        x = f"t{self.uid()}"
+                        self.emit(f"V {x};")
+                        self.test(ok, f"try_getattr({v}, intern(to_str(getitem({a}, V::Int({i})))), {x})")
+                        self.pattern(q, x, ok)
+                for name, q in zip(p.kwd_attrs, p.kwd_patterns):
+                    x = f"t{self.uid()}"
+                    self.emit(f"V {x};")
+                    self.test(ok, f"try_getattr({v}, {self.nid(name)}, {x})")
+                    self.pattern(q, x, ok)
+        else:
+            self.err(self.mod, p, f"{type(p).__name__} is not supported")
+
+    # ---- driver ----
+    def compile_module(self, m):
+        self.mod, self.cls = m, None
+        m.direct = {st.name: st for st in m.tree.body
+                    if isinstance(st, ast.FunctionDef) and not st.decorator_list and m.scope.bound.get(st.name) == 1
+                    and not (st.args.posonlyargs or st.args.kwonlyargs or st.args.vararg or st.args.kwarg)
+                    and not m.scopes[st].is_gen}
+        self.f, self.scope = Fn(m.scope), m.scope
+        self.emit(f"{self.gvar('__name__')} = {self.const(self.modname(m))};")
+        self.emit(f"{self.gvar('__file__')} = {self.const(m.path.name)};")
+        self.emit(f"{self.gvar('__doc__')} = {self.const(ast.get_docstring(m.tree))};")
+        self.stmts(m.tree.body)
+        for name in m.scope.bound:
+            self.protos.append(f"static V {self.gvar(name)};")
+        pairs = ", ".join(f"{{{cstr(x)}, &{self.gvar(x)}}}" for x in m.scope.bound)
+        self.protos.append(f"static const V& imp_{m.mid}();")
+        self.bodies.append(
+            f"static void run_{m.mid}() {{\n" + "\n".join(self.f.lines) + "\n}\n"
+            f"static const V& imp_{m.mid}() {{\n    static V m;\n    if (!m.set()) {{\n"
+            f"        m = new_module({cstr(m.name)}, {{{pairs}}});\n        Frame fr; run_{m.mid}();\n    }}\n    return m;\n}}\n")
+
+    def compile(self):
+        self.builtins_used = set()
+        name = self.main_path.stem
+        self.main = self.load(name, self.main_path)
+        self.uses_doc = any(isinstance(x, ast.Attribute) and x.attr == "__doc__"
+                            for m in self.order for x in ast.walk(m.tree) if m.path.parent != PYLIB)
+        for m in self.order:
+            self.compile_module(m)
+        out = ["using namespace vp;", "static const V Nil_ = V::Nil(), True_ = V::Bool(true), False_ = V::Bool(false), Undef_;"]
+        out += [f"static const int {v} = intern({cstr(k)});" for k, v in self.name_ids.items()]
+        out += [f"static V {v};" for v in self.consts.values()]
+        out += [f"static V b_{b};" for b in sorted(self.builtins_used)]
+        out += self.protos + self.infos + [""] + self.bodies
+        out += ["static void program() {"] + self.const_lines
+        out += [f"    b_{b} = bi(\"{b}\");" for b in sorted(self.builtins_used)]
+        files = ", ".join(cstr(m.path.name) for m in self.modules.values())
+        out += [f"    imp_{self.main.mid}();", "}", "",
+                f"int main(int argc, char** argv) {{ return run_main(argc, argv, program, {{{files}}}); }}", ""]
+        return "\n".join(out)
+
+
+def translate(path, search=None):
+    """Return (C++ source without the runtime include, list of warnings)."""
+    old = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(old, 20000))
+    try:
+        c = Compiler(path, search)
+        try:
+            return c.compile(), c.warnings
+        except SyntaxError as e:
+            raise CompileError(f"{e.filename}:{e.lineno}: {e.msg}") from e
+    finally:
+        sys.setrecursionlimit(old)

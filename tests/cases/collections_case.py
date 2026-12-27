@@ -1,0 +1,25 @@
+l = [3, 1, 2]; l.sort(); print(l, l.index(2), l.count(1), l.pop(0), l, l.insert(1, 9), l, l.extend([4, 5]), l[-1], l[1:3], l[::-1], l[::2])
+l[1:2] = [7, 7, 7]; print(l); l[::2] = [0] * len(l[::2]); print(l); del l[0]; del l[1:3]; print(l, [1, 2] + [3], [0] * 3, [1, 2] == [1, 2], [1, 2] < [1, 3], [] or "e")
+m = [[0] * 2 for _ in range(2)]; m[0][1] = 5; print(m); n = [[0] * 2] * 2; n[0][0] = 1; print(n)
+r = l; r.append("same"); print(l is r, l); l += [1]; print(r); l = l + [2]; print(r)
+rr = []; rr.append(rr); print(rr)
+d = {"b": 1, "a": 2}; d["c"] = 3; del d["b"]; d["b"] = 4; print(d, list(d), d.get("z"), d.get("z", 0), d.pop("a"), d.pop("zz", None), d.setdefault("n", []), d.items(), d.keys(), d.values(), len(d), "c" in d)
+d.update({"x": 1}, y=2); print(d, {**d, "x": 5}, d | {"q": 1}, dict([("a", 1)]), dict(a=1), dict.fromkeys("ab", 0), d.popitem(), sorted(d, key=str), d == dict(d))
+for k, v in d.items(): print(k, v, end=";")
+print()
+try:
+    for k in d: d[k + "!"] = 1
+except RuntimeError as e: print(e)
+s = {3, 1, 2}; s.add(5); s.discard(9); print(s, s | {9}, s & {1, 2}, s - {1}, s ^ {1, 10}, {1} <= s, s.issuperset({1}), len(s), 3 in s, {1, 2} == {2, 1}, frozenset({1}) == {1})
+print({i * 7 % 101 for i in range(30)}, set(range(50, 0, -3)), {100, 5, 33, 64, 8, 0, 72}); s.remove(1); print(s.pop(), s)
+try: s.remove(77)
+except KeyError as e: print("KeyError", e)
+t = (1, 2, 3); print(t[0], t[1:], t + (4,), t * 2, (1,), (), len(t), 2 in t, t.index(3), hash((1, 2)), tuple("ab"), t < (1, 3))
+print(list(range(10, 0, -3)), range(5)[2], range(10)[2:5], len(range(0, 10, 3)), 4 in range(0, 10, 2), list(zip(*[(1, 2), (3, 4)])), sorted([(2, "b"), (1, "z"), (2, "a")]), sorted({"b": 1, "a": 2}.items(), key=lambda kv: kv[1]))
+print([x for x in range(20) if x % 2 if x % 3], [(i, j) for i in range(3) for j in range(i)], [*range(3), *"ab"], {**{"a": 1}, "b": 2}, sum([[1], [2]], []), [a for a, *b in [(1, 2, 3)]])
+matrix = [[1, 2, 3], [4, 5, 6]]; print([list(r) for r in zip(*matrix)], [x for r in matrix for x in r], max(matrix), min((3, "c"), (1, "z")))
+words = "the quick brown fox jumps over the lazy dog the end".split(); freq = {}
+for w in words: freq[w] = freq.get(w, 0) + 1
+print(sorted(freq.items(), key=lambda p: (-p[1], p[0]))[:3])
+x = [1, 2, 3, 4]; print(x[1:-1], x[-3:], x[:100], x[5:], x[3:1:-1]); y = x[:]; y[0] = 9; print(x, y, x.copy() is x); x.clear(); print(x, list(map(str, y)), list("abc"), any([]), "a" if x else "b")
+import copy; o = [[1], {"a": [2]}]; c1 = copy.copy(o); c2 = copy.deepcopy(o); o[0].append(5); print(c1, c2)

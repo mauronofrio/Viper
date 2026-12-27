@@ -1,0 +1,422 @@
+// Interning, big integers, numbers, text conversion, hashing, containers.
+int intern(const std::string& s) {
+    static std::unordered_map<std::string, int>* m = new std::unordered_map<std::string, int>();
+    auto it = m->find(s);
+    if (it != m->end()) return it->second;
+    int id = (int)names().size();
+    names().push_back(s); (*m)[s] = id;
+    return id;
+}
+const std::string& name_str(int id) { return names()[id]; }
+V name_val(int id) {
+    static std::vector<V>* c = new std::vector<V>();
+    if ((int)c->size() <= id) c->resize(id + 64);
+    if (!(*c)[id].set()) (*c)[id] = str(names()[id]);
+    return (*c)[id];
+}
+static int id_of(const V& s) {
+    if (!s.is(K_STR)) raise(E_TypeError, "attribute name must be string, not '" + tname(s) + "'");
+    return intern(s.as<StrObj>()->s);
+}
+
+static int64_t u8len(const std::string& s) { int64_t n = 0; for (unsigned char c : s) n += (c & 0xC0) != 0x80; return n; }
+StrObj::StrObj(std::string x) : Obj(K_STR), s(std::move(x)), len(u8len(s)) {}
+V str(std::string s) { return V(new StrObj(std::move(s))); }
+V bytes(std::string s) { return V(new BytesObj(std::move(s))); }
+V list(std::vector<V> v) { auto l = new ListObj; l->v = std::move(v); return V(l); }
+V tuple(std::vector<V> v) { auto l = new TupleObj; l->v = std::move(v); return V(l); }
+V dict() { return V(new DictObj); }
+V set_(bool frozen) { auto s = new SetObj; s->frozen = frozen; return V(s); }
+V set_const(std::vector<V> v) {
+    V a = set_(); for (auto& x : v) a.as<SetObj>()->add(x);
+    if (v.size() < 3) return a;
+    V b = set_(); b.as<SetObj>()->merge(*a.as<SetObj>()); return b;
+}
+V slice(const V& a, const V& b, const V& s) { auto o = new SliceObj; o->a = a; o->b = b; o->s = s; return V(o); }
+RangeObj::RangeObj(int64_t x, int64_t y, int64_t z) : Obj(K_RANGE), a(x), b(y), s(z) {
+    __int128 d = z > 0 ? (__int128)y - x : (__int128)x - y; uint64_t st = z > 0 ? (uint64_t)z : 0 - (uint64_t)z;
+    n = d <= 0 ? 0 : (int64_t)((d - 1) / st + 1);
+}
+static inline const std::string& S(const V& v) { return v.as<StrObj>()->s; }
+static inline std::vector<V>& L(const V& v) { return v.as<ListObj>()->v; }
+static inline std::vector<V>& T(const V& v) { return v.as<TupleObj>()->v; }
+
+static void put_u8(std::string& o, uint32_t c) {
+    if (c < 0x80) o += (char)c;
+    else if (c < 0x800) { o += (char)(0xC0 | c >> 6); o += (char)(0x80 | (c & 63)); }
+    else if (c < 0x10000) { o += (char)(0xE0 | c >> 12); o += (char)(0x80 | ((c >> 6) & 63)); o += (char)(0x80 | (c & 63)); }
+    else { o += (char)(0xF0 | c >> 18); o += (char)(0x80 | ((c >> 12) & 63)); o += (char)(0x80 | ((c >> 6) & 63)); o += (char)(0x80 | (c & 63)); }
+}
+static uint32_t get_u8(const std::string& s, size_t& p) {
+    unsigned char c = s[p++];
+    if (c < 0x80) return c;
+    int n = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1; uint32_t r = c & (0x3F >> n);
+    while (n-- && p < s.size()) r = r << 6 | (s[p++] & 0x3F);
+    return r;
+}
+static std::vector<uint32_t> cps(const std::string& s) { std::vector<uint32_t> r; for (size_t p = 0; p < s.size();) r.push_back(get_u8(s, p)); return r; }
+static size_t u8off(const std::string& s, int64_t i) { size_t p = 0; while (i > 0 && p < s.size()) { ++p; while (p < s.size() && (s[p] & 0xC0) == 0x80) ++p; --i; } return p; }
+static V chr_v(uint32_t c) {
+    static V cache[128];
+    if (c < 128) { if (!cache[c].set()) cache[c] = str(std::string(1, (char)c)); return cache[c]; }
+    std::string o; put_u8(o, c); return str(o);
+}
+static std::string substr_u(const StrObj* s, int64_t a, int64_t b) {
+    if (a >= b) return "";
+    if (s->ascii()) return s->s.substr(a, b - a);
+    size_t p = u8off(s->s, a); size_t q = p;
+    for (int64_t k = a; k < b; ++k) { ++q; while (q < s->s.size() && (s->s[q] & 0xC0) == 0x80) ++q; }
+    return s->s.substr(p, q - p);
+}
+
+// ---------- big integers ----------
+struct Big { bool neg = false; std::vector<uint32_t> d; };
+static void trim(Big& a) { while (!a.d.empty() && !a.d.back()) a.d.pop_back(); if (a.d.empty()) a.neg = false; }
+static Big big_i(int64_t v) { Big r; r.neg = v < 0; uint64_t u = v < 0 ? 0 - (uint64_t)v : (uint64_t)v; while (u) { r.d.push_back((uint32_t)u); u >>= 32; } return r; }
+static bool is_int(const V& v) { return v.t == INT || v.t == BOOL || v.is(K_BIG); }
+static bool is_num(const V& v) { return v.t == FLOAT || is_int(v); }
+static int64_t small(const V& v) { return v.t == BOOL ? (int64_t)v.b : v.i; }
+static Big to_big(const V& v) { if (v.is(K_BIG)) { auto b = v.as<BigObj>(); return Big{b->neg, b->d}; } return big_i(small(v)); }
+static V from_big(Big a) {
+    trim(a);
+    if (a.d.size() <= 2) {
+        uint64_t u = 0; for (size_t i = a.d.size(); i--;) u = u << 32 | a.d[i];
+        if (!a.neg && u <= (uint64_t)INT64_MAX) return V::Int((int64_t)u);
+        if (a.neg && u <= (uint64_t)INT64_MAX + 1) return V::Int((int64_t)(0 - u));
+    }
+    auto o = new BigObj; o->neg = a.neg; o->d = std::move(a.d); return V(o);
+}
+static int mcmp(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+    if (a.size() != b.size()) return a.size() < b.size() ? -1 : 1;
+    for (size_t i = a.size(); i--;) if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    return 0;
+}
+static std::vector<uint32_t> madd(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+    std::vector<uint32_t> r; uint64_t c = 0;
+    for (size_t i = 0; i < std::max(a.size(), b.size()) || c; ++i) { c += (i < a.size() ? a[i] : 0ull) + (i < b.size() ? b[i] : 0ull); r.push_back((uint32_t)c); c >>= 32; }
+    return r;
+}
+static std::vector<uint32_t> msub(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+    std::vector<uint32_t> r(a.size()); int64_t c = 0;
+    for (size_t i = 0; i < a.size(); ++i) { c += (int64_t)a[i] - (i < b.size() ? b[i] : 0); r[i] = (uint32_t)c; c >>= 32; }
+    return r;
+}
+static Big badd(const Big& a, const Big& b) {
+    Big r;
+    if (a.neg == b.neg) { r.d = madd(a.d, b.d); r.neg = a.neg; }
+    else { int c = mcmp(a.d, b.d); if (c >= 0) { r.d = msub(a.d, b.d); r.neg = a.neg; } else { r.d = msub(b.d, a.d); r.neg = b.neg; } }
+    trim(r); return r;
+}
+static Big bneg(Big a) { if (!a.d.empty()) a.neg = !a.neg; return a; }
+static Big bmul(const Big& a, const Big& b) {
+    Big r; r.d.assign(a.d.size() + b.d.size(), 0); r.neg = a.neg != b.neg;
+    for (size_t i = 0; i < a.d.size(); ++i) {
+        uint64_t c = 0;
+        for (size_t j = 0; j < b.d.size(); ++j) { c += (uint64_t)a.d[i] * b.d[j] + r.d[i + j]; r.d[i + j] = (uint32_t)c; c >>= 32; }
+        r.d[i + b.d.size()] = (uint32_t)c;
+    }
+    trim(r); return r;
+}
+static uint32_t mdivs(std::vector<uint32_t>& a, uint32_t m) {
+    uint64_t r = 0; for (size_t i = a.size(); i--;) { r = r << 32 | a[i]; a[i] = (uint32_t)(r / m); r %= m; }
+    while (!a.empty() && !a.back()) a.pop_back();
+    return (uint32_t)r;
+}
+static void mdivmod(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, std::vector<uint32_t>& q, std::vector<uint32_t>& r) {
+    if (mcmp(a, b) < 0) { q.clear(); r = a; return; }
+    if (b.size() == 1) { q = a; uint32_t x = mdivs(q, b[0]); r.clear(); if (x) r.push_back(x); return; }
+    int s = __builtin_clz(b.back()); size_t n = b.size(), m = a.size() - n;     // Knuth algorithm D
+    std::vector<uint32_t> u(a.size() + 1), v(n);
+    for (size_t i = n; i--;) v[i] = b[i] << s | (s && i ? b[i - 1] >> (32 - s) : 0);
+    u[a.size()] = s ? a.back() >> (32 - s) : 0;
+    for (size_t i = a.size(); i--;) u[i] = a[i] << s | (s && i ? a[i - 1] >> (32 - s) : 0);
+    q.assign(m + 1, 0);
+    for (size_t j = m + 1; j--;) {
+        uint64_t num = (uint64_t)u[j + n] << 32 | u[j + n - 1], qh = num / v[n - 1], rh = num % v[n - 1];
+        while (qh >> 32 || qh * v[n - 2] > (rh << 32 | u[j + n - 2])) { --qh; rh += v[n - 1]; if (rh >> 32) break; }
+        int64_t bor = 0; uint64_t car = 0;
+        for (size_t i = 0; i < n; ++i) { uint64_t p = qh * v[i] + car; car = p >> 32; int64_t t = (int64_t)u[i + j] - (int64_t)(uint32_t)p + bor; u[i + j] = (uint32_t)t; bor = t >> 32; }
+        int64_t t = (int64_t)u[j + n] - (int64_t)car + bor; u[j + n] = (uint32_t)t;
+        if (t < 0) { --qh; uint64_t c = 0; for (size_t i = 0; i < n; ++i) { c += (uint64_t)u[i + j] + v[i]; u[i + j] = (uint32_t)c; c >>= 32; } u[j + n] += (uint32_t)c; }
+        q[j] = (uint32_t)qh;
+    }
+    r.assign(n, 0); for (size_t i = 0; i < n; ++i) r[i] = u[i] >> s | (s ? (uint32_t)((uint64_t)u[i + 1] << (32 - s)) : 0);
+}
+static void bdivmod(const Big& a, const Big& b, Big& q, Big& r) {      // floor semantics
+    mdivmod(a.d, b.d, q.d, r.d); q.neg = a.neg != b.neg; r.neg = a.neg; trim(q); trim(r);
+    if (!r.d.empty() && a.neg != b.neg) { q = badd(q, big_i(-1)); r = badd(r, b); }
+}
+static std::string bstr(Big a, unsigned base = 10) {
+    if (a.d.empty()) return "0";
+    uint32_t chunk = base; int nd = 1; while ((uint64_t)chunk * base < (1ull << 32)) { chunk *= base; ++nd; }
+    std::string s;
+    while (!a.d.empty()) { uint32_t r = mdivs(a.d, chunk); for (int i = 0; i < nd && (r || !a.d.empty()); ++i) { s += "0123456789abcdefghijklmnopqrstuvwxyz"[r % base]; r /= base; } }
+    if (a.neg) s += '-';
+    std::reverse(s.begin(), s.end()); return s;
+}
+static size_t bbits(const Big& a) { return a.d.empty() ? 0 : a.d.size() * 32 - __builtin_clz(a.d.back()); }
+static double bdbl(const Big& a) {
+    size_t n = bbits(a); if (!n) return 0;
+    if (n > 1024) raise(E_OverflowError, "int too large to convert to float");
+    uint64_t m = 0; int64_t sh = n > 64 ? (int64_t)n - 64 : 0; bool sticky = false;
+    for (size_t i = 0; i < a.d.size() * 32; ++i) { bool bit = a.d[i / 32] >> (i % 32) & 1; if ((int64_t)i < sh) sticky |= bit; else if (bit) m |= 1ull << (i - sh); }
+    if (sticky) m |= 1;
+    double r = std::ldexp((double)m, (int)sh);
+    if (std::isinf(r)) raise(E_OverflowError, "int too large to convert to float");
+    return a.neg ? -r : r;
+}
+static V int_from_double(double d) {
+    if (std::isnan(d)) raise(E_ValueError, "cannot convert float NaN to integer");
+    if (std::isinf(d)) raise(E_OverflowError, "cannot convert float infinity to integer");
+    d = std::trunc(d); if (std::fabs(d) < 9e18) return V::Int((int64_t)d);
+    int e; double m = std::frexp(std::fabs(d), &e); uint64_t u = (uint64_t)std::ldexp(m, 64); e -= 64;
+    Big r; r.d.assign(e / 32, 0); __uint128_t w = (__uint128_t)u << (e % 32);
+    while (w) { r.d.push_back((uint32_t)w); w >>= 32; }
+    r.neg = d < 0; return from_big(r);
+}
+static double num(const V& v) {
+    if (v.t == FLOAT) return v.f;
+    if (v.is(K_BIG)) return bdbl(to_big(v));
+    if (v.t == INT || v.t == BOOL) return (double)small(v);
+    V r; if (v.is(K_INST) && user_dunder(v, "__float__", r)) return num(r);
+    if (v.is(K_INST) && user_dunder(v, "__index__", r)) return num(r);
+    if (&uw(v) != &v) return num(uw(v));
+    raise(E_TypeError, "must be real number, not " + tname(v));
+}
+static int64_t index_of(const V& v0, const char* what = nullptr) {
+    const V& v = uw(v0);
+    if (v.t == INT) return v.i;
+    if (v.t == BOOL) return v.b;
+    if (v.is(K_BIG)) return v.as<BigObj>()->neg ? INT64_MIN : INT64_MAX;
+    V r; if (v.is(K_INST) && user_dunder(v, "__index__", r)) return index_of(r);
+    raise(E_TypeError, what ? std::string(what) : "'" + tname(v) + "' object cannot be interpreted as an integer");
+}
+static bool parse_int(std::string s, int base, V& out) {
+    size_t a = s.find_first_not_of(" \t\n\r\f\v"); if (a == std::string::npos) return false;
+    s = s.substr(a, s.find_last_not_of(" \t\n\r\f\v") - a + 1);
+    bool neg = false; size_t p = 0; if (s[0] == '-' || s[0] == '+') { neg = s[0] == '-'; p = 1; }
+    bool pre = false;
+    if (p + 1 < s.size() && s[p] == '0') { char c = (char)std::tolower(s[p + 1]); int b = c == 'x' ? 16 : c == 'o' ? 8 : c == 'b' ? 2 : 0; if (b && (base == 0 || base == b)) { base = b; p += 2; pre = true; } }
+    if (base == 0) base = 10;
+    if (pre && p < s.size() && s[p] == '_') ++p;
+    if (p >= s.size()) return false;
+    Big r; int64_t acc = 0; bool isbig = false, us = true;
+    for (; p < s.size(); ++p) {
+        char c = (char)std::tolower(s[p]);
+        if (c == '_') { if (us) return false; us = true; continue; }
+        us = false; int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'z' ? c - 'a' + 10 : 99;
+        if (v >= base) return false;
+        if (!isbig) { int64_t t; if (__builtin_mul_overflow(acc, base, &t) || __builtin_add_overflow(t, v, &t)) { isbig = true; r = big_i(acc); } else { acc = t; continue; } }
+        uint64_t c2 = v; for (auto& x : r.d) { c2 += (uint64_t)x * base; x = (uint32_t)c2; c2 >>= 32; } if (c2) r.d.push_back((uint32_t)c2);
+    }
+    if (us) return false;
+    if (isbig) { r.neg = neg; out = from_big(r); } else out = V::Int(neg ? -acc : acc);
+    return true;
+}
+V bigint(const char* dec) { V r; parse_int(dec, 10, r); return r; }
+
+static std::string float_repr(double d) {
+    if (std::isnan(d)) return "nan";
+    if (std::isinf(d)) return d < 0 ? "-inf" : "inf";
+    if (d == 0) return std::signbit(d) ? "-0.0" : "0.0";
+    char buf[64]; auto r = std::to_chars(buf, buf + 64, d, std::chars_format::scientific); std::string s(buf, r.ptr);
+    bool neg = s[0] == '-'; if (neg) s.erase(0, 1);
+    size_t e = s.find('e'); int ex = std::atoi(s.c_str() + e + 1); std::string dg = s.substr(0, e); if (dg.size() > 1) dg.erase(1, 1);
+    std::string o;
+    if (ex < -4 || ex >= 16) { o = dg.substr(0, 1); if (dg.size() > 1) o += "." + dg.substr(1); char t[16]; std::snprintf(t, 16, "e%c%02d", ex < 0 ? '-' : '+', std::abs(ex)); o += t; }
+    else if (ex < 0) o = "0." + std::string(-ex - 1, '0') + dg;
+    else if ((int)dg.size() <= ex + 1) o = dg + std::string(ex + 1 - dg.size(), '0') + ".0";
+    else o = dg.substr(0, ex + 1) + "." + dg.substr(ex + 1);
+    return (neg ? "-" : "") + o;
+}
+static std::string int_str(const V& v, int base = 10) {
+    if (v.is(K_BIG)) return bstr(to_big(v), base);
+    if (base == 10) return std::to_string(small(v));
+    return bstr(big_i(small(v)), base);
+}
+static std::string str_repr(const std::string& s) {
+    char q = s.find('\'') != std::string::npos && s.find('"') == std::string::npos ? '"' : '\''; std::string o(1, q);
+    for (size_t p = 0; p < s.size();) {
+        size_t st = p; uint32_t c = get_u8(s, p); char t[16];
+        if (c == (uint32_t)q || c == '\\') { o += '\\'; o += (char)c; }
+        else if (c == '\n') o += "\\n"; else if (c == '\r') o += "\\r"; else if (c == '\t') o += "\\t";
+        else if (c < 32 || (c >= 127 && c < 161) || c == 173) { std::snprintf(t, 16, "\\x%02x", c); o += t; }
+        else o += s.substr(st, p - st);
+    }
+    return o + q;
+}
+static std::string bytes_repr(const std::string& s) {
+    char q = s.find('\'') != std::string::npos && s.find('"') == std::string::npos ? '"' : '\''; std::string o = std::string("b") + q;
+    for (unsigned char c : s) { char t[8];
+        if (c == (unsigned char)q || c == '\\') { o += '\\'; o += (char)c; } else if (c == '\n') o += "\\n"; else if (c == '\r') o += "\\r"; else if (c == '\t') o += "\\t";
+        else if (c < 32 || c > 126) { std::snprintf(t, 8, "\\x%02x", c); o += t; } else o += (char)c; }
+    return o + q;
+}
+
+// ---------- hashing / equality ----------
+static const uint64_t HM = (1ull << 61) - 1;
+static int64_t hash_double(double d) {
+    if (std::isinf(d)) return d > 0 ? 314159 : -314159;
+    if (std::isnan(d)) return 0;
+    int e; double m = std::frexp(d, &e); int sg = 1; if (m < 0) { sg = -1; m = -m; }
+    uint64_t x = 0;
+    while (m != 0) { x = ((x << 28) & HM) | x >> 33; m *= 268435456.0; e -= 28; uint64_t y = (uint64_t)m; m -= (double)y; x += y; if (x >= HM) x -= HM; }
+    e = e >= 0 ? e % 61 : 60 - ((-1 - e) % 61); x = ((x << e) & HM) | x >> (61 - e);
+    int64_t r = (int64_t)x * sg; return r == -1 ? -2 : r;
+}
+int64_t hash(const V& v) {
+    switch (v.t) {
+        case INT: { uint64_t u = v.i < 0 ? 0 - (uint64_t)v.i : (uint64_t)v.i; int64_t r = (int64_t)(u % HM); if (v.i < 0) r = -r; return r == -1 ? -2 : r; }
+        case BOOL: return v.b;
+        case NONE: return 0xFCA86420;
+        case FLOAT: return hash_double(v.f);
+        default: break;
+    }
+    switch (v.kind()) {
+        case K_STR: { auto s = v.as<StrObj>(); if (!s->hashed) { s->h = (int64_t)std::hash<std::string>()(s->s); if (s->h == -1) s->h = -2; s->hashed = true; } return s->h; }
+        case K_BYTES: if (v.as<BytesObj>()->mut) break; return (int64_t)std::hash<std::string>()(v.as<BytesObj>()->s);
+        case K_BIG: { Big b = to_big(v); uint64_t r = 0; for (size_t i = b.d.size(); i--;) r = (uint64_t)(((__uint128_t)r << 32 | b.d[i]) % HM); int64_t x = b.neg ? -(int64_t)r : (int64_t)r; return x == -1 ? -2 : x; }
+        case K_TUPLE: {
+            const uint64_t P1 = 11400714785074694791ull, P2 = 14029467366897019727ull, P5 = 2870177450012600261ull; uint64_t a = P5;
+            for (auto& x : T(v)) { a += (uint64_t)hash(x) * P2; a = a << 31 | a >> 33; a *= P1; }
+            a += T(v).size() ^ (P5 ^ 3527539ull); return a == (uint64_t)-1 ? 1546275796 : (int64_t)a;
+        }
+        case K_SET: if (!v.as<SetObj>()->frozen) break; { uint64_t h = 0; for (auto& e : v.as<SetObj>()->tab) if (e.k.set()) h ^= ((uint64_t)e.h ^ 89869747ull ^ ((uint64_t)e.h << 16)) * 3644798167ull; h ^= (v.as<SetObj>()->used + 1) * 1927868237ull; h ^= (h >> 11) ^ (h >> 25); h = h * 69069ull + 907133923ull; return (int64_t)h; }
+        case K_RANGE: { auto r = v.as<RangeObj>(); return hash(tuple({V::Int(r->n), r->n ? V::Int(r->a) : V::Nil(), r->n > 1 ? V::Int(r->s) : V::Nil()})); }
+        case K_LIST: case K_DICT: case K_SLICE: break;
+        case K_INST: {
+            V r; auto c = v.as<InstObj>()->c(); static int hid = intern("__hash__"), eid = intern("__eq__");
+            for (auto k : c->mro) { V* h = k->attrs.get(hid); if (h) { if (h->none()) goto bad; r = callv(*h, v); return hash(r); } if (k->attrs.get(eid)) goto bad; }
+            if (&uw(v) != &v) return hash(uw(v));
+            return (int64_t)((uintptr_t)v.o >> 4);
+        }
+        case K_BOUND: return hash(v.as<BoundObj>()->self) ^ hash(v.as<BoundObj>()->fn);
+        default: return (int64_t)((uintptr_t)v.o >> 4);
+    }
+bad:
+    raise(E_TypeError, "unhashable type: '" + tname(v) + "'");
+}
+static int num_cmp(const V& a, const V& b, bool& nan) {
+    nan = false;
+    if (a.t == FLOAT || b.t == FLOAT) {
+        double x, y;
+        if (a.is(K_BIG) || b.is(K_BIG)) { const V& f = a.t == FLOAT ? a : b;
+            if (std::isnan(f.f)) { nan = true; return 0; }
+            if (std::isinf(f.f)) return (f.f > 0) == (&f == &a) ? 1 : -1;
+            bool n2; V fi = int_from_double(f.f); return &f == &a ? num_cmp(fi, b, n2) : num_cmp(a, fi, n2); }
+        if (a.t != FLOAT || b.t != FLOAT) { // int vs double: compare exactly
+            const V& f = a.t == FLOAT ? a : b; const V& i = a.t == FLOAT ? b : a; int64_t n = small(i);
+            if (std::isnan(f.f)) { nan = true; return 0; }
+            int c; if (f.f >= 9.3e18) c = -1; else if (f.f <= -9.3e18) c = 1;
+            else { long double lf = f.f, ln = n; c = ln < lf ? -1 : ln > lf ? 1 : 0; }
+            return &i == &a ? c : -c;
+        }
+        x = a.f; y = b.f;
+        if (std::isnan(x) || std::isnan(y)) { nan = true; return 0; }
+        return x < y ? -1 : x > y ? 1 : 0;
+    }
+    if (!a.is(K_BIG) && !b.is(K_BIG)) { int64_t x = small(a), y = small(b); return x < y ? -1 : x > y; }
+    Big x = to_big(a), y = to_big(b); if (x.neg != y.neg) return x.neg ? -1 : 1;
+    int c = mcmp(x.d, y.d); return x.neg ? -c : c;
+}
+bool is_(const V& a, const V& b) {
+    if (a.t != b.t) return false;
+    switch (a.t) { case BOOL: return a.b == b.b; case INT: return a.i == b.i; case FLOAT: return std::memcmp(&a.f, &b.f, 8) == 0; case OBJ:
+        if (a.o == b.o) return true;
+        if (a.is(K_STR) && b.is(K_STR)) return S(a).size() <= 20 && S(a) == S(b);     // short strings behave as interned
+        if (a.is(K_TUPLE) && b.is(K_TUPLE)) return T(a).empty() && T(b).empty();
+        return false;
+        default: return true; }
+}
+bool eq(const V& a, const V& b) {
+    if (a.t == OBJ && b.t == OBJ && a.o == b.o) return true;
+    if (a.is(K_STR) && b.is(K_STR)) return S(a) == S(b);
+    if (a.t == INT && b.t == INT) return a.i == b.i;
+    return truth(compare(EQ, a, b));
+}
+
+// ---------- dict / set ----------
+int64_t DictObj::find(const V& k, int64_t h) const {
+    if (idx.empty()) return -1;
+    size_t m = idx.size() - 1, i = (size_t)h * 0x9E3779B97F4A7C15ull >> 20 & m;
+    while (idx[i] != -1) {
+        if (idx[i] >= 0) { const E& e = es[idx[i]]; if (e.h == h && e.k.set() && (is_same(e.k, k) || eq(e.k, k))) return idx[i]; }
+        i = (i + 1) & m;
+    }
+    return -1;
+}
+V* DictObj::get(const V& k) const { int64_t h = hash(k), i = find(k, h); return i < 0 ? nullptr : const_cast<V*>(&es[i].v); }
+void DictObj::rebuild() {
+    size_t w = 0; for (size_t r = 0; r < es.size(); ++r) if (es[r].k.set()) { if (w != r) es[w] = std::move(es[r]); ++w; }
+    es.resize(w); size_t n = 8; while (n * 2 < w * 4 + 4) n *= 2;
+    idx.assign(n, -1);
+    for (size_t j = 0; j < w; ++j) { size_t i = (size_t)es[j].h * 0x9E3779B97F4A7C15ull >> 20 & (n - 1); while (idx[i] != -1) i = (i + 1) & (n - 1); idx[i] = (int32_t)j; }
+}
+void DictObj::put(const V& k, const V& v) {
+    int64_t h = hash(k), j = find(k, h);
+    if (j >= 0) { V keep = v; std::swap(es[j].v, keep); return; }
+    if (idx.empty() || (es.size() + 1) * 3 > idx.size() * 2) rebuild();
+    size_t m = idx.size() - 1, i = (size_t)h * 0x9E3779B97F4A7C15ull >> 20 & m; while (idx[i] != -1) i = (i + 1) & m;
+    idx[i] = (int32_t)es.size(); es.push_back(E{k, v, h}); ++live;
+}
+bool DictObj::erase(const V& k, V* old) {
+    int64_t h = hash(k), j = find(k, h); if (j < 0) return false;
+    V kk = es[j].k, vv = es[j].v; es[j].k = V(); es[j].v = V(); --live; if (old) *old = vv;
+    if (live == 0) { es.clear(); idx.clear(); }
+    else if (j == (int64_t)es.size() - 1) { size_t m = idx.size() - 1; for (size_t i = 0; i <= m; ++i) if (idx[i] == j) { idx[i] = -2; break; } while (!es.empty() && !es.back().k.set()) { int32_t last = (int32_t)es.size() - 1; if (last != j) for (auto& x : idx) if (x == last) x = -2; es.pop_back(); } }
+    return true;
+}
+int64_t SetObj::find(const V& k, int64_t h) const {
+    size_t m = tab.size() - 1, i = (size_t)h & m; uint64_t pt = (uint64_t)h;
+    for (;;) {
+        int pr = i + 9 <= m ? 9 : 0; size_t j = i;
+        do { const E& e = tab[j]; if (!e.k.set()) { if (e.h == 0) return -1; } else if (e.h == h && (is_same(e.k, k) || eq(e.k, k))) return (int64_t)j; ++j; } while (pr--);
+        pt >>= 5; i = (i * 5 + 1 + pt) & m;
+    }
+}
+static const V& set_key(const V& k, V& tmp) { if (k.is(K_SET) && !k.as<SetObj>()->frozen) { tmp = set_(true); tmp.as<SetObj>()->merge(*k.as<SetObj>()); return tmp; } return k; }
+bool SetObj::has(const V& k0) const { V t; const V& k = set_key(k0, t); return find(k, hash(k)) >= 0; }
+static void set_clean(std::vector<SetObj::E>& tab, const V& k, int64_t h) {
+    size_t m = tab.size() - 1, i = (size_t)h & m; uint64_t pt = (uint64_t)h;
+    for (;;) {
+        int pr = i + 9 <= m ? 9 : 0; size_t j = i;
+        do { if (!tab[j].k.set()) { tab[j].k = k; tab[j].h = h; return; } ++j; } while (pr--);
+        pt >>= 5; i = (i * 5 + 1 + pt) & m;
+    }
+}
+void SetObj::resize(int64_t mu) {
+    size_t n = 8; while ((int64_t)n <= mu) n <<= 1;
+    std::vector<E> old(n); old.swap(tab); for (auto& e : old) if (e.k.set()) set_clean(tab, e.k, e.h);
+    fill = used;
+}
+void SetObj::add(const V& k) { add(k, hash(k)); }
+void SetObj::add(const V& k, int64_t h) {
+    if (find(k, h) >= 0) return;
+    size_t m = tab.size() - 1, i = (size_t)h & m; uint64_t pt = (uint64_t)h;
+    for (;;) {
+        int pr = i + 9 <= m ? 9 : 0; size_t j = i;
+        do { E& e = tab[j]; if (!e.k.set() && e.h == 0) { e.k = k; e.h = h; ++fill; ++used; if (fill * 5 >= (int64_t)m * 3) resize(used > 50000 ? used * 2 : used * 4); return; } ++j; } while (pr--);
+        pt >>= 5; i = (i * 5 + 1 + pt) & m;
+    }
+}
+bool SetObj::erase(const V& k0) { V t; const V& k = set_key(k0, t); int64_t j = find(k, hash(k)); if (j < 0) return false; V keep = std::move(tab[j].k); tab[j].k = V(); tab[j].h = -1; --used; return true; }
+void SetObj::merge(const SetObj& o) {
+    if (&o == this || !o.used) return;
+    if ((fill + o.used) * 5 >= (int64_t)(tab.size() - 1) * 3) resize((used + o.used) * 2);
+    if (fill == 0 && tab.size() == o.tab.size() && o.fill == o.used) { tab = o.tab; fill = o.fill; used = o.used; return; }
+    if (fill == 0) { for (auto& e : o.tab) if (e.k.set()) set_clean(tab, e.k, e.h); fill = used = o.used; return; }
+    std::vector<E> src = o.tab; for (auto& e : src) if (e.k.set()) add(e.k, e.h);
+}
+static V copy_set(const V& s, bool frozen) { V r = set_(frozen); r.as<SetObj>()->merge(*s.as<SetObj>()); return r; }
+static V mkset(const V& it, bool frozen) { if (it.is(K_SET)) return copy_set(it, frozen); V r = set_(frozen); ForIter f(it); V x; while (f.next(x)) r.as<SetObj>()->add(x); return r; }
+static void set_update(const V& s, const V& it) { if (it.is(K_SET)) { s.as<SetObj>()->merge(*it.as<SetObj>()); return; } ForIter f(it); V x; while (f.next(x)) s.as<SetObj>()->add(x); }
+static V set_op(Op op, const V& a, const V& b0) {
+    bool fz = a.as<SetObj>()->frozen; V b = b0.is(K_SET) ? b0 : mkset(b0, false); auto A = a.as<SetObj>(), B = b.as<SetObj>();
+    if (op == OR) { V r = copy_set(a, fz); r.as<SetObj>()->merge(*B); return r; }
+    if (op == AND) { if (b0.is(K_SET) && B->used > A->used) std::swap(A, B); V r = set_(fz); for (auto& e : B->tab) if (e.k.set() && A->find(e.k, e.h) >= 0) r.as<SetObj>()->add(e.k, e.h); return r; }
+    if (op == SUB) {
+        if ((A->used >> 2) > B->used) { V r = copy_set(a, fz); for (auto& e : B->tab) if (e.k.set()) r.as<SetObj>()->erase(e.k); return r; }
+        V r = set_(fz); for (auto& e : A->tab) if (e.k.set() && B->find(e.k, e.h) < 0) r.as<SetObj>()->add(e.k, e.h); return r;
+    }
+    V r = copy_set(b, fz); for (auto& e : A->tab) if (e.k.set() && !r.as<SetObj>()->erase(e.k)) r.as<SetObj>()->add(e.k, e.h); return r;
+}

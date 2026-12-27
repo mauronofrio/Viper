@@ -1,72 +1,82 @@
 #!/usr/bin/env python3
 """
-viper — Python-to-C++ transpiler CLI
-Usage: python viper.py <file1.py> [file2.py ...] [-o output.cpp]
-"""
-import ast
-import argparse
-import os
-import sys
+viper - turns Python programs into native executables through C++.
 
-from core import Transpiler, TranspileError
-from resolver import ImportResolver
+  python viper.py app.py                 build app(.exe)
+  python viper.py app.py --run a b       build and run with arguments a b
+  python viper.py app.py -o app.cpp      write one self-contained C++20 file
+"""
+import argparse
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import build
+import compiler
+
+
+def static_engine(args):
+    """The original annotation-driven C++17 translator (value semantics)."""
+    import ast
+    from core import Transpiler, TranspileError
+    from resolver import ImportResolver
+    files = [args.file] + args.more
+    try:
+        modules = [ast.parse(Path(p).read_text(encoding="utf-8"), filename=p) for p in files]
+        names = [Path(p).stem for p in files]
+        for tree, name in ImportResolver(set(names)).collect(modules):
+            modules.append(tree)
+            names.append(name)
+        code = Transpiler(modules, names).transpile()
+    except (OSError, SyntaxError, TranspileError) as e:
+        sys.exit(f"viper: {e}")
+    if args.output:
+        Path(args.output).write_text(code, encoding="utf-8")
+        print(f"Written to {args.output}")
+    else:
+        print(code)
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        prog="viper",
-        description="Viper: transpile typed Python to C++17",
-    )
-    parser.add_argument("files", nargs="+", help="Python source files")
-    parser.add_argument("-o", "--output", help="Output file (default: stdout)")
-    args = parser.parse_args()
-
-    modules: list = []
-    module_names: list = []
-    for path in args.files:
-        try:
-            with open(path, encoding="utf-8") as f:
-                src = f.read()
-        except OSError as e:
-            print(f"viper: cannot open '{path}': {e}", file=sys.stderr)
-            sys.exit(1)
-        try:
-            tree = ast.parse(src, filename=path)
-        except SyntaxError as e:
-            print(f"viper: syntax error in '{path}': {e}", file=sys.stderr)
-            sys.exit(1)
-        modules.append(tree)
-        module_names.append(os.path.splitext(os.path.basename(path))[0])
-
-    # Recursively resolve all imports (stubs or Python source)
-    resolver = ImportResolver(set(module_names))
+    p = argparse.ArgumentParser(prog="viper", description="Compile Python programs to native executables via C++")
+    p.add_argument("file", help="main Python file (its imports are found automatically)")
+    p.add_argument("more", nargs="*", help="extra files, only with --static")
+    p.add_argument("-o", "--output", help="output: a .cpp file or an executable (default: next to the source)")
+    p.add_argument("-I", "--path", action="append", default=[], help="extra folder to search for modules")
+    p.add_argument("--static", action="store_true", help="use the old typed C++17 translator")
+    p.add_argument("--run", nargs=argparse.REMAINDER, metavar="ARG", help="run the program after building")
+    args = p.parse_args()
+    if args.static:
+        return static_engine(args)
+    if args.more:
+        p.error("pass only the main file: imported modules are compiled automatically")
+    src = Path(args.file)
     try:
-        extra = resolver.collect(modules)
-    except TranspileError as e:
-        print(f"viper: {e}", file=sys.stderr)
-        sys.exit(1)
-    for tree, name in extra:
-        modules.append(tree)
-        module_names.append(name)
-
-    transpiler = Transpiler(modules, module_names)
-    try:
-        result = transpiler.transpile()
-    except TranspileError as e:
-        print(f"viper: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    if args.output:
-        try:
-            with open(args.output, "w", encoding="utf-8") as f:
-                f.write(result)
-        except OSError as e:
-            print(f"viper: cannot write '{args.output}': {e}", file=sys.stderr)
-            sys.exit(1)
-        print(f"Written to {args.output}")
-    else:
-        print(result)
+        code, warnings = compiler.translate(src, args.path)
+        for w in warnings:
+            print(f"viper: warning: {w}", file=sys.stderr)
+        if args.output and args.output.endswith((".cpp", ".cc")):
+            Path(args.output).write_text(build.standalone(code), encoding="utf-8")
+            print(f"Written to {args.output}")
+            return 0
+        with tempfile.TemporaryDirectory() as tmp:
+            cpp = Path(tmp) / "program.cpp"
+            cpp.write_text('#include "viper_rt.hpp"\n' + code, encoding="utf-8")
+            if args.output:
+                exe = Path(args.output)
+            else:
+                exe = (Path(tmp) if args.run is not None else src.parent) / src.stem
+                if sys.platform == "win32":
+                    exe = exe.with_name(exe.name + ".exe")
+            build.build(cpp, exe)
+            if args.run is not None:
+                return subprocess.run([str(exe.resolve()), *args.run]).returncode
+            print(f"Built {exe}")
+            return 0
+    except (OSError, compiler.CompileError, build.BuildError) as e:
+        sys.exit(f"viper: {e}")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

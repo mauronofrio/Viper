@@ -1,0 +1,389 @@
+// Viper runtime: Python object model for generated C++20 code.
+#pragma once
+#include <coroutine>
+#include <cstdint>
+#include <cmath>
+#include <exception>
+#include <functional>
+#include <limits>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace vp {
+
+enum Tag : uint8_t { UNDEF, NONE, BOOL, INT, FLOAT, OBJ };
+enum Kind : uint8_t {
+    K_NONOBJ, K_STR, K_BIG, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_SLICE,
+    K_FUNC, K_NATIVE, K_BOUND, K_CLASS, K_INST, K_ITER, K_MODULE, K_PROP, K_STATICM,
+    K_CLASSM, K_SUPER, K_NOTIMPL, K_ELLIPSIS, K_FILE, K_VIEW, K_COUNT
+};
+
+struct Obj {
+    int64_t rc = 0;
+    Kind kind;
+    explicit Obj(Kind k) : kind(k) {}
+    virtual ~Obj() {}
+};
+void destroy(Obj* o);
+
+struct V {
+    Tag t;
+    union { bool b; int64_t i; double f; Obj* o; };
+    V() : t(UNDEF), i(0) {}
+    V(Obj* p) : t(OBJ), o(p) { ++p->rc; }
+    V(const V& x) : t(x.t), i(x.i) { if (t == OBJ) ++o->rc; }
+    V(V&& x) noexcept : t(x.t), i(x.i) { x.t = UNDEF; }
+    ~V() { if (t == OBJ && --o->rc == 0) destroy(o); }
+    V& operator=(const V& x) {
+        if (x.t == OBJ) ++x.o->rc;
+        Tag ot = t; Obj* oo = o;
+        t = x.t; i = x.i;
+        if (ot == OBJ && --oo->rc == 0) destroy(oo);
+        return *this;
+    }
+    V& operator=(V&& x) noexcept { std::swap(t, x.t); std::swap(i, x.i); return *this; }
+    static V Int(int64_t n) { V v; v.t = INT; v.i = n; return v; }
+    static V Flt(double d) { V v; v.t = FLOAT; v.f = d; return v; }
+    static V Bool(bool x) { V v; v.t = BOOL; v.i = 0; v.b = x; return v; }
+    static V Nil() { V v; v.t = NONE; return v; }
+    bool set() const { return t != UNDEF; }
+    bool none() const { return t == NONE; }
+    Kind kind() const { return t == OBJ ? o->kind : K_NONOBJ; }
+    bool is(Kind k) const { return t == OBJ && o->kind == k; }
+    template <class T> T* as() const { return static_cast<T*>(o); }
+};
+
+// ---------- interned attribute names ----------
+int intern(const std::string& s);
+const std::string& name_str(int id);
+V name_val(int id);
+
+// ---------- calls ----------
+struct KW { std::vector<std::pair<int, V>> v; };
+struct Args {
+    const V* a; int n; const KW* kw;
+    const V& operator[](int i) const { return a[i]; }
+    V kwget(const char* name) const;               // UNDEF if absent
+    V opt(int i, const char* name) const;          // positional or keyword
+    void need(int lo, int hi, const char* fname) const;
+    void nokw(const char* fname) const;
+};
+typedef V (*NF)(const Args&);
+
+// ---------- objects ----------
+struct StrObj : Obj {
+    std::string s; int64_t len; int64_t h = 0; bool hashed = false;
+    explicit StrObj(std::string x);
+    bool ascii() const { return len == (int64_t)s.size(); }
+};
+struct BigObj : Obj {
+    bool neg = false; std::vector<uint32_t> d;     // little endian magnitude
+    BigObj() : Obj(K_BIG) {}
+};
+struct BytesObj : Obj { std::string s; bool mut; BytesObj(std::string x, bool m = false) : Obj(K_BYTES), s(std::move(x)), mut(m) {} };
+struct ListObj : Obj { std::vector<V> v; ListObj() : Obj(K_LIST) {} };
+struct TupleObj : Obj { std::vector<V> v; TupleObj() : Obj(K_TUPLE) {} };
+struct DictObj : Obj {
+    struct E { V k, v; int64_t h; };
+    std::vector<E> es; std::vector<int32_t> idx; int64_t live = 0;
+    DictObj() : Obj(K_DICT) {}
+    int64_t find(const V& k, int64_t h) const;     // entry index or -1
+    V* get(const V& k) const;
+    void put(const V& k, const V& v);
+    bool erase(const V& k, V* old = nullptr);
+    void rebuild();
+    void clear() { std::vector<E> old; old.swap(es); idx.clear(); live = 0; }
+};
+struct SetObj : Obj {                              // same probing as CPython: same order for ints
+    struct E { V k; int64_t h = 0; };
+    std::vector<E> tab; int64_t used = 0, fill = 0, finger = 0; bool frozen = false;
+    SetObj() : Obj(K_SET), tab(8) {}
+    int64_t find(const V& k, int64_t h) const;
+    bool has(const V& k) const;
+    void add(const V& k); void add(const V& k, int64_t h);
+    bool erase(const V& k);
+    void resize(int64_t minused);
+    void merge(const SetObj& o);
+    void clear() { std::vector<E> old(8); old.swap(tab); used = fill = finger = 0; }
+};
+struct RangeObj : Obj { int64_t a, b, s, n; RangeObj(int64_t a, int64_t b, int64_t s); };
+struct SliceObj : Obj { V a, b, s; SliceObj() : Obj(K_SLICE) {} };
+struct CellBox { int64_t rc = 0; V v; };
+struct Cell {
+    CellBox* p;
+    Cell() : p(new CellBox) { p->rc = 1; }
+    explicit Cell(const V& v) : p(new CellBox) { p->rc = 1; p->v = v; }
+    Cell(const Cell& c) : p(c.p) { ++p->rc; }
+    Cell& operator=(const Cell& c) { ++c.p->rc; drop(); p = c.p; return *this; }
+    ~Cell() { drop(); }
+    V* operator->() const = delete;
+    V& operator*() const { return p->v; }
+    void drop() { if (--p->rc == 0) delete p; }
+};
+struct AttrMap {                                   // small, insertion ordered
+    std::vector<std::pair<int, V>> v;
+    V* get(int id) { for (auto& e : v) if (e.first == id) return &e.second; return nullptr; }
+    void put(int id, const V& x) { if (V* p = get(id)) *p = x; else v.emplace_back(id, x); }
+    bool erase(int id) {
+        for (size_t i = 0; i < v.size(); ++i)
+            if (v[i].first == id) { V keep = v[i].second; v.erase(v.begin() + i); return true; }
+        return false;
+    }
+};
+struct FuncInfo {
+    const char* name; const int* names;            // positional params, then keyword-only
+    int npos; int nposonly; int nkw; bool vararg; bool kwarg; bool gen;
+};
+typedef std::function<V(const V*)> Body;
+struct FuncObj : Obj {
+    const FuncInfo* fi; Body body; std::vector<V> defs, kwdefs; AttrMap attrs;
+    FuncObj() : Obj(K_FUNC) {}
+};
+struct NativeObj : Obj { const char* name; NF fn; NativeObj(const char* n, NF f) : Obj(K_NATIVE), name(n), fn(f) {} };
+struct BoundObj : Obj { V self, fn; BoundObj(const V& s, const V& f) : Obj(K_BOUND), self(s), fn(f) {} };
+struct ClassObj : Obj {
+    std::string name; std::vector<V> bases; std::vector<ClassObj*> mro;
+    AttrMap attrs; std::unordered_map<int, V> cache; int64_t cache_ver = -1;
+    Kind native = K_NONOBJ;                        // builtin payload type for instances
+    bool native_scalar = false;                    // payload is int/float
+    bool is_exc = false; bool builtin = false;
+    NF ctor = nullptr; V meta; V module;
+    ClassObj() : Obj(K_CLASS) {}
+    const V* lookup(int id);
+    bool subof(const ClassObj* c) const { for (auto m : mro) if (m == c) return true; return false; }
+};
+struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) {} ClassObj* c() const { return cls.as<ClassObj>(); } };
+struct IterObj : Obj { const char* tname = "iterator"; IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; };
+struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; AttrMap attrs; ModuleObj() : Obj(K_MODULE) {} };
+struct PropObj : Obj { V get, set, del; PropObj() : Obj(K_PROP) {} };
+struct WrapObj : Obj { V fn; WrapObj(Kind k, const V& f) : Obj(k), fn(f) {} };
+struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) {} };
+struct ViewObj : Obj { V d; int what; ViewObj(const V& x, int w) : Obj(K_VIEW), d(x), what(w) {} };
+
+// ---------- exceptions ----------
+extern int cur_line;                               // module index << 20 | line
+struct PyExc { V v; int line; explicit PyExc(const V& x) : v(x), line(cur_line) {} PyExc(const V& x, int l) : v(x), line(l) {} };
+#define VP_EXC(X) \
+    X(BaseException, "") X(Exception, BaseException) X(SystemExit, BaseException) \
+    X(KeyboardInterrupt, BaseException) X(GeneratorExit, BaseException) \
+    X(ArithmeticError, Exception) X(ZeroDivisionError, ArithmeticError) \
+    X(OverflowError, ArithmeticError) X(FloatingPointError, ArithmeticError) \
+    X(LookupError, Exception) X(IndexError, LookupError) X(KeyError, LookupError) \
+    X(ValueError, Exception) X(UnicodeError, ValueError) X(UnicodeDecodeError, UnicodeError) \
+    X(UnicodeEncodeError, UnicodeError) X(TypeError, Exception) X(AttributeError, Exception) \
+    X(NameError, Exception) X(UnboundLocalError, NameError) X(RuntimeError, Exception) \
+    X(NotImplementedError, RuntimeError) X(RecursionError, RuntimeError) \
+    X(StopIteration, Exception) X(AssertionError, Exception) X(ImportError, Exception) \
+    X(ModuleNotFoundError, ImportError) X(EOFError, Exception) X(MemoryError, Exception) \
+    X(SystemError, Exception) X(BufferError, Exception) X(OSError, Exception) X(FileNotFoundError, OSError) \
+    X(FileExistsError, OSError) X(PermissionError, OSError) X(IsADirectoryError, OSError) \
+    X(NotADirectoryError, OSError) X(TimeoutError, OSError) X(ConnectionError, OSError) \
+    X(Warning, Exception) X(UserWarning, Warning) X(DeprecationWarning, Warning) \
+    X(RuntimeWarning, Warning)
+#define X(n, p) extern V E_##n;
+VP_EXC(X)
+#undef X
+[[noreturn]] void raise(const V& cls, const std::string& msg);
+[[noreturn]] void raise_key(const V& key);
+[[noreturn]] void raise_stmt(const V& exc);
+[[noreturn]] void raise_from(const V& exc, const V& cause);
+[[noreturn]] void reraise();                       // bare `raise`
+bool exc_match(const V& exc, const V& spec);
+struct ExcScope { V prev; explicit ExcScope(const V& e); ~ExcScope(); };
+[[noreturn]] void unbound(const char* n, bool local);
+inline const V& ck(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound(n, true); return v; }
+inline const V& ckg(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound(n, false); return v; }
+
+extern int64_t rec_depth, rec_limit;
+[[noreturn]] void too_deep();
+struct Frame {
+    int saved;
+    Frame() : saved(cur_line) { if (__builtin_expect(++rec_depth > rec_limit, 0)) { --rec_depth; too_deep(); } }
+    ~Frame() { --rec_depth; cur_line = saved; }
+};
+
+// ---------- constructors ----------
+V str(std::string s);
+V bytes(std::string s);
+V bigint(const char* dec);
+V list(std::vector<V> v);
+V tuple(std::vector<V> v);
+V dict();
+V set_(bool frozen = false);
+V set_const(std::vector<V> v);                     // literal made only of constants
+V slice(const V& a, const V& b, const V& s);
+V mkfunc(const FuncInfo* fi, Body b, std::vector<V> defs = {}, std::vector<V> kwdefs = {});
+V bi(const char* name);                            // builtin by name
+extern V NotImplemented, EllipsisV;
+
+// ---------- protocol ----------
+bool truth_slow(const V& v);
+inline bool truth(const V& v) {
+    if (v.t == BOOL) return v.b;
+    if (v.t == INT) return v.i != 0;
+    if (v.t == NONE) return false;
+    return truth_slow(v);
+}
+std::string to_str(const V& v);
+std::string repr(const V& v);
+std::string format(const V& v, const std::string& spec);
+V fstr(std::initializer_list<V> parts);
+int64_t hash(const V& v);
+bool eq(const V& a, const V& b);
+bool is_(const V& a, const V& b);
+int64_t len(const V& v);
+V type_of(const V& v);
+bool isinstance(const V& v, const V& cls);
+
+enum Op { ADD, SUB, MUL, DIV, FDIV, MOD, POW, LSH, RSH, AND, OR, XOR, MATMUL };
+enum Cmp { LT, LE, EQ, NE, GT, GE };
+V binop(Op op, const V& a, const V& b);
+void iop(Op op, V& a, const V& b);                 // augmented assignment
+V compare(Cmp op, const V& a, const V& b);
+V neg(const V& a); V pos(const V& a); V invert(const V& a);
+bool contains(const V& c, const V& x);
+
+inline V add(const V& a, const V& b) {
+    if (a.t == INT && b.t == INT) { int64_t r; if (!__builtin_add_overflow(a.i, b.i, &r)) return V::Int(r); }
+    else if (a.t == FLOAT && b.t == FLOAT) return V::Flt(a.f + b.f);
+    return binop(ADD, a, b);
+}
+inline V sub(const V& a, const V& b) {
+    if (a.t == INT && b.t == INT) { int64_t r; if (!__builtin_sub_overflow(a.i, b.i, &r)) return V::Int(r); }
+    else if (a.t == FLOAT && b.t == FLOAT) return V::Flt(a.f - b.f);
+    return binop(SUB, a, b);
+}
+inline V mul(const V& a, const V& b) {
+    if (a.t == INT && b.t == INT) { int64_t r; if (!__builtin_mul_overflow(a.i, b.i, &r)) return V::Int(r); }
+    else if (a.t == FLOAT && b.t == FLOAT) return V::Flt(a.f * b.f);
+    return binop(MUL, a, b);
+}
+inline V mod(const V& a, const V& b) {
+    if (a.t == INT && b.t == INT && b.i > 0) { int64_t r = a.i % b.i; return V::Int(r < 0 ? r + b.i : r); }
+    return binop(MOD, a, b);
+}
+inline V fdiv(const V& a, const V& b) {
+    if (a.t == INT && b.t == INT && b.i > 0) { int64_t q = a.i / b.i; return V::Int(a.i % b.i < 0 ? q - 1 : q); }
+    return binop(FDIV, a, b);
+}
+inline void iadd(V& a, const V& b) {
+    if (a.t == INT && b.t == INT) { int64_t r; if (!__builtin_add_overflow(a.i, b.i, &r)) { a.i = r; return; } }
+    else if (a.t == FLOAT && b.t == FLOAT) { a.f += b.f; return; }
+    iop(ADD, a, b);
+}
+#define VP_CMP(fn, OP, sym) \
+    inline bool fn(const V& a, const V& b) { \
+        if (a.t == INT && b.t == INT) return a.i sym b.i; \
+        if (a.t == FLOAT && b.t == FLOAT) return a.f sym b.f; \
+        return truth(compare(OP, a, b)); }
+VP_CMP(lt, LT, <) VP_CMP(le, LE, <=) VP_CMP(gt, GT, >) VP_CMP(ge, GE, >=) VP_CMP(eq_, EQ, ==) VP_CMP(ne_, NE, !=)
+#undef VP_CMP
+
+V getitem_slow(const V& c, const V& k);
+void setitem_slow(const V& c, const V& k, const V& v);
+void delitem(const V& c, const V& k);
+inline V getitem(const V& c, const V& k) {
+    if (k.t == INT && c.is(K_LIST)) {
+        auto& v = c.as<ListObj>()->v; int64_t n = (int64_t)v.size(), i = k.i < 0 ? k.i + n : k.i;
+        if (i >= 0 && i < n) return v[i];
+    }
+    return getitem_slow(c, k);
+}
+inline void setitem(const V& c, const V& k, const V& x) {
+    if (k.t == INT && c.is(K_LIST)) {
+        auto& v = c.as<ListObj>()->v; int64_t n = (int64_t)v.size(), i = k.i < 0 ? k.i + n : k.i;
+        if (i >= 0 && i < n) { V old = x; std::swap(v[i], old); return; }
+    }
+    setitem_slow(c, k, x);
+}
+V getattr(const V& o, int id);
+bool try_getattr(const V& o, int id, V& out);
+void setattr(const V& o, int id, const V& v);
+void delattr(const V& o, int id);
+
+// ---------- iteration ----------
+V iter(const V& v);
+bool iter_next(const V& it, V& out);
+std::vector<V> to_vec(const V& v);
+struct ForIter {
+    int mode; int64_t cur = 0, step = 0, left = 0; V src;
+    explicit ForIter(const V& v) {
+        if (v.is(K_RANGE)) { auto r = v.as<RangeObj>(); mode = 0; cur = r->a; step = r->s; left = r->n; }
+        else if (v.is(K_LIST)) { mode = 1; src = v; }
+        else if (v.is(K_TUPLE)) { mode = 2; src = v; }
+        else { mode = 3; src = iter(v); }
+    }
+    bool next(V& out) {
+        if (mode == 0) { if (left <= 0) return false; --left; if (out.t == INT) out.i = cur; else out = V::Int(cur); cur += step; return true; }
+        if (mode == 1) { auto& v = src.as<ListObj>()->v; if (cur >= (int64_t)v.size()) return false; out = v[cur++]; return true; }
+        if (mode == 2) { auto& v = src.as<TupleObj>()->v; if (cur >= (int64_t)v.size()) return false; out = v[cur++]; return true; }
+        return iter_next(src, out);
+    }
+};
+std::vector<V> unpack(const V& v, int n);
+std::vector<V> unpack_star(const V& v, int before, int after);
+
+// ---------- calling ----------
+V call(const V& f, const Args& a);
+V call_method(const V* a, int n, int id, const KW* kw);   // a[0] is self
+template <class... A> V callv(const V& f, const A&... a) {
+    if constexpr (sizeof...(A) == 0) return call(f, Args{nullptr, 0, nullptr});
+    else { const V arr[] = {a...}; return call(f, Args{arr, (int)sizeof...(A), nullptr}); }
+}
+template <class... A> V callm(const V& o, int id, const A&... a) {
+    const V arr[] = {o, a...}; return call_method(arr, 1 + (int)sizeof...(A), id, nullptr);
+}
+struct CallBuf {
+    std::vector<V> a; KW k;
+    void add(const V& v) { a.push_back(v); }
+    void star(const V& v);
+    void kw(int id, const V& v);
+    void dstar(const V& v);
+    V go(const V& f) { return call(f, Args{a.data(), (int)a.size(), &k}); }
+    V gom(int id) { return call_method(a.data(), (int)a.size(), id, &k); }   // a[0] is self
+};
+
+// ---------- classes / modules ----------
+V make_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const Cell* cell, const KW& kw);
+V super_(const V& cls, const V& self);
+V native_module(const char* name);                 // UNDEF if unknown
+V new_module(const char* name, std::vector<std::pair<const char*, V*>> vars);
+bool match_class(const V& subj, const V& cls);
+V match_args(const V& cls);
+bool is_seq(const V& v); bool is_map(const V& v);
+bool map_get(const V& m, const V& k, V& out);
+V map_rest(const V& m, std::initializer_list<V> keys);
+void merge_dict(const V& d, const V& src);
+
+// ---------- generators ----------
+struct GenCo {
+    struct promise_type {
+        V cur, sent, thrown, ret; std::exception_ptr ex;
+        GenCo get_return_object() { return GenCo{std::coroutine_handle<promise_type>::from_promise(*this)}; }
+        // Bodies start by copying their arguments, then suspend explicitly. Passing many
+        // V parameters to a coroutine by value crashes with GCC on Windows.
+        std::suspend_never initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        void unhandled_exception() { ex = std::current_exception(); }
+        void return_value(const V& v) { ret = v; }
+        struct Y {
+            promise_type* p;
+            bool await_ready() noexcept { return false; }
+            void await_suspend(std::coroutine_handle<>) noexcept {}
+            V await_resume() {
+                if (p->thrown.set()) { V e = std::move(p->thrown); p->thrown = V(); throw PyExc(e); }
+                V s = p->sent; p->sent = V::Nil(); return s;
+            }
+        };
+        Y yield_value(const V& v) { cur = v; return Y{this}; }
+    };
+    std::coroutine_handle<promise_type> h;
+};
+V mkgen(GenCo g, const char* name);
+bool gen_step(const V& it, const V& sent, V& out, V& result);  // for `yield from`
+
+void rt_init(int argc, char** argv);
+int run_main(int argc, char** argv, void (*body)(), const std::vector<const char*>& files);
+}  // namespace vp
