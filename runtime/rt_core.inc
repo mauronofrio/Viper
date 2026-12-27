@@ -21,6 +21,7 @@ static int id_of(const V& s) {
 
 static int64_t u8len(const std::string& s) { int64_t n = 0; for (unsigned char c : s) n += (c & 0xC0) != 0x80; return n; }
 StrObj::StrObj(std::string x) : Obj(K_STR), s(std::move(x)), len(u8len(s)) {}
+void StrObj::append(const StrObj& o) { int64_t n = o.len; s += o.s; len += n; hashed = false; marks.clear(); }
 V str(std::string s) { return V(new StrObj(std::move(s))); }
 V bytes(std::string s) { return V(new BytesObj(std::move(s))); }
 V list(std::vector<V> v) { auto l = new ListObj; l->v = std::move(v); return V(l); }

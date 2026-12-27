@@ -15,3 +15,13 @@ data = [{"id": i, "name": "perché %d" % i, "tags": ["x", "è"], "v": i / 4} for
 t = time.perf_counter()
 print(json.loads(json.dumps(data, ensure_ascii=False)) == data)
 print(time.perf_counter() - t < 5)      # must not be quadratic
+s = "è" * 100; s += "x"      # growing in place after the position index was built
+print(s[99], s[100]); s += "日" * 5000; print(s[3000], s[-1], len(s), s.find("x"), s.rfind("è"), s[101:103])
+def f():
+    s = "è" * 100
+    s += "x"
+    a = s[99]
+    for i in range(3):
+        s += "日" * 5000
+        print(s[3000 + i], s[-1], s[14000 if i > 1 else 70], len(s))
+f()

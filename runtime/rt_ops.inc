@@ -113,7 +113,7 @@ V binop(Op op, const V& a, const V& b) { if (op == ADD && b.is(K_MEM) && a.is(K_
 void iop(Op op, V& a, const V& b) {
     if (a.t == OBJ) {
         if (op == ADD && a.is(K_STR) && b.is(K_STR)) {
-            if (a.o->rc == 1) { auto s = a.as<StrObj>(); int64_t bl = b.as<StrObj>()->len; s->s += S(b); s->len += bl; s->hashed = false; return; }
+            if (a.o->rc == 1) { a.as<StrObj>()->append(*b.as<StrObj>()); return; }
             a = str(S(a) + S(b)); return;
         }
         if (has_class(a)) { static int ids[13]; if (!ids[0]) for (int i = 0; i < 13; ++i) ids[i] = intern(std::string("__i") + OPN[i] + "__"); V r; if (dunder2(a, ids[op], b, r)) { a = r; return; } }

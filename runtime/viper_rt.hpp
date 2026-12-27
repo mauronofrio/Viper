@@ -79,6 +79,7 @@ struct StrObj : Obj {
     bool ascii() const { return len == (int64_t)s.size(); }
     size_t off(int64_t i) const;                   // character index -> byte offset
     int64_t chr_at(size_t p) const;                // byte offset -> character index
+    void append(const StrObj& o);                  // only while nobody else holds this string
 private:
     mutable std::vector<size_t> marks;             // byte offset of every 64th character, built on first use
     const std::vector<size_t>& index() const;
