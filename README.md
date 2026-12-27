@@ -1,82 +1,71 @@
 # Viper 🐍➡️⚡
 
-**Viper** compiles Python programs to native executables through C++20.
-You write ordinary Python, no annotations needed, and get a single executable that does not need Python installed.
-
-The priority is **the same result as Python**: arbitrary-size integers, reference semantics, ordered dicts,
-exceptions, generators, closures and metaclasses behave as in CPython. Speed comes second.
-
-## Usage
+Viper compiles ordinary Python programs, **and the modules they import**, to a single native executable through
+C++20. No annotations, no Python on the target machine. The priority is getting the same result as CPython;
+speed comes second.
 
 ```bash
-python viper.py app.py              # builds app.exe (app on Linux) next to the source
-python viper.py app.py --run a b    # builds and runs, passing "a b" to the program
-python viper.py app.py -o out.exe   # chooses the output
-python viper.py app.py -o out.cpp   # writes one self-contained C++20 file
+python viper.py app.py              # builds app.exe (app on Linux)
+python viper.py app.py --run a b    # builds and runs with arguments "a b"
+python viper.py app.py -o out.cpp   # writes one self-contained C++ file instead
 python viper.py app.py -I libdir    # extra folder to search for modules
 ```
 
-Requirements: Python 3.10+ and `g++` with C++20 coroutines. Developed and tested with g++ 15 (MSYS2) and
-Python 3.13 on Windows; Linux code paths exist but have not been tested yet. Programs that use `ssl` or `zlib`
-also need the OpenSSL and zlib development files (in MSYS2: `mingw-w64-x86_64-openssl`, `mingw-w64-x86_64-zlib`).
-On Windows they are linked into the executable, which depends on system DLLs only.
+**Requirements**: Python 3.10+ and g++ with C++20; OpenSSL and zlib development files for programs that use them.
+Developed with g++ 15 (MSYS2) and Python 3.13 on Windows. **Linux is untested.**
 
-## Imported modules
+## Comparison
 
-Imports are translated too and end up in the executable. A module is searched in this order:
+Seconds, lower is better. The Python source is the same for the first three columns; the others are hand-written.
 
-1. next to your program, and in `-I` folders;
-2. `pylib/`: Viper's own versions of modules that CPython writes in C or that depend on interpreter internals;
-3. the installed packages and the standard library, translated from their Python source.
+| Program | CPython 3.13 | **Viper** | Nuitka 4.4 | Node.js 24 | Go 1.25 | C++ `-O2` |
+|---|---:|---:|---:|---:|---:|---:|
+| `fib`: recursive calls | 0.85 | **0.21** | 1.46 | 0.16 | 0.04 | 0.02 |
+| `loops`: integer arithmetic | 1.82 | **0.14** | 1.51 | 0.50 | 0.08 | 0.08 |
+| `nbody`: objects and floats | 0.77 | **0.48** | 0.82 | 0.06 | 0.02 | 0.01 |
+| `words`: strings and dicts | 0.60 | **0.57** | 0.51 | 0.36 | 0.11 | 0.13 |
 
-Library functions that nothing in the program names are left out, to keep build times down. If one is reached
-dynamically (`getattr` with a computed name) the program raises `NotImplementedError` with an explanation.
+Ryzen 9 7950X, Windows 11, best of 5 runs, start-up included. Repeat with `python benchmarks/run.py`.
+Numeric code gains the most; code made of strings, dicts and objects runs about as fast as in CPython.
 
-Import-tested: abc argparse base64 bisect calendar collections configparser contextlib copy csv dataclasses
-datetime decimal difflib email enum fnmatch fractions functools glob hashlib heapq hmac html io itertools json
-logging math numbers operator os pathlib pprint queue random re secrets shlex shutil statistics string struct
-tempfile textwrap time traceback types typing urllib.parse uuid warnings weakref xml.etree.ElementTree.
+| | Viper | Nuitka | PyInstaller | Go, C++ |
+|---|---|---|---|---|
+| Input | Python | Python | Python | rewrite by hand |
+| Result | one native file | native code + Python runtime | bundled interpreter | one native file |
+| Python compatibility | [large subset](#limits) | nearly full | full | none |
+| C extensions (`numpy`) | no | yes | yes | no |
 
-Tested against a local HTTP/HTTPS server: `socket`, `ssl`, `zlib`, `gzip`, `http.client`, `urllib.request` and
-**`requests`** with `urllib3` (it must be installed: Viper does not download packages yet).
+If you need full compatibility or C extensions today, use Nuitka or PyInstaller.
 
-**Not available yet**: anything built on a C extension without a replacement in `pylib/`, such as `subprocess`,
-`sqlite3`, `numpy`.
+## Modules
 
-Every library module is compiled once and kept in a cache (`%LOCALAPPDATA%\viper`, `~/.cache/viper`, or
-`VIPER_CACHE`), so the first program that imports a big package takes much longer to build than the next ones.
-`VIPER_JOBS` limits how many compilers run at the same time.
+Imports are looked up next to your program and in `-I` folders, then in `pylib/` (Viper's versions of modules that
+CPython writes in C), then among the installed packages and the standard library.
 
-### TLS
+- **Work**: `requests` and `urllib3` (install them with pip first), `socket`, `ssl`, `http.client`, `zlib`, `json`,
+  `re`, `datetime`, `decimal`, `pathlib`, `argparse`, `logging`, `csv`, `dataclasses`, `typing`, `enum`,
+  `collections`, `itertools`, `functools`, `random`, `hashlib`, `xml.etree` and many more.
+- **Do not work**: `numpy`, `sqlite3`, `subprocess` and whatever else needs a C extension missing from `pylib/`.
 
-Certificates are verified by default, as in CPython. `requests` uses the `certifi` certificates, embedded in the
-executable; `ssl` uses the Windows certificate stores, or `SSL_CERT_FILE` / `SSL_CERT_DIR`. OpenSSL is linked
-statically: **rebuild your programs to get OpenSSL security updates**.
+The first build of a big package is slow (`requests`: about 3 minutes), then its modules come from a cache (6 seconds).
+OpenSSL is linked into the executable on Windows: rebuild your programs to get its security updates.
 
-## Known limits
+## Limits
 
-- `async`/`await`, `except*`, complex numbers, `eval`, `exec`, `globals()` and `locals()` are rejected.
-- Threads do not start: `threading` offers its locks and events only, `Thread.start()` raises.
-- `pickle` handles built-in types, not instances of your classes.
-- Tracebacks show the line of the error, not the whole call stack.
-- Text files are read and written as UTF-8 when `encoding` is not given, on every system.
-- Reference cycles are not collected: they stay in memory until the program ends.
+- Rejected: `async`/`await`, `except*`, complex numbers, `eval`, `exec`, `globals()`, `locals()`.
+- `Thread.start()` raises; `pickle` handles built-in types only.
+- Library functions that nothing names are left out: reaching one dynamically raises `NotImplementedError`.
+- Tracebacks show only the line of the error. Reference cycles are never freed.
+- Text files default to UTF-8 on every system.
 
-## Tests
+## Development
 
 ```bash
-python tests/run_conformance.py [filter]   # runs tests/cases/*.py with CPython and Viper and compares the output
-python tests/test_build.py                 # build cache and single-file output
-python test_suite.py                       # static engine
+python tests/run_conformance.py [filter]   # compares the output of tests/cases with CPython
+python tests/test_build.py                 # cache and single-file output
+python test_suite.py                       # old static engine
 ```
 
-## Layout
-
-| Path | Content |
-|------|---------|
-| `compiler.py` | Python AST → C++ |
-| `runtime/` | C++ runtime: objects, operators, builtins, native modules |
-| `pylib/` | Standard modules rewritten for Viper |
-| `build.py` | Finds the C++ compiler, compiles the modules in parallel, keeps the cache |
-| `tables.py` | Generates the character tables (Unicode, code pages) |
-| `core.py` | The original static engine, `--static` ([reference](docs/static-engine.md)) |
+`compiler.py` turns the AST into C++, `runtime/` holds the C++ runtime, `pylib/` the rewritten modules, `build.py`
+runs the compiler (`VIPER_JOBS`: parallel jobs, `VIPER_CACHE`: cache folder). `core.py` is the original typed engine,
+still available with `--static` ([reference](docs/static-engine.md)).
