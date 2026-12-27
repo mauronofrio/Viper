@@ -150,7 +150,7 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `for x in reversed(lst)` | reverse iterators | ✅ |
 | `for x in user_obj` (with `__iter__`/`__next__`) | while-loop with `_StopIteration_` | ✅ |
 | `for x in heterogeneous tuple` | ❌ `std::tuple` is not iterable at runtime |
-| `for` / `while` with `else` | block after loop | ✅ |
+| `for` / `while` with `else` | block after loop, skipped on `break` | ✅ |
 | `break` / `continue` | direct | ✅ |
 | `match` / `case` (Python 3.10+) | `if` / `else if` chain | ✅ |
 | Ternary `x if c else y` | `c ? x : y` | ✅ |
@@ -207,7 +207,9 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 
 | Feature | C++ | Status |
 |---------|-----|--------|
-| `try` / `except` / `else` / `finally` | `try` / `catch` | ✅ |
+| `try` / `except` / `else` | `try` / `catch` | ✅ |
+| `finally` | scope guard: runs on fall-through, `return`, `break`, `continue` and exceptions | ✅ |
+| `return` / `break` / `continue` that leaves a `finally` body | ❌ rejected |
 | `raise ExcType(msg)` | `throw cpp_exc(msg)` | ✅ |
 | `raise` (re-raise) | `throw` | ✅ |
 | `raise StopIteration()` | `throw _StopIteration_{}` | ✅ |
@@ -222,7 +224,8 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 
 | Feature | C++ | Status |
 |---------|-----|--------|
-| `+`, `-`, `*`, `/`, `//`, `%`, `**` | direct / `std::pow` | ✅ |
+| `+`, `-`, `*`, `**` | direct / `std::pow` | ✅ |
+| `/`, `//`, `%` on `int` / `float` | Python semantics: `/` yields `double`, `//` and `%` round down, zero divisor raises `ZeroDivisionError` | ✅ |
 | `&`, `\|`, `^`, `~`, `<<`, `>>` (bitwise) | direct | ✅ |
 | `not`, `and`, `or` | `!`, `&&`, `\|\|` | ✅ |
 | `is None` / `is not None` | `!has_value()` / `.has_value()` | ✅ |
@@ -235,7 +238,8 @@ Legend: ✅ supported · ⚠️ partial / caveat · ❌ not supported
 | `list * int` / `int * list` | repeat list | ✅ |
 | `list + list` | concatenation | ✅ |
 | Augmented assign (`+=`, `-=`, …) on numerics / str | direct | ✅ |
-| Augmented assign on subscript (`d[k] += v`) | direct | ✅ |
+| Augmented assign on subscript / attribute (`d[k] += v`, `self.x += v`) | direct | ✅ |
+| `int` target `/=` or `+=` a float | ❌ rejected: annotate the target as `float` |
 | Augmented assign via user dunder (`__iadd__` etc.) | `operator+=` etc. | ✅ |
 | Set operators (`\|`, `&`, `-`, `^`, `\|=`, etc.) | lambda inline | ✅ |
 | User-class binary operators (`__add__`, `__eq__`, etc.) | via operator overload | ✅ |

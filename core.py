@@ -45,6 +45,7 @@ EXCEPTION_MAP: Dict[str, str] = {
     "NotImplementedError": "std::logic_error",
     "OverflowError":       "std::overflow_error",
     "ArithmeticError":     "std::overflow_error",
+    "ZeroDivisionError":   "_ZeroDivisionError_",
     "StopIteration":       "_StopIteration_",
     "AttributeError":      "std::runtime_error",
     "ImportError":         "std::runtime_error",
@@ -54,6 +55,57 @@ EXCEPTION_MAP: Dict[str, str] = {
     "UnicodeError":        "std::runtime_error",
     "UnicodeDecodeError":  "std::runtime_error",
     "UnicodeEncodeError":  "std::runtime_error",
+}
+
+# Support code emitted after the #includes, only when the program uses it.
+# Order matters: an entry may depend on the ones before it.
+CPP_HELPERS: Dict[str, str] = {
+    "_StopIteration_": """\
+struct _StopIteration_ : std::exception {};""",
+    "_ZeroDivisionError_": """\
+struct _ZeroDivisionError_ : std::overflow_error {
+    using std::overflow_error::overflow_error;
+};""",
+    "_viper_div": """\
+inline double _viper_div(double a, double b) {
+    if (b == 0) throw _ZeroDivisionError_("division by zero");
+    return a / b;
+}""",
+    "_viper_floordiv": """\
+inline int _viper_floordiv(int a, int b) {
+    if (b == 0) throw _ZeroDivisionError_("division by zero");
+    int q = a / b;
+    return (a % b != 0 && (a < 0) != (b < 0)) ? q - 1 : q;
+}""",
+    "_viper_mod": """\
+inline int _viper_mod(int a, int b) {
+    if (b == 0) throw _ZeroDivisionError_("division by zero");
+    int r = a % b;
+    return (r != 0 && (r < 0) != (b < 0)) ? r + b : r;
+}""",
+    "_viper_fmod": """\
+inline double _viper_fmod(double a, double b) {
+    if (b == 0) throw _ZeroDivisionError_("division by zero");
+    double r = std::fmod(a, b);
+    if (r == 0) return std::copysign(0.0, b);
+    return (r < 0) != (b < 0) ? r + b : r;
+}""",
+    "_viper_ffloordiv": """\
+inline double _viper_ffloordiv(double a, double b) {
+    if (b == 0) throw _ZeroDivisionError_("division by zero");
+    double r = std::fmod(a, b);
+    double q = (a - r) / b;
+    if (r != 0 && (r < 0) != (b < 0)) q -= 1.0;
+    return std::round(q);
+}""",
+    "_viper_finally": """\
+template<typename F>
+struct _viper_finally {
+    F f;
+    explicit _viper_finally(F fn) : f(std::move(fn)) {}
+    _viper_finally(const _viper_finally&) = delete;
+    ~_viper_finally() noexcept(false) { f(); }
+};""",
 }
 
 # Base classes that are no-ops in C++ (transparent wrappers / abstract markers)
@@ -360,6 +412,7 @@ class ClassInfo:
         self.abstract_methods: Set[str] = set()     # methods decorated with @abstractmethod
         self.type_params: List[str] = []            # TypeVar names from Generic[T, ...]
         self.is_exception: bool = False
+        self.builtin_exc_parent: Optional[str] = None  # e.g. "ValueError"
         self.is_dataclass: bool = False
         self.is_frozen: bool = False                        # @dataclass(frozen=True)
         self.is_enum: bool = False
@@ -426,7 +479,9 @@ class Transpiler:
         self.type_aliases: Dict[str, str] = {}
         self.type_vars: Set[str] = set()
         self.function_param_names: Dict[str, List[str]] = {}  # func → ordered param names
-        self._needs_stop_iteration: bool = False
+        self._helpers: Set[str] = set()                 # CPP_HELPERS entries in use
+        self._tmp_counter: int = 0
+        self._loop_break_flags: List[Optional[str]] = []  # per enclosing loop
         self._skipped_functions: Dict[str, str] = {}   # name → reason
         self._skipped_classes: Dict[str, str] = {}     # name → reason
         self._has_kwargs: Dict[str, bool] = {}          # name → has **kwargs param
@@ -476,9 +531,39 @@ class Transpiler:
         known = set(self.classes.keys()) | self.type_vars
         return annotation_to_type(node, known)
 
+    def _use_helper(self, name: str) -> str:
+        """Mark a CPP_HELPERS entry as needed and return its C++ name."""
+        self._helpers.add(name)
+        if name.startswith("_viper_") and name != "_viper_finally":
+            self._helpers.add("_ZeroDivisionError_")
+        return name
+
+    def _fresh_name(self, prefix: str) -> str:
+        self._tmp_counter += 1
+        return f"_{prefix}_{self._tmp_counter}_"
+
+    def _division_expr(self, op: ast.operator, lc: str, lt: str,
+                       rc: str, rt: str, rhs: ast.expr) -> Tuple[str, str]:
+        """Python's /, // and % on int/float operands."""
+        if isinstance(op, ast.Div):
+            # A non-zero literal divisor needs no runtime check
+            if isinstance(rhs, ast.Constant) and rhs.value:
+                num = lc if lt == "float" else f"(double){lc}"
+                return (f"({num} / {rc})", "float")
+            return (f"{self._use_helper('_viper_div')}({lc}, {rc})", "float")
+        is_float = "float" in (lt, rt)
+        if isinstance(op, ast.FloorDiv):
+            helper = "_viper_ffloordiv" if is_float else "_viper_floordiv"
+        else:
+            helper = "_viper_fmod" if is_float else "_viper_mod"
+        return (f"{self._use_helper(helper)}({lc}, {rc})", "float" if is_float else "int")
+
     def exc_cpp_type(self, name: str) -> str:
         if name in EXCEPTION_MAP:
-            return EXCEPTION_MAP[name]
+            cpp = EXCEPTION_MAP[name]
+            if cpp in CPP_HELPERS:
+                self._use_helper(cpp)
+            return cpp
         if name in self.classes and self.classes[name].is_exception:
             return name
         raise TranspileError(f"Unknown exception type: '{name}'")
@@ -801,13 +886,8 @@ class Transpiler:
             if isinstance(op, ast.Add):     return (f"({lc} + {rc})", res)
             if isinstance(op, ast.Sub):     return (f"({lc} - {rc})", res)
             if isinstance(op, ast.Mult):    return (f"({lc} * {rc})", res)
-            if isinstance(op, ast.Div):     return (f"({lc} / {rc})", "float")
-            if isinstance(op, ast.Mod):
-                if res == "float": raise TranspileError("% not supported for float")
-                return (f"({lc} % {rc})", "int")
-            if isinstance(op, ast.FloorDiv):
-                if res == "float": raise TranspileError("// not supported for float")
-                return (f"({lc} / {rc})", "int")
+            if isinstance(op, (ast.Div, ast.Mod, ast.FloorDiv)):
+                return self._division_expr(op, lc, lt, rc, rt, node.right)
             if isinstance(op, ast.Pow):
                 if res == "int": return (f"((int)std::pow({lc}, {rc}))", "int")
                 return (f"std::pow({lc}, {rc})", "float")
@@ -2502,40 +2582,22 @@ class Transpiler:
         op_map = {ast.Add:"+=", ast.Sub:"-=", ast.Mult:"*=",
                   ast.Div:"/=", ast.Mod:"%=", ast.FloorDiv:"/="}
 
-        # lst[i] op= v  or  d[k] op= v
         if isinstance(node.target, ast.Subscript):
-            oc, ot = self.infer_expr(node.target.value, scope)
-            ic, it = self.infer_expr(node.target.slice, scope)
-            vc, vt = self.infer_expr(node.value, scope)
-            op_str = op_map.get(type(node.op))
-            if not op_str:
-                raise TranspileError(f"Unsupported augmented op: {type(node.op).__name__}")
-            if ot.startswith("list["):
-                elem_t = element_type(ot)
-                if it != "int":
-                    raise TranspileError("List index must be int")
-                if vt not in ("int", "float") or elem_t not in ("int", "float"):
-                    raise TranspileError(f"'{op_str}' only for numeric list elements")
-                self.emit(f"{oc}[{ic}] {op_str} {vc};")
-                return
-            if self._is_map_type(ot):
-                inner = ot[5:-1] if ot.startswith("dict[") else ot[12:-1]
-                k_t, v_t = split_type_args(inner)
-                if it != k_t:
-                    raise TranspileError(f"Dict key must be '{k_t}', got '{it}'")
-                if vt not in ("int", "float") or v_t not in ("int", "float"):
-                    raise TranspileError(f"'{op_str}' only for numeric dict values")
-                self.emit(f"{oc}[{ic}] {op_str} {vc};")
-                return
-            raise TranspileError(f"Subscript augmented assignment not supported for '{ot}'")
-
-        if not isinstance(node.target, ast.Name):
-            raise TranspileError("Only 'x op= expr' and 'obj[i] op= expr' supported")
-        name = node.target.id
-        safe = self._safe_name(name)
-        existing = scope.lookup(name)
-        if existing is None:
-            raise TranspileError(f"Augmented assignment to undefined '{name}'")
+            _, ot = self.infer_expr(node.target.value, scope)
+            if isinstance(node.target.slice, ast.Slice) or not (
+                    ot.startswith(("list[", "deque[")) or self._is_map_type(ot)):
+                raise TranspileError(f"Subscript augmented assignment not supported for '{ot}'")
+            safe, existing = self.infer_expr(node.target, scope)
+        elif isinstance(node.target, ast.Attribute):
+            safe, existing = self.infer_expr(node.target, scope)
+            if safe.endswith("()"):
+                raise TranspileError(
+                    f"Augmented assignment to property '{node.target.attr}' not supported")
+        else:
+            safe = self._safe_name(node.target.id)
+            existing = scope.lookup(node.target.id)
+            if existing is None:
+                raise TranspileError(f"Augmented assignment to undefined '{node.target.id}'")
         vc, vt = self.infer_expr(node.value, scope)
         op = node.op
         if isinstance(op, ast.Add) and existing == "string" and vt == "string":
@@ -2580,6 +2642,18 @@ class Transpiler:
                         self.emit(f"{safe} = {safe} {op_str[0]} {vc};")
                         return
             raise TranspileError(f"'{op_str}' only for numeric types")
+        if existing == "int" and (vt == "float" or isinstance(op, ast.Div)):
+            raise TranspileError(
+                f"'{op_str}' produces a float but the target is int; annotate it as float")
+        if isinstance(op, (ast.Div, ast.FloorDiv, ast.Mod)):
+            if isinstance(node.target, ast.Name):
+                rc, _ = self._division_expr(op, safe, existing, vc, vt, node.value)
+                self.emit(f"{safe} = {rc};")
+            else:
+                # Bind once so the target's sub-expressions are not evaluated twice
+                rc, _ = self._division_expr(op, "_t_", existing, vc, vt, node.value)
+                self.emit(f"{{ auto& _t_ = {safe}; _t_ = {rc}; }}")
+            return
         self.emit(f"{safe} {op_str} {vc};")
 
     def transpile_if(self, node: ast.If, scope: Scope, func_return: Optional[str] = None):
@@ -2631,30 +2705,43 @@ class Transpiler:
         tc, tt = self.infer_expr(node.test, scope)
         if tt != "bool":
             raise TranspileError("while condition must be bool")
+        self._begin_loop(node)
         self.emit(f"while ({tc}) " + "{")
         self.indent()
         for s in node.body:
             self.transpile_stmt(s, scope, func_return)
         self.dedent()
         self.emit("}")
+        self._end_loop(node, scope, func_return)
+
+    def _begin_loop(self, node):
+        """Track the loop; if it has an else clause, record whether it breaks."""
+        flag = None
         if node.orelse:
-            # else runs when loop exits without break (simplified: always runs)
-            self.emit("{")
+            flag = self._fresh_name("broke")
+            self.emit(f"bool {flag} = false;")
+        self._loop_break_flags.append(flag)
+
+    def _end_loop(self, node, scope: Scope, func_return: Optional[str]):
+        flag = self._loop_break_flags.pop()
+        if flag:
+            self.emit(f"if (!{flag}) " + "{")
             self.indent()
             for s in node.orelse:
                 self.transpile_stmt(s, scope, func_return)
             self.dedent()
             self.emit("}")
 
+    def _transpile_break(self):
+        flag = self._loop_break_flags[-1] if self._loop_break_flags else None
+        if flag:
+            self.emit(f"{flag} = true;")
+        self.emit("break;")
+
     def transpile_for(self, node: ast.For, scope: Scope, func_return: Optional[str] = None):
+        self._begin_loop(node)
         self._emit_for_body(node, scope, func_return)
-        if node.orelse:
-            self.emit("{")
-            self.indent()
-            for s in node.orelse:
-                self.transpile_stmt(s, scope, func_return)
-            self.dedent()
-            self.emit("}")
+        self._end_loop(node, scope, func_return)
 
     def _emit_for_body(self, node: ast.For, scope: Scope, func_return: Optional[str] = None):
         # Tuple target: enumerate(), zip(), dict.items()
@@ -2833,7 +2920,7 @@ class Transpiler:
             next_ret = self.classes[base_cls].methods["__next__"][0]
             cpp_next_t = self.cpp_type(next_ret)
             scope.define(var, next_ret)
-            self._needs_stop_iteration = True
+            self._helpers.add("_StopIteration_")
             self.emit("{")
             self.indent()
             self.emit(f"auto _it_obj_ = {ic};")
@@ -2851,15 +2938,6 @@ class Transpiler:
             return
 
         raise TranspileError("for must iterate over range(), a list, a dict, a set, enumerate(), or zip()")
-
-    def _for_orelse(self, node: ast.For, scope: Scope, func_return: Optional[str] = None):
-        if node.orelse:
-            self.emit("{")
-            self.indent()
-            for s in node.orelse:
-                self.transpile_stmt(s, scope, func_return)
-            self.dedent()
-            self.emit("}")
 
     def _transpile_for_tuple(self, node: ast.For, scope: Scope,
                               func_return: Optional[str] = None):
@@ -3304,7 +3382,7 @@ class Transpiler:
             exc_name = node.exc.func.id
             cpp_exc = self.exc_cpp_type(exc_name)
             if cpp_exc == "_StopIteration_":
-                self._needs_stop_iteration = True
+                self._helpers.add("_StopIteration_")
                 self.emit("throw _StopIteration_{};")
                 return
             msg = '""'
@@ -3322,10 +3400,66 @@ class Transpiler:
         raise TranspileError("Unsupported raise expression")
 
     def transpile_try(self, node: ast.Try, scope: Scope, func_return: Optional[str] = None):
+        if not node.finalbody:
+            self._transpile_try_except(node, scope, func_return)
+            return
+        if self._leaves_block(node.finalbody):
+            raise TranspileError("return/break/continue inside finally not supported")
+        # The guard's destructor runs the finally body on every exit path. The outer
+        # catch forces stack unwinding even if nobody else handles the exception.
+        guard = self._fresh_name("finally")
+        self._use_helper("_viper_finally")
+        self.emit("try {")
+        self.indent()
+        self.emit(f"_viper_finally {guard}([&]() " + "{")
+        self.indent()
+        final_scope = Scope(parent=scope)
+        for s in node.finalbody:
+            self.transpile_stmt(s, final_scope, func_return)
+        self.dedent()
+        self.emit("});")
+        if node.handlers:
+            self._transpile_try_except(node, scope, func_return)
+        else:
+            for s in node.body:
+                self.transpile_stmt(s, scope, func_return)
+        self.dedent()
+        self.emit("} catch (...) { throw; }")
+
+    @staticmethod
+    def _leaves_block(body: List[ast.stmt], in_loop: bool = False) -> bool:
+        """True if `body` can jump out of itself via return/break/continue."""
+        for stmt in body:
+            if isinstance(stmt, ast.Return):
+                return True
+            if isinstance(stmt, (ast.Break, ast.Continue)) and not in_loop:
+                return True
+            if isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                continue
+            is_loop = isinstance(stmt, (ast.For, ast.While))
+            blocks = [(getattr(stmt, "body", []), in_loop or is_loop)]
+            blocks += [(getattr(stmt, f, []), in_loop) for f in ("orelse", "finalbody")]
+            for sub in getattr(stmt, "handlers", []) + getattr(stmt, "cases", []):
+                blocks.append((sub.body, in_loop))
+            if any(Transpiler._leaves_block(b, l) for b, l in blocks):
+                return True
+        return False
+
+    def _transpile_try_except(self, node: ast.Try, scope: Scope, func_return: Optional[str]):
+        """try/except/else, without finally."""
+        # else must be skipped after a handled exception; no flag is needed
+        # when every handler leaves the block anyway.
+        jumps = (ast.Return, ast.Raise, ast.Break, ast.Continue)
+        ok_flag = None
+        if node.orelse and not all(isinstance(h.body[-1], jumps) for h in node.handlers):
+            ok_flag = self._fresh_name("ok")
+            self.emit(f"bool {ok_flag} = false;")
         self.emit("try {")
         self.indent()
         for s in node.body:
             self.transpile_stmt(s, scope, func_return)
+        if ok_flag:
+            self.emit(f"{ok_flag} = true;")
         self.dedent()
         self.emit("}")
 
@@ -3343,7 +3477,9 @@ class Transpiler:
                 if exc_name is None:
                     self.emit("catch (...) {")
                 else:
-                    cpp_exc = self.exc_cpp_type(exc_name)
+                    # "except Exception" must catch every mapped C++ exception
+                    cpp_exc = ("std::exception" if exc_name == "Exception"
+                               else self.exc_cpp_type(exc_name))
                     var_part = f" {handler.name}" if handler.name and i == 0 else ""
                     self.emit(f"catch (const {cpp_exc}&{var_part}) " + "{")
                 self.indent()
@@ -3355,11 +3491,16 @@ class Transpiler:
                 self.dedent()
                 self.emit("}")
 
-        if node.orelse:
+        if ok_flag:
+            self.emit(f"if ({ok_flag}) " + "{")
+            self.indent()
+            else_scope = Scope(parent=scope)
             for s in node.orelse:
-                self.transpile_stmt(s, scope, func_return)
-        if node.finalbody:
-            for s in node.finalbody:
+                self.transpile_stmt(s, else_scope, func_return)
+            self.dedent()
+            self.emit("}")
+        else:
+            for s in node.orelse:
                 self.transpile_stmt(s, scope, func_return)
 
     def transpile_delete(self, node: ast.Delete, scope: Scope):
@@ -4147,7 +4288,7 @@ class Transpiler:
         elif isinstance(node, ast.Try):           self.transpile_try(node, scope, func_return)
         elif isinstance(node, ast.Assert):          self.transpile_assert(node, scope)
         elif isinstance(node, ast.With):           self.transpile_with(node, scope, func_return)
-        elif isinstance(node, ast.Break):         self.emit("break;")
+        elif isinstance(node, ast.Break):         self._transpile_break()
         elif isinstance(node, ast.Continue):      self.emit("continue;")
         elif isinstance(node, ast.Pass):          return
         elif isinstance(node, ast.Delete):        self.transpile_delete(node, scope)
@@ -4255,6 +4396,7 @@ class Transpiler:
             parent_name = real_bases[0]
             if parent_name in EXCEPTION_MAP:
                 info.is_exception = True
+                info.builtin_exc_parent = parent_name
             elif parent_name in self.classes:
                 if self.classes[parent_name].is_exception:
                     info.is_exception = True
@@ -4536,7 +4678,7 @@ class Transpiler:
                 if is_abstract:
                     info.abstract_methods.add(mname)
                 if mname == "__next__":
-                    self._needs_stop_iteration = True
+                    self._helpers.add("_StopIteration_")
 
         # Inherit __init__ from parent if not defined
         if "__init__" not in info.methods and info.parent:
@@ -4629,8 +4771,8 @@ class Transpiler:
         if info.is_exception:
             if info.parent and info.parent in self.classes:
                 parent_cpp = info.parent
-            elif info.parent and info.parent in EXCEPTION_MAP:
-                parent_cpp = EXCEPTION_MAP[info.parent]
+            elif info.builtin_exc_parent not in (None, "BaseException", "StopIteration"):
+                parent_cpp = self.exc_cpp_type(info.builtin_exc_parent)
             else:
                 parent_cpp = "std::runtime_error"
             self.emit(f"class {node.name} : public {parent_cpp} " + "{")
@@ -5326,9 +5468,7 @@ class Transpiler:
         for inc in self.extra_includes:
             self.emit(f"#include {inc}")
         self.emit("")
-        if self._needs_stop_iteration:
-            self.emit("struct _StopIteration_ {};")
-            self.emit("")
+        helpers_pos = len(self.lines)  # helpers are inserted here once usage is known
 
         # --- Module-level global variables (before classes so methods can reference them) ---
         self.transpile_global_vars()
@@ -5463,5 +5603,11 @@ class Transpiler:
             self.emit("}")
         else:
             self.emit("int main() { return 0; }")
+
+        helper_lines: List[str] = []
+        for name, code in CPP_HELPERS.items():
+            if name in self._helpers:
+                helper_lines += code.splitlines() + [""]
+        self.lines[helpers_pos:helpers_pos] = helper_lines
 
         return "\n".join(self.lines)

@@ -530,6 +530,248 @@ def f() -> int:
     return len(parts)
 if __name__ == "__main__": print(f())
 """, "3"),
+
+    # --- Python semantics (expected values are CPython's) ---
+    ("true division of ints", """
+def f(a: int, b: int) -> float:
+    return a / b
+if __name__ == "__main__": print(f(7, 2))
+""", "3.5"),
+
+    ("floor division rounds down", """
+def f(a: int, b: int) -> int:
+    return a // b
+if __name__ == "__main__": print(f(-7, 2), f(7, -2), f(7, 2), f(-6, 2))
+""", "-4 -4 3 -3"),
+
+    ("modulo takes divisor sign", """
+def f(a: int, b: int) -> int:
+    return a % b
+if __name__ == "__main__": print(f(-7, 3), f(7, -3), f(7, 3), f(-6, 3))
+""", "2 -2 1 0"),
+
+    ("float floor division and modulo", """
+def f(a: float, b: float) -> float:
+    return a // b
+def g(a: float, b: float) -> float:
+    return a % b
+if __name__ == "__main__": print(f(-7.5, 2.0), g(-7.5, 2.0), g(7.5, -2.0), g(5.5, 2))
+""", "-4 0.5 -0.5 1.5"),
+
+    ("division by zero raises", """
+def f(a: int, b: int) -> int:
+    try:
+        return a // b
+    except ZeroDivisionError:
+        return -1
+def g(a: float, b: float) -> float:
+    try:
+        return a / b
+    except ArithmeticError:
+        return -2.0
+if __name__ == "__main__": print(f(1, 0), g(1.0, 0.0), f(6, 3))
+""", "-1 -2 2"),
+
+    ("raise ZeroDivisionError", """
+def f() -> str:
+    try:
+        raise ZeroDivisionError("boom")
+    except ZeroDivisionError as e:
+        return str(e)
+if __name__ == "__main__": print(f())
+""", "boom"),
+
+    ("augmented floor division and modulo", """
+def f() -> int:
+    a: int = -7
+    a //= 2
+    b: int = -7
+    b %= 3
+    return a * 10 + b
+if __name__ == "__main__": print(f())
+""", "-38"),
+
+    ("augmented floor division on subscripts", """
+def f() -> int:
+    xs: list[int] = [-7, 5]
+    xs[0] //= 2
+    d: dict[str, int] = {"k": -7}
+    d["k"] %= 3
+    return xs[0] * 10 + d["k"]
+if __name__ == "__main__": print(f())
+""", "-38"),
+
+    ("augmented assign on self attribute", """
+class Counter2:
+    n: int
+    def __init__(self) -> None:
+        self.n = 0
+    def inc(self, by: int) -> None:
+        self.n += by
+if __name__ == "__main__":
+    c: Counter2 = Counter2()
+    c.inc(2)
+    c.inc(3)
+    print(c.n)
+""", "5"),
+
+    ("augmented assign on object attribute", """
+class Box:
+    n: int
+    s: str
+    def __init__(self) -> None:
+        self.n = -7
+        self.s = "a"
+if __name__ == "__main__":
+    b: Box = Box()
+    b.n //= 2
+    b.s += "b"
+    print(b.n, b.s)
+""", "-4 ab"),
+
+    ("finally runs on return", """
+def f(x: int) -> int:
+    try:
+        if x > 0:
+            return 1
+        raise ValueError("neg")
+    except ValueError:
+        return 2
+    finally:
+        print("fin")
+if __name__ == "__main__":
+    print(f(1))
+    print(f(-1))
+""", "fin\n1\nfin\n2"),
+
+    ("finally runs when exception propagates", """
+def f() -> None:
+    try:
+        raise ValueError("x")
+    finally:
+        print("fin")
+if __name__ == "__main__":
+    try:
+        f()
+    except ValueError:
+        print("caught")
+""", "fin\ncaught"),
+
+    ("finally runs on break", """
+def f() -> None:
+    for i in range(3):
+        try:
+            if i == 1:
+                break
+        finally:
+            print("fin", i)
+if __name__ == "__main__": f()
+""", "fin 0\nfin 1"),
+
+    ("finally sees updated locals", """
+def f() -> int:
+    n: int = 0
+    try:
+        n = 5
+    finally:
+        n = n + 1
+    return n
+if __name__ == "__main__": print(f())
+""", "6"),
+
+    ("try else skipped after exception", """
+def f(x: int) -> None:
+    try:
+        if x > 0:
+            raise ValueError("x")
+    except ValueError:
+        print("except")
+    else:
+        print("else")
+if __name__ == "__main__":
+    f(0)
+    f(1)
+""", "else\nexcept"),
+
+    ("exception in try else is not caught", """
+def f() -> None:
+    try:
+        print("body")
+    except ValueError:
+        print("wrong")
+    else:
+        raise ValueError("x")
+if __name__ == "__main__":
+    try:
+        f()
+    except ValueError:
+        print("outer")
+""", "body\nouter"),
+
+    ("except Exception catches ValueError", """
+def f() -> str:
+    try:
+        raise ValueError("bad")
+    except Exception as e:
+        return str(e)
+if __name__ == "__main__": print(f())
+""", "bad"),
+
+    ("for else skipped on break", """
+def f(x: int) -> str:
+    for i in range(3):
+        if i == x:
+            break
+    else:
+        return "exhausted"
+    return "broke"
+if __name__ == "__main__": print(f(1), f(9))
+""", "broke exhausted"),
+
+    ("while else skipped on break", """
+def f(x: int) -> str:
+    i: int = 0
+    while i < 3:
+        if i == x:
+            break
+        i += 1
+    else:
+        return "exhausted"
+    return "broke"
+if __name__ == "__main__": print(f(1), f(9))
+""", "broke exhausted"),
+
+    ("inner break does not skip outer else", """
+def f() -> None:
+    for i in range(2):
+        for j in range(2):
+            break
+    else:
+        print("else")
+if __name__ == "__main__": f()
+""", "else"),
+
+    ("subclass of ZeroDivisionError", """
+class MyZero(ZeroDivisionError):
+    pass
+def f() -> str:
+    try:
+        raise MyZero("mine")
+    except ZeroDivisionError as e:
+        return str(e)
+if __name__ == "__main__": print(f())
+""", "mine"),
+
+    ("custom exception caught by its builtin base", """
+class BadInput(ValueError):
+    pass
+def f() -> str:
+    try:
+        raise BadInput("bad")
+    except ValueError as e:
+        return str(e)
+if __name__ == "__main__": print(f())
+""", "bad"),
 ]
 
 
