@@ -100,6 +100,7 @@ static V try_binop(Op op, const V& a, const V& b) {
         if (rfirst && dunder2(b, rids[op], a, r)) return r;
         if (ia && dunder2(a, ids[op], b, r)) return r;
         if (!rfirst && ib && dunder2(b, rids[op], a, r)) return r;
+        if (op == MOD && uw(a).is(K_STR)) return pct_format(S(a), uw(b).is(K_TUPLE) ? uw(b) : b);
         const V &x = uw(a), &y = uw(b); if (&x != &a || &y != &b) return builtin_op(op, x, y);
         return V();
     }

@@ -40,9 +40,10 @@ template <class... A> static V call_unbound(const V& f0, const V& self, const A&
     return callv(bind_attr(f, self), a...);
 }
 static bool user_dunder(const V& v, const char* n, V& out) { if (!has_class(v)) return false; const V* f = class_lookup(v, intern(n)); if (!f || f->none()) return false; out = call_unbound(*f, v); return true; }
+static bool binds(const V& f) { return f.is(K_FUNC) ? !f.as<FuncObj>()->nobind : f.is(K_NATIVE) && f.as<NativeObj>()->meth; }
 static V bind_attr(const V& f, const V& self) {
     switch (f.kind()) {
-        case K_FUNC: case K_NATIVE: return V(new BoundObj(self, f)); case K_STATICM: return f.as<WrapObj>()->fn;
+        case K_FUNC: case K_NATIVE: if (!binds(f)) return f; return V(new BoundObj(self, f)); case K_STATICM: return f.as<WrapObj>()->fn;
         case K_CLASSM: return bind_attr(f.as<WrapObj>()->fn, V(self.is(K_CLASS) ? self.as<ClassObj>() : class_of(self)));
         case K_PROP: { auto p = f.as<PropObj>(); if (p->get.none() || !p->get.set()) raise(E_AttributeError, "unreadable attribute"); return callv(p->get, self); }
         case K_INST: { static int gid = intern("__get__"); if (const V* g = class_lookup(f, gid)) return call_unbound(*g, f, self, type_of(self)); return f; }
@@ -180,7 +181,7 @@ static NF native_method(const V& v, int id) {
     return f;
 }
 static V class_native(ClassObj* c, int id, NF f) {                   // one object per method, so that `dict.__repr__ is dict.__repr__`
-    static std::map<std::pair<ClassObj*, int>, V> m; for (auto k : c->mro) if (k->builtin) { c = k; break; } V& v = m[{c, id}]; if (!v.set()) v = V(new NativeObj(name_str(id).c_str(), f)); return v;
+    static std::map<std::pair<ClassObj*, int>, V> m; for (auto k : c->mro) if (k->builtin) { c = k; break; } V& v = m[{c, id}]; if (!v.set()) { auto n = new NativeObj(name_str(id).c_str(), f); n->meth = true; v = V(n); } return v;
 }
 static bool kind_method(const V& v, int id) { return native_method(v, id) != nullptr; }
 V call_method(const V* a, int n, int id, const KW* kw) {
@@ -188,7 +189,7 @@ V call_method(const V* a, int n, int id, const KW* kw) {
     switch (o.kind()) {
         case K_INST: {
             auto i = o.as<InstObj>(); const V* c = i->c()->lookup(id);
-            if (c && (c->is(K_FUNC) || c->is(K_NATIVE)) && !((i->attrs.v.size() || i->attrs.d.set()) && i->attrs.get(id))) { V f = *c; return call(f, Args{a, n, kw}); }
+            if (c && binds(*c) && !((i->attrs.v.size() || i->attrs.d.set()) && i->attrs.get(id))) { V f = *c; return call(f, Args{a, n, kw}); }
             if (!c && i->payload.set() && !i->c()->is_exc && !i->attrs.get(id)) { NF m = kind_method(i->payload, id) ? native_method(i->payload, id) : nullptr; if (m) { static int gi = intern("__getitem__"); std::vector<V> b(a, a + n); if (id != gi) b[0] = i->payload; return m(Args{b.data(), n, kw}); } }
             break;
         }

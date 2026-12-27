@@ -1,3 +1,4 @@
+import _viper
 def add(a, b): return a + b
 def sub(a, b): return a - b
 def mul(a, b): return a * b
@@ -40,28 +41,35 @@ def index(a):
     return a.__index__()
 
 
-def itemgetter(*items):
-    if len(items) == 1:
-        k = items[0]
-        return lambda o: o[k]
-    return lambda o: tuple([o[k] for k in items])
+class itemgetter:
+    def __init__(self, item, *items):
+        self._items, self._one = (item,) + items, not items
+
+    def __call__(self, o):
+        return o[self._items[0]] if self._one else tuple([o[k] for k in self._items])
+
+    def __repr__(self): return f"operator.itemgetter({', '.join(map(repr, self._items))})"
 
 
-def _resolve(o, name):
-    for p in name.split("."):
-        o = getattr(o, p)
-    return o
+class attrgetter:
+    def __init__(self, attr, *attrs):
+        self._attrs, self._one = [a.split(".") for a in (attr,) + attrs], not attrs
+
+    def _get(self, o, path):
+        for p in path:
+            o = getattr(o, p)
+        return o
+
+    def __call__(self, o):
+        return self._get(o, self._attrs[0]) if self._one else tuple([self._get(o, p) for p in self._attrs])
 
 
-def attrgetter(*names):
-    if len(names) == 1:
-        n = names[0]
-        return lambda o: _resolve(o, n)
-    return lambda o: tuple([_resolve(o, n) for n in names])
+class methodcaller:
+    def __init__(self, name, /, *args, **kw):
+        self._name, self._args, self._kw = name, args, kw
 
-
-def methodcaller(name, *args, **kw):
-    return lambda o: getattr(o, name)(*args, **kw)
+    def __call__(self, o):
+        return getattr(o, self._name)(*self._args, **self._kw)
 
 
 def matmul(a, b): return a @ b
@@ -95,3 +103,7 @@ def imatmul(a, b): a @= b; return a
 
 
 iconcat = iadd
+
+# These are C functions in CPython: stored on a class they do not become methods.
+for _f in (add, sub, mul, truediv, floordiv, mod, pow, neg, pos, lt, le, eq, ne, gt, ge, and_, or_, xor, lshift, rshift, invert, not_, truth, is_, is_not, contains, getitem, concat, setitem, delitem, index, matmul, inv, abs, countOf, length_hint, call, indexOf, iadd, isub, imul, itruediv, ifloordiv, imod, ipow, iand, ior, ixor, ilshift, irshift, imatmul):
+    _viper.nobind(_f)

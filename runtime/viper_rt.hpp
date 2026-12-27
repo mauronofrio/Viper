@@ -142,10 +142,11 @@ struct FuncInfo {
 };
 typedef std::function<V(const V*)> Body;
 struct FuncObj : Obj {
-    const FuncInfo* fi; Body body; std::vector<V> defs, kwdefs; AttrMap attrs;
+    const FuncInfo* fi; Body body; std::vector<V> defs, kwdefs; AttrMap attrs; bool nobind = false;   // nobind: stands in for a C function
     FuncObj() : Obj(K_FUNC) {}
 };
-struct NativeObj : Obj { const char* name; NF fn; NativeObj(const char* n, NF f) : Obj(K_NATIVE), name(n), fn(f) {} };
+struct NativeObj : Obj { const char* name; NF fn; bool meth = false;   /* methods bind to the instance, builtin functions do not */
+    NativeObj(const char* n, NF f) : Obj(K_NATIVE), name(n), fn(f) {} };
 struct BoundObj : Obj { V self, fn; BoundObj(const V& s, const V& f) : Obj(K_BOUND), self(s), fn(f) {} };
 struct ClassObj : Obj {
     std::string name; std::vector<V> bases; std::vector<ClassObj*> mro;
@@ -364,6 +365,7 @@ struct CallBuf {
 // ---------- classes / modules ----------
 V make_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const Cell* cell, const KW& kw);
 V super_(const V& cls, const V& self);
+V left_out(const char* name);                      // library function the compiler found unused
 V native_module(const char* name);                 // UNDEF if unknown
 V new_module(const char* name, std::vector<std::pair<const char*, V*>> vars);
 bool match_class(const V& subj, const V& cls);

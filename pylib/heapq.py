@@ -1,3 +1,4 @@
+import _viper
 def _siftdown(heap, startpos, pos):
     newitem = heap[pos]
     while pos > startpos:
@@ -75,3 +76,7 @@ def merge(*iterables, key=None, reverse=False):
     items = [x for it in iterables for x in it]
     items.sort(key=key, reverse=reverse)
     yield from items
+
+# These are C functions in CPython: stored on a class they do not become methods.
+for _f in (heappush, heappop, heapreplace, heappushpop, heapify, nsmallest, nlargest, merge):
+    _viper.nobind(_f)

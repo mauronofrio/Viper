@@ -168,3 +168,14 @@ class TextIOWrapper(TextIOBase):
     def read(self, n=-1): return self._load().read(n)
     def readline(self, n=-1): return self._load().readline(n)
     def flush(self): self.buffer.flush()
+
+    def detach(self):
+        self.flush()
+        b, self.buffer = self.buffer, None
+        return b
+
+    def close(self):
+        if not self.closed:
+            self.flush()
+            self.buffer.close()
+            self.closed = True

@@ -19,3 +19,6 @@ print(1.0, 1e16, 1e15, 1.5e-5, 0.0001, 123456789.123, 1e100, 5e-324, 1.797693134
 print("é".encode("latin-1"), "abc".encode(), "Straße".upper(), "ÀÉ".lower(), "ß".casefold())
 t = ("a", 1.0, None, True, [1, {"k": (1,)}], {1}, set(), frozenset([2]), range(3), ...)
 print(t); print(str(t) == repr(t)); print([1, 2, 3].__len__(), "x".__add__("y"))
+class Ob:
+    def __str__(self): return "ob"
+print("%s|%r" % (ValueError("v"), KeyError("k")), "%s" % ValueError("solo"), "%s" % Ob(), "%s %s" % ("a", Ob()), "%(k)s" % {"k": Ob()})

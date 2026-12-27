@@ -305,6 +305,13 @@ def is_type_checking(t):
            (isinstance(t, ast.Attribute) and t.attr == "TYPE_CHECKING")
 
 
+def plain_decorators(n):
+    """Whether leaving out an unused function has no side effect."""
+    return all(ast.unparse(d).split("(")[0].split(".")[-1] in (
+        "staticmethod", "classmethod", "property", "setter", "deleter", "getter", "wraps", "lru_cache", "cache",
+        "cached_property", "contextmanager", "total_ordering") for d in n.decorator_list)
+
+
 def static_test(t):
     """Value of a platform or version test that is already known when compiling, else None."""
     if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not):
@@ -405,7 +412,8 @@ class Compiler:
         self.protos, self.bodies, self.infos = [], [], []
         self.warnings = []
         self.loading = []
-        self.mentioned, self.deferred, self.failed, self.mids = set(), [], {}, 0
+        self.mentioned, self.prefixes, self.waiting, self.dead = set(), set(), {}, set()
+        self.failed, self.mids, self.full_opt = {}, 0, False
 
     def uid(self):
         self.n += 1
@@ -459,36 +467,58 @@ class Compiler:
     def load_imports(self, mod):
         """Load every module reachable from `mod`; missing ones are fatal unless guarded by try.
 
-        Imports inside functions of library modules are postponed: `load_deferred` loads
-        them only if the function is mentioned somewhere in the program.
+        Functions of library modules are looked at only once their name is mentioned by code
+        that can run (see `load_reachable`); until then their imports are not loaded, and in
+        the end those never mentioned are left out of the generated program.
         """
-        external = self.external_module(mod)
+        self.scan(mod, mod.tree.body, False, self.external_module(mod))
 
-        def walk(nodes, guarded, func):
-            for n in nodes:
-                if isinstance(n, (ast.Name, ast.Attribute)):
-                    self.mentioned.add(n.id if isinstance(n, ast.Name) else n.attr)
-                if isinstance(n, ast.If) and is_type_checking(n.test):
-                    walk(n.orelse, guarded, func)
-                elif isinstance(n, (ast.Import, ast.ImportFrom)):
-                    self.mentioned.update(a.name for a in n.names)
-                    if func:
-                        n.viper_missing = ", ".join(a.name for a in n.names)
-                        self.deferred.append((func, mod, n))
-                    else:
-                        self.load_import(mod, n, guarded)
-                elif isinstance(n, ast.Try):
-                    walk(n.body, True, func)
-                    walk(n.handlers + n.orelse + n.finalbody, guarded, func)
-                elif isinstance(n, ast.If) and static_test(n.test) is not None:
-                    live = static_test(n.test)
-                    walk(n.body, guarded or not live, func)
-                    walk(n.orelse, guarded or live, func)
-                elif isinstance(n, ast.FunctionDef) and external and not func and not n.name.startswith("__"):
-                    walk(ast.iter_child_nodes(n), True, n.name)
-                else:
-                    walk(ast.iter_child_nodes(n), guarded, func)
-        walk(mod.tree.body, False, None)
+    def scan(self, mod, nodes, guarded, lazy):
+        for n in nodes:
+            if isinstance(n, ast.Name):
+                self.mention(n.id)
+            elif isinstance(n, ast.Attribute):
+                self.mention(n.attr)
+            elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                if n.value.isidentifier():
+                    self.mention(n.value)
+                    if n.value.endswith("_") and len(n.value) > 2:      # getattr(self, "visit_" + name)
+                        self.prefixes.add(n.value)
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                for a in n.names:
+                    self.mention(a.name)
+                self.load_import(mod, n, guarded)
+            elif isinstance(n, ast.If) and is_type_checking(n.test):
+                self.scan(mod, n.orelse, guarded, lazy)
+            elif isinstance(n, ast.Try):
+                self.scan(mod, n.body, True, lazy)
+                self.scan(mod, n.handlers + n.orelse + n.finalbody, guarded, lazy)
+            elif isinstance(n, ast.If) and static_test(n.test) is not None:
+                live = static_test(n.test)
+                self.scan(mod, n.body, guarded or not live, lazy)
+                self.scan(mod, n.orelse, guarded or live, lazy)
+            elif lazy and isinstance(n, ast.FunctionDef) and not n.name.startswith("__") and plain_decorators(n):
+                self.waiting.setdefault(n.name, []).append((mod, n))
+            elif lazy and isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "__all__":
+                pass
+            else:
+                self.scan(mod, ast.iter_child_nodes(n), guarded, lazy and not isinstance(n, FUNCS))
+
+    def mention(self, name):
+        self.mentioned.add(name)
+        if "." in name:
+            self.mentioned.update(name.split("."))
+
+    def load_reachable(self):
+        while True:
+            ready = [x for x in self.waiting if x in self.mentioned or any(x.startswith(p) for p in self.prefixes)]
+            if not ready:
+                break
+            for name in ready:
+                for mod, n in self.waiting.pop(name):
+                    if self.modules.get(mod.name) is mod:
+                        self.scan(mod, ast.iter_child_nodes(n), True, False)
+        self.dead = {n for v in self.waiting.values() for _, n in v}
 
     def load_import(self, mod, n, guarded):
         for name in [a.name for a in n.names] if isinstance(n, ast.Import) else [self.absname(mod, n)]:
@@ -507,17 +537,6 @@ class Compiler:
                 if not self.external_module(mod):
                     self.warnings.append(f"{mod.path}:{n.lineno}: optional import '{name}' disabled: {e}")
                 n.viper_missing = name
-
-    def load_deferred(self):
-        while True:
-            ready = [d for d in self.deferred if d[0] in self.mentioned]
-            if not ready:
-                return
-            self.deferred = [d for d in self.deferred if d[0] not in self.mentioned]
-            for _, mod, n in ready:
-                if self.modules.get(mod.name) is mod:
-                    del n.viper_missing
-                    self.load_import(mod, n, True)
 
     def require(self, name):
         if name in NATIVE_MODULES and not any((b / f"{name}.py").is_file() for b in self.search):
@@ -631,6 +650,8 @@ class Compiler:
                     g = self.gvar(name)
                     return f"({g}.set() ? {g} : b_{name})"
                 return f"ckg({self.gvar(name)}, {cstr(name)})"
+            if self.mod.is_pkg and f"{self.mod.name}.{name}" in self.modules:
+                return self.tmp(self.modref(f"{self.mod.name}.{name}"))    # submodules become attributes of the package
             if name == "__debug__":
                 return "True_"
             if name in UNSUPPORTED_BUILTINS:
@@ -1100,6 +1121,9 @@ class Compiler:
                         f"{{{', '.join(defs)}}}, {{{', '.join(kwd)}}})")
 
     def s_FunctionDef(self, n):
+        if n in self.dead:
+            self.store_name(self.mg(n.name), f"left_out({cstr(n.name)})")
+            return
         ann = next((a.annotation for a in n.args.posonlyargs + n.args.args if a.annotation), None)
         for i, d in enumerate(n.decorator_list):     # singledispatch: @f.register reads the first annotation
             if ann and isinstance(d, ast.Attribute) and d.attr == "register":
@@ -1617,11 +1641,15 @@ class Compiler:
         self.builtins_used = set()
         name = self.main_path.stem
         self.main = self.load(name, self.main_path)
-        self.load_deferred()
+        self.load_reachable()
         self.uses_doc = any(isinstance(x, ast.Attribute) and x.attr == "__doc__"
                             for m in self.order for x in ast.walk(m.tree) if m.path.parent != PYLIB)
         for m in self.order:
+            start = len(self.bodies)
             self.compile_module(m)
+            if self.external_module(m) and not self.full_opt:   # keeps build times reasonable
+                self.bodies[start:] = ['#pragma GCC push_options\n#pragma GCC optimize("O1")'] + self.bodies[start:] \
+                    + ["#pragma GCC pop_options"]
         out = ["using namespace vp;", "static const V Nil_ = V::Nil(), True_ = V::Bool(true), False_ = V::Bool(false), Undef_;"]
         out += [f"static const int {v} = intern({cstr(k)});" for k, v in self.name_ids.items()]
         out += [f"static V {v};" for v in self.consts.values()]

@@ -1,3 +1,4 @@
+import _viper
 def bisect_right(a, x, lo=0, hi=None, *, key=None):
     if lo < 0:
         raise ValueError("lo must be non-negative")
@@ -36,3 +37,7 @@ def insort_left(a, x, lo=0, hi=None, *, key=None):
 
 bisect = bisect_right
 insort = insort_right
+
+# These are C functions in CPython: stored on a class they do not become methods.
+for _f in (bisect_right, bisect_left, insort_right, insort_left):
+    _viper.nobind(_f)

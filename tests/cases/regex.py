@@ -12,3 +12,4 @@ for bad in ["(", "a**", "[a", "*a", r"\1", "(?P<n>a)(?P<n>b)", "a)"]:
     except re.error as e: print("error")
 print(len(re.match(r"(a|b)*", "ab" * 20000).group()), re.match(r"(x+x+)+y", "x" * 18), re.match(r"a{2,3}?", "aaaa").group(), re.match(r"a{,2}", "aaa").group(), re.findall(r"\s", "a b\tc"), re.search("É", "é", re.I) is not None)
 email = re.compile(r"^[\w.+-]+@[\w-]+\.[\w.]+$"); print([bool(email.match(x)) for x in ("a@b.it", "x@y", "a.b+c@d-e.co.uk")], re.subn("a", "b", "aaa"), re.match("(a)?(b)?", "b").groups("-"), re.sub(r"(?P<q>a)", r"[\g<q>\g<1>]", "a"))
+print(re.findall(r"(?>a+)b", "aab ab"), re.match(r"(?>a+)ab", "aaab"), re.match(r"a++b", "aaab").group(), re.match(r"(?s:(?>.*?x).*)\Z", "aaxb") is not None, re.match(r"(?:ab)*+c", "ababc").group())

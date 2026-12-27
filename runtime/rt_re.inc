@@ -1,6 +1,6 @@
 // Backtracking regular expression engine with Python syntax; used by pylib/re.py.
 bool is_ws(uint32_t c); uint32_t clow(uint32_t c); bool calpha(uint32_t c);
-enum ReT { R_CHAR, R_ANY, R_SET, R_BOL, R_EOL, R_ABEG, R_AEND, R_WB, R_NWB, R_GS, R_GE, R_ALT, R_REP1, R_REP, R_LOOP, R_LOOK, R_BREF, R_COND, R_DONE, R_NOP };
+enum ReT { R_CHAR, R_ANY, R_SET, R_BOL, R_EOL, R_ABEG, R_AEND, R_WB, R_NWB, R_GS, R_GE, R_ALT, R_REP1, R_REP, R_LOOP, R_LOOK, R_ATOM, R_BREF, R_COND, R_DONE, R_NOP };
 struct ReN {
     ReT t; ReN* next = nullptr; uint32_t c = 0; bool neg = false, icase = false, dotall = false, multi = false, greedy = true, behind = false, ascii = false;
     std::vector<std::pair<uint32_t, uint32_t>> rng; std::vector<std::pair<char, bool>> cls; std::vector<ReN*> alts; ReN* body = nullptr; int g = 0, id = 0, w = 0; int64_t lo = 0, hi = 0;
@@ -32,15 +32,16 @@ struct ReParser {
             else if (c == '{') { ++i; bool l = num(lo), cm = eat(','); bool h = cm ? num(hi) : false; if (!eat('}') || (!l && !cm)) { i = save; break; } if (!l) lo = 0; if (!cm) hi = lo; else if (!h) hi = INT64_MAX; if (hi < lo) err("min repeat greater than max repeat", (int64_t)save); }
             else break;
             if (did) err("multiple repeat", (int64_t)save);
-            did = true; bool gr = !eat('?'); if (gr && more() && p[i] == '+') err("possessive quantifiers are not supported");
+            did = true; bool gr = !eat('?'), poss = gr && eat('+');
             ReT t = f.a->t; bool single = f.a == f.z && (t == R_CHAR || t == R_ANY || t == R_SET);
             if (f.a == f.z && (t == R_BOL || t == R_NOP) && f.w == 0 && t != R_NOP) err("nothing to repeat", (int64_t)at);
             auto n = mk(single ? R_REP1 : R_REP); n->lo = lo; n->hi = hi; n->greedy = gr; n->body = f.a;
             if (!single) { n->id = pr->loops++; auto l = mk(R_LOOP); l->body = n; f.z->next = l; }
-            f = one(n, lo == hi && f.w >= 0 ? f.w * lo : -1);
+            f = one(n, lo == hi && f.w >= 0 ? f.w * lo : -1); if (poss) f = atomic(f);
         }
         return f;
     }
+    ReFrag atomic(ReFrag f) { auto n = mk(R_ATOM); f.z->next = mk(R_DONE); n->body = f.a; return one(n, f.w); }
     void skipx() { while (more()) { if (is_ws(p[i])) ++i; else if (p[i] == '#') { while (more() && p[i] != '\n') ++i; } else break; } }
     uint32_t hexn(int n) { uint32_t v = 0; for (int k = 0; k < n; ++k) { if (!more()) err("incomplete escape"); uint32_t c = p[i++]; int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; if (d < 0) err("incomplete escape"); v = v * 16 + d; } return v; }
     bool simple_esc(uint32_t c, uint32_t& o) { switch (c) { case 'n': o = '\n'; return true; case 't': o = '\t'; return true; case 'r': o = '\r'; return true; case 'f': o = '\f'; return true; case 'v': o = '\v'; return true; case 'a': o = 7; return true; case 'x': o = hexn(2); return true; case 'u': o = hexn(4); return true; case 'U': o = hexn(8); return true; case '0': o = 0; while (more() && p[i] >= '0' && p[i] <= '7' && o < 32) o = o * 8 + (p[i++] - '0'); return true; default: return false; } }
@@ -84,6 +85,7 @@ struct ReParser {
             if (!more()) err("unexpected end of pattern"); uint32_t c = p[i++];
             if (c == ':') { auto f = close(alt(), at); fl = old; return f; }
             if (c == '#') { while (more() && p[i] != ')') ++i; return close(one(mk(R_NOP), 0), at); }
+            if (c == '>') { auto f = close(alt(), at); fl = old; return atomic(f); }
             if (c == '=' || c == '!') return look(c == '!', false, at);
             if (c == '<' && more() && (p[i] == '=' || p[i] == '!')) { bool ng = p[i++] == '!'; return look(ng, true, at); }
             if (c == '(') { auto n = mk(R_COND), e = mk(R_NOP); n->g = group_no(name(')')); if (n->g >= pr->groups) err("invalid group reference"); auto y = seq(); y.z->next = e; n->alts = {y.a, e}; if (eat('|')) { auto z = seq(); z.z->next = e; n->alts[1] = z.a; } return close({n, e, -1}, at); }
@@ -126,6 +128,7 @@ struct ReM {
             case R_REP: { int q = nl + n->id; int64_t c = cnt[q], l = last[n->id]; cnt[q] = 0; last[n->id] = -1; if (loop(n, i, inner)) return true; cnt[q] = c; last[n->id] = l; return false; }
             case R_LOOP: return loop(n->body, i, inner);
             case R_LOOK: { auto sc = cap; auto sn = cnt; auto sl = last; int64_t st = stop; bool r; if (n->behind) r = i - n->w >= 0 && at(n->body, i - n->w, i); else r = m(n->body, i, true); if (n->neg || !r) { cap = sc; } cnt = sn; last = sl; stop = st; if (r == n->neg) return false; if (m(n->next, i, inner)) return true; cap = sc; return false; }
+            case R_ATOM: { auto sc = cap; auto sn = cnt; auto sl = last; int64_t w = want, st = stop; want = -1; bool r = m(n->body, i, true); want = w; int64_t e = stop; stop = st; cnt = sn; last = sl; if (r && m(n->next, e, inner)) return true; cap = sc; return false; }
             case R_BREF: { int64_t a = cap[2 * n->g], b = cap[2 * n->g + 1]; if (a < 0 || b - a > end - i) return false; for (; a < b; ++a, ++i) if (n->icase ? clow(s[a]) != clow(s[i]) : s[a] != s[i]) return false; n = n->next; break; }
             case R_COND: n = n->alts[cap[2 * n->g + 1] >= 0 ? 0 : 1]; break;
             case R_DONE: if (!inner && ((full && i != end) || i == refuse)) return false; if (inner && want >= 0 && i != want) return false; stop = i; return true;
