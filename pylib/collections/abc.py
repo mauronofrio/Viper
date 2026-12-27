@@ -2,8 +2,19 @@ import _viper
 from abc import abstractmethod, ABCMeta
 
 
+class _Sample:
+    def method(self): pass
+
+
+_CALLABLE = (type(lambda: 0), type(len), type(_Sample().method), type)
+
+
 def _has(c, names):
     for n in names:
+        if n == "__call__":         # every class has it through its metaclass
+            if not (issubclass(c, _CALLABLE) or any("__call__" in k.__dict__ for k in c.__mro__)):
+                return False
+            continue
         if getattr(c, n, None) is None or (n == "__hash__" and c in (list, dict, set, bytearray)):
             return False
     return True

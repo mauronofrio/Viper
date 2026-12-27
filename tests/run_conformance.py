@@ -12,10 +12,11 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent))
+sys.path[:0] = [str(HERE.parent), str(HERE / "net")]
 import build  # noqa: E402
+import server  # noqa: E402
 
-ENV = dict(os.environ, PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+ENV = dict(os.environ, PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", VIPER_JOBS=os.environ.get("VIPER_JOBS", "3"))
 
 
 def execute(cmd, cwd):
@@ -27,7 +28,7 @@ def execute(cmd, cwd):
 def check(case, tmp):
     exe = Path(tmp) / (case.stem + ".exe")
     b = subprocess.run([sys.executable, HERE.parent / "viper.py", case, "-o", exe], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace")
+                       encoding="utf-8", errors="replace", env=ENV)
     if b.returncode:
         return "build failed\n" + b.stderr[:3000]
     dirs = [Path(tmp) / f"{case.stem}_{x}" for x in ("py", "cpp")]
@@ -46,6 +47,8 @@ def check(case, tmp):
 
 def main():
     cases = [c for c in sorted((HERE / "cases").glob("*.py")) if not sys.argv[1:] or any(a in c.stem for a in sys.argv[1:])]
+    if any(c.stem.startswith("net_") for c in cases):
+        ENV.update(server.start())
     build.runtime_object(build.find_compiler())
     failed = 0
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, \

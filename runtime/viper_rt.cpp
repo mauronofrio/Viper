@@ -1,5 +1,6 @@
 // Viper runtime implementation. Compiled once and cached by build.py.
 #include "viper_rt.hpp"
+#include <csignal>
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
@@ -100,6 +101,8 @@ static bool user_dunder(const V& v, const char* n, V& out);
 static V bind_attr(const V& f, const V& self);
 template <class... A> static V call_unbound(const V& f0, const V& self, const A&... a);
 static V pct_format(const std::string& f, const V& args);
+static const V& mem_snap(const V& v); static int64_t mem_len(const V& v); static V mem_get(const V& c, const V& k); static void mem_set(const V& c, const V& k, const V& v); static bool mem_attr(const V& o, int id, V& out);
+static std::string uni_err_str(const V& cls, const std::vector<V>& a);
 static bool num_neg(const V& v) { return v.t == INT ? v.i < 0 : v.t == FLOAT ? v.f < 0 : v.is(K_BIG) && v.as<BigObj>()->neg; }
 static std::filesystem::path upath(const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())); }
 static std::string pathstr(const std::filesystem::path& p) { auto u = p.u8string(); return std::string(u.begin(), u.end()); }

@@ -45,6 +45,10 @@ struct ReParser {
     void skipx() { while (more()) { if (is_ws(p[i])) ++i; else if (p[i] == '#') { while (more() && p[i] != '\n') ++i; } else break; } }
     uint32_t hexn(int n) { uint32_t v = 0; for (int k = 0; k < n; ++k) { if (!more()) err("incomplete escape"); uint32_t c = p[i++]; int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; if (d < 0) err("incomplete escape"); v = v * 16 + d; } return v; }
     bool simple_esc(uint32_t c, uint32_t& o) { switch (c) { case 'n': o = '\n'; return true; case 't': o = '\t'; return true; case 'r': o = '\r'; return true; case 'f': o = '\f'; return true; case 'v': o = '\v'; return true; case 'a': o = 7; return true; case 'x': o = hexn(2); return true; case 'u': o = hexn(4); return true; case 'U': o = hexn(8); return true; case '0': o = 0; while (more() && p[i] >= '0' && p[i] <= '7' && o < 32) o = o * 8 + (p[i++] - '0'); return true; default: return false; } }
+    bool octal(uint32_t c, uint32_t& o, bool cls) {              // \NNN is octal; inside a set \N and \NN are too
+        if (c < '0' || c > '7') return false; size_t j = i; uint32_t v = c - '0'; int n = 1; while (n < 3 && j < p.size() && p[j] >= '0' && p[j] <= '7') { v = v * 8 + (p[j++] - '0'); ++n; }
+        if (n < 3 && !cls) return false; if (v > 0377) err("octal escape value \\" + std::string(p.begin() + i - 1, p.begin() + j) + " outside of range 0-0o377", (int64_t)i - 2); i = j; o = v; return true;
+    }
     static bool is_cls(uint32_t c) { return c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 's' || c == 'S'; }
     ReFrag chr(uint32_t c) { auto n = mk(R_CHAR); n->c = n->icase ? clow(c) : c; return one(n, 1); }
     std::string name(uint32_t end) { std::string s; while (more() && p[i] != end) put_u8(s, p[i++]); if (!eat(end)) err("missing " + std::string(1, (char)end) + ", unterminated name"); return s; }
@@ -54,7 +58,7 @@ struct ReParser {
         for (;;) {
             if (!more()) err("unterminated character set", (int64_t)st - 1);
             uint32_t c = p[i++]; if (c == ']' && !first) break; first = false;
-            auto item = [&](uint32_t& o) { if (c != '\\') { o = c; return true; } if (!more()) err("bad escape (end of pattern)"); c = p[i++]; if (is_cls(c)) { n->cls.push_back({(char)std::tolower(c), c < 'a'}); return false; } if (c == 'b') { o = 8; return true; } if (!simple_esc(c, o)) { if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) err("bad escape \\" + std::string(1, (char)c), (int64_t)i - 2); o = c; } return true; };
+            auto item = [&](uint32_t& o) { if (c != '\\') { o = c; return true; } if (!more()) err("bad escape (end of pattern)"); c = p[i++]; if (is_cls(c)) { n->cls.push_back({(char)std::tolower(c), c < 'a'}); return false; } if (c == 'b') { o = 8; return true; } if (octal(c, o, true)) return true; if (!simple_esc(c, o)) { if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) err("bad escape \\" + std::string(1, (char)c), (int64_t)i - 2); o = c; } return true; };
             uint32_t a, b; if (!item(a)) continue; b = a;
             if (i + 1 < p.size() && p[i] == '-' && p[i + 1] != ']') { ++i; c = p[i++]; if (!item(b)) err("bad character range"); if (b < a) err("bad character range"); }
             n->rng.push_back({a, b});
@@ -72,6 +76,7 @@ struct ReParser {
                 if (!more()) err("bad escape (end of pattern)", (int64_t)at);
                 c = p[i++]; uint32_t o; if (is_cls(c)) { auto n = mk(R_SET); n->cls.push_back({(char)std::tolower(c), c < 'a'}); return one(n, 1); }
                 if (c == 'b') return one(mk(R_WB), 0); if (c == 'B') return one(mk(R_NWB), 0); if (c == 'A') return one(mk(R_ABEG), 0); if (c == 'Z') return one(mk(R_AEND), 0);
+                if (c != '0' && octal(c, o, false)) return chr(o);
                 if (c >= '1' && c <= '9') { int g = c - '0'; if (more() && p[i] >= '0' && p[i] <= '9') g = g * 10 + (p[i++] - '0'); if (g >= pr->groups) err("invalid group reference " + std::to_string(g), (int64_t)at + 1); if (open[g]) err("cannot refer to an open group", (int64_t)at); auto n = mk(R_BREF); n->g = g; return one(n, gw[g]); }
                 if (simple_esc(c, o)) return chr(o); if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) err("bad escape \\" + std::string(1, (char)c), (int64_t)at); return chr(c);
             }

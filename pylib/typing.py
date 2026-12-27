@@ -1,4 +1,9 @@
-"""Annotations are ignored by Viper, so typing only needs inert placeholders."""
+"""Annotations are ignored by Viper, so typing only needs inert placeholders,
+except for the classes that programs inherit from or test with isinstance()."""
+from collections import ChainMap, Counter, OrderedDict, defaultdict as DefaultDict, deque as Deque
+from collections.abc import (Callable, Iterable, Iterator, Generator, Sequence, MutableSequence, Mapping, MutableMapping,
+    Collection, Container, Hashable, Sized, Reversible, ItemsView, KeysView, ValuesView,
+    MappingView, MutableSet, Awaitable, AsyncIterator, AsyncIterable, AsyncGenerator, Coroutine, Set as AbstractSet)
 
 
 class _Form:
@@ -39,6 +44,10 @@ class TypedDict(metaclass=_TypedDictMeta):
 
 
 class NamedTuple(tuple):
+    def __new__(cls, typename, fields=(), /, **kwargs):        # NamedTuple("Name", [("field", type), ...])
+        import collections
+        return collections.namedtuple(typename, [n for n, t in fields] or list(kwargs))
+
     def __init_subclass__(cls):
         import collections
         ann = cls.__dict__.get("__annotations__")
@@ -58,7 +67,6 @@ ParamSpec = TypeVar
 Any = _Form("Any")
 Optional = _Form("Optional")
 Union = _Form("Union")
-Callable = _Form("Callable")
 ClassVar = _Form("ClassVar")
 Final = _Form("Final")
 Literal = _Form("Literal")
@@ -78,22 +86,6 @@ FrozenSet = frozenset
 Tuple = tuple
 Text = str
 AnyStr = _Form("AnyStr")
-Iterable = _Form("Iterable")
-Iterator = _Form("Iterator")
-Generator = _Form("Generator")
-Sequence = _Form("Sequence")
-MutableSequence = _Form("MutableSequence")
-Mapping = _Form("Mapping")
-MutableMapping = _Form("MutableMapping")
-Collection = _Form("Collection")
-Container = _Form("Container")
-Hashable = _Form("Hashable")
-Sized = _Form("Sized")
-Reversible = _Form("Reversible")
-DefaultDict = _Form("DefaultDict")
-Deque = _Form("Deque")
-Counter = _Form("Counter")
-OrderedDict = _Form("OrderedDict")
 IO = _Form("IO")
 TextIO = _Form("TextIO")
 BinaryIO = _Form("BinaryIO")
@@ -140,25 +132,13 @@ def get_type_hints(obj):
     return dict(obj.__annotations__)
 
 
-AbstractSet = _Form("AbstractSet")
 ByteString = _Form("ByteString")
 ContextManager = _Form("ContextManager")
 AsyncContextManager = _Form("AsyncContextManager")
-ItemsView = _Form("ItemsView")
-KeysView = _Form("KeysView")
-ValuesView = _Form("ValuesView")
-MappingView = _Form("MappingView")
-MutableSet = _Form("MutableSet")
-Awaitable = _Form("Awaitable")
-AsyncIterator = _Form("AsyncIterator")
-AsyncIterable = _Form("AsyncIterable")
-AsyncGenerator = _Form("AsyncGenerator")
-Coroutine = _Form("Coroutine")
 SupportsAbs = _Form("SupportsAbs")
 SupportsBytes = _Form("SupportsBytes")
 SupportsIndex = _Form("SupportsIndex")
 SupportsRound = _Form("SupportsRound")
-ChainMap = _Form("ChainMap")
 LiteralString = _Form("LiteralString")
 TypeGuard = _Form("TypeGuard")
 TypeIs = _Form("TypeIs")

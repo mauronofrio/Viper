@@ -96,7 +96,7 @@ class Match:
         return None
 
     def expand(self, template):
-        return _expand(_template(self.re, template), self)
+        return _expand(_template(self.re, _text(template)), self)
 
     def __repr__(self):
         return f"<re.Match object; span={self.span()!r}, match={self.group()!r}>"
@@ -129,8 +129,13 @@ def _template(pattern, t):
                 g = pattern.groupindex[name]
             else:
                 raise IndexError(f"unknown group name {name!r}")
-        elif c == "0":
-            lit += "\0"
+        elif c == "0" or c in "123" and len(t[i:i + 2]) == 2 and all(x in "01234567" for x in t[i:i + 2]):
+            v, j = int(c), i
+            while j < n and j < i + 2 and t[j] in "01234567":
+                v = v * 8 + int(t[j])
+                j += 1
+            lit += chr(v)
+            i = j
         elif c.isdigit():
             g = int(c)
             if t[i:i + 1].isdigit():
@@ -155,22 +160,44 @@ def _template(pattern, t):
 
 
 def _expand(parts, m):
+    if m.re._bytes:
+        return b"".join([p.encode("latin-1") if isinstance(p, str) else m._get(p, b"") for p in parts])
     return "".join([p if isinstance(p, str) else m._get(p, "") for p in parts])
+
+
+def _text(s):
+    return s if isinstance(s, str) else bytes(s).decode("latin-1")
+
+
+_last = (None, None)       # bytes searched last and their text form: matching works on str
 
 
 class Pattern:
     def __init__(self, pattern, flags):
-        self.pattern = pattern
+        self.pattern, self._bytes = pattern, isinstance(pattern, (bytes, bytearray))
+        if not self._bytes and not isinstance(pattern, str):
+            raise TypeError("first argument must be string or compiled pattern")
+        self._empty = b"" if self._bytes else ""
         try:
-            self._p, self.groups, self.groupindex, f = _re.compile(pattern, int(flags))
+            self._p, self.groups, self.groupindex, f = _re.compile(_text(pattern), int(flags) | (256 if self._bytes else 0))
         except ValueError as e:
             raise error(str(e)) from None
-        self.flags = f | (0 if f & 256 else 32)
+        self.flags = f & ~256 | int(flags) & 256 if self._bytes else f | (0 if f & 256 else 32)
 
     def _run(self, s, pos, endpos, mode):
+        global _last
+        t = s
         if not isinstance(s, str):
-            raise TypeError(f"expected string or bytes-like object, got '{type(s).__name__}'")
-        r = _re.run(self._p, s, pos, endpos, mode)
+            if not isinstance(s, (bytes, bytearray, memoryview)):
+                raise TypeError(f"expected string or bytes-like object, got '{type(s).__name__}'")
+            if not self._bytes:
+                raise TypeError("cannot use a string pattern on a bytes-like object")
+            if _last[0] is not s or not isinstance(s, bytes):
+                _last = (s, _text(s))
+            t = _last[1]
+        elif self._bytes:
+            raise TypeError("cannot use a bytes pattern on a string-like object")
+        r = _re.run(self._p, t, pos, endpos, mode)
         return None if r is None else Match(self, s, r, pos, endpos)
 
     def search(self, string, pos=0, endpos=_BIG):
@@ -197,8 +224,8 @@ class Pattern:
         if n == 0:
             return [m._get(0) for m in self.finditer(string, pos, endpos)]
         if n == 1:
-            return [m._get(1, "") for m in self.finditer(string, pos, endpos)]
-        return [m.groups("") for m in self.finditer(string, pos, endpos)]
+            return [m._get(1, self._empty) for m in self.finditer(string, pos, endpos)]
+        return [m.groups(self._empty) for m in self.finditer(string, pos, endpos)]
 
     def split(self, string, maxsplit=0):
         out, last, n = [], 0, 0
@@ -214,7 +241,7 @@ class Pattern:
 
     def subn(self, repl, string, count=0):
         out, last, n = [], 0, 0
-        parts = None if callable(repl) else _template(self, repl)
+        parts = None if callable(repl) else _template(self, _text(repl))
         for m in self.finditer(string):
             if count and n >= count:
                 break
@@ -223,13 +250,13 @@ class Pattern:
             last = m.end()
             n += 1
         out.append(string[last:])
-        return "".join(out), n
+        return self._empty.join(out), n
 
     def sub(self, repl, string, count=0):
         return self.subn(repl, string, count)[0]
 
     def __eq__(self, o):
-        return isinstance(o, Pattern) and (self.pattern, self.flags) == (o.pattern, o.flags)
+        return isinstance(o, Pattern) and type(self.pattern) is type(o.pattern) and (self.pattern, self.flags) == (o.pattern, o.flags)
 
     def __hash__(self):
         return hash((self.pattern, self.flags))
@@ -245,7 +272,7 @@ _cache = {}
 def compile(pattern, flags=0):
     if isinstance(pattern, Pattern):
         return pattern
-    key = (pattern, int(flags))
+    key = (type(pattern), pattern, int(flags))
     p = _cache.get(key)
     if p is None:
         if len(_cache) > 512:
@@ -287,6 +314,8 @@ def subn(pattern, repl, string, count=0, flags=0):
 
 
 def escape(s):
+    if not isinstance(s, str):
+        return escape(_text(s)).encode("latin-1")
     return "".join(["\\" + c if c in "()[]{}?*+-|^$\\.&~# \t\n\r\v\f" else c for c in s])
 
 

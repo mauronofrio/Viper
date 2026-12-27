@@ -59,6 +59,24 @@ static uint32_t get_u8(const std::string& s, size_t& p) {
 }
 static std::vector<uint32_t> cps(const std::string& s) { std::vector<uint32_t> r; for (size_t p = 0; p < s.size();) r.push_back(get_u8(s, p)); return r; }
 static size_t u8off(const std::string& s, int64_t i) { size_t p = 0; while (i > 0 && p < s.size()) { ++p; while (p < s.size() && (s[p] & 0xC0) == 0x80) ++p; --i; } return p; }
+const std::vector<size_t>& StrObj::index() const {
+    if (marks.empty()) { marks.reserve((size_t)len / 64 + 1); int64_t n = 0; for (size_t p = 0; p < s.size(); ++p) if ((s[p] & 0xC0) != 0x80 && (n++ & 63) == 0) marks.push_back(p); }
+    return marks;
+}
+size_t StrObj::off(int64_t i) const {
+    if (ascii()) return (size_t)std::min(i, len);
+    if (i >= len) return s.size();
+    if (i < 64) return u8off(s, i);
+    size_t p = index()[(size_t)i / 64]; for (i &= 63; i > 0; --i) { ++p; while (p < s.size() && (s[p] & 0xC0) == 0x80) ++p; }
+    return p;
+}
+int64_t StrObj::chr_at(size_t p) const {
+    if (ascii()) return (int64_t)p;
+    size_t b = 0; int64_t n = 0;
+    if (p >= 64) { auto& m = index(); size_t k = std::upper_bound(m.begin(), m.end(), p) - m.begin() - 1; b = m[k]; n = (int64_t)k * 64; }
+    for (; b < p; ++b) n += (s[b] & 0xC0) != 0x80;
+    return n;
+}
 static V chr_v(uint32_t c) {
     static V cache[128];
     if (c < 128) { if (!cache[c].set()) cache[c] = str(std::string(1, (char)c)); return cache[c]; }
@@ -67,9 +85,7 @@ static V chr_v(uint32_t c) {
 static std::string substr_u(const StrObj* s, int64_t a, int64_t b) {
     if (a >= b) return "";
     if (s->ascii()) return s->s.substr(a, b - a);
-    size_t p = u8off(s->s, a); size_t q = p;
-    for (int64_t k = a; k < b; ++k) { ++q; while (q < s->s.size() && (s->s[q] & 0xC0) == 0x80) ++q; }
-    return s->s.substr(p, q - p);
+    size_t p = s->off(a); return s->s.substr(p, s->off(b) - p);
 }
 
 // ---------- big integers ----------
@@ -277,6 +293,7 @@ int64_t hash(const V& v) {
     }
     switch (v.kind()) {
         case K_STR: { auto s = v.as<StrObj>(); if (!s->hashed) { s->h = (int64_t)std::hash<std::string>()(s->s); if (s->h == -1) s->h = -2; s->hashed = true; } return s->h; }
+        case K_MEM: return hash(mem_snap(v));
         case K_BYTES: if (v.as<BytesObj>()->mut) break; return (int64_t)std::hash<std::string>()(v.as<BytesObj>()->s);
         case K_BIG: { Big b = to_big(v); uint64_t r = 0; for (size_t i = b.d.size(); i--;) r = (uint64_t)(((__uint128_t)r << 32 | b.d[i]) % HM); int64_t x = b.neg ? -(int64_t)r : (int64_t)r; return x == -1 ? -2 : x; }
         case K_TUPLE: {
@@ -289,7 +306,7 @@ int64_t hash(const V& v) {
         case K_LIST: case K_DICT: case K_SLICE: break;
         case K_INST: {
             V r; auto c = v.as<InstObj>()->c(); static int hid = intern("__hash__"), eid = intern("__eq__");
-            for (auto k : c->mro) { V* h = k->attrs.get(hid); if (h) { if (h->none()) goto bad; r = callv(*h, v); return hash(r); } if (k->attrs.get(eid)) goto bad; }
+            for (auto k : c->mro) { V* h = k->attrs.get(hid); if (h) { if (h->none()) goto bad; r = callv(*h, v); if (r.t == INT) return r.i == -1 ? -2 : r.i; if (!r.is(K_BIG) && r.t != BOOL && !r.is(K_INST)) raise(E_TypeError, "__hash__ method should return an integer"); return hash(r); } if (k->attrs.get(eid)) goto bad; }
             if (&uw(v) != &v) return hash(uw(v));
             return (int64_t)((uintptr_t)v.o >> 4);
         }
@@ -352,21 +369,25 @@ V* DictObj::get(const V& k) const { int64_t h = hash(k), i = find(k, h); return 
 void DictObj::rebuild() {
     size_t w = 0; for (size_t r = 0; r < es.size(); ++r) if (es[r].k.set()) { if (w != r) es[w] = std::move(es[r]); ++w; }
     es.resize(w); size_t n = 8; while (n * 2 < w * 4 + 4) n *= 2;
-    idx.assign(n, -1);
+    idx.assign(n, -1); fill = (int64_t)w;
     for (size_t j = 0; j < w; ++j) { size_t i = (size_t)es[j].h * 0x9E3779B97F4A7C15ull >> 20 & (n - 1); while (idx[i] != -1) i = (i + 1) & (n - 1); idx[i] = (int32_t)j; }
 }
 void DictObj::put(const V& k, const V& v) {
     int64_t h = hash(k), j = find(k, h);
     if (j >= 0) { V keep = v; std::swap(es[j].v, keep); return; }
-    if (idx.empty() || (es.size() + 1) * 3 > idx.size() * 2) rebuild();
+    if (idx.empty() || (size_t)(fill + 1) * 3 > idx.size() * 2) rebuild();   // always leaves free slots, or find() would never stop
     size_t m = idx.size() - 1, i = (size_t)h * 0x9E3779B97F4A7C15ull >> 20 & m; while (idx[i] != -1) i = (i + 1) & m;
-    idx[i] = (int32_t)es.size(); es.push_back(E{k, v, h}); ++live;
+    idx[i] = (int32_t)es.size(); es.push_back(E{k, v, h}); ++live; ++fill;
 }
 bool DictObj::erase(const V& k, V* old) {
     int64_t h = hash(k), j = find(k, h); if (j < 0) return false;
     V kk = es[j].k, vv = es[j].v; es[j].k = V(); es[j].v = V(); --live; if (old) *old = vv;
     if (live == 0) { es.clear(); idx.clear(); }
-    else if (j == (int64_t)es.size() - 1) { size_t m = idx.size() - 1; for (size_t i = 0; i <= m; ++i) if (idx[i] == j) { idx[i] = -2; break; } while (!es.empty() && !es.back().k.set()) { int32_t last = (int32_t)es.size() - 1; if (last != j) for (auto& x : idx) if (x == last) x = -2; es.pop_back(); } }
+    else while (!es.back().k.set()) {                                 // drop dead entries at the end, so that popitem() stays fast
+        int32_t last = (int32_t)es.size() - 1; size_t m = idx.size() - 1, i = (size_t)es.back().h * 0x9E3779B97F4A7C15ull >> 20 & m;
+        while (idx[i] != last) i = (i + 1) & m;
+        idx[i] = -2; es.pop_back();
+    }
     return true;
 }
 int64_t SetObj::find(const V& k, int64_t h) const {

@@ -17,7 +17,9 @@ python viper.py app.py -I libdir    # extra folder to search for modules
 ```
 
 Requirements: Python 3.10+ and `g++` with C++20 coroutines. Developed and tested with g++ 15 (MSYS2) and
-Python 3.13 on Windows; Linux code paths exist but have not been tested yet.
+Python 3.13 on Windows; Linux code paths exist but have not been tested yet. Programs that use `ssl` or `zlib`
+also need the OpenSSL and zlib development files (in MSYS2: `mingw-w64-x86_64-openssl`, `mingw-w64-x86_64-zlib`).
+On Windows they are linked into the executable, which depends on system DLLs only.
 
 ## Imported modules
 
@@ -35,8 +37,21 @@ datetime decimal difflib email enum fnmatch fractions functools glob hashlib hea
 logging math numbers operator os pathlib pprint queue random re secrets shlex shutil statistics string struct
 tempfile textwrap time traceback types typing urllib.parse uuid warnings weakref xml.etree.ElementTree.
 
-**Not available yet**: anything built on a C extension without a replacement in `pylib/`, such as `socket`, `ssl`
-(so also `requests` and `urllib3`), `subprocess`, `zlib`, `sqlite3`, `numpy`.
+Tested against a local HTTP/HTTPS server: `socket`, `ssl`, `zlib`, `gzip`, `http.client`, `urllib.request` and
+**`requests`** with `urllib3` (it must be installed: Viper does not download packages yet).
+
+**Not available yet**: anything built on a C extension without a replacement in `pylib/`, such as `subprocess`,
+`sqlite3`, `numpy`.
+
+Every library module is compiled once and kept in a cache (`%LOCALAPPDATA%\viper`, `~/.cache/viper`, or
+`VIPER_CACHE`), so the first program that imports a big package takes much longer to build than the next ones.
+`VIPER_JOBS` limits how many compilers run at the same time.
+
+### TLS
+
+Certificates are verified by default, as in CPython. `requests` uses the `certifi` certificates, embedded in the
+executable; `ssl` uses the Windows certificate stores, or `SSL_CERT_FILE` / `SSL_CERT_DIR`. OpenSSL is linked
+statically: **rebuild your programs to get OpenSSL security updates**.
 
 ## Known limits
 
@@ -44,12 +59,14 @@ tempfile textwrap time traceback types typing urllib.parse uuid warnings weakref
 - Threads do not start: `threading` offers its locks and events only, `Thread.start()` raises.
 - `pickle` handles built-in types, not instances of your classes.
 - Tracebacks show the line of the error, not the whole call stack.
+- Text files are read and written as UTF-8 when `encoding` is not given, on every system.
 - Reference cycles are not collected: they stay in memory until the program ends.
 
 ## Tests
 
 ```bash
 python tests/run_conformance.py [filter]   # runs tests/cases/*.py with CPython and Viper and compares the output
+python tests/test_build.py                 # build cache and single-file output
 python test_suite.py                       # static engine
 ```
 
@@ -60,5 +77,6 @@ python test_suite.py                       # static engine
 | `compiler.py` | Python AST → C++ |
 | `runtime/` | C++ runtime: objects, operators, builtins, native modules |
 | `pylib/` | Standard modules rewritten for Viper |
-| `build.py` | Finds the C++ compiler, caches the compiled runtime |
+| `build.py` | Finds the C++ compiler, compiles the modules in parallel, keeps the cache |
+| `tables.py` | Generates the character tables (Unicode, code pages) |
 | `core.py` | The original static engine, `--static` ([reference](docs/static-engine.md)) |

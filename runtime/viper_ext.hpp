@@ -1,0 +1,23 @@
+// Helpers for extension modules (ext_*.cpp), compiled and linked only when a program needs them.
+#pragma once
+#include "viper_rt.hpp"
+#include <chrono>
+#include <cstring>
+namespace vp::ext {
+std::string data(const V& v);                      // contents of a str or bytes-like value
+int64_t integer(const V& v);
+double number(const V& v);
+void def(const V& mod, const char* name, NF f);
+void def(const V& mod, const char* name, const V& v);
+[[noreturn]] void os_error(int code);              // OSError subclass for errno / WSAGetLastError() values
+// Opaque native handle held by pylib code; freed with its last reference.
+template <class T> struct Handle : Obj { T h; void (*del)(T); Handle(T x, void (*d)(T)) : Obj(K_ELLIPSIS), h(x), del(d) {} ~Handle() override { if (h) del(h); } };
+template <class T> V handle(T x, void (*d)(T)) { return V(new Handle<T>(x, d)); }
+template <class T> T& get(const V& v) { auto p = v.t == OBJ ? dynamic_cast<Handle<T>*>(v.o) : nullptr; if (!p || !p->h) raise(E_ValueError, "operation on a closed or invalid handle"); return p->h; }
+typedef std::chrono::steady_clock Clock;
+struct Deadline {                                  // built from a Python timeout: None waits forever
+    bool forever; Clock::time_point t;
+    explicit Deadline(const V& v) : forever(v.none()) { if (!forever) t = Clock::now() + std::chrono::microseconds((int64_t)(number(v) * 1e6)); }
+    int ms() const { if (forever) return -1; auto d = std::chrono::duration_cast<std::chrono::microseconds>(t - Clock::now()).count(); return d <= 0 ? 0 : (int)std::min<int64_t>((d + 999) / 1000, 1 << 30); }
+};
+}

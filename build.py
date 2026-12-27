@@ -1,10 +1,18 @@
 """Compiles generated C++ into an executable, caching the prebuilt runtime."""
+import concurrent.futures
+import functools
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
+
+import tables
 
 RUNTIME = Path(__file__).resolve().parent / "runtime"
 FLAGS = ["-std=c++20", "-O2", "-w", "-fno-threadsafe-statics"]
@@ -20,6 +28,32 @@ def find_compiler():
         if c and shutil.which(c):
             return shutil.which(c)
     raise BuildError("no C++20 compiler found: install g++ >= 11 or clang++ >= 15, or set CXX")
+
+
+# Native extension modules: source file, libraries. Linked only into programs that use them.
+SSL_LIBS = ["-lssl", "-lcrypto"]
+EXTENSIONS = {
+    "_cjk": ("ext_cjk.cpp", [], []),
+    "_ucd": ("ext_ucd.cpp", [], []),
+    "_net": ("ext_net.cpp", ["-lws2_32"], []),
+    "_zlib": ("ext_zlib.cpp", ["-lz"], ["-lz"]),
+    "_tls": ("ext_tls.cpp", [*SSL_LIBS, "-lcrypt32", "-lws2_32", "-lgdi32", "-ladvapi32", "-luser32"], SSL_LIBS),
+}
+
+
+def used_extensions(code):
+    return re.findall(r'^    add_native\("(\w+)"', code, re.M)
+
+
+def jobs():
+    return int(os.environ.get("VIPER_JOBS") or max(1, (os.cpu_count() or 2) * 3 // 4))
+
+
+LINK = ["-static", "-Wl,--stack,536870912"] if sys.platform == "win32" else ["-pthread"]
+
+
+def ext_libs(names):
+    return [x for n in names for x in EXTENSIONS[n][1 if sys.platform == "win32" else 2]]
 
 
 def cache_dir():
@@ -38,30 +72,138 @@ def run(cmd):
         raise BuildError("C++ compiler failed (this is a Viper bug, please report it):\n" + r.stderr[:4000])
 
 
-def runtime_object(cxx):
-    h = hashlib.sha256((cxx + " ".join(FLAGS)).encode())
-    h.update(subprocess.run([cxx, "--version"], capture_output=True).stdout)
-    for f in sorted(RUNTIME.iterdir()):
-        h.update(f.read_bytes())
-    obj = cache_dir() / f"rt-{h.hexdigest()[:16]}.o"
-    if not obj.exists():
-        tmp = obj.with_suffix(f".{os.getpid()}.tmp.o")
-        run([cxx, *FLAGS, "-c", RUNTIME / "viper_rt.cpp", "-o", tmp])
-        os.replace(tmp, obj)
+def table_dir():
+    """Folder with the generated character tables."""
+    h = hashlib.sha256(Path(tables.__file__).read_bytes() + sys.version.encode()).hexdigest()[:16]
+    d = cache_dir() / f"tables-{h}"
+    if not d.exists():
+        tmp = Path(tempfile.mkdtemp(dir=cache_dir()))
+        for name, make in tables.TABLES.items():
+            (tmp / name).write_text(make(), encoding="utf-8")
+        try:
+            os.rename(tmp, d)
+        except OSError:         # another process was faster
+            shutil.rmtree(tmp, ignore_errors=True)
+    return d
+
+
+@functools.lru_cache(None)
+def compiler_id(cxx):
+    return cxx.encode() + subprocess.run([cxx, "--version"], capture_output=True).stdout + table_dir().name.encode()
+
+
+def cached(cxx, name, content, command):
+    """Path of the object file for `content`, running `command(output)` if it is not in the cache."""
+    obj = cache_dir() / f"{name}-{hashlib.sha256(compiler_id(cxx) + content).hexdigest()[:20]}.o"
+    if obj.exists():
+        os.utime(obj)
+    else:
+        tmp = obj.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp.o")
+        run(command(tmp))
+        if obj.exists():        # another process was faster, and may be linking its file right now
+            tmp.unlink()
+        else:
+            try:
+                os.replace(tmp, obj)
+            except PermissionError:
+                if not obj.exists():
+                    raise
+                tmp.unlink(missing_ok=True)
     return obj
 
 
-def build(cpp_path, exe_path):
-    """Compile generated code (which includes viper_rt.hpp) to an executable."""
+def cached_object(cxx, source, deps):
+    content = " ".join(FLAGS).encode() + b"".join(f.read_bytes() for f in sorted([source, *deps]))
+    return cached(cxx, source.stem, content, lambda out: [cxx, *FLAGS, "-I", table_dir(), "-c", source, "-o", out])
+
+
+def header_dir(cxx, flags):
+    """Folder with the runtime header, precompiled for `flags`."""
+    hpp = (RUNTIME / "viper_rt.hpp").read_bytes()
+    d = cache_dir() / ("header-" + hashlib.sha256(compiler_id(cxx) + " ".join(flags).encode() + hpp).hexdigest()[:16])
+    if not d.exists():
+        tmp = Path(tempfile.mkdtemp(dir=cache_dir()))
+        (tmp / "viper_rt.hpp").write_bytes(hpp)
+        run([cxx, *flags, "-x", "c++-header", tmp / "viper_rt.hpp", "-o", tmp / "viper_rt.hpp.gch"])
+        try:
+            os.rename(tmp, d)
+        except OSError:         # another process was faster
+            shutil.rmtree(tmp, ignore_errors=True)
+    return d
+
+
+def unit_object(cxx, unit, tmp):
+    flags = [f if f != "-O2" else "-O1" for f in FLAGS] if unit.library else FLAGS
+    code = '#include "viper_rt.hpp"\n' + unit.code
+    name = re.sub(r"\W", "_", unit.name)
+
+    def command(out):
+        src = Path(tmp) / f"{name}_{hashlib.sha256(unit.name.encode()).hexdigest()[:8]}{'' if unit.library else '_main'}.cpp"
+        src.write_text(code, encoding="utf-8")
+        return [cxx, *flags, "-I", header_dir(cxx, flags), "-c", src, "-o", out]
+    if unit.library:
+        return cached(cxx, "lib-" + name, " ".join(flags).encode() + (RUNTIME / "viper_rt.hpp").read_bytes() + code.encode(), command)
+    obj = Path(tmp) / f"{name}_{abs(hash(unit.code))}.o"
+    run(command(obj))
+    return obj
+
+
+def clean_cache(days=30):
+    limit = time.time() - days * 86400
+    for f in cache_dir().glob("*.o"):
+        try:
+            if f.stat().st_mtime < limit:
+                f.unlink()
+        except OSError:
+            pass
+
+
+def runtime_object(cxx):
+    return cached_object(cxx, RUNTIME / "viper_rt.cpp", [RUNTIME / "viper_rt.hpp", *RUNTIME.glob("*.inc")])
+
+
+def build(units, exe_path):
+    """Compile translation units to an executable. Library modules are compiled once and kept in the cache."""
     cxx = find_compiler()
-    link = ["-static", "-Wl,--stack,536870912"] if sys.platform == "win32" else ["-pthread"]
-    run([cxx, *FLAGS, "-I", RUNTIME, cpp_path, runtime_object(cxx), "-o", exe_path, *link])
+    names = used_extensions(units[-1].code)
+    for flags in {tuple(f if f != "-O2" or not u.library else "-O1" for f in FLAGS) for u in units}:
+        header_dir(cxx, list(flags))
+    with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(jobs()) as pool:
+        tasks = [pool.submit(runtime_object, cxx)]
+        tasks += [pool.submit(cached_object, cxx, RUNTIME / EXTENSIONS[n][0], list(RUNTIME.glob("*.hpp"))) for n in names]
+        big_first = sorted(units, key=lambda u: -len(u.code))
+        tasks += [pool.submit(unit_object, cxx, u, tmp) for u in big_first]
+        try:
+            objs = [t.result() for t in tasks]
+        except BuildError:
+            pool.shutdown(cancel_futures=True)
+            raise
+        listing = Path(tmp) / "objects.txt"         # the command line could get too long
+        listing.write_text("\n".join('"' + Path(o).as_posix() + '"' for o in objs), encoding="utf-8")
+        run([cxx, f"@{listing}", "-s", "-o", exe_path, *ext_libs(names), *LINK])
+    clean_cache()
 
 
-def standalone(code):
+def standalone(units):
     """Inline the runtime so the result is a single self-contained .cpp file."""
-    hpp = (RUNTIME / "viper_rt.hpp").read_text(encoding="utf-8").replace("#pragma once\n", "")
-    cpp = (RUNTIME / "viper_rt.cpp").read_text(encoding="utf-8").replace('#include "viper_rt.hpp"\n', hpp)
-    for f in RUNTIME.glob("*.inc"):
-        cpp = cpp.replace(f'#include "{f.name}"\n', f.read_text(encoding="utf-8"))
+    done = set()
+
+    def expand(path):
+        """The text of `path` with Viper's own headers in place of their #include, each only once."""
+        def include(m):
+            f = RUNTIME / m[1]
+            if not f.exists():
+                f = table_dir() / m[1]
+            if f in done:
+                return ""
+            done.add(f)
+            return expand(f)
+        text = path.read_text(encoding="utf-8").replace("#pragma once\n", "")
+        return re.sub(r'^#include "([^"]+)".*\n', include, text, flags=re.M)
+    cpp = expand(RUNTIME / "viper_rt.cpp")
+    names = used_extensions(units[-1].code)
+    for n in names:
+        cpp += "\n" + expand(RUNTIME / EXTENSIONS[n][0]) + "#undef FN\n#undef C\n"
+    cpp = f"// Build with: g++ {' '.join([*FLAGS, 'FILE.cpp', '-o', 'FILE', *ext_libs(names), *LINK])}\n" + cpp
+    code = "\n".join(u.code for u in units)
     return cpp + "\n" + code

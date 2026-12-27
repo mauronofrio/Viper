@@ -344,21 +344,29 @@ def _setup_namedtuple(cls, fields, defaults):
         return base_new(cls, vals)
 
     def _make(c, it):
-        return c(*it)
+        vals = list(it)
+        if len(vals) != len(fields):
+            raise TypeError(f"Expected {len(fields)} arguments, got {len(vals)}")
+        return base_new(c, vals)
 
     def _asdict(self):
         return dict(zip(fields, tuple(self)))
 
     def _replace(self, **kw):
         d = _asdict(self)
+        bad = [k for k in kw if k not in d]
+        if bad:
+            raise TypeError(f"Got unexpected field names: {bad!r}")
         d.update(kw)
-        return type(self)(**d)
+        return base_new(type(self), list(d.values()))
 
     def __repr__(self):
         return type(self).__name__ + "(" + ", ".join(f"{f}={v!r}" for f, v in zip(fields, tuple(self))) + ")"
 
     def __setattr__(self, k, v):
-        raise AttributeError("can't set attribute")
+        if k in fields:
+            raise AttributeError("can't set attribute")
+        object.__setattr__(self, k, v)
     own = cls.__dict__
     cls.__new__ = staticmethod(__new__)
     cls._make = classmethod(_make)

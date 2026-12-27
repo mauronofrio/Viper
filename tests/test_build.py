@@ -1,0 +1,55 @@
+"""Tests of the build cache: python tests/test_build.py"""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import build
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class Cache(unittest.TestCase):
+    def test_object_finished_by_another_process_first_is_not_replaced(self):
+        """The other process may be linking it: on Windows replacing it makes that link fail."""
+        with tempfile.TemporaryDirectory() as d:
+            old = os.environ.get("VIPER_CACHE")
+            os.environ["VIPER_CACHE"] = d
+            try:
+                def command(out):
+                    final = out.with_name(out.name.split(".")[0] + ".o")
+                    final.write_text("theirs")
+                    return [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('ours')", str(out)]
+                obj = build.cached(build.find_compiler(), "x", b"content", command)
+                self.assertEqual(obj.read_text(), "theirs")
+                self.assertEqual([p.name for p in obj.parent.glob("x-*")], [obj.name])
+            finally:
+                if old is None:
+                    del os.environ["VIPER_CACHE"]
+                else:
+                    os.environ["VIPER_CACHE"] = old
+
+
+class Standalone(unittest.TestCase):
+    def test_single_file_compiles_alone(self):
+        """-o x.cpp needs nothing of Viper, extensions included."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "a.py").write_text("import re, socket, ssl, sys, unicodedata, zlib\n"
+                                    "print(re.sub('a+', '-', 'caat'), zlib.decompress(zlib.compress(b'x')), sys.argv[1:],\n"
+                                    "      unicodedata.name('a'), ssl.create_default_context().check_hostname, 'è'.encode('cp1252'))\n",
+                                    encoding="utf-8")
+            subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-o", d / "a.cpp"], check=True, capture_output=True)
+            src = (d / "a.cpp").read_text(encoding="utf-8")
+            command = src.splitlines()[0].removeprefix("// Build with: g++ ").replace("FILE.cpp", "a.cpp").replace("-o FILE", "-o a.exe")
+            r = subprocess.run([build.find_compiler(), *command.replace("-O2", "-O0").split()], cwd=d, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[:1500])
+            out = subprocess.run([d / "a.exe", "x"], capture_output=True, text=True).stdout
+            self.assertEqual(out.strip(), "c-t b'x' ['x'] LATIN SMALL LETTER A True b'\\xe8'")
+
+
+if __name__ == "__main__":
+    unittest.main()

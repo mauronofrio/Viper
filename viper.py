@@ -53,23 +53,21 @@ def main():
         p.error("pass only the main file: imported modules are compiled automatically")
     src = Path(args.file)
     try:
-        code, warnings = compiler.translate(src, args.path)
+        units, warnings = compiler.translate(src, args.path)
         for w in warnings:
             print(f"viper: warning: {w}", file=sys.stderr)
         if args.output and args.output.endswith((".cpp", ".cc")):
-            Path(args.output).write_text(build.standalone(code), encoding="utf-8")
+            Path(args.output).write_text(build.standalone(units), encoding="utf-8")
             print(f"Written to {args.output}")
             return 0
         with tempfile.TemporaryDirectory() as tmp:
-            cpp = Path(tmp) / "program.cpp"
-            cpp.write_text('#include "viper_rt.hpp"\n' + code, encoding="utf-8")
             if args.output:
                 exe = Path(args.output)
             else:
                 exe = (Path(tmp) if args.run is not None else src.parent) / src.stem
                 if sys.platform == "win32":
                     exe = exe.with_name(exe.name + ".exe")
-            build.build(cpp, exe)
+            build.build(units, exe)
             if args.run is not None:
                 return subprocess.run([str(exe.resolve()), *args.run]).returncode
             print(f"Built {exe}")

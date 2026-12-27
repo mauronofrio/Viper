@@ -7,15 +7,22 @@ as in Python. Type annotations are never required and never trusted.
 import ast
 import os
 import builtins as _builtins
+import http
 import json
+import re
 import sys
 import sysconfig
 from pathlib import Path
 
+import tables
+
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_hash", "_re", "_viper", "builtins"}
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd"}      # native modules linked only when used
+NATIVE_MODULES |= EXTENSIONS
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")}
+GROUPS = {"ExceptionGroup", "BaseExceptionGroup"}      # builtins written in pylib/_exceptiongroup.py
 UNSUPPORTED_BUILTINS = {"eval", "exec", "compile", "globals", "locals", "__import__", "breakpoint",
                         "aiter", "anext", "help"}
 OPS = {ast.Add: "ADD", ast.Sub: "SUB", ast.Mult: "MUL", ast.Div: "DIV", ast.FloorDiv: "FDIV", ast.Mod: "MOD",
@@ -26,6 +33,10 @@ CMP = {ast.Lt: ("LT", "lt"), ast.LtE: ("LE", "le"), ast.Eq: ("EQ", "eq_"), ast.N
        ast.Gt: ("GT", "gt"), ast.GtE: ("GE", "ge")}
 FUNCS = (ast.FunctionDef, ast.Lambda, ast.GeneratorExp)
 COMPS = (ast.ListComp, ast.SetComp, ast.DictComp)
+
+
+def cjk_names():
+    return {n for c in tables.CJK for n in tables.names_of(c)} - {"936", "949", "950", "932"}
 
 
 class CompileError(Exception):
@@ -64,9 +75,15 @@ class Scope:
         self.bound[name] = self.bound.get(name, 0) + 1
 
 
+class Unit:
+    """One C++ translation unit; `library` code is compiled with fewer optimizations."""
+    def __init__(self, name, code, library):
+        self.name, self.code, self.library = name, code, library
+
+
 class Module:
-    def __init__(self, name, path, src, mid, is_pkg):
-        self.name, self.path, self.mid, self.is_pkg = name, path, mid, is_pkg
+    def __init__(self, name, path, src, is_pkg):
+        self.name, self.path, self.is_pkg, self.uids = name, path, is_pkg, 0
         self.tree = ast.parse(src, filename=str(path))
         self.scopes, self.uses = {}, []
         self.direct = {}
@@ -370,7 +387,14 @@ class Fn:
         self.ctx, self.sure, self.line = [], set(), None
 
 
+REPLACED = {    # modules whose source only works with the interpreter's own import machinery
+    "requests.packages": "from .compat import chardet\nimport urllib3, idna\nimport urllib3.exceptions, urllib3.util\n",
+}
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
+    "socket": [("__all__.extend(os._get_exports_list(_socket))", ""), ("__all__", "_names"),
+               *((f'if hasattr(_socket.socket, "{x}"):', "if sys.version_info < (3, 0):") for x in ("sendmsg", "recvmsg"))],
+    "http.client": [("globals().update(http.HTTPStatus.__members__)",
+                     "; ".join(f"{x} = http.HTTPStatus.{x}" for x in http.HTTPStatus.__members__))],
     "logging": [("_srcfile = os.path.normcase(addLevelName.__code__.co_filename)", "_srcfile = None")],
 }
 
@@ -412,8 +436,9 @@ class Compiler:
         self.protos, self.bodies, self.infos = [], [], []
         self.warnings = []
         self.loading = []
-        self.mentioned, self.prefixes, self.waiting, self.dead = set(), set(), {}, set()
-        self.failed, self.mids, self.full_opt = {}, 0, False
+        self.mentioned, self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), set(), {}, set()
+        self.failed, self.full_opt = {}, False
+        self.preload, self.resources, self.optional, self.listings = [], {}, set(), {}
 
     def uid(self):
         self.n += 1
@@ -429,9 +454,19 @@ class Compiler:
             if base in self.external and name in NATIVE_MODULES:
                 continue
             for p, pkg in ((base / rel / "__init__.py", True), (base / (rel + ".py"), False)):
-                if p.is_file():
+                if p.is_file() and self.same_case(base, p):
                     return p, pkg
         return None
+
+    def same_case(self, base, path):
+        """Windows and macOS also find timeout.py for the class Timeout: compare with the real names."""
+        while path != base:
+            if path.parent not in self.listings:
+                self.listings[path.parent] = set(os.listdir(path.parent))
+            if path.name not in self.listings[path.parent]:
+                return False
+            path = path.parent
+        return True
 
     def external_module(self, mod):
         return any(mod.path.is_relative_to(b) for b in [PYLIB] + self.external)
@@ -447,13 +482,17 @@ class Compiler:
             src = path.read_text(encoding="utf-8-sig")
             for old, new in PATCHES.get(name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
                 src = src.replace(old, new)
-            mod = Module(name, path, src, self.mids, is_pkg)
-            self.mids += 1
+            src = REPLACED.get(name, src)
+            mod = Module(name, path, src, is_pkg)
             if self.external_module(mod):
                 mod.tree = LibraryPrune().visit(mod.tree)
             self.modules[name] = mod
             self.load_imports(mod)
+            self.expand_enums(mod)
+            self.load_dynamic(mod, src)
+            self.n = 0
             Analyzer(mod, self)
+            mod.uids = self.n
             self.order.append(mod)
         except CompileError as e:      # forget everything loaded on behalf of this module
             self.modules = {k: self.modules[k] for k in before}
@@ -463,6 +502,67 @@ class Compiler:
         finally:
             self.loading.pop()
         return mod
+
+    def expand_enums(self, mod):
+        """Spell out `IntEnum._convert_(...)`, which turns a module's constants into enum members at run time."""
+        body = []
+        for st in mod.tree.body:
+            call = st.value if isinstance(st, ast.Expr) and isinstance(st.value, ast.Call) else None
+            if call is None or not isinstance(call.func, ast.Attribute) or call.func.attr != "_convert_":
+                body.append(st)
+                continue
+            source = next((k.value.id for k in call.keywords if k.arg == "source"), None)
+            if source:
+                names = set(self.modules[source].scope.bound)
+            else:
+                names = {x for s in mod.tree.body if isinstance(s, ast.ImportFrom) and s.names[0].name == "*"
+                         for x in self.star_names(mod, s)}
+            test = call.args[2]
+            prefixes = tuple(c.args[0].value for c in ast.walk(test) if isinstance(c, ast.Call) and c.args
+                             and getattr(c.func, "attr", "") == "startswith")
+            excluded = {c.comparators[0].value for c in ast.walk(test) if isinstance(c, ast.Compare)}
+            upper = "isupper" in ast.unparse(test)
+            names = sorted(x for x in names if x.startswith(prefixes) and x not in excluded and (x.isupper() or not upper))
+            cls, src = call.args[0].value, f"{source}." if source else ""
+            pairs = ", ".join(f"({x!r}, {src}{x})" for x in names)
+            code = f"{cls} = {ast.unparse(call.func.value)}({cls!r}, sorted([{pairs}], key=lambda t: (t[1], t[0])))\n"
+            for new in ast.parse(code + "\n".join(f"{x} = {cls}.{x}" for x in names)).body:
+                for x in ast.walk(new):
+                    if hasattr(x, "lineno"):
+                        x.lineno = x.end_lineno = st.lineno
+                body.append(new)
+        mod.tree.body = body
+
+    def load_dynamic(self, mod, src):
+        """Modules and data files that `mod` can only reach at run time."""
+        def attempt(name):
+            try:
+                self.require(name)
+                return True
+            except CompileError:
+                return False
+        if "import_module(" in src and mod.path.parent != PYLIB / "importlib":
+            for st in [x for s in mod.tree.body for x in (s.body if isinstance(s, ast.ClassDef) else [s])]:
+                if any(isinstance(c, ast.Call) and ast.unparse(c.func).split(".")[-1] == "import_module" for c in ast.walk(st)):
+                    for c in ast.walk(st):
+                        if isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value != mod.name \
+                                and all(p.isidentifier() for p in c.value.split(".")) and self.find(c.value):
+                            attempt(c.value)
+        if "importlib.resources" in src and mod.path.parent != PYLIB / "importlib":
+            top = mod.path.parent
+            for f in sorted(top.rglob("*")):
+                if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed") and "__pycache__" not in f.parts:
+                    self.resources[f"{mod.package.replace('.', '/')}/{f.relative_to(top).as_posix()}"] = f
+        stdlib = PYLIB in mod.path.parents or mod.path.is_relative_to(self.external[-1]) \
+            and "site-packages" not in mod.path.parts
+        words = {c.value.lower().replace("-", "").replace("_", "") for c in ast.walk(mod.tree)
+                 if isinstance(c, ast.Constant) and isinstance(c.value, str) and len(c.value) < 20}
+        for codec in {"idna", "punycode"} & words:
+            if not mod.name.startswith("encodings"):
+                attempt("encodings." + codec)
+                self.mention("getregentry")
+        if not stdlib and "_cjkcodecs" not in self.preload and words & cjk_names() and attempt("_cjkcodecs"):
+            self.preload.append("_cjkcodecs")
 
     def load_imports(self, mod):
         """Load every module reachable from `mod`; missing ones are fatal unless guarded by try.
@@ -477,6 +577,8 @@ class Compiler:
         for n in nodes:
             if isinstance(n, ast.Name):
                 self.mention(n.id)
+                if n.id in GROUPS and mod.name != "_exceptiongroup":
+                    self.require("_exceptiongroup")
             elif isinstance(n, ast.Attribute):
                 self.mention(n.attr)
             elif isinstance(n, ast.Constant) and isinstance(n.value, str):
@@ -484,6 +586,10 @@ class Compiler:
                     self.mention(n.value)
                     if n.value.endswith("_") and len(n.value) > 2:      # getattr(self, "visit_" + name)
                         self.prefixes.add(n.value)
+                    if n.value.startswith("_") and len(n.value) > 3 and n.value[1] != "_":      # getattr(h, protocol + "_open")
+                        self.suffixes.add(n.value)
+                elif "%s" in n.value and n.value.split("%s")[0].isidentifier() and n.value.split("%s")[0].endswith("_"):
+                    self.prefixes.add(n.value.split("%s")[0])
             if isinstance(n, (ast.Import, ast.ImportFrom)):
                 for a in n.names:
                     self.mention(a.name)
@@ -492,7 +598,8 @@ class Compiler:
                 self.scan(mod, n.orelse, guarded, lazy)
             elif isinstance(n, ast.Try):
                 self.scan(mod, n.body, True, lazy)
-                self.scan(mod, n.handlers + n.orelse + n.finalbody, guarded, lazy)
+                self.scan(mod, n.handlers, guarded or self.external_module(mod), lazy)     # fallbacks fail when reached
+                self.scan(mod, n.orelse + n.finalbody, guarded, lazy)
             elif isinstance(n, ast.If) and static_test(n.test) is not None:
                 live = static_test(n.test)
                 self.scan(mod, n.body, guarded or not live, lazy)
@@ -511,7 +618,7 @@ class Compiler:
 
     def load_reachable(self):
         while True:
-            ready = [x for x in self.waiting if x in self.mentioned or any(x.startswith(p) for p in self.prefixes)]
+            ready = [x for x in self.waiting if x in self.mentioned or x.startswith(tuple(self.prefixes)) or x.endswith(tuple(self.suffixes))]
             if not ready:
                 break
             for name in ready:
@@ -521,6 +628,10 @@ class Compiler:
         self.dead = {n for v in self.waiting.values() for _, n in v}
 
     def load_import(self, mod, n, guarded):
+        if isinstance(n, ast.ImportFrom) and not n.level:      # requests re-exports these under its own name
+            for lib in ("urllib3", "idna", "chardet"):
+                if f"{n.module}.".startswith(f"requests.packages.{lib}."):
+                    n.module = n.module[len("requests.packages."):]
         for name in [a.name for a in n.names] if isinstance(n, ast.Import) else [self.absname(mod, n)]:
             try:
                 self.require(name)
@@ -530,7 +641,9 @@ class Compiler:
                         if a.name != "*" and name not in NATIVE_MODULES and self.modules[name].is_pkg and self.find(sub):
                             self.require(sub)
             except CompileError as e:
-                if not guarded:
+                if guarded:
+                    self.optional.add(name)
+                elif not (name in self.optional and self.external_module(mod)):   # `if has_x: from x import y`
                     if "\n" in str(e) or ": " in str(e):
                         raise
                     self.err(mod, n, str(e))
@@ -607,6 +720,49 @@ class Compiler:
         self.const_lines.append(f"    {name} = {code};")
         return name
 
+    def big_literal(self, n):
+        """Large constant displays become data parsed at run time: as code they take minutes to compile."""
+        count = 0
+        for x in ast.walk(n):
+            if isinstance(x, (ast.Tuple, ast.List, ast.Set, ast.Dict, ast.Constant, ast.UnaryOp)):
+                count += 1
+            elif not isinstance(x, (ast.expr_context, ast.USub)):
+                return None
+        if count < 100:
+            return None
+        out = bytearray()
+
+        def put(x):
+            if isinstance(x, ast.Dict):
+                if None in x.keys:
+                    raise ValueError
+                out.extend(b"d%d;" % len(x.keys))
+                for k, v in zip(x.keys, x.values):
+                    put(k)
+                    put(v)
+            elif isinstance(x, (ast.Tuple, ast.List, ast.Set)):
+                out.extend(b"%s%d;" % ({ast.Tuple: b"t", ast.List: b"l", ast.Set: b"e"}[type(x)], len(x.elts)))
+                for e in x.elts:
+                    put(e)
+            else:
+                v = ast.literal_eval(x)
+                if v is None or v is True or v is False:
+                    out.extend({None: b"N", True: b"T", False: b"F"}[v])
+                elif isinstance(v, int) and abs(v) < 2 ** 63:
+                    out.extend(b"i%d;" % v)
+                elif isinstance(v, float) and v == v and abs(v) != float("inf"):
+                    out.extend(b"f%r;" % v)
+                elif isinstance(v, (str, bytes)):
+                    b = v.encode("utf-8", "surrogatepass") if isinstance(v, str) else v
+                    out.extend((b"s" if isinstance(v, str) else b"b") + b"%d;" % len(b) + b)
+                else:
+                    raise ValueError
+        try:
+            put(n)
+        except ValueError:
+            return None
+        return self.tmp(f"literal({tables.lit(bytes(out))})")
+
     # ---- emission helpers ----
     def emit(self, s):
         self.f.lines.append("    " * self.f.ind + s)
@@ -638,14 +794,14 @@ class Compiler:
         return f"(*{v})" if name in d.cells else v
 
     def gvar(self, name):
-        return f"g{self.mod.mid}_{cname(name)}"
+        return f"g_{cname(name)}"
 
     def load_name(self, name, scope=None, skip=False):
         scope = scope or self.scope
         d = resolve(scope, name, skip)
         if d is None:
             if name in self.mod.scope.bound:
-                if name in BUILTINS and name not in UNSUPPORTED_BUILTINS:
+                if name in BUILTINS and name not in UNSUPPORTED_BUILTINS | GROUPS:
                     self.builtins_used.add(name)      # the builtin is visible until the global is assigned
                     g = self.gvar(name)
                     return f"({g}.set() ? {g} : b_{name})"
@@ -658,6 +814,8 @@ class Compiler:
                 if self.external_module(self.mod):    # library code: fail only if it is really reached
                     return f"unsupported({cstr(name)})"
                 raise CompileError(f"{self.mod.path}:{self.f.line}: builtin '{name}' is not supported")
+            if name in GROUPS:
+                return self.tmp(f"getattr({self.modref('_exceptiongroup')}, {self.nid(name)})")
             if name in BUILTINS:
                 self.builtins_used.add(name)
                 return f"b_{name}"
@@ -719,6 +877,10 @@ class Compiler:
         m = getattr(self, "x_" + type(n).__name__, None)
         if m is None:
             self.err(self.mod, n, f"{type(n).__name__} is not supported")
+        if isinstance(n, (ast.Tuple, ast.List, ast.Set, ast.Dict)):
+            v = self.big_literal(n)
+            if v:
+                return v
         return m(n)
 
     def x_Constant(self, n):
@@ -1186,7 +1348,7 @@ class Compiler:
             self.err(self.mod, n, f"{type(n).__name__} is not supported")
         if n.lineno != self.f.line or not isinstance(n, (ast.Return, ast.Expr)):
             self.f.line = n.lineno
-            self.emit(f"cur_line = {self.mod.mid << 20 | n.lineno};")
+            self.emit(f"cur_line = file_ | {n.lineno};")
         # Each statement gets its own block so temporaries die as early as in Python
         with self.block():
             m(n)
@@ -1473,7 +1635,7 @@ class Compiler:
 
     def modref(self, name):
         return f"native_module({cstr(name)})" if name in NATIVE_MODULES and name not in self.modules \
-            else f"imp_{self.modules[name].mid}()"
+            else f"{self.imp(self.modules[name])}()"
 
     def import_module(self, name):
         parts = name.split(".")
@@ -1618,7 +1780,10 @@ class Compiler:
 
     # ---- driver ----
     def compile_module(self, m):
-        self.mod, self.cls = m, None
+        """Generate the C++ translation unit of one module. It depends on nothing outside it, so builds can cache it."""
+        self.mod, self.cls, self.n = m, None, m.uids
+        self.consts, self.const_lines, self.name_ids = {}, [], {}
+        self.protos, self.bodies, self.infos, self.builtins_used = [], [], [], set()
         m.direct = {st.name: st for st in m.tree.body
                     if isinstance(st, ast.FunctionDef) and not st.decorator_list and m.scope.bound.get(st.name) == 1
                     and not (st.args.posonlyargs or st.args.kwonlyargs or st.args.vararg or st.args.kwarg)
@@ -1631,41 +1796,54 @@ class Compiler:
         for name in m.scope.bound:
             self.protos.append(f"static V {self.gvar(name)};")
         pairs = ", ".join(f"{{{cstr(x)}, &{self.gvar(x)}}}" for x in m.scope.bound)
-        self.protos.append(f"static const V& imp_{m.mid}();")
-        self.bodies.append(
-            f"static void run_{m.mid}() {{\n" + "\n".join(self.f.lines) + "\n}\n"
-            f"static const V& imp_{m.mid}() {{\n    static V m;\n    if (!m.set()) {{\n"
-            f"        m = new_module({cstr(m.name)}, {{{pairs}}});\n        Frame fr; run_{m.mid}();\n    }}\n    return m;\n}}\n")
-
-    def compile(self):
-        self.builtins_used = set()
-        name = self.main_path.stem
-        self.main = self.load(name, self.main_path)
-        self.load_reachable()
-        self.uses_doc = any(isinstance(x, ast.Attribute) and x.attr == "__doc__"
-                            for m in self.order for x in ast.walk(m.tree) if m.path.parent != PYLIB)
-        for m in self.order:
-            start = len(self.bodies)
-            self.compile_module(m)
-            if self.external_module(m) and not self.full_opt:   # keeps build times reasonable
-                self.bodies[start:] = ['#pragma GCC push_options\n#pragma GCC optimize("O1")'] + self.bodies[start:] \
-                    + ["#pragma GCC pop_options"]
-        out = ["using namespace vp;", "static const V Nil_ = V::Nil(), True_ = V::Bool(true), False_ = V::Bool(false), Undef_;"]
+        body = "\n".join(self.infos + [""] + self.bodies + ["static void run() {", *self.f.lines, "}"])
+        me = self.imp(m)
+        others = sorted(set(re.findall(r"\bimp_\w+(?=\(\))", body)) | {me})
+        out = ["namespace vpu { " + " ".join(f"const vp::V& {x}();" for x in others) + " }", f"namespace m_{me[4:]} {{",
+               "using namespace vp; using namespace vpu;",
+               "static const V Nil_ = V::Nil(), True_ = V::Bool(true), False_ = V::Bool(false), Undef_;",
+               f"static const int file_ = add_file({cstr(m.path.name)}) << 20;"]
         out += [f"static const int {v} = intern({cstr(k)});" for k, v in self.name_ids.items()]
         out += [f"static V {v};" for v in self.consts.values()]
         out += [f"static V b_{b};" for b in sorted(self.builtins_used)]
-        out += self.protos + self.infos + [""] + self.bodies
-        out += ["static void program() {"] + self.const_lines
+        out += self.protos + [body, "static void init() {", *self.const_lines]
         out += [f"    b_{b} = bi(\"{b}\");" for b in sorted(self.builtins_used)]
-        by_id = {m.mid: m.path.name for m in self.modules.values()}
-        files = ", ".join(cstr(by_id.get(i, "")) for i in range(self.mids))
-        out += [f"    imp_{self.main.mid}();", "}", "",
-                f"int main(int argc, char** argv) {{ return run_main(argc, argv, program, {{{files}}}); }}", ""]
-        return "\n".join(out)
+        out += ["}", "static const V& imp() {", "    static V m;", "    if (!m.set()) {",
+                f"        init(); m = new_module({cstr(m.name)}, {{{pairs}}});", "        Frame fr; run();", "    }", "    return m;", "}", "}",
+                f"const vp::V& vpu::{me}() {{ return m_{me[4:]}::imp(); }}", ""]
+        return Unit(m.name, "\n".join(out), self.external_module(m) and not self.full_opt)
+
+    def imp(self, m):
+        return "imp_" + cname(self.modname(m))
+
+    def compile(self):
+        """Return the translation units of the program; the last one holds main()."""
+        self.main = self.load(self.main_path.stem, self.main_path)
+        self.load_reachable()
+        self.uses_doc = any(isinstance(x, ast.Attribute) and x.attr == "__doc__"
+                            for m in self.order for x in ast.walk(m.tree) if m.path.parent != PYLIB)
+        units = [self.compile_module(m) for m in self.order]
+        exts = [x for x in sorted(EXTENSIONS) if any(f'native_module("{x}")' in u.code for u in units)]
+        dynamic = any(x == "importlib" or x.startswith("encodings.") for x in self.modules)
+        used = sorted({self.imp(m) for m in self.order}) if dynamic else [self.imp(self.modules[x]) for x in self.preload]
+        used = sorted({*used, self.imp(self.main)})
+        out = ["namespace vpu { " + " ".join(f"const vp::V& {x}();" for x in used) + " }",
+               "namespace vp { " + " ".join(f"V mod{x}();" for x in exts) + " }" if exts else "",
+               "static void program() {", "    using namespace vp; using namespace vpu;"]
+        out += [f'    add_native("{x}", mod{x});' for x in exts]
+        if dynamic:
+            out += [f"    add_compiled({cstr(m.name)}, {self.imp(m)});" for m in self.order]
+        for name, path in self.resources.items():
+            data = path.read_bytes()
+            out.append(f"    add_resource({cstr(name)}, std::string({tables.lit(data)}, {len(data)}));")
+        out += [f"    {self.imp(self.modules[x])}();" for x in self.preload]
+        out += [f"    {self.imp(self.main)}();", "}", "",
+                "int main(int argc, char** argv) { return vp::run_main(argc, argv, program); }", ""]
+        return units + [Unit("main", "\n".join(out), False)]
 
 
 def translate(path, search=None):
-    """Return (C++ source without the runtime include, list of warnings)."""
+    """Return (translation units without the runtime include, list of warnings)."""
     old = sys.getrecursionlimit()
     sys.setrecursionlimit(max(old, 20000))
     try:

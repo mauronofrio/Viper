@@ -1,0 +1,321 @@
+"""The socket type and functions behind the standard socket.py, on top of the native _net module."""
+import _net
+import sys as _sys
+import errno as _errno
+
+AF_UNSPEC, AF_INET, AF_INET6 = _net.AF_UNSPEC, _net.AF_INET, _net.AF_INET6
+SOCK_STREAM, SOCK_DGRAM, SOCK_RAW = _net.SOCK_STREAM, _net.SOCK_DGRAM, _net.SOCK_RAW
+IPPROTO_TCP = _net.IPPROTO_TCP
+IPPROTO_UDP = _net.IPPROTO_UDP
+IPPROTO_IP = _net.IPPROTO_IP
+IPPROTO_IPV6 = _net.IPPROTO_IPV6
+IPPROTO_ICMP = _net.IPPROTO_ICMP
+TCP_NODELAY = _net.TCP_NODELAY
+SOL_SOCKET = _net.SOL_SOCKET
+SO_REUSEADDR = _net.SO_REUSEADDR
+SO_KEEPALIVE = _net.SO_KEEPALIVE
+SO_BROADCAST = _net.SO_BROADCAST
+SO_ERROR = _net.SO_ERROR
+SO_RCVBUF = _net.SO_RCVBUF
+SO_SNDBUF = _net.SO_SNDBUF
+SO_LINGER = _net.SO_LINGER
+SO_TYPE = _net.SO_TYPE
+SO_RCVTIMEO = _net.SO_RCVTIMEO
+SO_SNDTIMEO = _net.SO_SNDTIMEO
+MSG_PEEK = _net.MSG_PEEK
+MSG_OOB = _net.MSG_OOB
+MSG_WAITALL = _net.MSG_WAITALL
+AI_PASSIVE = _net.AI_PASSIVE
+AI_CANONNAME = _net.AI_CANONNAME
+AI_NUMERICHOST = _net.AI_NUMERICHOST
+AI_NUMERICSERV = _net.AI_NUMERICSERV
+AI_ADDRCONFIG = _net.AI_ADDRCONFIG
+NI_NUMERICHOST = _net.NI_NUMERICHOST
+NI_NUMERICSERV = _net.NI_NUMERICSERV
+EAI_AGAIN = _net.EAI_AGAIN
+EAI_FAIL = _net.EAI_FAIL
+EAI_FAMILY = _net.EAI_FAMILY
+EAI_NONAME = _net.EAI_NONAME
+EAI_SERVICE = _net.EAI_SERVICE
+EAI_SOCKTYPE = _net.EAI_SOCKTYPE
+EAI_MEMORY = _net.EAI_MEMORY
+EAI_BADFLAGS = _net.EAI_BADFLAGS
+IPV6_V6ONLY = _net.IPV6_V6ONLY
+IP_TTL = _net.IP_TTL
+IP_ADD_MEMBERSHIP = _net.IP_ADD_MEMBERSHIP
+IP_MULTICAST_TTL = _net.IP_MULTICAST_TTL
+INADDR_ANY = _net.INADDR_ANY
+INADDR_LOOPBACK = _net.INADDR_LOOPBACK
+SOMAXCONN = _net.SOMAXCONN
+SHUT_RD, SHUT_WR, SHUT_RDWR = 0, 1, 2
+if _sys.platform == "win32":
+    SO_EXCLUSIVEADDRUSE = _net.SO_EXCLUSIVEADDRUSE
+if _sys.platform != "win32":
+    SO_REUSEPORT = _net.SO_REUSEPORT
+TCP_KEEPIDLE = _net.TCP_KEEPIDLE
+TCP_KEEPINTVL = _net.TCP_KEEPINTVL
+TCP_KEEPCNT = _net.TCP_KEEPCNT
+has_ipv6 = True
+error, timeout = OSError, TimeoutError
+_WIN = _sys.platform == "win32"
+_default = None
+
+
+class herror(OSError): pass
+class gaierror(OSError): pass
+
+
+def _gai(code):
+    if code:
+        raise gaierror(code, "getaddrinfo failed" if _WIN else _net.gai_strerror(code))
+
+
+def _host(h):
+    if isinstance(h, (bytes, bytearray)):
+        return h.decode("ascii")
+    if not isinstance(h, str):
+        raise TypeError(f"str, bytes or bytearray expected, not {type(h).__name__}")
+    return h if h.isascii() else h.encode("idna").decode("ascii")
+
+
+def _address(family, address, what):
+    if family not in (AF_INET, AF_INET6):
+        raise OSError(f"{what}(): bad family")
+    if not isinstance(address, tuple):
+        raise TypeError(f"{what}(): AF_INET{'6' if family == AF_INET6 else ''} address must be tuple, not {type(address).__name__}")
+    if not isinstance(address[1], int):
+        raise TypeError(f"'{type(address[1]).__name__}' object cannot be interpreted as an integer")
+    if not 0 <= address[1] <= 65535:
+        raise OverflowError(f"{what}(): port must be 0-65535.")
+    return (_host(address[0]),) + tuple(address[1:])
+
+
+class socket:
+    _fd = -1
+    _timeout = None
+
+    def __init__(self, family=-1, type=-1, proto=-1, fileno=None):
+        if fileno is not None:
+            self._fd = fileno
+            if family == -1:
+                family = AF_INET6 if len(_net.getsockname(fileno)) == 4 else AF_INET
+            if type == -1:
+                type = _net.getsockopt(fileno, _net.SOL_SOCKET, _net.SO_TYPE, 0)
+            proto = 0 if proto == -1 else proto
+        else:
+            family = AF_INET if family == -1 else family
+            type = SOCK_STREAM if type == -1 else type
+            proto = 0 if proto == -1 else proto
+            self._fd = _net.socket(int(family), int(type), int(proto))
+        self._family, self._type, self._proto = int(family), int(type), int(proto)
+        if _default is not None:
+            self.settimeout(_default)
+
+    @property
+    def family(self): return self._family
+
+    @property
+    def type(self): return self._type
+
+    @property
+    def proto(self): return self._proto
+
+    @property
+    def timeout(self): return self._timeout
+
+    def fileno(self): return self._fd
+
+    def detach(self):
+        fd, self._fd = self._fd, -1
+        return fd
+
+    def close(self):
+        fd, self._fd = self._fd, -1
+        if fd != -1:
+            try:
+                _net.close(fd)
+            except ConnectionResetError:
+                pass
+
+    def __del__(self):
+        fd, self._fd = self._fd, -1
+        if fd != -1:
+            try:
+                _net.close(fd)
+            except OSError:
+                pass
+
+    def settimeout(self, value):
+        if value is not None:
+            value = float(value)
+            if value < 0:
+                raise ValueError("Timeout value out of range")
+        _net.setblocking(self._fd, value is None)
+        self._timeout = value
+
+    def gettimeout(self): return self._timeout
+    def setblocking(self, flag): self.settimeout(None if flag else 0.0)
+    def getblocking(self): return self._timeout is None or self._timeout > 0
+
+    def connect(self, address):
+        _gai(_net.connect(self._fd, self._family, _address(self._family, address, "connect"), self._timeout))
+
+    def connect_ex(self, address):
+        try:
+            self.connect(address)
+        except gaierror:
+            raise
+        except TimeoutError as e:
+            return e.errno or (10035 if _WIN else _errno.EAGAIN)
+        except OSError as e:
+            if e.errno is None:
+                raise
+            return e.errno
+        return 0
+
+    def bind(self, address): _gai(_net.bind(self._fd, self._family, _address(self._family, address, "bind")))
+    def listen(self, backlog=128): _net.listen(self._fd, max(0, backlog))
+    def _accept(self): return _net.accept(self._fd, self._timeout)
+    def recv(self, bufsize, flags=0): return _net.recv(self._fd, bufsize, int(flags), self._timeout)
+    def recvfrom(self, bufsize, flags=0): return _net.recvfrom(self._fd, bufsize, int(flags), self._timeout)
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        data = _net.recv(self._fd, nbytes or len(buffer), int(flags), self._timeout)
+        memoryview(buffer)[:len(data)] = data
+        return len(data)
+
+    def recvfrom_into(self, buffer, nbytes=0, flags=0):
+        data, addr = _net.recvfrom(self._fd, nbytes or len(buffer), int(flags), self._timeout)
+        memoryview(buffer)[:len(data)] = data
+        return len(data), addr
+
+    def send(self, data, flags=0): return _net.send(self._fd, _data(data), int(flags), self._timeout)
+    def sendall(self, data, flags=0): _net.sendall(self._fd, _data(data), int(flags), self._timeout)
+
+    def sendto(self, data, flags, address=None):
+        if address is None:
+            flags, address = 0, flags
+        n = _net.sendto(self._fd, self._family, _data(data), int(flags), _address(self._family, address, "sendto"), self._timeout)
+        if n < 0:
+            _gai(-1000000 - n if _WIN else n + 1000000)
+        return n
+
+    def shutdown(self, how): _net.shutdown(self._fd, int(how))
+    def getsockname(self): return _net.getsockname(self._fd)
+    def getpeername(self): return _net.getpeername(self._fd)
+    def getsockopt(self, level, option, buflen=0): return _net.getsockopt(self._fd, level, option, buflen)
+
+    def setsockopt(self, level, option, value, optlen=None):
+        _net.setsockopt(self._fd, level, option, value if value is not None else bytes(optlen))
+
+
+SocketType = socket
+
+
+def _data(d):
+    if isinstance(d, str):
+        raise TypeError("a bytes-like object is required, not 'str'")
+    return bytes(d)
+
+
+def getdefaulttimeout(): return _default
+
+
+def setdefaulttimeout(timeout):
+    global _default
+    _default = None if timeout is None else float(timeout)
+
+
+def close(fd): _net.close(fd)
+def dup(fd): raise NotImplementedError("socket.dup() is not supported by Viper")
+def gethostname(): return _net.gethostname()
+
+
+def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if isinstance(port, (bytes, bytearray)):
+        port = port.decode()
+    r = _net.getaddrinfo(None if host is None else _host(host), port, int(family), int(type), int(proto), int(flags))
+    if isinstance(r, int):
+        _gai(r)
+    return r
+
+
+def gethostbyname(host):
+    if host == "":
+        return "0.0.0.0"
+    return getaddrinfo(host, None, AF_INET, SOCK_STREAM)[0][4][0]
+
+
+def gethostbyname_ex(host):
+    r = getaddrinfo(host, None, AF_INET, SOCK_STREAM, 0, _net.AI_CANONNAME)
+    return r[0][3] or host, [], [x[4][0] for x in r]
+
+
+def getnameinfo(sockaddr, flags):
+    r = _net.getnameinfo((_host(sockaddr[0]),) + tuple(sockaddr[1:]), int(flags))
+    if isinstance(r, int):
+        _gai(r)
+    return r
+
+
+def gethostbyaddr(host):
+    ip = getaddrinfo(host, None, 0, SOCK_STREAM)[0][4]
+    try:
+        return getnameinfo((ip[0], 0), 8 if not _WIN else 4)[0], [], [ip[0]]
+    except gaierror:
+        raise herror(11004 if _WIN else 1, "host not found") from None
+
+
+def getservbyname(name, proto=None):
+    try:
+        return getaddrinfo(None, name, AF_INET, SOCK_DGRAM if proto == "udp" else SOCK_STREAM)[0][4][1]
+    except gaierror:
+        raise OSError("service/proto not found") from None
+
+
+def getprotobyname(name):
+    try:
+        return {"tcp": 6, "udp": 17, "icmp": 1, "ip": 0, "ipv6": 41}[name.lower()]
+    except KeyError:
+        raise OSError("protocol not found") from None
+
+
+def _swap(n, size):
+    if n < 0:
+        raise OverflowError("can't convert negative Python int to C " + ("16-bit unsigned integer" if size == 2 else "unsigned long"))
+    if n >> 8 * size:
+        raise OverflowError("int larger than 32 bits" if size == 4 else "Python int too large to convert to C 16-bit unsigned integer")
+    return int.from_bytes(n.to_bytes(size, "big"), _sys.byteorder)
+
+
+def htons(x): return _swap(x, 2)
+def ntohs(x): return _swap(x, 2)
+def htonl(x): return _swap(x, 4)
+def ntohl(x): return _swap(x, 4)
+
+
+def inet_pton(family, ip):
+    r = _net.pton(int(family), ip)
+    if r is None:
+        raise OSError("illegal IP address string passed to inet_pton")
+    return r
+
+
+def inet_ntop(family, packed): return _net.ntop(int(family), bytes(packed))
+
+
+def inet_aton(ip):
+    parts = ip.split(".")
+    try:
+        nums = [int(p, 16 if p[:2] in ("0x", "0X") else 8 if p[0] == "0" and len(p) > 1 else 10) for p in parts]
+        if not 1 <= len(nums) <= 4 or any(not 0 <= n < 256 for n in nums[:-1]):
+            raise ValueError
+        return bytes(nums[:-1]) + nums[-1].to_bytes(5 - len(nums), "big")
+    except (ValueError, IndexError, OverflowError):
+        raise OSError("illegal IP address string passed to inet_aton") from None
+
+
+def inet_ntoa(packed):
+    if len(packed) != 4:
+        raise OSError("packed IP wrong length")
+    return ".".join(str(b) for b in bytes(packed))

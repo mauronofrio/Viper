@@ -76,7 +76,6 @@ static V builtin_op(Op op, const V& a, const V& b) {
         V x = a, y = b; if (x.is(K_VIEW)) x = mkset(x, false); if (y.is(K_VIEW)) y = mkset(y, false);
         if (x.is(K_SET) && y.is(K_SET)) return set_op(op, x, y);
     }
-    if (op == OR && (a.is(K_CLASS) || a.none()) && (b.is(K_CLASS) || b.none())) return tuple({a, b});   // X | Y used in isinstance / aliases
     return V();
 }
 [[noreturn]] static void bad_op(Op op, const V& a, const V& b, bool inplace) {
@@ -92,6 +91,10 @@ static bool dunder2(const V& a, int id, const V& b, V& out) {
     out = call_unbound(*f, a, b); return !(out.is(K_NOTIMPL));
 }
 static V try_binop(Op op, const V& a, const V& b) {
+    if (op == OR && (a.is(K_CLASS) || a.none() || a.is(K_TUPLE)) && (b.is(K_CLASS) || b.none() || b.is(K_TUPLE)) && !(a.none() && b.none())) {   // X | Y as a type: a tuple works in isinstance()
+        static int oid = intern("__or__"); std::vector<V> v; bool ok = !(a.is(K_CLASS) && class_lookup(a, oid)); for (auto* x : {&a, &b}) if (x->is(K_TUPLE)) for (auto& e : T(*x)) { ok &= e.is(K_CLASS) || e.none(); v.push_back(e); } else v.push_back(*x);
+        if (ok && !(a.is(K_TUPLE) && b.is(K_TUPLE))) return tuple(v);
+    }
     static int ids[13], rids[13]; static bool init = false;
     if (!init) { for (int i = 0; i < 13; ++i) { ids[i] = intern(std::string("__") + OPN[i] + "__"); rids[i] = intern(std::string("__r") + OPN[i] + "__"); } init = true; }
     bool ia = has_class(a), ib = has_class(b); V r;
@@ -106,7 +109,7 @@ static V try_binop(Op op, const V& a, const V& b) {
     }
     return builtin_op(op, a, b);
 }
-V binop(Op op, const V& a, const V& b) { V r = try_binop(op, a, b); if (!r.set()) bad_op(op, a, b, false); return r; }
+V binop(Op op, const V& a, const V& b) { if (op == ADD && b.is(K_MEM) && a.is(K_BYTES)) return binop(op, a, uw(b)); V r = try_binop(op, a, b); if (!r.set()) bad_op(op, a, b, false); return r; }
 void iop(Op op, V& a, const V& b) {
     if (a.t == OBJ) {
         if (op == ADD && a.is(K_STR) && b.is(K_STR)) {
@@ -162,6 +165,7 @@ V compare(Cmp op, const V& a, const V& b) {
     static const char* N[] = {"__lt__", "__le__", "__eq__", "__ne__", "__gt__", "__ge__"}; static int ids[6]; static bool init = false;
     if (!init) { for (int i = 0; i < 6; ++i) ids[i] = intern(N[i]); init = true; }
     static const Cmp SW[] = {GT, GE, EQ, NE, LT, LE};
+    if (a.is(K_MEM) || b.is(K_MEM)) { const V x = uw(a), y = uw(b); return compare(op, x, y); }
     bool ia = has_class(a), ib = has_class(b);
     if (ia || ib) {
         V r;
@@ -181,6 +185,7 @@ bool truth_slow(const V& v) {
     switch (v.kind()) {
         case K_STR: return !S(v).empty(); case K_BYTES: return !v.as<BytesObj>()->s.empty(); case K_LIST: return !L(v).empty(); case K_TUPLE: return !T(v).empty();
         case K_DICT: return v.as<DictObj>()->live != 0; case K_SET: return v.as<SetObj>()->used != 0; case K_RANGE: return v.as<RangeObj>()->n != 0; case K_VIEW: return len(v) != 0;
+        case K_MEM: return mem_len(v) != 0;
         case K_INST: { V r; if (user_dunder(v, "__bool__", r)) return truth(r); if (user_dunder(v, "__len__", r)) return truth(r); const V& p = uw(v); return &p == &v ? true : truth(p); }
         default: return v.t != UNDEF;
     }
@@ -189,6 +194,7 @@ int64_t len(const V& v) {
     switch (v.kind()) {
         case K_STR: return v.as<StrObj>()->len; case K_BYTES: return (int64_t)v.as<BytesObj>()->s.size(); case K_LIST: return (int64_t)L(v).size(); case K_TUPLE: return (int64_t)T(v).size();
         case K_DICT: return v.as<DictObj>()->live; case K_SET: return v.as<SetObj>()->used; case K_RANGE: return v.as<RangeObj>()->n; case K_VIEW: return v.as<ViewObj>()->d.as<DictObj>()->live;
+        case K_MEM: return mem_len(v);
         case K_INST: case K_CLASS: { V r; if (user_dunder(v, "__len__", r)) { int64_t n = index_of(r); if (n < 0) raise(E_ValueError, "__len__() should return >= 0"); return n; } const V& p = uw(v); if (&p != &v) return len(p); break; }
         default: break;
     }
@@ -210,6 +216,7 @@ V getitem_slow(const V& c, const V& k0) {
     }
     if (c.is(K_CLASS)) { static int gid = intern("__getitem__"), cid = intern("__class_getitem__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0); V m; if (try_getattr(c, cid, m)) return callv(m, k0); return c; }  // Generic[T], list[int]
     if (c.is(K_DICT)) { V* x = c.as<DictObj>()->get(k0); if (!x) raise_key(k0); return *x; }
+    if (c.is(K_MEM)) return mem_get(c, k0);
     const V& k = uw(k0);
     if (k.is(K_SLICE) && (is_seqk(c) || c.is(K_RANGE))) {
         int64_t a, st, n; slice_idx(k.as<SliceObj>(), len(c), a, st, n);
@@ -225,7 +232,7 @@ V getitem_slow(const V& c, const V& k0) {
         int64_t n = len(c), i = index_of(k); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, c.is(K_BYTES) ? "index out of range" : tn + " index out of range");
         switch (c.kind()) {
             case K_LIST: return L(c)[i]; case K_TUPLE: return T(c)[i]; case K_BYTES: return V::Int((unsigned char)c.as<BytesObj>()->s[i]); case K_RANGE: return V::Int(c.as<RangeObj>()->a + i * c.as<RangeObj>()->s);
-            default: { auto s = c.as<StrObj>(); if (s->ascii()) return chr_v((unsigned char)s->s[i]); size_t p = u8off(s->s, i); return chr_v(get_u8(s->s, p)); }
+            default: { auto s = c.as<StrObj>(); if (s->ascii()) return chr_v((unsigned char)s->s[i]); size_t p = s->off(i); return chr_v(get_u8(s->s, p)); }
         }
     }
     raise(E_TypeError, "'" + tname(c) + "' object is not subscriptable");
@@ -246,7 +253,8 @@ void setitem_slow(const V& c, const V& k0, const V& v) {
         if (!is_int(k) && !k.is(K_INST)) raise(E_TypeError, "list indices must be integers or slices, not " + tname(k));
         int64_t n = (int64_t)l.size(), i = index_of(k); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "list assignment index out of range"); l[i] = v; return;
     }
-    if (c.is(K_BYTES) && c.as<BytesObj>()->mut && k.is(K_SLICE)) { V t = list(to_vec(c)); setitem(t, k, list(to_vec(v))); c.as<BytesObj>()->s = to_bytes(t); return; }
+    if (c.is(K_MEM)) return mem_set(c, k, v);
+    if (c.is(K_BYTES) && c.as<BytesObj>()->mut && k.is(K_SLICE)) { int64_t a, st, n; slice_idx(k.as<SliceObj>(), len(c), a, st, n); if (st == 1 && uw(v).is(K_BYTES)) { std::string x = uw(v).as<BytesObj>()->s; c.as<BytesObj>()->s.replace(a, n, x); return; } V t = list(to_vec(c)); setitem(t, k, list(to_vec(v))); c.as<BytesObj>()->s = to_bytes(t); return; }
     if (c.is(K_BYTES) && c.as<BytesObj>()->mut) { auto& s = c.as<BytesObj>()->s; int64_t n = (int64_t)s.size(), i = index_of(k); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "bytearray index out of range"); int64_t x = index_of(v); if (x < 0 || x > 255) raise(E_ValueError, "byte must be in range(0, 256)"); s[i] = (char)x; return; }
     raise(E_TypeError, "'" + tname(c) + "' object does not support item assignment");
 }
@@ -262,6 +270,7 @@ void delitem(const V& c, const V& k0) {
     raise(E_TypeError, "'" + tname(c) + "' object doesn't support item deletion");
 }
 bool contains(const V& c, const V& x) {
+    if (c.is(K_MEM)) return contains(uw(c), x);
     switch (c.kind()) {
         case K_STR: if (!uw(x).is(K_STR)) raise(E_TypeError, "'in <string>' requires string as left operand, not " + tname(x)); return S(c).find(S(uw(x))) != std::string::npos;
         case K_BYTES: if (is_int(x)) return c.as<BytesObj>()->s.find((char)index_of(x)) != std::string::npos; return c.as<BytesObj>()->s.find(x.as<BytesObj>()->s) != std::string::npos;
@@ -311,7 +320,7 @@ std::string to_str(const V& v) {
     if (v.is(K_STR)) return S(v);
     if (v.is(K_INST)) {
         V r; if (user_dunder(v, "__str__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__str__ returned non-string (type " + tname(r) + ")"); return S(uw(r)); }
-        auto o = v.as<InstObj>(); if (o->c()->is_exc) { auto& a = T(o->payload); if (a.empty()) return ""; if (a.size() == 1) return o->c()->subof(E_KeyError.as<ClassObj>()) ? repr(a[0]) : to_str(a[0]); if (a.size() == 2 && o->c()->subof(E_OSError.as<ClassObj>())) return "[Errno " + to_str(a[0]) + "] " + to_str(a[1]); return repr(o->payload); }
+        auto o = v.as<InstObj>(); if (o->c()->is_exc) { auto& a = T(o->payload); if (a.empty()) return ""; if (a.size() == 5 && o->c()->subof(E_UnicodeError.as<ClassObj>())) return uni_err_str(o->cls, a); if (a.size() == 1) return o->c()->subof(E_KeyError.as<ClassObj>()) ? repr(a[0]) : to_str(a[0]); if (a.size() == 2 && o->c()->subof(E_OSError.as<ClassObj>())) return "[Errno " + to_str(a[0]) + "] " + to_str(a[1]); return repr(o->payload); }
         static int rid = intern("__repr__"); if (o->payload.set() && !class_lookup(v, rid)) return to_str(o->payload);
     }
     return repr(v);

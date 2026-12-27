@@ -17,7 +17,7 @@ enum Tag : uint8_t { UNDEF, NONE, BOOL, INT, FLOAT, OBJ };
 enum Kind : uint8_t {
     K_NONOBJ, K_STR, K_BIG, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_SLICE,
     K_FUNC, K_NATIVE, K_BOUND, K_CLASS, K_INST, K_ITER, K_MODULE, K_PROP, K_STATICM,
-    K_CLASSM, K_SUPER, K_NOTIMPL, K_ELLIPSIS, K_FILE, K_VIEW, K_COUNT
+    K_CLASSM, K_SUPER, K_NOTIMPL, K_ELLIPSIS, K_FILE, K_VIEW, K_MEM, K_COUNT
 };
 
 struct Obj {
@@ -77,6 +77,11 @@ struct StrObj : Obj {
     std::string s; int64_t len; int64_t h = 0; bool hashed = false;
     explicit StrObj(std::string x);
     bool ascii() const { return len == (int64_t)s.size(); }
+    size_t off(int64_t i) const;                   // character index -> byte offset
+    int64_t chr_at(size_t p) const;                // byte offset -> character index
+private:
+    mutable std::vector<size_t> marks;             // byte offset of every 64th character, built on first use
+    const std::vector<size_t>& index() const;
 };
 struct BigObj : Obj {
     bool neg = false; std::vector<uint32_t> d;     // little endian magnitude
@@ -87,7 +92,7 @@ struct ListObj : Obj { std::vector<V> v; ListObj() : Obj(K_LIST) {} };
 struct TupleObj : Obj { std::vector<V> v; TupleObj() : Obj(K_TUPLE) {} };
 struct DictObj : Obj {
     struct E { V k, v; int64_t h; };
-    std::vector<E> es; std::vector<int32_t> idx; int64_t live = 0;
+    std::vector<E> es; std::vector<int32_t> idx; int64_t live = 0, fill = 0;   // fill: slots of idx in use, dead ones (-2) included
     DictObj() : Obj(K_DICT) {}
     int64_t find(const V& k, int64_t h) const;     // entry index or -1
     V* get(const V& k) const;
@@ -156,7 +161,9 @@ struct ClassObj : Obj {
     bool native_scalar = false;                    // payload is int/float
     bool is_exc = false; bool builtin = false;
     NF ctor = nullptr; V meta; V module;
-    ClassObj() : Obj(K_CLASS) {}
+    static std::vector<ClassObj*>& all() { static auto* v = new std::vector<ClassObj*>(); return *v; }   // for __subclasses__
+    ClassObj() : Obj(K_CLASS) { all().push_back(this); }
+    ~ClassObj() override { auto& v = all(); for (size_t i = v.size(); i--;) if (v[i] == this) { v.erase(v.begin() + i); break; } }
     const V* lookup(int id);
     bool subof(const ClassObj* c) const { for (auto m : mro) if (m == c) return true; return false; }
 };
@@ -366,6 +373,9 @@ struct CallBuf {
 V make_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const Cell* cell, const KW& kw);
 V super_(const V& cls, const V& self);
 V left_out(const char* name);                      // library function the compiler found unused
+void add_native(const char* name, V (*make)());     // modules of linked extensions
+void add_compiled(const char* name, const V& (*get)());   // translated modules, for importlib
+void add_resource(const char* name, std::string data);     // package data files
 V native_module(const char* name);                 // UNDEF if unknown
 V new_module(const char* name, std::vector<std::pair<const char*, V*>> vars);
 bool match_class(const V& subj, const V& cls);
@@ -403,5 +413,7 @@ V mkgen(GenCo g, const char* name);
 bool gen_step(const V& it, const V& sent, V& out, V& result);  // for `yield from`
 
 void rt_init(int argc, char** argv);
-int run_main(int argc, char** argv, void (*body)(), const std::vector<const char*>& files);
+int run_main(int argc, char** argv, void (*body)());
+int add_file(const char* name);                    // index of a source file, for tracebacks
+V literal(const char* data);                       // large constant list, tuple, set or dict
 }  // namespace vp

@@ -58,8 +58,8 @@ class TemporaryDirectory:
     def __repr__(self): return f"<TemporaryDirectory {self.name!r}>"
 
 
-class _Temp:
-    def __init__(self, f, name, delete):
+class _TemporaryFileWrapper:
+    def __init__(self, f, name, delete=True, delete_on_close=True):
         self.file, self.name, self.delete = f, name, delete
 
     def __getattr__(self, n): return getattr(self.file, n)
@@ -78,7 +78,7 @@ def NamedTemporaryFile(mode="w+b", buffering=-1, encoding=None, newline=None, su
                        delete=True, *, errors=None, delete_on_close=True):
     p = _name(suffix, prefix, dir)
     kw = {} if "b" in mode else {"encoding": encoding}
-    return _Temp(open(p, mode, **kw), p, delete)
+    return _TemporaryFileWrapper(open(p, mode, **kw), p, delete)
 
 
 TemporaryFile = NamedTemporaryFile

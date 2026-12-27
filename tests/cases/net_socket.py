@@ -1,0 +1,30 @@
+import socket, os, select, http.client, urllib.request, urllib.error, json
+port = int(os.environ["VIPER_HTTP"])
+s = socket.create_connection(("127.0.0.1", port), timeout=5); print(s.gettimeout(), s.family, s.type, s.getpeername() == ("127.0.0.1", port), s.fileno() > 0)
+s.sendall(b"GET /echo?a=1 HTTP/1.0\r\nX-Test: q\r\n\r\n"); f = s.makefile("rb"); print(f.readline()); 
+while f.readline() != b"\r\n": pass
+print(json.loads(f.read())["query"]); f.close(); s.close(); print(s.fileno())
+a = socket.socket(); a.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); a.bind(("127.0.0.1", 0)); a.listen(); b = socket.socket(); b.connect(a.getsockname()); c, addr = a.accept()
+b.send(b"hello"); print(c.recv(2), c.recv(10), addr == b.getsockname(), select.select([c], [b], [], 0)[1] == [b])
+b.settimeout(0.05)
+try: b.recv(1)
+except TimeoutError as e: print("timeout", e, isinstance(e, socket.timeout), isinstance(e, OSError))
+b.setblocking(False)
+try: b.recv(1)
+except BlockingIOError: print("blocking")
+c.shutdown(socket.SHUT_WR); b.settimeout(2); print(b.recv(5)); b.close(); c.close()
+free = a.getsockname(); a.close()
+try: socket.create_connection(free, timeout=5)
+except (ConnectionRefusedError, TimeoutError) as e: print("refused")
+try: socket.getaddrinfo("nome.invalid", 80)
+except socket.gaierror as e: print("gaierror", isinstance(e, OSError))
+print(socket.getaddrinfo("127.0.0.1", 80, type=socket.SOCK_STREAM)[0][4], socket.inet_aton("1.2.3.4"), socket.inet_ntoa(b"\x01\x02\x03\x04"), socket.inet_pton(socket.AF_INET6, "::1")[-1], socket.htons(1), socket.gethostbyname("127.0.0.1"))
+u1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u1.bind(("127.0.0.1", 0)); u2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u2.sendto(b"dg", u1.getsockname()); print(u1.recvfrom(10)[0]); u1.close(); u2.close()
+h = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+for p in ("/echo?z", "/chunked", "/none"):
+    h.request("GET", p); r = h.getresponse(); print(r.status, r.reason, r.read().decode()[:40], r.getheader("Transfer-Encoding"))
+h.request("POST", "/echo", body=b"xyz", headers={"Content-Type": "t/x"}); print(json.loads(h.getresponse().read())["body"]); h.close()
+base = f"http://127.0.0.1:{port}"
+with urllib.request.urlopen(base + "/redirect") as r: print(r.status, r.url.split("/")[-1], json.load(r)["query"])
+try: urllib.request.urlopen(base + "/none")
+except urllib.error.HTTPError as e: print(e.code, e.reason, e.read())

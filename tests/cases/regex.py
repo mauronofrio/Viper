@@ -13,3 +13,9 @@ for bad in ["(", "a**", "[a", "*a", r"\1", "(?P<n>a)(?P<n>b)", "a)"]:
 print(len(re.match(r"(a|b)*", "ab" * 20000).group()), re.match(r"(x+x+)+y", "x" * 18), re.match(r"a{2,3}?", "aaaa").group(), re.match(r"a{,2}", "aaa").group(), re.findall(r"\s", "a b\tc"), re.search("É", "é", re.I) is not None)
 email = re.compile(r"^[\w.+-]+@[\w-]+\.[\w.]+$"); print([bool(email.match(x)) for x in ("a@b.it", "x@y", "a.b+c@d-e.co.uk")], re.subn("a", "b", "aaa"), re.match("(a)?(b)?", "b").groups("-"), re.sub(r"(?P<q>a)", r"[\g<q>\g<1>]", "a"))
 print(re.findall(r"(?>a+)b", "aab ab"), re.match(r"(?>a+)ab", "aaab"), re.match(r"a++b", "aaab").group(), re.match(r"(?s:(?>.*?x).*)\Z", "aaxb") is not None, re.match(r"(?:ab)*+c", "ababc").group())
+print(re.findall(r"[\041-\071\073-\176]+", "ab:c d"), re.findall(r"\101\x42\0?", "AB"), re.findall(r"[\1\060]", "0\x01"), re.sub(r"(a)(b)", r"\2\1\060", "ab"))
+print(re.findall(b"[\x80-\xff]+", b"a\xe8\xffz\x80"), re.split(b"\xe8", b"x\xe8y"), re.sub(b"\xff", b"-\xfe", b"\xff1"), re.match(rb"(\w+)\W", b"ab\xe8").span(1), re.search(b"z", b"\xe8\xe8z").start())
+print(re.escape(b"a.b\xff"), re.compile(b"(?P<x>a)").sub(rb"[\g<x>]", b"xax"), re.compile(b"a").flags, re.compile("a").flags, re.findall(b"(a)|b", b"ab"))
+for p, s in ((b"a", "a"), ("a", b"a")):
+    try: re.search(p, s)
+    except TypeError as e: print(e)

@@ -1,16 +1,33 @@
+static std::unordered_map<std::string, const V& (*)()>& compiled() { static std::unordered_map<std::string, const V& (*)()> m; return m; }
+static std::unordered_map<std::string, std::string>& resources() { static std::unordered_map<std::string, std::string> m; return m; }
+void add_resource(const char* n, std::string d) { resources()[n] = std::move(d); }
+static std::vector<const char*>& file_names() { static std::vector<const char*> v; return v; }
+int add_file(const char* n) { file_names().push_back(n); return (int)file_names().size() - 1; }
+// Constant displays written by the compiler: N T F i<int>; f<float>; s<size>;<text> b<size>;<bytes> t/l/e/d<count>;<items>
+static V lit_value(const char*& p) {
+    char k = *p++; if (k == 'N') return V::Nil(); if (k == 'T' || k == 'F') return V::Bool(k == 'T');
+    char* e; if (k == 'f') { double d = std::strtod(p, &e); p = e + 1; return V::Flt(d); } int64_t n = std::strtoll(p, &e, 10); p = e + 1; if (k == 'i') return V::Int(n);
+    if (k == 's' || k == 'b') { std::string s(p, n); p += n; return k == 's' ? str(std::move(s)) : bytes(std::move(s)); }
+    if (k == 'd') { V d = dict(); for (int64_t i = 0; i < n; ++i) { V x = lit_value(p), y = lit_value(p); setitem(d, x, y); } return d; }
+    std::vector<V> v; v.reserve(n); for (int64_t i = 0; i < n; ++i) v.push_back(lit_value(p)); if (k == 't') return tuple(std::move(v)); if (k == 'l') return list(std::move(v)); return set_const(std::move(v));
+}
+V literal(const char* p) { return lit_value(p); }
 // Builtin functions, methods of builtin types, native modules, program entry.
+static V codec_decode(const V& b, const std::string& enc, const std::string& er); static V codec_encode(const V& v, const std::string& enc, const std::string& er); static std::string enc_canon(const std::string& e); static std::string enc_arg(const Args& a, int i); static std::string err_arg(const Args& a, int i);
 struct FileObj : Obj {
-    FILE* fp; std::string name, mode; bool rd = false, wr = false, bin = false, closed = false, std_ = false; std::string buf; size_t pos = 0; bool loaded = false;
+    FILE* fp; std::string name, mode; bool rd = false, wr = false, bin = false, closed = false, std_ = false; std::string buf; size_t pos = 0; bool loaded = false; std::string enc = "utf-8", errs = "strict";
     FileObj(FILE* f, std::string n, std::string m) : Obj(K_FILE), fp(f), name(std::move(n)), mode(std::move(m)) {}
     ~FileObj() override { close(); }
     void close() { if (!closed && !std_) std::fclose(fp); closed = true; }
     void chk(bool w) { if (closed) raise(E_ValueError, "I/O operation on closed file."); if (w ? !wr : !rd) raise(E_OSError, w ? "not writable" : "not readable"); }
-    void load() { if (loaded) return; loaded = true; char t[65536]; size_t n; while ((n = std::fread(t, 1, sizeof t, fp)) > 0) buf.append(t, n); if (!bin) { size_t w = 0; for (size_t r = 0; r < buf.size(); ++r) { if (buf[r] == '\r') { buf[w++] = '\n'; if (r + 1 < buf.size() && buf[r + 1] == '\n') ++r; } else buf[w++] = buf[r]; } buf.resize(w); } }
+    void load() { if (loaded) return; loaded = true; char t[65536]; size_t n; while ((n = std::fread(t, 1, sizeof t, fp)) > 0) buf.append(t, n); if (!bin) { buf = S(codec_decode(bytes(buf), enc, errs)); size_t w = 0; for (size_t r = 0; r < buf.size(); ++r) { if (buf[r] == '\r') { buf[w++] = '\n'; if (r + 1 < buf.size() && buf[r + 1] == '\n') ++r; } else buf[w++] = buf[r]; } buf.resize(w); } }
     bool line(std::string& o) {
         if (std_) { std::fflush(stdout); o.clear(); int c; while ((c = std::getc(fp)) != EOF) { if (c == '\r') continue; o += (char)c; if (c == '\n') break; } return !o.empty(); }
         load(); if (pos >= buf.size()) return false; size_t e = buf.find('\n', pos); e = e == std::string::npos ? buf.size() : e + 1; o = buf.substr(pos, e - pos); pos = e; return true;
     }
-    void write(const std::string& s) {
+    void write(const std::string& s0) {
+        const std::string s = bin || std_ ? s0 : codec_encode(str(s0), enc, errs).as<BytesObj>()->s;
+        if (!bin && !std_ && !s0.empty()) { std::string n = enc_canon(enc); if (n == "utf-16" || n == "utf-32") enc = n + "-le"; else if (n == "utf-8-sig") enc = "utf-8"; }   // one byte order mark
 #ifdef _WIN32
         if (!bin && !std_) { std::string t; for (char c : s) { if (c == '\n') t += '\r'; t += c; } std::fwrite(t.data(), 1, t.size(), fp); return; }
 #endif
@@ -45,8 +62,8 @@ static V to_float(const Args& a) {
     if (is_num(v)) return V::Flt(num(v)); V r; if (user_dunder(a[0], "__float__", r) || user_dunder(a[0], "__index__", r)) return V::Flt(num(r));
     raise(E_TypeError, "float() argument must be a string or a real number, not '" + tname(a[0]) + "'");
 }
-static std::string to_bytes(const V& v) { if (v.is(K_BYTES)) return v.as<BytesObj>()->s; if (is_int(v)) return std::string(index_of(v), '\0'); if (v.is(K_STR)) raise(E_TypeError, "string argument without an encoding"); std::string s; ForIter it(v); V x; while (it.next(x)) { int64_t n = index_of(x); if (n < 0 || n > 255) raise(E_ValueError, "bytes must be in range(0, 256)"); s += (char)n; } return s; }
-static V mkbytes(const Args& a, bool mut) { std::string s; if (a.n) s = a[0].is(K_STR) && (a.n > 1 || a.kw) ? S(a[0]) : to_bytes(a[0]); return V(new BytesObj(s, mut)); }
+static std::string to_bytes(const V& v) { if (v.is(K_MEM)) return to_bytes(uw(v)); if (v.is(K_BYTES)) return v.as<BytesObj>()->s; if (is_int(v)) return std::string(index_of(v), '\0'); if (v.is(K_STR)) raise(E_TypeError, "string argument without an encoding"); std::string s; ForIter it(v); V x; while (it.next(x)) { int64_t n = index_of(x); if (n < 0 || n > 255) raise(E_ValueError, "bytes must be in range(0, 256)"); s += (char)n; } return s; }
+static V mkbytes(const Args& a, bool mut) { std::string s; if (a.n) s = a[0].is(K_STR) && (a.n > 1 || a.kw) ? codec_encode(a[0], enc_arg(a, 1), err_arg(a, 2)).as<BytesObj>()->s : to_bytes(a[0]); return V(new BytesObj(s, mut)); }
 static V mkrange(const Args& a) { a.need(1, 3, "range"); int64_t x = 0, y, z = 1; if (a.n == 1) y = index_of(a[0]); else { x = index_of(a[0]); y = index_of(a[1]); if (a.n == 3) z = index_of(a[2]); } if (!z) raise(E_ValueError, "range() arg 3 must not be zero"); return V(new RangeObj(x, y, z)); }
 static V minmax(const Args& a, bool mx) {
     const char* nm = mx ? "max" : "min"; V key = a.kwget("key"), df = a.kwget("default"); std::vector<V> v; if (a.n == 1) v = to_vec(a[0]); else v.assign(a.a, a.a + a.n); if (key.none()) key = V();
@@ -82,6 +99,7 @@ static V powmod(const V& b0, const V& e0, const V& m0) { Big b = to_big(b0), e =
     if (e.neg) { Big r0 = m, r1, s0 = big_i(0), s1 = big_i(1), t; bdivmod(b, m, q, r1); while (!r1.d.empty()) { bdivmod(r0, r1, q, t); r0 = r1; r1 = t; Big u = badd(s0, bneg(bmul(q, s1))); s0 = s1; s1 = u; } if (!(r0.d.size() == 1 && r0.d[0] == 1)) raise(E_ValueError, "base is not invertible for the given modulus"); bdivmod(s0, m, q, b); e.neg = false; }
     Big x = big_i(1); bdivmod(b, m, q, b); for (size_t i = 0, n = bbits(e); i < n; ++i) { if (e.d[i / 32] >> (i % 32) & 1) { bdivmod(bmul(x, b), m, q, r); x = r; } bdivmod(bmul(b, b), m, q, r); b = r; } bdivmod(x, m, q, r); return from_big(r); }
 static V prefixed(const V& v, int base, const char* p) { V i = is_int(v) ? pos(v) : V::Int(index_of(v)); std::string s = int_str(i, base); return str(s[0] == '-' ? "-" + std::string(p) + s.substr(1) : p + s); }
+#include "rt_codec.inc"
 static V py_open(const Args& a) {
     std::string p = to_str(a[0]), m = "r"; V mv = a.opt(1, "mode"); if (mv.set()) m = S(mv); bool bin = m.find('b') != std::string::npos; std::string cm; for (char c : m) if (c != 'b' && c != 't') cm += c;
     if (cm[0] == 'x') { if (std::filesystem::exists(upath(p))) throw_exc(mkexc(E_FileExistsError, {V::Int(17), str("File exists: " + str_repr(p))})); cm[0] = 'w'; }
@@ -91,14 +109,14 @@ static V py_open(const Args& a) {
     FILE* f = std::fopen(p.c_str(), (cm + "b").c_str());
 #endif
     if (!f || std::filesystem::is_directory(upath(p))) { if (f) std::fclose(f); int e = errno; if (e == EACCES || e == EISDIR) throw_exc(mkexc(E_PermissionError, {V::Int(13), str("Permission denied: " + str_repr(p))})); throw_exc(mkexc(E_FileNotFoundError, {V::Int(2), str("No such file or directory: " + str_repr(p))})); }
-    auto o = new FileObj(f, p, m); o->bin = bin; bool plus = m.find('+') != std::string::npos; o->rd = m[0] == 'r' || plus; o->wr = m[0] != 'r' || plus; return V(o);
+    auto o = new FileObj(f, p, m); o->bin = bin; if (!bin) { o->enc = enc_arg(a, 3); o->errs = err_arg(a, 4); if (enc_canon(o->enc).empty()) { V hold(o); raise(E_LookupError, "unknown encoding: " + o->enc); } } bool plus = m.find('+') != std::string::npos; o->rd = m[0] == 'r' || plus; o->wr = m[0] != 'r' || plus; return V(o);
 }
 static void init_builtins() {
     C_object = mkcls("object", {}, K_NONOBJ, FN { a.need(0, 0, "object"); auto o = new InstObj; o->cls = V(C_object); return V(o); }); V O(C_object);
     C_type = mkcls("type", {O}, K_NONOBJ, FN { a.need(1, 3, "type"); if (a.n == 1) return type_of(a[0]); AttrMap m; for (auto& e : a[2].as<DictObj>()->es) if (e.k.set()) m.put(id_of(e.k), e.v); return make_class(S(a[0]).c_str(), to_vec(a[1]), m, nullptr, KW()); });
     C_int = mkcls("int", {O}, K_NONOBJ, to_int); C_int->native_scalar = true; C_float = mkcls("float", {O}, K_NONOBJ, to_float); C_float->native_scalar = true;
     C_bool = mkcls("bool", {V(C_int)}, K_NONOBJ, FN { a.need(0, 1, "bool"); return V::Bool(a.n && truth(a[0])); });
-    C_str = mkcls("str", {O}, K_STR, FN { if (!a.n) return str(""); if (a[0].is(K_BYTES) && (a.n > 1 || a.kw)) return str(a[0].as<BytesObj>()->s); return a[0].is(K_STR) ? a[0] : str(to_str(a[0])); });
+    C_str = mkcls("str", {O}, K_STR, FN { if (!a.n) return str(""); if (uw(a[0]).is(K_BYTES) && (a.n > 1 || a.kw)) return codec_decode(uw(a[0]), enc_arg(a, 1), err_arg(a, 2)); return a[0].is(K_STR) ? a[0] : str(to_str(a[0])); });
     C_bytes = mkcls("bytes", {O}, K_BYTES, FN { return mkbytes(a, false); }); C_bytearray = mkcls("bytearray", {O}, K_BYTES, FN { return mkbytes(a, true); });
     C_list = mkcls("list", {O}, K_LIST, FN { a.need(0, 1, "list"); return list(a.n ? to_vec(a[0]) : std::vector<V>()); });
     C_tuple = mkcls("tuple", {O}, K_TUPLE, FN { a.need(0, 1, "tuple"); if (a.n && a[0].is(K_TUPLE)) return a[0]; return tuple(a.n ? to_vec(a[0]) : std::vector<V>()); });
@@ -107,7 +125,8 @@ static void init_builtins() {
     C_range = mkcls("range", {O}, K_RANGE, mkrange); C_slice = mkcls("slice", {O}, K_SLICE, FN { a.need(1, 3, "slice"); V N = V::Nil(); return a.n == 1 ? slice(N, a[0], N) : slice(a[0], a[1], a.n > 2 ? a[2] : N); });
     C_prop = mkcls("property", {O}, K_PROP, FN { auto p = new PropObj; V r(p); p->get = a.opt(0, "fget"); p->set = a.opt(1, "fset"); p->del = a.opt(2, "fdel"); return r; });
     C_static = mkcls("staticmethod", {O}, K_STATICM, FN { return V(new WrapObj(K_STATICM, a[0])); }); C_classm = mkcls("classmethod", {O}, K_CLASSM, FN { return V(new WrapObj(K_CLASSM, a[0])); });
-    for (auto n : {"complex", "memoryview"}) builtins()[n] = V(mkcls(n, {O}, K_NONOBJ, FN { raise(E_NotImplementedError, "complex and memoryview are not supported by Viper"); return V(); }));   // only usable in isinstance()
+    builtins()["complex"] = V(mkcls("complex", {O}, K_NONOBJ, FN { raise(E_NotImplementedError, "complex numbers are not supported by Viper"); return V(); }));   // only usable in isinstance()
+    C_mem = mkcls("memoryview", {O}, K_MEM, mem_new); builtins()["memoryview"] = V(C_mem);
     C_super = mkcls("super", {O}, K_SUPER, FN { a.need(2, 2, "super"); return super_(a[0], a[1]); });
     C_none = mkcls("NoneType", {O}); C_func = mkcls("function", {O}); C_native = mkcls("builtin_function_or_method", {O}); C_method = mkcls("method", {O}); C_module = mkcls("module", {O}); C_iter = mkcls("iterator", {O}); C_gen = mkcls("generator", {O}); C_file = mkcls("TextIOWrapper", {O}); C_notimpl = mkcls("NotImplementedType", {O}); C_ellipsis = mkcls("ellipsis", {O});
     C_view[0] = mkcls("dict_keys", {O}); C_view[1] = mkcls("dict_values", {O}); C_view[2] = mkcls("dict_items", {O});
@@ -162,7 +181,7 @@ static V strip(const Args& a, int side, const char* nm) {
     auto& s = S(a[0]); auto u = cps(s); std::vector<uint32_t> w; bool def = a.n < 2 || a[1].none(); if (!def) w = cps(SA(a[1], "strip arg")); auto in = [&](uint32_t c) { return def ? is_ws(c) : std::find(w.begin(), w.end(), c) != w.end(); };
     size_t b = 0, e = u.size(); if (side & 1) while (b < e && in(u[b])) ++b; if (side & 2) while (e > b && in(u[e - 1])) --e; if (b == 0 && e == u.size()) return a[0]; std::string o; for (; b < e; ++b) put_u8(o, u[b]); return str(o);
 }
-static const std::string& raw(const V& v) { return v.is(K_BYTES) ? v.as<BytesObj>()->s : SA(v); }
+static const std::string& raw(const V& v) { if (v.is(K_MEM)) return uw(v).as<BytesObj>()->s; return v.is(K_BYTES) ? v.as<BytesObj>()->s : SA(v); }
 static V same(const V& like, std::string s) { return like.is(K_BYTES) ? bytes(std::move(s)) : str(std::move(s)); }
 static V split(const Args& a, bool right) {
     V sep = a.opt(1, "sep"), mx = a.opt(2, "maxsplit"); int64_t m = mx.set() ? index_of(mx) : -1; if (m < 0) m = INT64_MAX; const std::string& s = raw(a[0]); std::vector<std::string> r;
@@ -178,18 +197,19 @@ static V split(const Args& a, bool right) {
     std::vector<V> o; o.reserve(r.size()); for (auto& x : r) o.push_back(same(a[0], x)); return list(std::move(o));
 }
 static int64_t sfind(const Args& a, bool right, const char* nm) {      // code point index or -1
-    a.need(2, 4, nm); if (a[0].is(K_BYTES)) { auto& s = raw(a[0]); std::string d = is_int(a[1]) ? std::string(1, (char)index_of(a[1])) : raw(a[1]); size_t r = right ? s.rfind(d) : s.find(d, a.n > 2 ? index_of(a[2]) : 0); return r == std::string::npos ? -1 : (int64_t)r; }
-    auto o = a[0].as<StrObj>(); const std::string& d = SA(a[1], "must be str, not"); int64_t n = o->len, b = a.n > 2 && !a[2].none() ? index_of(a[2]) : 0, e = a.n > 3 && !a[3].none() ? index_of(a[3]) : n; if (b < 0) b = std::max<int64_t>(0, b + n); if (e < 0) e += n; if (e > n) e = n; if (b > e) return -1;
-    size_t bo = o->ascii() ? b : u8off(o->s, b), eo = o->ascii() ? e : u8off(o->s, e); if (d.size() > eo - bo) return -1; size_t r = right ? o->s.rfind(d, eo - d.size()) : o->s.find(d, bo); if (r == std::string::npos || r < bo || r + d.size() > eo) return -1; return o->ascii() ? (int64_t)r : u8len(o->s.substr(0, r));
+    a.need(2, 4, nm); bool by = a[0].is(K_BYTES); if (!by) SA(a[1], "must be str, not"); std::string one; if (by && is_int(a[1])) one = std::string(1, (char)index_of(a[1]));
+    const std::string &s = raw(a[0]), &d = one.empty() ? raw(a[1]) : one; int64_t n = len(a[0]), b = a.n > 2 && !a[2].none() ? index_of(a[2]) : 0, e = a.n > 3 && !a[3].none() ? index_of(a[3]) : n;
+    if (b < 0) b = std::max<int64_t>(0, b + n); if (e < 0) e = std::max<int64_t>(0, e + n); if (e > n) e = n; if (b > e) return -1;
+    auto o = by ? nullptr : a[0].as<StrObj>(); size_t bo = by ? (size_t)b : o->off(b), eo = by ? (size_t)e : o->off(e); auto part = std::string_view(s).substr(bo, eo - bo);
+    size_t r = right ? part.rfind(d) : part.find(d); if (r == std::string_view::npos) return -1; return by ? (int64_t)(bo + r) : o->chr_at(bo + r);
 }
 static V affix(const Args& a, bool end) { auto t = [&](const V& p) { std::string s = raw(a[0]); if (a.n > 2) { int64_t n = len(a[0]), b = index_of(a[2]), e = a.n > 3 ? index_of(a[3]) : n; s = raw(getitem(a[0], slice(V::Int(b), V::Int(e), V::Nil()))); if (b > n) return false; } const std::string& d = raw(p); return s.size() >= d.size() && s.compare(end ? s.size() - d.size() : 0, d.size(), d) == 0; }; if (a[1].is(K_TUPLE)) { for (auto& p : T(a[1])) if (t(p)) return V::Bool(true); return V::Bool(false); } return V::Bool(t(a[1])); }
 static V justify(const Args& a, int mode) { std::string s = S(a[0]), f = a.n > 2 ? SA(a[2]) : " ", o; int64_t p = index_of(a[1]) - len(a[0]); if (p <= 0) return a[0]; int64_t w = index_of(a[1]), l = mode == 0 ? 0 : mode == 1 ? p : p / 2 + (p & w & 1); for (int64_t i = 0; i < l; ++i) o += f; o += s; for (int64_t i = l; i < p; ++i) o += f; return str(o); }
 template <class F> static V all_cp(const V& s, F f) { auto u = cps(S(s)); if (u.empty()) return V::Bool(false); for (auto c : u) if (!f(c)) return V::Bool(false); return V::Bool(true); }
 static V part(const Args& a, bool right) { const std::string &s = raw(a[0]), &d = raw(a[1]); if (d.empty()) raise(E_ValueError, "empty separator"); size_t p = right ? s.rfind(d) : s.find(d); V e = same(a[0], ""); if (p == std::string::npos) return right ? tuple({e, e, a[0]}) : tuple({a[0], e, e}); return tuple({same(a[0], s.substr(0, p)), a[1], same(a[0], s.substr(p + d.size()))}); }
 static std::string titled(const std::string& s) { std::string o; bool in = false; for (auto c : cps(s)) { put_u8(o, in ? clow(c) : cup(c)); in = calpha(c); } return o; }
-static bool valid_u8(const std::string& s, size_t& at) { for (size_t p = 0; p < s.size();) { unsigned char c = s[p]; int n = c < 0x80 ? 0 : c >= 0xF0 && c < 0xF5 ? 3 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xC2 && c < 0xE0 ? 1 : -1; at = p; if (n < 0 || p + n >= s.size() + 0 + (n == 0)) return false; for (int i = 1; i <= n; ++i) if ((s[p + i] & 0xC0) != 0x80) return false; p += n + 1; } return true; }
-static std::string enc_name(const Args& a) { V e = a.opt(1, "encoding"); std::string s; if (e.is(K_STR)) for (char c : S(e)) if (c != '-' && c != '_') s += (char)std::tolower(c); if (s == "usascii" || s == "646") s = "ascii"; else if (s == "iso88591" || s == "l1" || s == "88591") s = "latin1"; return s.empty() ? "utf8" : s; }
 static void init_str() {
+    init_mem();
     reg(K_STR, "upper", FN { return str(casemap(S(a[0]), true)); }); reg(K_STR, "lower", FN { return str(casemap(S(a[0]), false)); }); reg(K_STR, "casefold", FN { std::string o; for (auto c : cps(S(a[0]))) if (c == 0xDF) o += "ss"; else put_u8(o, clow(c)); return str(o); });
     reg(K_STR, "title", FN { return str(titled(S(a[0]))); }); reg(K_STR, "capitalize", FN { std::string o; bool f = true; for (auto c : cps(S(a[0]))) { put_u8(o, f ? cup(c) : clow(c)); f = false; } return str(o); }); reg(K_STR, "swapcase", FN { std::string o; for (auto c : cps(S(a[0]))) put_u8(o, cupper(c) ? clow(c) : cup(c)); return str(o); });
     for (Kind k : {K_STR, K_BYTES}) {
@@ -197,7 +217,7 @@ static void init_str() {
         reg(k, "split", FN { return split(a, false); }); reg(k, "rsplit", FN { return split(a, true); }); reg(k, "partition", FN { a.need(2, 2, "partition"); return part(a, false); }); reg(k, "rpartition", FN { a.need(2, 2, "rpartition"); return part(a, true); });
         reg(k, "startswith", FN { a.need(2, 4, "startswith"); return affix(a, false); }); reg(k, "endswith", FN { a.need(2, 4, "endswith"); return affix(a, true); });
         reg(k, "find", FN { return V::Int(sfind(a, false, "find")); }); reg(k, "rfind", FN { return V::Int(sfind(a, true, "rfind")); });
-        reg(k, "index", FN { int64_t r = sfind(a, false, "index"); if (r < 0) raise(E_ValueError, a[0].is(K_STR) ? "substring not found" : "subsection not found"); return V::Int(r); }); reg(k, "rindex", FN { int64_t r = sfind(a, true, "rindex"); if (r < 0) raise(E_ValueError, "substring not found"); return V::Int(r); });
+        reg(k, "index", FN { int64_t r = sfind(a, false, "index"); if (r < 0) raise(E_ValueError, a[0].is(K_STR) ? "substring not found" : "subsection not found"); return V::Int(r); }); reg(k, "rindex", FN { int64_t r = sfind(a, true, "rindex"); if (r < 0) raise(E_ValueError, a[0].is(K_STR) ? "substring not found" : "subsection not found"); return V::Int(r); });
         reg(k, "count", FN { a.need(2, 4, "count"); V h = a[0]; if (a.n > 2) h = getitem(h, slice(a[2], a.n > 3 ? a[3] : V::Nil(), V::Nil())); std::string d = is_int(a[1]) ? std::string(1, (char)index_of(a[1])) : raw(a[1]); auto& s = raw(h); if (d.empty()) return V::Int(len(h) + 1); int64_t n = 0; for (size_t p = 0; (p = s.find(d, p)) != std::string::npos; p += d.size()) ++n; return V::Int(n); });
         reg(k, "replace", FN { a.need(3, 4, "replace"); const std::string &s = raw(a[0]), &x = raw(a[1]), &y = raw(a[2]); V cv = a.opt(3, "count"); int64_t m = cv.set() ? index_of(cv) : -1; if (m < 0) m = INT64_MAX; std::string o; if (x.empty()) { size_t p = 0; while (m-- > 0) { o += y; if (p >= s.size()) return same(a[0], o); size_t q = p; get_u8(s, q); o += s.substr(p, q - p); p = q; } return same(a[0], o + s.substr(p)); } size_t p = 0, q; while (m-- > 0 && (q = s.find(x, p)) != std::string::npos) { o.append(s, p, q - p); o += y; p = q + x.size(); } if (!p) return a[0]; o.append(s, p, std::string::npos); return same(a[0], o); });
         reg(k, "join", FN { a.need(2, 2, "join"); auto v = to_vec(a[1]); std::string o; auto& d = raw(a[0]); for (size_t i = 0; i < v.size(); ++i) { if (i) o += d; const V& x = uw(v[i]); if (x.kind() != a[0].kind()) raise(E_TypeError, "sequence item " + std::to_string(i) + ": expected str instance, " + tname(v[i]) + " found"); o += raw(x); } return same(a[0], o); });
@@ -213,10 +233,10 @@ static void init_str() {
     reg(K_STR, "isidentifier", FN { auto u = cps(S(a[0])); if (u.empty() || (u[0] < 128 && std::isdigit((int)u[0]))) return V::Bool(false); return all_cp(a[0], [](uint32_t c) { return c == '_' || calpha(c) || (c >= '0' && c <= '9'); }); }); reg(K_STR, "isascii", FN { return V::Bool(a[0].as<StrObj>()->ascii()); }); reg(K_STR, "isprintable", FN { for (auto c : cps(S(a[0]))) if (c < 32 || c == 127) return V::Bool(false); return V::Bool(true); });
     reg(K_STR, "format", FN { int i = 0; return str(str_format(S(a[0]), a, i)); }); reg(K_STR, "format_map", FN { KW k; for (auto& e : uw(a[1]).as<DictObj>()->es) if (e.k.set()) k.v.emplace_back(id_of(e.k), e.v); int i = 0; return str(str_format(S(a[0]), Args{a.a, 1, &k}, i)); });
     reg(K_STR, "expandtabs", FN { int64_t t = a.n > 1 ? index_of(a[1]) : 8, col = 0; std::string o; for (char c : S(a[0])) { if (c == '\t') { int64_t n = t > 0 ? t - col % t : 0; o.append(n, ' '); col += n; } else { o += c; col = c == '\n' ? 0 : col + 1; } } return str(o); });
-    reg(K_STR, "encode", FN { std::string e = enc_name(a), er = a.opt(2, "errors").is(K_STR) ? S(a.opt(2, "errors")) : "strict"; if (e == "utf8") return bytes(S(a[0])); int64_t lim = e == "ascii" ? 128 : e == "latin1" || e == "iso88591" ? 256 : 0; if (!lim) raise(E_LookupError, "unknown encoding: " + e); std::string o; int64_t i = 0; for (auto c : cps(S(a[0]))) { if (c < lim) o += (char)c; else if (er == "replace") o += '?'; else if (er != "ignore") raise(E_UnicodeEncodeError, "'" + std::string(lim == 128 ? "ascii" : "latin-1") + "' codec can't encode character " + str_repr(S(chr_v(c))) + " in position " + std::to_string(i) + ": ordinal not in range(" + std::to_string(lim) + ")"); ++i; } return bytes(o); });
+    reg(K_STR, "encode", FN { return codec_encode(a[0], enc_arg(a, 1), err_arg(a, 2)); });
     reg(K_STR, "maketrans", FN { V d = dict(); const V* p = a.a; int n = a.n; if (n == 1 && p[0].is(K_DICT)) { for (auto& e : p[0].as<DictObj>()->es) if (e.k.set()) { size_t q = 0; d.as<DictObj>()->put(e.k.is(K_STR) ? V::Int(get_u8(S(e.k), q)) : e.k, e.v); } return d; } auto x = cps(SA(p[0])), y = cps(SA(p[1])); if (x.size() != y.size()) raise(E_ValueError, "the first two maketrans arguments must have equal length"); for (size_t i = 0; i < x.size(); ++i) d.as<DictObj>()->put(V::Int(x[i]), V::Int(y[i])); if (n > 2) for (auto c : cps(SA(p[2]))) d.as<DictObj>()->put(V::Int(c), V::Nil()); return d; });
     reg(K_STR, "translate", FN { std::string o; for (auto c : cps(S(a[0]))) { V* v = uw(a[1]).as<DictObj>()->get(V::Int(c)); if (!v) put_u8(o, c); else if (v->is(K_STR)) o += S(*v); else if (!v->none()) put_u8(o, (uint32_t)index_of(*v)); } return str(o); });
-    reg(K_BYTES, "decode", FN { std::string e = enc_name(a), s = a[0].as<BytesObj>()->s, er = a.opt(2, "errors").is(K_STR) ? S(a.opt(2, "errors")) : "strict"; if (e == "latin1" || e == "iso88591") { std::string o; for (unsigned char c : s) put_u8(o, c); return str(o); } size_t at; if (!valid_u8(s, at)) { if (er == "strict") { char t[8]; std::snprintf(t, 8, "0x%02x", (unsigned char)s[at]); raise(E_UnicodeDecodeError, std::string("'utf-8' codec can't decode byte ") + t + " in position " + std::to_string(at) + ": invalid start byte"); } std::string o; for (size_t p = 0; p < s.size();) { std::string rest = s.substr(p); size_t q; if (valid_u8(rest, q)) { o += rest; break; } o += rest.substr(0, q); if (er == "replace") put_u8(o, 0xFFFD); p += q + 1; } s = o; } return str(s); });
+    reg(K_BYTES, "decode", FN { return codec_decode(a[0], enc_arg(a, 1), err_arg(a, 2)); });
     reg(K_BYTES, "hex", FN { std::string o; char t[4]; for (unsigned char c : a[0].as<BytesObj>()->s) { std::snprintf(t, 4, "%02x", c); o += t; } return str(o); }); reg(K_BYTES, "fromhex", FN { std::string o, h; for (char c : SA(a[a.n - 1])) if (c != ' ') h += c; for (size_t i = 0; i + 1 < h.size(); i += 2) o += (char)std::stoi(h.substr(i, 2), nullptr, 16); return bytes(o); });
     reg(K_BYTES, "append", FN { a[0].as<BytesObj>()->s += (char)index_of(a[1]); return V::Nil(); }); reg(K_BYTES, "extend", FN { a[0].as<BytesObj>()->s += to_bytes(a[1]); return V::Nil(); }); reg(K_BYTES, "upper", FN { std::string s = raw(a[0]); for (auto& c : s) c = (char)std::toupper(c); return bytes(s); }); reg(K_BYTES, "lower", FN { std::string s = raw(a[0]); for (auto& c : s) c = (char)std::tolower(c); return bytes(s); });
 }
@@ -244,12 +264,16 @@ static void init_coll() {
 #define SETU(nm, op) reg(K_SET, nm, FN { FRZ; V s = a[0]; for (int i = 1; i < a.n; ++i) iop(op, s, mkset(a[i], false)); return V::Nil(); })
     SETU("intersection_update", AND); SETU("difference_update", SUB); SETU("symmetric_difference_update", XOR);
     reg(K_SET, "issubset", FN { V b = mkset(a[1], false); return V::Bool(subset(a[0].as<SetObj>(), b.as<SetObj>())); }); reg(K_SET, "issuperset", FN { V b = mkset(a[1], false); return V::Bool(subset(b.as<SetObj>(), a[0].as<SetObj>())); }); reg(K_SET, "isdisjoint", FN { ForIter it(a[1]); V x; while (it.next(x)) if (a[0].as<SetObj>()->has(x)) return V::Bool(false); return V::Bool(true); });
+    reg(K_PROP, "__get__", FN { return a[1].none() ? a[0] : bind_attr(a[0], a[1]); });
+    reg(K_PROP, "__set__", FN { a.need(3, 3, "__set__"); V f = a[0].as<PropObj>()->set; if (!f.set() || f.none()) raise(E_AttributeError, "property of '" + tname(a[1]) + "' object has no setter"); callv(f, a[1], a[2]); return V::Nil(); });
+    reg(K_PROP, "__delete__", FN { V f = a[0].as<PropObj>()->del; if (!f.set() || f.none()) raise(E_AttributeError, "property of '" + tname(a[1]) + "' object has no deleter"); callv(f, a[1]); return V::Nil(); });
     reg(K_PROP, "setter", FN { auto p = new PropObj(*a[0].as<PropObj>()); p->rc = 0; p->set = a[1]; return V(p); }); reg(K_PROP, "getter", FN { auto p = new PropObj(*a[0].as<PropObj>()); p->rc = 0; p->get = a[1]; return V(p); }); reg(K_PROP, "deleter", FN { auto p = new PropObj(*a[0].as<PropObj>()); p->rc = 0; p->del = a[1]; return V(p); });
     reg(K_ITER, "__next__", FN { V o; if (iter_next(a[0], o)) return o; if (auto g = as_gen(a[0])) g->stop(); throw_exc(mkexc(E_StopIteration, {})); });
 #define GEN auto g = as_gen(a[0]); if (!g) raise(E_AttributeError, "'" + tname(a[0]) + "' object has no such attribute")
     reg(K_ITER, "send", FN { GEN; return g->send(a[1]); }); reg(K_ITER, "throw", FN { GEN; return g->throw_(a[1]); }); reg(K_ITER, "close", FN { GEN; g->close(); return V::Nil(); });
-    reg(K_FILE, "write", FN { auto f = a[0].as<FileObj>(); f->chk(true); if (f->bin ? !a[1].is(K_BYTES) : !uw(a[1]).is(K_STR)) raise(E_TypeError, f->bin ? "a bytes-like object is required, not '" + tname(a[1]) + "'" : "write() argument must be str, not " + tname(a[1])); f->write(raw(uw(a[1]))); return V::Int(len(a[1])); }); reg(K_FILE, "writelines", FN { auto f = a[0].as<FileObj>(); f->chk(true); for (auto& x : to_vec(a[1])) f->write(raw(x)); return V::Nil(); });
+    reg(K_FILE, "write", FN { auto f = a[0].as<FileObj>(); f->chk(true); if (f->bin ? !uw(a[1]).is(K_BYTES) : !uw(a[1]).is(K_STR)) raise(E_TypeError, f->bin ? "a bytes-like object is required, not '" + tname(a[1]) + "'" : "write() argument must be str, not " + tname(a[1])); f->write(raw(uw(a[1]))); return V::Int(len(a[1])); }); reg(K_FILE, "writelines", FN { auto f = a[0].as<FileObj>(); f->chk(true); for (auto& x : to_vec(a[1])) f->write(raw(x)); return V::Nil(); });
     reg(K_FILE, "read", FN { auto f = a[0].as<FileObj>(); f->chk(false); std::fflush(stdout); f->load(); size_t n = a.n > 1 && !a[1].none() && index_of(a[1]) >= 0 ? index_of(a[1]) : std::string::npos; if (n != std::string::npos && !f->bin) { size_t p = f->pos; for (size_t i = 0; i < n && p < f->buf.size(); ++i) get_u8(f->buf, p); n = p - f->pos; } std::string s = f->buf.substr(std::min(f->pos, f->buf.size()), n); f->pos += s.size(); return f->mk(s); });
+    reg(K_FILE, "readinto", FN { auto f = a[0].as<FileObj>(); f->chk(false); f->load(); int64_t n = std::min<int64_t>(len(a[1]), f->buf.size() - std::min(f->pos, f->buf.size())); setitem(a[1], slice(V::Int(0), V::Int(n), V::Nil()), bytes(f->buf.substr(std::min(f->pos, f->buf.size()), n))); f->pos += n; return V::Int(n); });
     reg(K_FILE, "readline", FN { auto f = a[0].as<FileObj>(); f->chk(false); std::string s; f->line(s); return f->mk(s); }); reg(K_FILE, "readlines", FN { return list(to_vec(a[0])); }); reg(K_FILE, "close", FN { a[0].as<FileObj>()->close(); return V::Nil(); }); reg(K_FILE, "flush", FN { std::fflush(a[0].as<FileObj>()->fp); return V::Nil(); }); reg(K_FILE, "isatty", FN { return V::Bool(false); });
     reg(K_FILE, "seek", FN { auto f = a[0].as<FileObj>(); if (f->rd) { f->load(); f->pos = index_of(a[1]); } else std::fseek(f->fp, (long)index_of(a[1]), SEEK_SET); return a[1]; }); reg(K_FILE, "tell", FN { auto f = a[0].as<FileObj>(); return V::Int(f->rd ? (int64_t)f->pos : std::ftell(f->fp)); }); reg(K_FILE, "__enter__", FN { return a[0]; }); reg(K_FILE, "__exit__", FN { a[0].as<FileObj>()->close(); return V::Nil(); });
     // ASCII-only bytes methods reuse the str implementation on a Latin-1 view
@@ -301,8 +325,8 @@ static NF object_method(int id) {
         d("__eq__", FN { return is_same(a[0], a[1]) ? V::Bool(true) : NotImplemented; }); d("__ne__", FN { return is_same(a[0], a[1]) ? V::Bool(false) : NotImplemented; }); d("__hash__", FN { return V::Int((int64_t)((uintptr_t)a[0].o >> 4)); });
         d("__repr__", FN { if (a[0].is(K_INST)) { auto i = a[0].as<InstObj>(); if (i->c()->is_exc) return str(i->c()->name + "(" + join_repr(T(i->payload)) + ")"); if (i->payload.set()) return str(repr(i->payload)); return str("<" + (i->c()->module.set() ? to_str(i->c()->module) : std::string("__main__")) + "." + i->c()->name + " object at " + addr(a[0]) + ">"); } return str(repr(a[0])); });
         d("__str__", FN { if (a[0].is(K_INST) && a[0].as<InstObj>()->c()->is_exc) { auto& v = T(a[0].as<InstObj>()->payload); return str(v.empty() ? "" : v.size() == 1 ? to_str(v[0]) : repr(a[0].as<InstObj>()->payload)); } return str(repr(a[0])); }); d("__format__", FN { return str(format(str(to_str(a[0])), S(a[1]))); });
-        d("__call__", FN { if (a[0].is(K_CLASS)) return instantiate(a[0].as<ClassObj>(), Args{a.a + 1, a.n - 1, a.kw}); raise(E_TypeError, "object is not callable"); }); d("with_traceback", FN { return a[0]; }); d("add_note", FN { return V::Nil(); });
-        d("mro", FN { std::vector<V> v; for (auto k : a[0].as<ClassObj>()->mro) v.push_back(V(k)); return list(v); }); d("__subclasses__", FN { return list({}); });
+        d("__call__", FN { if (a[0].is(K_CLASS)) return instantiate(a[0].as<ClassObj>(), Args{a.a + 1, a.n - 1, a.kw}); raise(E_TypeError, "object is not callable"); }); d("with_traceback", FN { return a[0]; }); d("add_note", FN { static int nid = intern("__notes__"); if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "note must be a str, not '" + tname(a[1]) + "'"); auto& at = a[0].as<InstObj>()->attrs; V* l = at.get(nid); if (!l) { at.put(nid, list({a[1]})); } else L(*l).push_back(a[1]); return V::Nil(); });
+        d("mro", FN { std::vector<V> v; for (auto k : a[0].as<ClassObj>()->mro) v.push_back(V(k)); return list(v); }); d("__subclasses__", FN { std::vector<V> v; for (auto k : ClassObj::all()) for (auto& b : k->bases) if (b.o == a[0].o) { v.push_back(V(k)); break; } return list(v); });
     }
     auto it = m->find(id); return it == m->end() ? nullptr : it->second;
 }
@@ -365,6 +389,10 @@ static V mod_viper() {                                                 // hooks 
     mfn(m, "isinst", FN { return V::Bool(issub(class_of(a[0]), a[1].as<ClassObj>())); }); mfn(m, "issub", FN { return V::Bool(issub(a[0].as<ClassObj>(), a[1].as<ClassObj>())); });
     mfn(m, "register", FN { ++a[0].o->rc; ++a[1].o->rc; abc_registry.push_back({a[0].as<ClassObj>(), a[1].as<ClassObj>()}); return a[1]; });
     mfn(m, "weak_new", FN { if (a[0].t != OBJ) raise(E_TypeError, "cannot create weak reference to '" + class_of(a[0])->name + "' object"); auto w = new WeakObj(a[0].o, a[1]); V r(w); weaks().insert({a[0].o, w}); ++weak_n; return r; });
+    mfn(m, "import_module", FN { auto i = compiled().find(S(a[0])); return i == compiled().end() ? V::Nil() : i->second(); });
+    mfn(m, "resource", FN { auto i = resources().find(S(a[0])); return i == resources().end() ? V::Nil() : bytes(i->second); });
+    mfn(m, "add_codec", FN { hooks()[S(a[0])] = Hook{a[2], a[3], S(a[1])}; return V::Nil(); });
+    mfn(m, "enc_name", FN { std::string n = enc_canon(S(a[0])); return n.empty() ? V::Nil() : str(n); });
     mfn(m, "nobind", FN { if (a[0].is(K_FUNC)) a[0].as<FuncObj>()->nobind = true; return V::Nil(); });
     mfn(m, "weak_get", FN { auto w = static_cast<WeakObj*>(a[0].o); return w->target ? V(w->target) : V::Nil(); });
     mfn(m, "atexit", FN { atexit_fns.push_back(a[0]); return V::Nil(); });
@@ -499,9 +527,27 @@ V left_out(const char* n) {
     static V one(new NativeObj("left_out", FN { raise(E_NotImplementedError, "this library function was left out because nothing in the program names it; mention its name in your code to include it"); return V(); }));
     return one;
 }
+static std::unordered_map<std::string, V (*)()>& natives() { static std::unordered_map<std::string, V (*)()> m; return m; }
+void add_native(const char* n, V (*make)()) { natives()[n] = make; }
+void add_compiled(const char* n, const V& (*get)()) { compiled()[n] = get; }
+namespace ext {
+std::string data(const V& v) { const V& x = uw(v); return x.is(K_STR) ? S(x) : x.is(K_BYTES) ? x.as<BytesObj>()->s : (raise(E_TypeError, "a bytes-like object is required, not '" + tname(v) + "'"), ""); }
+int64_t integer(const V& v) { return index_of(v); }
+double number(const V& v) { return num(v); }
+void def(const V& m, const char* n, NF f) { mfn(m, n, f); }
+void def(const V& m, const char* n, const V& v) { mset(m, n, v); }
+[[noreturn]] void os_error(int code) {
+#ifdef _WIN32
+    char b[512]; DWORD n = 0; wchar_t w[512]; std::string s; if (code >= 10000 && (n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, w, 512, nullptr))) { while (n && (w[n - 1] <= L' ' || w[n - 1] == L'.')) --n; s = pathstr(std::filesystem::path(std::wstring(w, n))); } else s = std::strerror(code);
+#else
+    std::string s = std::strerror(code);
+#endif
+    throw_exc(callv(E_OSError, V::Int(code), str(s)));
+}
+}
 V native_module(const char* n) {
     static std::unordered_map<std::string, V>* c = new std::unordered_map<std::string, V>(); std::string s = n; auto it = c->find(s); if (it != c->end()) return it->second;
-    V m; if (s == "math") m = mod_math(); else if (s == "sys") m = mod_sys(); else if (s == "_time") m = mod_time(); else if (s == "_viper") m = mod_viper(); else if (s == "builtins") m = mod_builtins(); else if (s == "_os") m = mod_os(); else if (s == "_random") m = mod_random(); else if (s == "_re") m = mod_re(); else if (s == "_hash") m = mod_hash(); (*c)[s] = m; return m;
+    V m; if (s == "math") m = mod_math(); else if (s == "sys") m = mod_sys(); else if (s == "_time") m = mod_time(); else if (s == "_viper") m = mod_viper(); else if (s == "builtins") m = mod_builtins(); else if (s == "_os") m = mod_os(); else if (s == "_random") m = mod_random(); else if (s == "_re") m = mod_re(); else if (s == "_hash") m = mod_hash(); else if (natives().count(s)) m = natives()[s](); (*c)[s] = m; return m;
 }
 void rt_init(int argc, char** argv) {
 #ifdef _WIN32
@@ -522,8 +568,12 @@ static int body_guard(void (*body)(), const std::vector<const char*>& files) {
     }
     std::fflush(stdout); std::fflush(stderr); return rc;
 }
-int run_main(int argc, char** argv, void (*body)(), const std::vector<const char*>& files) {
-    int rc = 0; auto go = [&]() { rt_init(argc, argv); rc = body_guard(body, files); while (!atexit_fns.empty()) { V f = atexit_fns.back(); atexit_fns.pop_back(); try { callv(f); } catch (PyExc&) {} } };
+static void on_crash(int sig) {
+    int f = cur_line >> 20; std::fflush(stdout); std::fprintf(stderr, "Viper: the program crashed (signal %d) near file \"%s\", line %d. This is a Viper bug, please report it.\n", sig, f < (int)file_names().size() ? file_names()[f] : "?", cur_line & 0xfffff); std::fflush(stderr); std::_Exit(139);
+}
+int run_main(int argc, char** argv, void (*body)()) {
+    std::signal(SIGSEGV, on_crash); std::signal(SIGILL, on_crash); std::signal(SIGFPE, on_crash);
+    int rc = 0; auto go = [&]() { rt_init(argc, argv); rc = body_guard(body, file_names()); while (!atexit_fns.empty()) { V f = atexit_fns.back(); atexit_fns.pop_back(); try { callv(f); } catch (PyExc&) {} } };
 #ifdef _WIN32
     go();                                                              // stack size is set by the linker
 #else
