@@ -26,10 +26,11 @@ V type_of(const V& v) { return V(class_of(v)); }
 static const V& uw(const V& v) { if (v.is(K_INST)) { auto o = v.as<InstObj>(); if (o->payload.set() && !o->c()->is_exc) return o->payload; } return v; }
 static bool is_same(const V& a, const V& b) { if (a.t == FLOAT && b.t == FLOAT) return std::memcmp(&a.f, &b.f, 8) == 0; if (a.t != b.t) return false; if (a.t == OBJ) return a.o == b.o; if (a.t == NONE) return true; return a.t == BOOL ? a.b == b.b : a.i == b.i; }
 const V* ClassObj::lookup(int id) {
-    if (cache_ver != class_ver) { cache.clear(); cache_ver = class_ver; }
-    auto it = cache.find(id); if (it != cache.end()) return it->second.set() ? &it->second : nullptr;
+    Fast& q = fast[id & 63]; if (q.id == id && cache_ver == class_ver) return q.p;
+    if (cache_ver != class_ver) { cache.clear(); for (auto& f : fast) f.id = -1; cache_ver = class_ver; }
+    auto it = cache.find(id); if (it != cache.end()) { q.id = id; return q.p = it->second.set() ? &it->second : nullptr; }
     V r; for (auto c : mro) if (V* p = c->attrs.get(id)) { r = *p; break; }
-    auto& s = cache[id]; s = r; return s.set() ? &s : nullptr;
+    auto& s = cache[id]; s = r; q.id = id; return q.p = s.set() ? &s : nullptr;
 }
 static bool has_class(const V& v) { return v.is(K_INST) || (v.is(K_CLASS) && v.as<ClassObj>()->meta.set()); }
 static const V* class_lookup(const V& v, int id) { if (v.is(K_INST)) return v.as<InstObj>()->c()->lookup(id); if (v.is(K_CLASS) && v.as<ClassObj>()->meta.set()) return v.as<ClassObj>()->meta.as<ClassObj>()->lookup(id); return nullptr; }
@@ -206,7 +207,8 @@ bool try_getattr(const V& o, int id, V& out) {
     switch (o.kind()) {
         case K_INST: {
             auto i = o.as<InstObj>(); auto c = i->c(); const V* p = c->lookup(id);
-            if (p && p->is(K_PROP)) { V f = *p; out = bind_attr(f, o); return true; }
+            static int dset = intern("__set__");
+            if (p && (p->is(K_PROP) || (p->is(K_INST) && class_lookup(*p, dset)))) { V f = *p; out = bind_attr(f, o); return true; }
             if (V* x = i->attrs.get(id)) { out = *x; return true; }
             if (p) { V f = *p; out = bind_attr(f, o); return true; }
             if (id == cl) { out = i->cls; return true; }
@@ -245,6 +247,7 @@ bool try_getattr(const V& o, int id, V& out) {
     return false;
 }
 V getattr(const V& o, int id) {
+    if (o.is(K_INST)) { auto i = o.as<InstObj>(); const V* p = i->c()->lookup(id); if (!p || !(p->is(K_PROP) || p->is(K_INST))) if (V* x = i->attrs.get(id)) return *x; }
     V r; if (try_getattr(o, id, r)) return r;
     if (o.is(K_CLASS)) raise(E_AttributeError, "type object '" + o.as<ClassObj>()->name + "' has no attribute '" + name_str(id) + "'");
     if (o.is(K_MODULE)) raise(E_AttributeError, "module '" + o.as<ModuleObj>()->name + "' has no attribute '" + name_str(id) + "'");

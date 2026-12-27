@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
-NATIVE_MODULES = {"math", "sys", "time", "os", "os.path", "_random"}
+NATIVE_MODULES = {"math", "sys", "time", "os", "os.path", "_random", "_re"}
 UNSUPPORTED_BUILTINS = {"eval", "exec", "compile", "globals", "locals", "__import__", "breakpoint",
                         "complex", "memoryview", "aiter", "anext", "help"}
 OPS = {ast.Add: "ADD", ast.Sub: "SUB", ast.Mult: "MUL", ast.Div: "DIV", ast.FloorDiv: "FDIV", ast.Mod: "MOD",

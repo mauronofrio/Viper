@@ -18,7 +18,7 @@ static V num_op(Op op, const V& a, const V& b) {
             case DIV: if (y == 0) raise(E_ZeroDivisionError, "float division by zero"); return V::Flt(x / y);
             case MOD: if (y == 0) raise(E_ZeroDivisionError, "float modulo"); return V::Flt(pyfmod(x, y));
             case FDIV: { if (y == 0) raise(E_ZeroDivisionError, "float floor division by zero"); double m = std::fmod(x, y), d = (x - m) / y; if (m != 0 && (m < 0) != (y < 0)) d -= 1; if (d != 0) { double f = std::floor(d); if (d - f > 0.5) f += 1; return V::Flt(f); } return V::Flt(std::copysign(0.0, x / y)); }
-            case POW: if (x == 0 && y < 0) raise(E_ZeroDivisionError, "0.0 cannot be raised to a negative power"); if (x < 0 && y != std::floor(y) && std::isfinite(y)) raise(E_ValueError, "complex numbers are not supported by Viper"); { double r = std::pow(x, y); if (std::isinf(r) && std::isfinite(x) && std::isfinite(y)) raise(E_OverflowError, "(34, 'Numerical result out of range')"); return V::Flt(r); }
+            case POW: if (x == 0 && y < 0) raise(E_ZeroDivisionError, "0.0 cannot be raised to a negative power"); if (x < 0 && y != std::floor(y) && std::isfinite(y)) raise(E_ValueError, "complex numbers are not supported by Viper"); { double r = cm::pow(x, y); if (std::isinf(r) && std::isfinite(x) && std::isfinite(y)) raise(E_OverflowError, "(34, 'Numerical result out of range')"); return V::Flt(r); }
             default: return V();
         }
     }
@@ -43,7 +43,7 @@ static V num_op(Op op, const V& a, const V& b) {
             Big q, m; bdivmod(to_big(a), to_big(b), q, m); return from_big(op == MOD ? m : q);
         }
         case POW: {
-            if (num_neg(b)) { if (!truth(a)) raise(E_ZeroDivisionError, "0.0 cannot be raised to a negative power"); return V::Flt(std::pow(num(a), num(b))); }
+            if (num_neg(b)) { if (!truth(a)) raise(E_ZeroDivisionError, "0.0 cannot be raised to a negative power"); return V::Flt(cm::pow(num(a), num(b))); }
             if (b.is(K_BIG)) { if (sm || a.is(K_BIG)) raise(E_MemoryError, ""); if (small(a) == 1 || small(a) == 0) return V::Int(small(a)); if (small(a) == -1) return V::Int(to_big(b).d[0] & 1 ? -1 : 1); raise(E_MemoryError, ""); }
             return from_big(ipow(to_big(a), (uint64_t)small(b)));
         }

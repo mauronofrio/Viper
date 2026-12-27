@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 RUNTIME = Path(__file__).resolve().parent / "runtime"
-FLAGS = ["-std=c++20", "-O2", "-w"]
+FLAGS = ["-std=c++20", "-O2", "-w", "-fno-threadsafe-statics"]
 
 
 class BuildError(Exception):

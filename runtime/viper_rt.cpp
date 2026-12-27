@@ -10,7 +10,9 @@
 #include <cstring>
 #include <ctime>
 #include <cwctype>
+#include <cfloat>
 #include <filesystem>
+#include <memory>
 #include <random>
 #include <thread>
 #ifdef _WIN32
@@ -26,6 +28,60 @@
 #include <unistd.h>
 extern char** environ;
 #endif
+// Math functions. CPython on Windows uses the Universal CRT; MinGW's own versions differ in the last bit.
+namespace cm {
+#ifdef _WIN32
+static void* ucrt(const char* n) { static HMODULE h = LoadLibraryA("ucrtbase.dll"); return h ? (void*)GetProcAddress(h, n) : nullptr; }
+#define CM1(f) static double f(double x) { static auto p = (double (*)(double))ucrt(#f); return p ? p(x) : std::f(x); }
+#define CM2(f) static double f(double x, double y) { static auto p = (double (*)(double, double))ucrt(#f); return p ? p(x, y) : std::f(x, y); }
+#else
+#define CM1(f) static double f(double x) { return std::f(x); }
+#define CM2(f) static double f(double x, double y) { return std::f(x, y); }
+#endif
+CM2(pow) CM1(sin) CM1(cos) CM1(tan) CM1(asin) CM1(acos) CM1(atan) CM1(sinh) CM1(cosh) CM1(tanh) CM1(asinh) CM1(acosh) CM1(atanh) CM1(exp) CM1(exp2) CM1(expm1) CM1(log) CM1(log1p) CM1(log2) CM1(log10) CM1(erf) CM1(erfc) CM1(cbrt) CM2(atan2)
+}
+// Functions CPython implements itself; same algorithms, so results agree to the last bit.
+namespace cm {
+static double hypot_n(std::vector<double> v) {
+    double mx = 0; bool nan = false; for (auto& x : v) { x = std::fabs(x); nan |= std::isnan(x); if (x > mx) mx = x; }
+    if (std::isinf(mx)) return mx; if (nan) return std::nan(""); if (mx == 0 || v.size() <= 1) return mx;
+    int e; std::frexp(mx, &e);
+    if (e < -1023) { for (auto& x : v) x /= DBL_MIN; return DBL_MIN * hypot_n(v); }
+    double scale = std::ldexp(1.0, -e), csum = 1, f1 = 0, f2 = 0;
+    auto add = [&](double a, double b) { double hi = a * b, lo = std::fma(a, b, -hi), t = csum + hi; f2 += (csum - t) + hi; csum = t; f1 += lo; };
+    for (double x : v) { x *= scale; add(x, x); }
+    double h = std::sqrt(csum - 1.0 + (f1 + f2)); add(-h, h); h += (csum - 1.0 + (f1 + f2)) / (2.0 * h); return h / scale;
+}
+static const double LN[] = {23531376880.410759688572007674451636754734846804940, 42919803642.649098768957899047001988850926355848959, 35711959237.355668049440185451547166705960488635843, 17921034426.037209699919755754458931112671403265390, 6039542586.3520280050642916443072979210699388420708, 1439720407.3117216736632230727949123939715485786372, 248874557.86205415651146038641322942321632125127801, 31426415.585400194380614231628318205362874684987640, 2876370.6289353724412254090516208496135991145378768, 186056.26539522349504029498971604569928220784236328, 8071.6720023658162106380029022722506138218516325024, 210.82427775157934587250973392071336271166969580291, 2.5066282746310002701649081771338373386264310793408};
+static const double LD[] = {0, 39916800, 120543840, 150917976, 105258076, 45995730, 13339535, 2637558, 357423, 32670, 1925, 66, 1};
+static const double PI = 3.141592653589793238462643383279502884197, G = 6.024680040776729583740234375, GH = 5.524680040776729583740234375;
+static double lanczos(double x) { double n = 0, d = 0; if (x < 5) for (int i = 12; i >= 0; --i) { n = n * x + LN[i]; d = d * x + LD[i]; } else for (int i = 0; i < 13; ++i) { n = n / x + LN[i]; d = d / x + LD[i]; } return n / d; }
+static double sinpi(double x) {
+    double y = std::fmod(std::fabs(x), 2.0), r = 0;
+    switch ((int)std::round(2.0 * y)) { case 0: r = sin(PI * y); break; case 1: r = cos(PI * (y - 0.5)); break; case 2: r = sin(PI * (1.0 - y)); break; case 3: r = -cos(PI * (y - 1.5)); break; case 4: r = sin(PI * (y - 2.0)); break; }
+    return std::copysign(1.0, x) * r;
+}
+// NaN stands for a domain error, as in the callers' M1 macro.
+static double gamma(double x) {
+    if (!std::isfinite(x)) return std::isnan(x) || x > 0 ? x : std::nan("");
+    if (x == 0) return std::nan("");
+    if (x == std::floor(x)) { if (x < 0) return std::nan(""); if (x <= 23) { double r = 1; for (int i = 2; i < (int)x; ++i) r *= i; return r; } }
+    double a = std::fabs(x); if (a < 1e-20) return 1.0 / x;
+    if (a > 200) return x < 0 ? 0.0 / sinpi(x) : HUGE_VAL;
+    double y = a + GH, z = a > GH ? (y - a) - GH : (y - GH) - a, r; z = z * G / y;
+    if (x < 0) { r = -PI / sinpi(a) / a * exp(y) / lanczos(a); r -= z * r; if (a < 140) r /= pow(y, a - 0.5); else { double s = pow(y, a / 2 - 0.25); r /= s; r /= s; } }
+    else { r = lanczos(a) / exp(y); r += z * r; if (a < 140) r *= pow(y, a - 0.5); else { double s = pow(y, a / 2 - 0.25); r *= s; r *= s; } }
+    return r;
+}
+static double lgamma(double x) {
+    if (!std::isfinite(x)) return std::isnan(x) ? x : HUGE_VAL;
+    if (x == std::floor(x) && x <= 2) return x <= 0 ? std::nan("") : 0.0;
+    double a = std::fabs(x); if (a < 1e-20) return -log(a);
+    double r = log(lanczos(a)) - G; r += (a - 0.5) * (log(a + G - 0.5) - 1);
+    if (x < 0) r = 1.144729885849400174143427351353058711647 - log(std::fabs(sinpi(a))) - log(a) - r;
+    return r;
+}
+}
 namespace vp {
 static std::vector<std::string>& names() { static auto* n = new std::vector<std::string>(); return *n; }
 static std::string tname(const V& v);
@@ -43,5 +99,6 @@ static std::string pathstr(const std::filesystem::path& p) { auto u = p.u8string
 #include "rt_core.inc"
 #include "rt_ops.inc"
 #include "rt_obj.inc"
+#include "rt_re.inc"
 #include "rt_lib.inc"
 }  // namespace vp

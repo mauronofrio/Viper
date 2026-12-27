@@ -146,6 +146,7 @@ struct BoundObj : Obj { V self, fn; BoundObj(const V& s, const V& f) : Obj(K_BOU
 struct ClassObj : Obj {
     std::string name; std::vector<V> bases; std::vector<ClassObj*> mro;
     AttrMap attrs; std::unordered_map<int, V> cache; int64_t cache_ver = -1;
+    struct Fast { int id = -1; const V* p = nullptr; } fast[64];   // direct-mapped front of `cache`
     Kind native = K_NONOBJ;                        // builtin payload type for instances
     bool native_scalar = false;                    // payload is int/float
     bool is_exc = false; bool builtin = false;
