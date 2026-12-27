@@ -1,0 +1,12 @@
+import textwrap, fnmatch, shlex, pprint, difflib, argparse, csv, io, base64, struct, urllib.parse, html
+print(textwrap.fill("the quick brown fox jumps over the lazy dog", 20)); print(textwrap.dedent("  a\n    b\n"))
+print(fnmatch.fnmatch("a.py", "*.py"), shlex.split("a 'b c' d"), html.escape("<a&b>"), html.unescape("&lt;&amp;"))
+pprint.pprint({"b": [1, 2], "a": {"x": (1,)}})
+print(difflib.get_close_matches("appel", ["ape", "apple", "peach"]), list(difflib.unified_diff(["a", "b"], ["a", "c"], lineterm="")))
+p = argparse.ArgumentParser(prog="demo", description="d"); p.add_argument("name"); p.add_argument("-n", "--num", type=int, default=1, help="how many"); p.add_argument("--flag", action="store_true")
+print(p.parse_args(["bob", "-n", "3", "--flag"])); print(p.format_help())
+f = io.StringIO(); w = csv.writer(f); w.writerow(["a", "b,c", 'q"x', 3]); w.writerow([1.5, None, "", "z"]); print(repr(f.getvalue()))
+f.seek(0); print(list(csv.reader(f))); print([dict(r) for r in csv.DictReader(io.StringIO("x,y\n1,2\n3,\"4\n5\"\n"))])
+print(base64.b64encode(b"hello world"), base64.b64decode("aGk="), struct.pack("<IHb", 1, 2, -3), struct.unpack(">Hd", struct.pack(">Hd", 7, 1.5)), struct.calcsize("<IH"))
+print(urllib.parse.urlparse("http://u@h.it:80/p/a?q=1&r=a%20b#f"), urllib.parse.parse_qs("q=1&r=a%20b"), urllib.parse.quote("a b/è"), urllib.parse.urlencode({"a": 1, "b": "x y"}), urllib.parse.urljoin("http://a/b/c", "../d"))
+b = io.BytesIO(b"abc\ndef"); print(b.read(2), b.readline(), b.read(), b.tell())

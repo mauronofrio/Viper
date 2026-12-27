@@ -5,6 +5,7 @@ in a temporary, so evaluation order, short-circuiting and `yield` behave exactly
 as in Python. Type annotations are never required and never trusted.
 """
 import ast
+import os
 import builtins as _builtins
 import json
 import sys
@@ -13,9 +14,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
-NATIVE_MODULES = {"math", "sys", "time", "os", "os.path", "_random", "_re"}
+NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_hash", "_re", "_viper", "builtins"}
+BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")}
 UNSUPPORTED_BUILTINS = {"eval", "exec", "compile", "globals", "locals", "__import__", "breakpoint",
-                        "complex", "memoryview", "aiter", "anext", "help"}
+                        "aiter", "anext", "help"}
 OPS = {ast.Add: "ADD", ast.Sub: "SUB", ast.Mult: "MUL", ast.Div: "DIV", ast.FloorDiv: "FDIV", ast.Mod: "MOD",
        ast.Pow: "POW", ast.LShift: "LSH", ast.RShift: "RSH", ast.BitAnd: "AND", ast.BitOr: "OR",
        ast.BitXor: "XOR", ast.MatMult: "MATMUL"}
@@ -260,7 +262,7 @@ class Analyzer(ast.NodeVisitor):
     def visit_ImportFrom(self, n):
         for a in n.names:
             if a.name == "*":
-                for x in self.c.star_names(self.m, n):
+                for x in [] if hasattr(n, "viper_missing") else self.c.star_names(self.m, n):
                     self.store(x)
             else:
                 self.store(self.mangle(a.asname or a.name))
@@ -303,6 +305,35 @@ def is_type_checking(t):
            (isinstance(t, ast.Attribute) and t.attr == "TYPE_CHECKING")
 
 
+def static_test(t):
+    """Value of a platform or version test that is already known when compiling, else None."""
+    if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not):
+        v = static_test(t.operand)
+        return None if v is None else not v
+    if isinstance(t, ast.BoolOp):
+        vals, stop = [static_test(v) for v in t.values], isinstance(t.op, ast.Or)
+        return stop if stop in vals else None if None in vals else not stop
+    known = {"os.name": os.name, "sys.platform": sys.platform, "sys.version_info": sys.version_info[:2]}
+    if isinstance(t, ast.Call) and isinstance(t.func, ast.Attribute) and t.func.attr == "startswith" \
+            and ast.unparse(t.func.value) == "sys.platform" and isinstance(t.args[0], ast.Constant):
+        return sys.platform.startswith(t.args[0].value)
+    if isinstance(t, ast.Compare) and len(t.ops) == 1:
+        a, b, op = known.get(ast.unparse(t.left)), t.comparators[0], type(t.ops[0])
+        try:
+            b = ast.literal_eval(b)
+        except ValueError:
+            return None
+        if a is None or op not in (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn):
+            return None
+        if isinstance(a, tuple):
+            if not isinstance(b, tuple) or len(b) > 2:
+                return None
+            a = a[:max(len(b), 1)] if op in (ast.Eq, ast.NotEq) else a
+        return {ast.Eq: lambda: a == b, ast.NotEq: lambda: a != b, ast.Lt: lambda: a < b, ast.LtE: lambda: a <= b,
+                ast.Gt: lambda: a > b, ast.GtE: lambda: a >= b, ast.In: lambda: a in b, ast.NotIn: lambda: a not in b}[op]()
+    return None
+
+
 def mangle(n, cls):
     if cls and n.startswith("__") and not n.endswith("__") and "." not in n and cls.strip("_"):
         return "_" + cls.lstrip("_") + n
@@ -332,6 +363,35 @@ class Fn:
         self.ctx, self.sure, self.line = [], set(), None
 
 
+PATCHES = {     # source changes for standard modules that rely on interpreter internals
+    "logging": [("_srcfile = os.path.normcase(addLevelName.__code__.co_filename)", "_srcfile = None")],
+}
+
+
+class LibraryPrune(ast.NodeTransformer):
+    """Prepare library modules: drop code for other platforms and `__main__` blocks; stub async functions."""
+
+    def visit_If(self, n):
+        self.generic_visit(n)
+        t = ast.unparse(n.test)
+        v = False if t in ("__name__ == '__main__'", "TYPE_CHECKING", "typing.TYPE_CHECKING") else static_test(n.test)
+        if v is None:
+            return n
+        return (n.body if v else n.orelse) or ast.copy_location(ast.Pass(), n)
+
+    def visit_ClassDef(self, n):
+        self.generic_visit(n)
+        if not any(isinstance(d, ast.Name) and d.id == "global_enum" for d in n.decorator_list):
+            return n
+        names = [t.id for s in n.body if isinstance(s, ast.Assign) for t in s.targets if isinstance(t, ast.Name)]
+        return [n] + ast.parse("\n".join(f"{x} = {n.name}.{x}" for x in names)).body
+
+    def visit_AsyncFunctionDef(self, n):
+        body = ast.parse("raise NotImplementedError('async functions are not supported by Viper')").body
+        new = ast.FunctionDef(n.name, n.args, body, n.decorator_list, n.returns, type_params=[])
+        return ast.fix_missing_locations(ast.copy_location(new, n))
+
+
 class Compiler:
     def __init__(self, main_path, search=None):
         self.main_path = Path(main_path).resolve()
@@ -345,6 +405,7 @@ class Compiler:
         self.protos, self.bodies, self.infos = [], [], []
         self.warnings = []
         self.loading = []
+        self.mentioned, self.deferred, self.failed, self.mids = set(), [], {}, 0
 
     def uid(self):
         self.n += 1
@@ -364,56 +425,99 @@ class Compiler:
                     return p, pkg
         return None
 
+    def external_module(self, mod):
+        return any(mod.path.is_relative_to(b) for b in [PYLIB] + self.external)
+
     def load(self, name, path=None, is_pkg=False):
         if name in self.modules:
             return self.modules[name]
         if path is None:
             path, is_pkg = self.find(name)
         self.loading.append(name)
+        before, done = list(self.modules), len(self.order)
         try:
             src = path.read_text(encoding="utf-8-sig")
-            mod = Module(name, path, src, len(self.modules), is_pkg)
+            for old, new in PATCHES.get(name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
+                src = src.replace(old, new)
+            mod = Module(name, path, src, self.mids, is_pkg)
+            self.mids += 1
+            if self.external_module(mod):
+                mod.tree = LibraryPrune().visit(mod.tree)
             self.modules[name] = mod
             self.load_imports(mod)
             Analyzer(mod, self)
             self.order.append(mod)
+        except CompileError as e:      # forget everything loaded on behalf of this module
+            self.modules = {k: self.modules[k] for k in before}
+            del self.order[done:]
+            self.failed[name] = str(e)
+            raise
         finally:
             self.loading.pop()
         return mod
 
     def load_imports(self, mod):
-        """Load every module reachable from `mod`; missing ones are fatal unless guarded by try."""
-        def walk(nodes, guarded):
+        """Load every module reachable from `mod`; missing ones are fatal unless guarded by try.
+
+        Imports inside functions of library modules are postponed: `load_deferred` loads
+        them only if the function is mentioned somewhere in the program.
+        """
+        external = self.external_module(mod)
+
+        def walk(nodes, guarded, func):
             for n in nodes:
+                if isinstance(n, (ast.Name, ast.Attribute)):
+                    self.mentioned.add(n.id if isinstance(n, ast.Name) else n.attr)
                 if isinstance(n, ast.If) and is_type_checking(n.test):
-                    walk(n.orelse, guarded)
-                    continue
-                names = []
-                if isinstance(n, ast.Import):
-                    names = [a.name for a in n.names]
-                elif isinstance(n, ast.ImportFrom):
-                    names = [self.absname(mod, n)]
-                for name in names:
-                    try:
-                        self.require(name)
-                        if isinstance(n, ast.ImportFrom):
-                            for a in n.names:
-                                sub = f"{name}.{a.name}"
-                                if a.name != "*" and name not in NATIVE_MODULES and self.modules[name].is_pkg and self.find(sub):
-                                    self.require(sub)
-                    except CompileError as e:
-                        if not guarded:
-                            if "\n" in str(e) or ": " in str(e):
-                                raise
-                            self.err(mod, n, str(e))
-                        self.warnings.append(f"{mod.path}:{n.lineno}: optional import '{name}' disabled")
-                        n.viper_missing = name
-                if isinstance(n, ast.Try):
-                    walk(n.body, True)
-                    walk(n.handlers + n.orelse + n.finalbody, guarded)
+                    walk(n.orelse, guarded, func)
+                elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                    self.mentioned.update(a.name for a in n.names)
+                    if func:
+                        n.viper_missing = ", ".join(a.name for a in n.names)
+                        self.deferred.append((func, mod, n))
+                    else:
+                        self.load_import(mod, n, guarded)
+                elif isinstance(n, ast.Try):
+                    walk(n.body, True, func)
+                    walk(n.handlers + n.orelse + n.finalbody, guarded, func)
+                elif isinstance(n, ast.If) and static_test(n.test) is not None:
+                    live = static_test(n.test)
+                    walk(n.body, guarded or not live, func)
+                    walk(n.orelse, guarded or live, func)
+                elif isinstance(n, ast.FunctionDef) and external and not func and not n.name.startswith("__"):
+                    walk(ast.iter_child_nodes(n), True, n.name)
                 else:
-                    walk(ast.iter_child_nodes(n), guarded)
-        walk(mod.tree.body, False)
+                    walk(ast.iter_child_nodes(n), guarded, func)
+        walk(mod.tree.body, False, None)
+
+    def load_import(self, mod, n, guarded):
+        for name in [a.name for a in n.names] if isinstance(n, ast.Import) else [self.absname(mod, n)]:
+            try:
+                self.require(name)
+                if isinstance(n, ast.ImportFrom):
+                    for a in n.names:
+                        sub = f"{name}.{a.name}"
+                        if a.name != "*" and name not in NATIVE_MODULES and self.modules[name].is_pkg and self.find(sub):
+                            self.require(sub)
+            except CompileError as e:
+                if not guarded:
+                    if "\n" in str(e) or ": " in str(e):
+                        raise
+                    self.err(mod, n, str(e))
+                if not self.external_module(mod):
+                    self.warnings.append(f"{mod.path}:{n.lineno}: optional import '{name}' disabled: {e}")
+                n.viper_missing = name
+
+    def load_deferred(self):
+        while True:
+            ready = [d for d in self.deferred if d[0] in self.mentioned]
+            if not ready:
+                return
+            self.deferred = [d for d in self.deferred if d[0] not in self.mentioned]
+            for _, mod, n in ready:
+                if self.modules.get(mod.name) is mod:
+                    del n.viper_missing
+                    self.load_import(mod, n, True)
 
     def require(self, name):
         if name in NATIVE_MODULES and not any((b / f"{name}.py").is_file() for b in self.search):
@@ -423,6 +527,8 @@ class Compiler:
             sub = ".".join(parts[:i])
             if sub in NATIVE_MODULES or sub in self.modules:
                 continue
+            if sub in self.failed:
+                raise CompileError(self.failed[sub])
             if self.find(sub) is None:
                 chain = " -> ".join(self.loading[1:] + [name])
                 raise CompileError(f"module '{name}' has no Python source that Viper can translate"
@@ -520,13 +626,22 @@ class Compiler:
         d = resolve(scope, name, skip)
         if d is None:
             if name in self.mod.scope.bound:
+                if name in BUILTINS and name not in UNSUPPORTED_BUILTINS:
+                    self.builtins_used.add(name)      # the builtin is visible until the global is assigned
+                    g = self.gvar(name)
+                    return f"({g}.set() ? {g} : b_{name})"
                 return f"ckg({self.gvar(name)}, {cstr(name)})"
+            if name == "__debug__":
+                return "True_"
             if name in UNSUPPORTED_BUILTINS:
+                if self.external_module(self.mod):    # library code: fail only if it is really reached
+                    return f"unsupported({cstr(name)})"
                 raise CompileError(f"{self.mod.path}:{self.f.line}: builtin '{name}' is not supported")
-            if hasattr(_builtins, name):
+            if name in BUILTINS:
                 self.builtins_used.add(name)
                 return f"b_{name}"
-            self.warnings.append(f"{self.mod.path}:{self.f.line}: undefined name '{name}'")
+            if not skip and not self.external_module(self.mod):
+                self.warnings.append(f"{self.mod.path}:{self.f.line}: undefined name '{name}'")
             return f"ckg(Undef_, {cstr(name)})"
         if d.kind == "class" and name != "__class__":
             t = f"t{self.uid()}"
@@ -985,6 +1100,10 @@ class Compiler:
                         f"{{{', '.join(defs)}}}, {{{', '.join(kwd)}}})")
 
     def s_FunctionDef(self, n):
+        ann = next((a.annotation for a in n.args.posonlyargs + n.args.args if a.annotation), None)
+        for i, d in enumerate(n.decorator_list):     # singledispatch: @f.register reads the first annotation
+            if ann and isinstance(d, ast.Attribute) and d.attr == "register":
+                n.decorator_list[i] = ast.copy_location(ast.Call(d, [ann], []), d)
         decs = [self.tmp(self.expr(d)) for d in n.decorator_list]
         f = self.make_function(n, n.name, lambda: self.stmts(n.body))
         doc = ast.get_docstring(n, clean=True)
@@ -1498,6 +1617,7 @@ class Compiler:
         self.builtins_used = set()
         name = self.main_path.stem
         self.main = self.load(name, self.main_path)
+        self.load_deferred()
         self.uses_doc = any(isinstance(x, ast.Attribute) and x.attr == "__doc__"
                             for m in self.order for x in ast.walk(m.tree) if m.path.parent != PYLIB)
         for m in self.order:
@@ -1509,7 +1629,8 @@ class Compiler:
         out += self.protos + self.infos + [""] + self.bodies
         out += ["static void program() {"] + self.const_lines
         out += [f"    b_{b} = bi(\"{b}\");" for b in sorted(self.builtins_used)]
-        files = ", ".join(cstr(m.path.name) for m in self.modules.values())
+        by_id = {m.mid: m.path.name for m in self.modules.values()}
+        files = ", ".join(cstr(by_id.get(i, "")) for i in range(self.mids))
         out += [f"    imp_{self.main.mid}();", "}", "",
                 f"int main(int argc, char** argv) {{ return run_main(argc, argv, program, {{{files}}}); }}", ""]
         return "\n".join(out)

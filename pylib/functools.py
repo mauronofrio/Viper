@@ -185,3 +185,33 @@ def singledispatch(func):
     wrapper.register = register
     wrapper.dispatch = dispatch
     return update_wrapper(wrapper, func)
+
+
+class partialmethod:
+    def __init__(self, func, /, *args, **keywords):
+        self.func, self.args, self.keywords = func, args, keywords
+
+    def __get__(self, obj, cls=None):
+        f = self.func.__get__(obj, cls) if not hasattr(self.func, "__code__") and hasattr(type(self.func), "__get__") else None
+        if f is not None:
+            return partial(f, *self.args, **self.keywords)
+        return partial(self.func, *(() if obj is None else (obj,)), *self.args, **self.keywords)
+
+
+class singledispatchmethod:
+    def __init__(self, func):
+        self.dispatcher, self.func = singledispatch(func), func
+
+    def register(self, cls, method=None):
+        return self.dispatcher.register(cls, method)
+
+    def __get__(self, obj, cls=None):
+        def method(*args, **kwargs):
+            f = self.dispatcher.dispatch(type(args[0]))
+            return f(*args, **kwargs) if obj is None else f(obj, *args, **kwargs)
+        method.register = self.register
+        return method
+
+
+WRAPPER_ASSIGNMENTS = ("__module__", "__name__", "__qualname__", "__doc__", "__annotations__")
+WRAPPER_UPDATES = ("__dict__",)

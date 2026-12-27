@@ -61,3 +61,17 @@ def deepcopy(x, memo=None):
             object.__setattr__(r, k, deepcopy(v, memo))
     memo[id(x)] = r
     return r
+
+
+def replace(obj, /, **changes):
+    f = getattr(obj, "__replace__", None) or getattr(obj, "_replace", None)
+    if f is not None:
+        return f(**changes)
+    import dataclasses
+    return dataclasses.replace(obj, **changes)
+
+
+class Error(Exception): pass
+
+
+error = Error

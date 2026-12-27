@@ -37,9 +37,12 @@ RangeObj::RangeObj(int64_t x, int64_t y, int64_t z) : Obj(K_RANGE), a(x), b(y), 
     __int128 d = z > 0 ? (__int128)y - x : (__int128)x - y; uint64_t st = z > 0 ? (uint64_t)z : 0 - (uint64_t)z;
     n = d <= 0 ? 0 : (int64_t)((d - 1) / st + 1);
 }
-static inline const std::string& S(const V& v) { return v.as<StrObj>()->s; }
-static inline std::vector<V>& L(const V& v) { return v.as<ListObj>()->v; }
-static inline std::vector<V>& T(const V& v) { return v.as<TupleObj>()->v; }
+// Checked accessors: accept subclasses of the builtin, raise TypeError for anything else.
+[[noreturn]] void bad_kind(const V& v, const char* want);
+static const V& unwrap(const V& v, Kind k, const char* want) { if (v.is(K_INST) && v.as<InstObj>()->payload.is(k)) return v.as<InstObj>()->payload; bad_kind(v, want); }
+static inline const std::string& S(const V& v) { return (__builtin_expect(v.is(K_STR), 1) ? v : unwrap(v, K_STR, "str")).as<StrObj>()->s; }
+static inline std::vector<V>& L(const V& v) { return (__builtin_expect(v.is(K_LIST), 1) ? v : unwrap(v, K_LIST, "list")).as<ListObj>()->v; }
+static inline std::vector<V>& T(const V& v) { return (__builtin_expect(v.is(K_TUPLE), 1) ? v : unwrap(v, K_TUPLE, "tuple")).as<TupleObj>()->v; }
 
 static void put_u8(std::string& o, uint32_t c) {
     if (c < 0x80) o += (char)c;

@@ -1,4 +1,5 @@
 // Operators, comparison, indexing, text formatting.
+static std::string to_bytes(const V& v);
 static const char* OPSYM[] = {"+", "-", "*", "/", "//", "%", "** or pow()", "<<", ">>", "&", "|", "^", "@"};
 static const char* OPN[] = {"add", "sub", "mul", "truediv", "floordiv", "mod", "pow", "lshift", "rshift", "and", "or", "xor", "matmul"};
 static Big ipow(Big b, uint64_t e) { Big r = big_i(1); while (e) { if (e & 1) r = bmul(r, b); e >>= 1; if (e) b = bmul(b, b); } return r; }
@@ -244,10 +245,12 @@ void setitem_slow(const V& c, const V& k0, const V& v) {
         if (!is_int(k) && !k.is(K_INST)) raise(E_TypeError, "list indices must be integers or slices, not " + tname(k));
         int64_t n = (int64_t)l.size(), i = index_of(k); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "list assignment index out of range"); l[i] = v; return;
     }
+    if (c.is(K_BYTES) && c.as<BytesObj>()->mut && k.is(K_SLICE)) { V t = list(to_vec(c)); setitem(t, k, list(to_vec(v))); c.as<BytesObj>()->s = to_bytes(t); return; }
     if (c.is(K_BYTES) && c.as<BytesObj>()->mut) { auto& s = c.as<BytesObj>()->s; int64_t n = (int64_t)s.size(), i = index_of(k); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "bytearray index out of range"); int64_t x = index_of(v); if (x < 0 || x > 255) raise(E_ValueError, "byte must be in range(0, 256)"); s[i] = (char)x; return; }
     raise(E_TypeError, "'" + tname(c) + "' object does not support item assignment");
 }
 void delitem(const V& c, const V& k0) {
+    if (c.is(K_BYTES) && c.as<BytesObj>()->mut) { V t = list(to_vec(c)); delitem(t, k0); c.as<BytesObj>()->s = to_bytes(t); return; }
     if (has_class(c)) { static int id = intern("__delitem__"); const V* f = class_lookup(c, id); if (f) { call_unbound(*f, c, k0); return; } const V& p = uw(c); if (&p != &c) { delitem(p, k0); return; } }
     if (c.is(K_DICT)) { if (!c.as<DictObj>()->erase(k0)) raise_key(k0); return; }
     if (c.is(K_LIST)) {

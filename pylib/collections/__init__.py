@@ -1,3 +1,4 @@
+import collections.abc as _abc
 class OrderedDict(dict):
     def move_to_end(self, key, last=True):
         v = self.pop(key)
@@ -383,9 +384,77 @@ def namedtuple(typename, field_names, *, rename=False, defaults=None, module=Non
     return cls
 
 
-class UserDict(dict):
-    pass
+class UserDict(_abc.MutableMapping):
+    def __init__(self, dict=None, /, **kwargs):
+        self.data = {}
+        if dict is not None:
+            self.update(dict)
+        if kwargs:
+            self.update(kwargs)
+
+    def __len__(self): return len(self.data)
+
+    def __getitem__(self, key):
+        if key in self.data:
+            return self.data[key]
+        if hasattr(self.__class__, "__missing__"):
+            return self.__class__.__missing__(self, key)
+        raise KeyError(key)
+
+    def __setitem__(self, key, item): self.data[key] = item
+    def __delitem__(self, key): del self.data[key]
+    def __iter__(self): return iter(self.data)
+    def __contains__(self, key): return key in self.data
+    def get(self, key, default=None): return self[key] if key in self else default
+    def __repr__(self): return repr(self.data)
+
+    def copy(self):
+        c = self.__class__()
+        c.data = self.data.copy()
+        return c
+
+    @classmethod
+    def fromkeys(cls, iterable, value=None):
+        d = cls()
+        for key in iterable:
+            d[key] = value
+        return d
 
 
-class UserList(list):
-    pass
+class UserList(_abc.MutableSequence):
+    def __init__(self, initlist=None):
+        self.data = [] if initlist is None else list(initlist)
+
+    def _d(self, o): return o.data if isinstance(o, UserList) else o
+    def __repr__(self): return repr(self.data)
+    def __lt__(self, o): return self.data < self._d(o)
+    def __le__(self, o): return self.data <= self._d(o)
+    def __eq__(self, o): return self.data == self._d(o)
+    def __gt__(self, o): return self.data > self._d(o)
+    def __ge__(self, o): return self.data >= self._d(o)
+    def __contains__(self, item): return item in self.data
+    def __iter__(self): return iter(self.data)
+    def __len__(self): return len(self.data)
+    def __getitem__(self, i): return self.__class__(self.data[i]) if isinstance(i, slice) else self.data[i]
+    def __setitem__(self, i, item): self.data[i] = item
+    def __delitem__(self, i): del self.data[i]
+    def __add__(self, o): return self.__class__(self.data + list(self._d(o)))
+    def __radd__(self, o): return self.__class__(list(self._d(o)) + self.data)
+    def __mul__(self, n): return self.__class__(self.data * n)
+    __rmul__ = __mul__
+    def append(self, item): self.data.append(item)
+    def insert(self, i, item): self.data.insert(i, item)
+    def pop(self, i=-1): return self.data.pop(i)
+    def remove(self, item): self.data.remove(item)
+    def clear(self): self.data.clear()
+    def copy(self): return self.__class__(self)
+    def count(self, item): return self.data.count(item)
+    def index(self, item, *args): return self.data.index(item, *args)
+    def reverse(self): self.data.reverse()
+    def sort(self, /, *args, **kwds): self.data.sort(*args, **kwds)
+    def extend(self, other): self.data.extend(self._d(other))
+
+
+class UserString(str):
+    @property
+    def data(self): return str(self)

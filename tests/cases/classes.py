@@ -113,3 +113,9 @@ print(Single() is Single())
 class Rec:
     def __del__(self): print("del")
 r = Rec(); r = None; print("after")
+class Bag:
+    def __init__(self, **k): self.__dict__.update(k)
+bg = Bag(a=1, b=2); dd = bg.__dict__; bg.c = 3; dd["e"] = 5; del dd["a"]; del bg.b
+print(dd, bg.e, hasattr(bg, "a"), vars(bg) is dd, sorted(x for x in dir(bg) if x[0] != "_")); bg.__dict__ = {"z": 1}; print(bg.z, hasattr(bg, "c"))
+def fa(): pass
+fa.__dict__["k"] = 1; fa.j = 2; print(fa.k, fa.__dict__)

@@ -12,6 +12,9 @@
 #include <cwctype>
 #include <cfloat>
 #include <filesystem>
+#include <random>
+#include <sys/stat.h>
+#include <map>
 #include <memory>
 #include <random>
 #include <thread>
@@ -29,6 +32,10 @@
 extern char** environ;
 #endif
 // Math functions. CPython on Windows uses the Universal CRT; MinGW's own versions differ in the last bit.
+#ifndef _WIN32
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
 namespace cm {
 #ifdef _WIN32
 static void* ucrt(const char* n) { static HMODULE h = LoadLibraryA("ucrtbase.dll"); return h ? (void*)GetProcAddress(h, n) : nullptr; }

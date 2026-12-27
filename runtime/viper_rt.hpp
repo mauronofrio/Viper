@@ -124,9 +124,13 @@ struct Cell {
 };
 struct AttrMap {                                   // small, insertion ordered
     std::vector<std::pair<int, V>> v;
-    V* get(int id) { for (auto& e : v) if (e.first == id) return &e.second; return nullptr; }
-    void put(int id, const V& x) { if (V* p = get(id)) *p = x; else v.emplace_back(id, x); }
+    V d;                                           // set once __dict__ is taken: then the dict holds the attributes
+    V* get(int id) { if (__builtin_expect(d.set(), 0)) return live_get(id); for (auto& e : v) if (e.first == id) return &e.second; return nullptr; }
+    void put(int id, const V& x) { if (V* p = get(id)) *p = x; else if (d.set()) live_put(id, x); else v.emplace_back(id, x); }
+    V* live_get(int id); void live_put(int id, const V& x); bool live_erase(int id);
+    const V& live();                               // the object's __dict__
     bool erase(int id) {
+        if (d.set()) return live_erase(id);
         for (size_t i = 0; i < v.size(); ++i)
             if (v[i].first == id) { V keep = v[i].second; v.erase(v.begin() + i); return true; }
         return false;
@@ -178,11 +182,20 @@ struct PyExc { V v; int line; explicit PyExc(const V& x) : v(x), line(cur_line) 
     X(NotImplementedError, RuntimeError) X(RecursionError, RuntimeError) \
     X(StopIteration, Exception) X(AssertionError, Exception) X(ImportError, Exception) \
     X(ModuleNotFoundError, ImportError) X(EOFError, Exception) X(MemoryError, Exception) \
-    X(SystemError, Exception) X(BufferError, Exception) X(OSError, Exception) X(FileNotFoundError, OSError) \
+    X(SystemError, Exception) X(ReferenceError, Exception) X(StopAsyncIteration, Exception) \
+    X(SyntaxError, Exception) X(IndentationError, SyntaxError) X(TabError, IndentationError) \
+    X(PythonFinalizationError, RuntimeError) X(UnicodeTranslateError, UnicodeError) \
+    X(BufferError, Exception) X(OSError, Exception) X(FileNotFoundError, OSError) \
     X(FileExistsError, OSError) X(PermissionError, OSError) X(IsADirectoryError, OSError) \
     X(NotADirectoryError, OSError) X(TimeoutError, OSError) X(ConnectionError, OSError) \
     X(Warning, Exception) X(UserWarning, Warning) X(DeprecationWarning, Warning) \
-    X(RuntimeWarning, Warning)
+    X(RuntimeWarning, Warning) X(BytesWarning, Warning) X(EncodingWarning, Warning) \
+    X(FutureWarning, Warning) X(ImportWarning, Warning) X(PendingDeprecationWarning, Warning) \
+    X(ResourceWarning, Warning) X(SyntaxWarning, Warning) X(UnicodeWarning, Warning) \
+    X(BlockingIOError, OSError) X(ChildProcessError, OSError) X(InterruptedError, OSError) \
+    X(ProcessLookupError, OSError) X(BrokenPipeError, ConnectionError) \
+    X(ConnectionAbortedError, ConnectionError) X(ConnectionRefusedError, ConnectionError) \
+    X(ConnectionResetError, ConnectionError)
 #define X(n, p) extern V E_##n;
 VP_EXC(X)
 #undef X
@@ -237,6 +250,8 @@ bool is_(const V& a, const V& b);
 int64_t len(const V& v);
 V type_of(const V& v);
 bool isinstance(const V& v, const V& cls);
+bool issubclass(const V& s, const V& cls);
+inline V unsupported(const char* n) { raise(E_NotImplementedError, std::string("builtin '") + n + "' is not supported by Viper"); return V(); }
 
 enum Op { ADD, SUB, MUL, DIV, FDIV, MOD, POW, LSH, RSH, AND, OR, XOR, MATMUL };
 enum Cmp { LT, LE, EQ, NE, GT, GE };

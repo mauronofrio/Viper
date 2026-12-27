@@ -6,7 +6,7 @@ print(len(str(2 ** 5000)), str(7 ** 300)[:20], pow(3, 1000, 10 ** 9 + 7), pow(3,
 print(round(2.5), round(3.5), round(-2.5), round(2.675, 2), round(1234, -2), round(1.005, 2), round(5.0), round(1e20), round(0.5), round(12.345, 1), round(15, -1), round(25, -1))
 print(int(3.99), int(-3.99), int(1e20), abs(-5), abs(-2.5), sum([0.1] * 10), sum([1, 2.5]), max(1, 2.0), min(3, 1.5), 5 / 2, 6 / 3, 1e308 * 10, True + True, True & False, True | False, not 0, 5 and 0, 0 or "x", None or 3)
 print(1 == 1.0, 1 == True, hash(1) == hash(1.0), 2 ** 53 == 2.0 ** 53, 2 ** 53 + 1 == 2.0 ** 53, 0.1 + 0.2 == 0.3, 1 < 2 < 3, 1 < 3 < 2, float("nan") == float("nan"), 10 ** 400 > 1e300)
-print({1: "a", 1.0: "b", True: "c"}, (5).bit_length(), (0.5).is_integer(), (3).__add__(4), 0x1F, 0o17, 0b101, 1_000, 5 .real, (255).to_bytes(2, "big"), int.from_bytes(b"\x01\x00", "big") if hasattr(int, "from_bytes") else 256)
+print({1: "a", 1.0: "b", True: "c"}, (5).bit_length(), (0.5).is_integer(), (3).__add__(4), 0x1F, 0o17, 0b101, 1_000, 5 .real, (255).to_bytes(2, "big"), int.from_bytes(b"\x01\x00", "big"))
 import math
 print(math.pi, math.sqrt(16), math.floor(-2.5), math.ceil(2.1), math.gcd(12, 18), math.factorial(20), math.log(8, 2), math.log2(8), math.log10(1000), math.sin(1), math.hypot(3, 4), math.isqrt(10 ** 30), math.comb(50, 25), math.inf, math.trunc(-2.7), math.fsum([0.1] * 10), math.prod([1, 2, 3]), math.isclose(0.1 + 0.2, 0.3), math.degrees(math.pi), math.lcm(4, 6), math.atan2(1, 1), math.exp(1), math.copysign(1, -0.0), math.factorial(25))
 for f in (lambda: math.sqrt(-1), lambda: 1 % 0, lambda: 1.0 // 0, lambda: 1 / 0, lambda: 1 << -1, lambda: math.log(0), lambda: int(float("inf")), lambda: 0 ** -1, lambda: float(10 ** 400)):

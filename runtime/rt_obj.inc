@@ -113,7 +113,7 @@ static V call_func(FuncObj* f, const Args& a) {
 }
 static V obj_new(ClassObj* c, const Args& a) {                       // object.__new__ including builtin payloads; a excludes cls
     static int abs = intern("__isabstractmethod__"), abn = intern("__abstract__");
-    if (c->lookup(abn)) {
+    if (c->lookup(abn) || (c->meta.is(K_CLASS) && c->meta.as<ClassObj>()->lookup(abn))) {
         std::vector<std::string> m; std::vector<int> seen;
         for (auto k : c->mro) for (auto& e : k->attrs.v) { if (std::find(seen.begin(), seen.end(), e.first) != seen.end()) continue; seen.push_back(e.first); V f = e.second; if (f.is(K_PROP)) f = f.as<PropObj>()->get; else if (f.is(K_STATICM) || f.is(K_CLASSM)) f = f.as<WrapObj>()->fn; if (f.is(K_FUNC) && f.as<FuncObj>()->attrs.get(abs)) m.push_back(name_str(e.first)); }
         if (!m.empty()) { std::sort(m.begin(), m.end()); std::string s; for (auto& x : m) s += (s.empty() ? "'" : ", '") + x + "'"; raise(E_TypeError, "Can't instantiate abstract class " + c->name + " without an implementation for abstract method" + (m.size() > 1 ? "s " : " ") + s); }
@@ -131,7 +131,12 @@ static void obj_init(const V& self, const Args& a) {                 // object._
     if (c->native == K_DICT) { if (a.n) merge_dict(o->payload, a[0]); if (a.kw) for (auto& p : a.kw->v) o->payload.as<DictObj>()->put(name_val(p.first), p.second); return; }
     if (c->native == K_SET) { if (a.n && !o->payload.as<SetObj>()->frozen) set_update(o->payload, a[0]); return; }
 }
+V make_class(const char* name, const std::vector<V>& bases0, AttrMap& ns, const Cell* cell, const KW& kw0);
 static V instantiate(ClassObj* c, const Args& a) {
+    if (!c->builtin && a.n == 3 && a[0].is(K_STR) && c->subof(C_type)) {   // Meta(name, bases, namespace)
+        AttrMap ns; const V& d = uw(a[2]); if (!d.is(K_DICT)) raise(E_TypeError, "type.__new__() argument 3 must be dict, not " + tname(a[2])); for (auto& e : d.as<DictObj>()->es) if (e.k.set()) ns.put(id_of(e.k), e.v);
+        KW kw; if (a.kw) kw = *a.kw; kw.v.emplace_back(intern("metaclass"), V(c)); return make_class(name_str(intern(S(a[0]))).c_str(), to_vec(a[1]), ns, nullptr, kw);
+    }
     if (c->builtin && !c->is_exc && c->ctor) return c->ctor(a);
     if (c == E_OSError.as<ClassObj>() && a.n >= 2 && a[0].t == INT) {      // OSError(errno, msg) picks the specific subclass
         const V* s = nullptr; switch (a[0].i) { case 2: s = &E_FileNotFoundError; break; case 17: s = &E_FileExistsError; break; case 1: case 13: s = &E_PermissionError; break; case 20: s = &E_NotADirectoryError; break; case 21: s = &E_IsADirectoryError; break; default: break; }
@@ -163,15 +168,28 @@ V call(const V& f, const Args& a) {
     raise(E_TypeError, "'" + tname(f) + "' object is not callable");
 }
 static std::vector<NF> mtab[K_COUNT];
-static NF native_method(const V& v, int id) { auto& t = mtab[v.kind()]; if (id < (int)t.size() && t[id]) return t[id]; auto& g = mtab[0]; return id < (int)g.size() ? g[id] : nullptr; }
-static bool kind_method(const V& v, int id) { auto& t = mtab[v.kind()]; return id < (int)t.size() && t[id]; }
+static bool num_has(bool flt, int id) {                             // ints and floats share one method table
+    static std::vector<int> io, fo; if (io.empty()) { for (auto n : {"bit_length", "bit_count", "to_bytes", "from_bytes", "__index__", "__invert__", "__and__", "__or__", "__xor__", "__lshift__", "__rshift__"}) io.push_back(intern(n)); for (auto n : {"hex", "fromhex"}) fo.push_back(intern(n)); }
+    auto& no = flt ? io : fo; return std::find(no.begin(), no.end(), id) == no.end();
+}
+static NF native_method(const V& v, int id) {
+    Kind k = v.kind(); auto& t = mtab[k]; NF f = id < (int)t.size() ? t[id] : nullptr;
+    if (k == K_BIG && !f && id < (int)mtab[0].size()) f = mtab[0][id];
+    if (f && k == K_BYTES && !v.as<BytesObj>()->mut) { static std::vector<int> mu; if (mu.empty()) for (auto n : {"append", "extend", "insert", "pop", "remove", "reverse", "clear", "copy", "__setitem__", "__delitem__"}) mu.push_back(intern(n)); if (std::find(mu.begin(), mu.end(), id) != mu.end()) return nullptr; }
+    if (f && (k == K_BIG || k == K_NONOBJ) && (v.t == NONE ? name_str(id).compare(0, 2, "__") != 0 : !num_has(v.t == FLOAT, id))) return nullptr;
+    return f;
+}
+static V class_native(ClassObj* c, int id, NF f) {                   // one object per method, so that `dict.__repr__ is dict.__repr__`
+    static std::map<std::pair<ClassObj*, int>, V> m; for (auto k : c->mro) if (k->builtin) { c = k; break; } V& v = m[{c, id}]; if (!v.set()) v = V(new NativeObj(name_str(id).c_str(), f)); return v;
+}
+static bool kind_method(const V& v, int id) { return native_method(v, id) != nullptr; }
 V call_method(const V* a, int n, int id, const KW* kw) {
     const V& o = a[0];
     switch (o.kind()) {
         case K_INST: {
             auto i = o.as<InstObj>(); const V* c = i->c()->lookup(id);
-            if (c && (c->is(K_FUNC) || c->is(K_NATIVE)) && !(i->attrs.v.size() && i->attrs.get(id))) { V f = *c; return call(f, Args{a, n, kw}); }
-            if (!c && i->payload.set() && !i->c()->is_exc && !i->attrs.get(id)) { NF m = kind_method(i->payload, id) ? native_method(i->payload, id) : nullptr; if (m) { std::vector<V> b(a, a + n); b[0] = i->payload; return m(Args{b.data(), n, kw}); } }
+            if (c && (c->is(K_FUNC) || c->is(K_NATIVE)) && !((i->attrs.v.size() || i->attrs.d.set()) && i->attrs.get(id))) { V f = *c; return call(f, Args{a, n, kw}); }
+            if (!c && i->payload.set() && !i->c()->is_exc && !i->attrs.get(id)) { NF m = kind_method(i->payload, id) ? native_method(i->payload, id) : nullptr; if (m) { static int gi = intern("__getitem__"); std::vector<V> b(a, a + n); if (id != gi) b[0] = i->payload; return m(Args{b.data(), n, kw}); } }
             break;
         }
         case K_MODULE: case K_CLASS: case K_SUPER: case K_FUNC: case K_NATIVE: case K_BOUND: break;
@@ -185,6 +203,10 @@ void CallBuf::dstar(const V& v0) { const V& v = uw(v0); if (!v.is(K_DICT)) raise
 
 // ---------- attributes ----------
 static V n_ctor_as_unbound(const V& cls, int id);
+V* AttrMap::live_get(int id) { return d.as<DictObj>()->get(name_val(id)); }
+void AttrMap::live_put(int id, const V& x) { d.as<DictObj>()->put(name_val(id), x); }
+bool AttrMap::live_erase(int id) { V keep; return d.as<DictObj>()->erase(name_val(id), &keep); }
+const V& AttrMap::live() { if (!d.set()) { V n = dict(); for (auto& e : v) n.as<DictObj>()->put(name_val(e.first), e.second); d = n; v.clear(); } return d; }
 static V attrs_dict(const AttrMap& m) { V d = dict(); for (auto& e : m.v) d.as<DictObj>()->put(name_val(e.first), e.second); return d; }
 static NF object_method(int id);
 static bool class_attr(ClassObj* c, const V& self, int id, V& out) {
@@ -198,8 +220,8 @@ static bool class_attr(ClassObj* c, const V& self, int id, V& out) {
     if (id == md) { out = c->builtin ? str("builtins") : c->module.set() ? c->module : str("__main__"); return true; }
     if (id == cl) { out = type_of(self); return true; }
     if (id == doc) { out = V::Nil(); return true; }
-    Kind k = c->native; auto& t = mtab[k]; if (k && id < (int)t.size() && t[id]) { out = V(new NativeObj(name_str(id).c_str(), t[id])); return true; }
-    if (NF f = object_method(id)) { out = V(new NativeObj(name_str(id).c_str(), f)); return true; }
+    Kind k = c->native; bool nm_ = !k && (c->subof(C_int) || c->subof(C_float)); if (c == C_gen || c == C_iter) k = K_ITER; auto& t = mtab[k]; if ((k || nm_) && id < (int)t.size() && t[id] && (!nm_ || num_has(c->subof(C_float), id))) { out = class_native(c, id, t[id]); return true; }
+    if (NF f = object_method(id)) { out = class_native(C_object, id, f); return true; }
     return false;
 }
 bool try_getattr(const V& o, int id, V& out) {
@@ -212,9 +234,9 @@ bool try_getattr(const V& o, int id, V& out) {
             if (V* x = i->attrs.get(id)) { out = *x; return true; }
             if (p) { V f = *p; out = bind_attr(f, o); return true; }
             if (id == cl) { out = i->cls; return true; }
-            if (id == dc) { out = attrs_dict(i->attrs); return true; }
+            if (id == dc) { out = i->attrs.live(); return true; }
             if (c->is_exc) { if (id == ar) { out = i->payload; return true; } if (id == ID_cause || id == ID_ctx || id == tb) { out = V::Nil(); return true; } auto& a = T(i->payload); if (id == val && c->subof(E_StopIteration.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } static int code = intern("code"); if (id == code && c->subof(E_SystemExit.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } if (c->subof(E_OSError.as<ClassObj>()) && a.size() >= 2) { static int en = intern("errno"), se = intern("strerror"); if (id == en) { out = a[0]; return true; } if (id == se) { out = a[1]; return true; } } }
-            else if (i->payload.set() && kind_method(i->payload, id)) { out = V(new BoundObj(i->payload, V(new NativeObj(name_str(id).c_str(), native_method(i->payload, id))))); return true; }
+            else if (i->payload.set() && kind_method(i->payload, id)) { static int gi = intern("__getitem__"); out = V(new BoundObj(id == gi ? o : i->payload, V(new NativeObj(name_str(id).c_str(), native_method(i->payload, id))))); return true; }
             if (const V* g = c->lookup(ga)) { out = call_unbound(*g, o, name_val(id)); return true; }
             if (id == doc) { out = V::Nil(); return true; } if (id == mod) { out = c->module.set() ? c->module : str("__main__"); return true; }
             if (NF f = object_method(id)) { out = V(new BoundObj(o, V(new NativeObj(name_str(id).c_str(), f)))); return true; }
@@ -233,7 +255,7 @@ bool try_getattr(const V& o, int id, V& out) {
             if (NF f = object_method(id)) { out = V(new BoundObj(s->self, V(new NativeObj(name_str(id).c_str(), f)))); return true; }
             return false;
         }
-        case K_FUNC: { auto f = o.as<FuncObj>(); if (V* p = f->attrs.get(id)) { out = *p; return true; } if (id == nm || id == qn) { out = str(f->fi->name); return true; } if (id == doc) { out = V::Nil(); return true; } if (id == dc) { out = attrs_dict(f->attrs); return true; } if (id == mod) { out = str("__main__"); return true; } static int df = intern("__defaults__"); if (id == df) { out = f->defs.empty() ? V::Nil() : tuple(f->defs); return true; } break; }
+        case K_FUNC: { auto f = o.as<FuncObj>(); if (V* p = f->attrs.get(id)) { out = *p; return true; } if (id == nm || id == qn) { out = str(f->fi->name); return true; } if (id == doc) { out = V::Nil(); return true; } if (id == dc) { out = f->attrs.live(); return true; } if (id == mod) { out = str("__main__"); return true; } static int df = intern("__defaults__"); if (id == df) { out = f->defs.empty() ? V::Nil() : tuple(f->defs); return true; } break; }
         case K_BOUND: { auto b = o.as<BoundObj>(); if (id == sf) { out = b->self; return true; } if (id == fu) { out = b->fn; return true; } return try_getattr(b->fn, id, out); }
         case K_NATIVE: if (id == nm || id == qn) { out = str(o.as<NativeObj>()->name); return true; } break;
         case K_PROP: { static int st = intern("setter"), gt = intern("getter"), dl = intern("deleter"), fg = intern("fget"); if (id == fg) { out = o.as<PropObj>()->get; return true; } (void)st; (void)gt; (void)dl; break; }
@@ -259,11 +281,12 @@ static void raw_setattr(const V& o, int id, const V& v) {
         auto i = o.as<InstObj>(); const V* p = i->c()->lookup(id);
         if (p && p->is(K_PROP)) { V f = p->as<PropObj>()->set; if (!f.set() || f.none()) raise(E_AttributeError, "property '" + name_str(id) + "' of '" + i->c()->name + "' object has no setter"); callv(f, o, v); return; }
         if (p && p->is(K_INST)) { static int sid = intern("__set__"); V d = *p; if (const V* g = class_lookup(d, sid)) { call_unbound(*g, d, o, v); return; } }
-        if (id == cl && v.is(K_CLASS)) { i->cls = v; return; } if (id == ar && i->c()->is_exc) { i->payload = tuple(to_vec(v)); return; }
+        if (id == cl && v.is(K_CLASS)) { i->cls = v; return; } if (v.is(K_DICT) && id == intern("__dict__")) { i->attrs.v.clear(); i->attrs.d = v; return; } if (id == ar && i->c()->is_exc) { i->payload = tuple(to_vec(v)); return; }
         i->attrs.put(id, v); return;
     }
     if (o.is(K_CLASS) && !o.as<ClassObj>()->builtin) { static int nm = intern("__name__"); if (id == nm) { o.as<ClassObj>()->name = to_str(v); return; } o.as<ClassObj>()->attrs.put(id, v); ++class_ver; return; }
     if (o.is(K_FUNC)) { o.as<FuncObj>()->attrs.put(id, v); return; }
+    if (o.is(K_PROP) && id == intern("__doc__")) return;                  // docstrings of properties are not kept
     if (o.is(K_MODULE)) { auto m = o.as<ModuleObj>(); auto it = m->ext.find(id); if (it != m->ext.end()) *it->second = v; else m->attrs.put(id, v); return; }
     V t; if (try_getattr(o, id, t)) raise(E_AttributeError, "'" + tname(o) + "' object attribute '" + name_str(id) + "' is read-only");
     raise(E_AttributeError, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
@@ -311,21 +334,39 @@ V make_class(const char* name, const std::vector<V>& bases0, AttrMap& ns, const 
     for (size_t i = 1; i < c->mro.size(); ++i) if (V* f = c->mro[i]->attrs.get(isc)) { V g = f->is(K_CLASSM) ? f->as<WrapObj>()->fn : *f; V a[] = {r}; call(g, Args{a, 1, &kw}); break; }
     return r;
 }
+void bad_kind(const V& v, const char* want) { raise(E_TypeError, std::string("expected ") + want + ", got " + tname(v)); }
 V super_(const V& cls, const V& self) { auto s = new SuperObj; s->cls = cls; s->self = self; return V(s); }
+static std::vector<std::pair<ClassObj*, ClassObj*>> abc_registry;   // (abstract class, registered class); both kept alive
+static bool issub(ClassObj* s, ClassObj* c) { if (s->subof(c)) return true; for (auto& p : abc_registry) if (p.first->subof(c) && s->subof(p.second)) return true; return false; }
 bool isinstance(const V& v, const V& c) {
     if (c.is(K_TUPLE)) { for (auto& x : T(c)) if (isinstance(v, x)) return true; return false; }
     if (c.none()) return v.none();
     if (!c.is(K_CLASS)) { if (c.is(K_INST)) { static int id = intern("__instancecheck__"); if (const V* f = class_lookup(c, id)) return truth(call_unbound(*f, c, v)); } raise(E_TypeError, "isinstance() arg 2 must be a type, a tuple of types, or a union"); }
     if (has_class(c)) { static int id = intern("__instancecheck__"); if (const V* f = class_lookup(c, id)) return truth(call_unbound(*f, c, v)); }
-    return class_of(v)->subof(c.as<ClassObj>());
+    return issub(class_of(v), c.as<ClassObj>());
+}
+bool issubclass(const V& s, const V& c) {
+    if (c.is(K_TUPLE)) { for (auto& x : T(c)) if (issubclass(s, x)) return true; return false; }
+    if (!c.is(K_CLASS)) raise(E_TypeError, "issubclass() arg 2 must be a class, a tuple of classes, or a union");
+    if (has_class(c)) { static int id = intern("__subclasscheck__"); if (const V* f = class_lookup(c, id)) return truth(call_unbound(*f, c, s)); }
+    return issub(s.as<ClassObj>(), c.as<ClassObj>());
 }
 V new_module(const char* name, std::vector<std::pair<const char*, V*>> vars) { auto m = new ModuleObj; m->name = name; for (auto& p : vars) m->ext[intern(p.first)] = p.second; return V(m); }
+struct WeakObj : Obj { Obj* target; V cb; WeakObj(Obj* t, const V& c) : Obj(K_ELLIPSIS), target(t), cb(c) {} ~WeakObj(); };
+static std::unordered_multimap<Obj*, WeakObj*>& weaks() { static auto* m = new std::unordered_multimap<Obj*, WeakObj*>(); return *m; }
+static size_t weak_n = 0;                                              // number of live weak references, to keep destroy() cheap
+WeakObj::~WeakObj() { if (!target) return; auto r = weaks().equal_range(target); for (auto i = r.first; i != r.second; ++i) if (i->second == this) { weaks().erase(i); --weak_n; break; } }
+static void clear_weak(Obj* o) {
+    auto r = weaks().equal_range(o); if (r.first == r.second) return; std::vector<V> cbs;
+    for (auto i = r.first; i != r.second; ++i) { i->second->target = nullptr; --weak_n; if (i->second->cb.set() && !i->second->cb.none()) cbs.push_back(i->second->cb); }
+    weaks().erase(o); for (auto& c : cbs) try { callv(c); } catch (PyExc&) {}
+}
 void destroy(Obj* o) {
     if (o->kind == K_INST) {
         static int id = intern("__del__"); auto i = static_cast<InstObj*>(o); const V* f = i->cls.set() ? i->c()->lookup(id) : nullptr;
         if (f) { o->rc = 1; { V self(o); V g = *f; try { call_unbound(g, self); } catch (PyExc&) {} } if (--o->rc > 0) return; }
     }
-    o->rc = 1 << 30; delete o;
+    o->rc = 1 << 30; if (weak_n) clear_weak(o); delete o;
 }
 
 // ---------- iteration ----------

@@ -62,7 +62,6 @@ class Enum(metaclass=EnumMeta):
                 value = tuple(cls._generate_next_value_(name, 1, len(last), last) if isinstance(x, auto) else x for x in value)
             args = value if isinstance(value, tuple) else (value,)
             m = object.__new__(cls, *args) if cls._data_type_ else object.__new__(cls)
-            m.__dict__
             object.__setattr__(m, "_name_", name)
             object.__setattr__(m, "_value_", value)
             if hasattr(cls, "__init__") and cls._has_init_():
@@ -233,3 +232,32 @@ def unique(cls):
     if dup:
         raise ValueError(f"duplicate values found in {cls!r}: " + ", ".join(f"{a} -> {b}" for a, b in dup))
     return cls
+
+
+def _global_repr(self):
+    return f"{type(self).__module__}.{self.name}"
+
+
+def global_enum(cls, update_str=False):
+    """The compiler also copies the members into the module's namespace."""
+    cls.__repr__ = _global_repr
+    return cls
+
+
+def _simple_enum(etype=Enum, *, boundary=None, use_args=None):
+    def convert(cls):
+        ns = {k: v for k, v in cls.__dict__.items() if k not in ("__dict__", "__weakref__")}
+        return type(etype)(cls.__name__, (etype,), ns)
+    return convert
+
+
+def verify(*checks):
+    return lambda cls: cls
+
+
+def member(x): return x
+
+
+ReprEnum = Enum
+EnumType = EnumMeta
+property = property

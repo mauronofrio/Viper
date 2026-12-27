@@ -138,3 +138,38 @@ def assert_never(x):
 
 def get_type_hints(obj):
     return dict(obj.__annotations__)
+
+
+AbstractSet = _Form("AbstractSet")
+ByteString = _Form("ByteString")
+ContextManager = _Form("ContextManager")
+AsyncContextManager = _Form("AsyncContextManager")
+ItemsView = _Form("ItemsView")
+KeysView = _Form("KeysView")
+ValuesView = _Form("ValuesView")
+MappingView = _Form("MappingView")
+MutableSet = _Form("MutableSet")
+Awaitable = _Form("Awaitable")
+AsyncIterator = _Form("AsyncIterator")
+AsyncIterable = _Form("AsyncIterable")
+AsyncGenerator = _Form("AsyncGenerator")
+Coroutine = _Form("Coroutine")
+SupportsAbs = _Form("SupportsAbs")
+SupportsBytes = _Form("SupportsBytes")
+SupportsIndex = _Form("SupportsIndex")
+SupportsRound = _Form("SupportsRound")
+ChainMap = _Form("ChainMap")
+LiteralString = _Form("LiteralString")
+TypeGuard = _Form("TypeGuard")
+TypeIs = _Form("TypeIs")
+ReadOnly = _Form("ReadOnly")
+Unpack = _Form("Unpack")
+ForwardRef = _Form("ForwardRef")
+TypeVarTuple = TypeVar
+
+
+def get_origin(tp): return None
+def get_args(tp): return ()
+def assert_type(val, typ): return val
+def reveal_type(x): return x
+def dataclass_transform(**kw): return lambda c: c
