@@ -135,8 +135,9 @@ static V builtin_op(Op op, const V& a, const V& b) {
     std::string s = OPSYM[op]; if (inplace) s = op == POW ? "**=" : s + "=";
     raise(E_TypeError, "unsupported operand type(s) for " + s + ": '" + tname(a) + "' and '" + tname(b) + "'");
 }
+[[noreturn]] static void none_called() { raise(E_TypeError, "'NoneType' object is not callable"); }
 static bool dunder2(const V& a, int id, const V& b, V& out) {
-    const V* f = class_lookup(a, id); if (!f || f->none()) return false;
+    const V* f = class_lookup(a, id); if (!f) return false; if (f->none()) none_called();
     out = call_unbound(*f, a, b); return !(out.is(K_NOTIMPL));
 }
 static bool try_union(const V& a, const V& b, V& out); V generic_alias(const V& origin, const V& args);
@@ -236,7 +237,7 @@ V compare(Cmp op, const V& a, const V& b) {
     if (ia || ib) {
         V r;
         bool rfirst = a.is(K_INST) && b.is(K_INST) && a.as<InstObj>()->c() != b.as<InstObj>()->c() && b.as<InstObj>()->c()->subof(a.as<InstObj>()->c());
-        if (rfirst && dunder2(b, ids[SW[op]], a, r)) return r;
+        if (rfirst) { if (dunder2(b, ids[SW[op]], a, r)) return r; if (op == NE && dunder2(b, ids[EQ], a, r)) return V::Bool(!truth(r)); }
         if (ia) { if (dunder2(a, ids[op], b, r)) return r; if (op == NE && dunder2(a, ids[EQ], b, r)) return V::Bool(!truth(r)); }
         if (ib && !rfirst) { if (dunder2(b, ids[SW[op]], a, r)) return r; if (op == NE && dunder2(b, ids[EQ], a, r)) return V::Bool(!truth(r)); }
         const V &x = uw(a), &y = uw(b); if (&x != &a || &y != &b) { r = builtin_cmp(op, x, y); if (r.set()) return r; }
@@ -252,7 +253,8 @@ bool truth_slow(const V& v) {
         case K_CPLX: return !cplx_eq(v, V::Int(0)); case K_STR: return !S(v).empty(); case K_BYTES: return !v.as<BytesObj>()->s.empty(); case K_LIST: return !L(v).empty(); case K_TUPLE: return !T(v).empty();
         case K_DICT: return v.as<DictObj>()->live != 0; case K_SET: return v.as<SetObj>()->used != 0; case K_RANGE: return v.as<RangeObj>()->n != 0; case K_VIEW: return len(v) != 0;
         case K_MEM: return mem_len(v) != 0; case K_DEQUE: return len_deque(v) != 0;
-        case K_INST: { V r; if (user_dunder(v, "__bool__", r)) { if (r.t != BOOL) raise(E_TypeError, "__bool__ should return bool, returned " + tname(r)); return r.b; } static int ln = intern("__len__"); if (const V* f = class_lookup(v, ln); f && !f->none()) return len(v) != 0; const V& p = uw(v); return &p == &v ? true : truth(p); }
+        case K_INST: { V r; if (user_dunder(v, "__bool__", r)) { if (r.t != BOOL) raise(E_TypeError, "__bool__ should return bool, returned " + tname(r)); return r.b; } static int ln = intern("__len__"); if (class_lookup(v, ln)) return len(v) != 0; const V& p = uw(v); return &p == &v ? true : truth(p); }
+        case K_CLASS: if (v.as<ClassObj>()->meta.set()) { V r; if (user_dunder(v, "__bool__", r)) { if (r.t != BOOL) raise(E_TypeError, "__bool__ should return bool, returned " + tname(r)); return r.b; } static int ln = intern("__len__"); if (class_lookup(v, ln)) return len(v) != 0; } return true;
         default: return v.t != UNDEF;
     }
 }
@@ -364,7 +366,7 @@ bool contains(const V& c, const V& x) {
             auto r = c.as<RangeObj>(); if (r->big()) { V d = sub(pos(x), r->A); if (truth(binop(MOD, d, r->C))) return false; d = fdiv(d, r->C); return ge(d, V::Int(0)) && lt(d, r->N); }
             if (x.is(K_BIG)) return false; __int128 d = (__int128)small(x) - r->a; return d % r->s == 0 && d / r->s >= 0 && d / r->s < r->n; } break;
         case K_VIEW: if (c.as<ViewObj>()->what == 0) return contains(c.as<ViewObj>()->d, x); if (c.as<ViewObj>()->what == 2) { const V& p = uw(x); if (!p.is(K_TUPLE) || T(p).size() != 2) return false; V k = T(p)[0], w = T(p)[1]; V* f = c.as<ViewObj>()->d.as<DictObj>()->get(k); if (!f) return false; V g = *f; return is_same(g, w) || eq(g, w); } break;
-        case K_INST: case K_CLASS: { static int id = intern("__contains__"), iid = intern("__iter__"); const V* f = class_lookup(c, id); if (f) return truth(call_unbound(*f, c, x)); const V& p = uw(c); if (&p != &c && !class_lookup(c, iid)) return contains(p, x); break; }
+        case K_INST: case K_CLASS: { static int id = intern("__contains__"), iid = intern("__iter__"); const V* f = class_lookup(c, id); if (f && f->none()) raise(E_TypeError, "'" + tname(c) + "' object is not a container"); if (f) return truth(call_unbound(*f, c, x)); const V& p = uw(c); if (&p != &c && !class_lookup(c, iid)) return contains(p, x); break; }
         default: break;
     }
     ForIter it(c); V y; while (it.next(y)) if (is_same(y, x) || eq(y, x)) return true; return false;
@@ -390,6 +392,7 @@ std::string repr(const V& v) {
         case K_FUNC: { V q; static int id = intern("__qualname__"); V* p = v.as<FuncObj>()->attrs.get(id); return "<function " + (p ? to_str(*p) : std::string(v.as<FuncObj>()->fi->qual)) + " at " + addr(v) + ">"; }
         case K_NATIVE: return std::string("<built-in function ") + v.as<NativeObj>()->name + ">";
         case K_BOUND: { auto b = v.as<BoundObj>(); if (b->fn.is(K_NATIVE)) return "<built-in method " + std::string(b->fn.as<NativeObj>()->name) + " of " + tname(b->self) + " object at " + addr(b->self) + ">"; static int id = intern("__qualname__"); V q; return "<bound method " + (try_getattr(b->fn, id, q) ? to_str(q) : std::string("?")) + " of " + repr(b->self) + ">"; }
+        case K_SUPER: { auto s = v.as<SuperObj>(); std::string n = s->self.is(K_CLASS) ? s->self.as<ClassObj>()->name : tname(s->self); return "<super: <class '" + s->cls.as<ClassObj>()->name + "'>, " + (s->self.none() ? "NULL>" : "<" + n + " object>>"); }
         case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); auto c = v.as<ClassObj>(); return "<class '" + (c->builtin && !c->module.set() ? "" : (c->module.set() ? to_str(c->module) : std::string("__main__")) + ".") + (c->qual.empty() ? c->name : c->qual) + "'>"; }
         case K_NOTIMPL: return "NotImplemented"; case K_ELLIPSIS: return "Ellipsis"; case K_MODULE: { static int fi = intern("__file__"); V f; std::string s = "<module '" + v.as<ModuleObj>()->name + "'"; if (try_getattr(v, fi, f) && f.is(K_STR)) return s + " from " + repr(f) + ">"; const auto& n = v.as<ModuleObj>()->name; return s + (n == "sys" || n == "math" || n == "builtins" || n == "time" ? " (built-in)>" : ">"); }
         case K_VIEW: { static const char* N[] = {"dict_keys([", "dict_values([", "dict_items(["}; return N[v.as<ViewObj>()->what] + join_repr(to_vec(v)) + "])"; }

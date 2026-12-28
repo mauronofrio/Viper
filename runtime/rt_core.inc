@@ -392,6 +392,7 @@ int64_t hash_slow(const V& v) {
             if (&uw(v) != &v) return hash(uw(v));
             return (int64_t)((uintptr_t)v.o >> 4);
         }
+        case K_CLASS: if (v.as<ClassObj>()->meta.is(K_CLASS)) { static int hid = intern("__hash__"); const V* f = v.as<ClassObj>()->meta.as<ClassObj>()->lookup(hid); if (f && f->none()) goto bad; if (f && f->is(K_FUNC)) { V g = *f, r = callv(g, v); if (r.t != INT && !r.is(K_BIG) && r.t != BOOL) raise(E_TypeError, "__hash__ method should return an integer"); return hash(r); } } return (int64_t)((uintptr_t)v.o >> 4);
         case K_BOUND: return hash(v.as<BoundObj>()->self) ^ hash(v.as<BoundObj>()->fn);
         default: return (int64_t)((uintptr_t)v.o >> 4);
     }
