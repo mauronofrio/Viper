@@ -280,6 +280,71 @@ def getreader(encoding): return lookup(encoding).streamreader
 def getwriter(encoding): return lookup(encoding).streamwriter
 
 
+def _span(e, *kinds):
+    if not isinstance(e, kinds or (UnicodeEncodeError, UnicodeDecodeError, UnicodeTranslateError)):
+        raise TypeError(f"don't know how to handle {type(e).__name__} in error callback")
+    return e.object[e.start:e.end], e.end
+
+
+def strict_errors(e):
+    if isinstance(e, Exception):
+        raise e
+    raise TypeError("codec must pass exception instance")
+
+
+def ignore_errors(e): return "", _span(e)[1]
+
+
+def replace_errors(e):
+    s, end = _span(e)
+    return "\ufffd" if isinstance(e, UnicodeDecodeError) else ("?" if isinstance(e, UnicodeEncodeError) else "\ufffd") * len(s), end
+
+
+def xmlcharrefreplace_errors(e):
+    s, end = _span(e, UnicodeEncodeError)
+    return "".join(f"&#{ord(c)};" for c in s), end
+
+
+def backslashreplace_errors(e):
+    s, end = _span(e)
+    n = [ord(c) for c in s] if isinstance(s, str) else s
+    return "".join(f"\\x{c:02x}" if c < 256 else f"\\u{c:04x}" if c < 65536 else f"\\U{c:08x}" for c in n), end
+
+
+def namereplace_errors(e):
+    import unicodedata
+    s, end = _span(e, UnicodeEncodeError)
+    return "".join(f"\\N{{{unicodedata.name(c)}}}" if unicodedata.name(c, "") else backslashreplace_errors(UnicodeEncodeError("", c, 0, 1, ""))[0] for c in s), end
+
+
+def _surrogateescape(e):
+    s, end = _span(e, UnicodeEncodeError, UnicodeDecodeError)
+    if isinstance(s, str):
+        if all("\udc80" <= c <= "\udcff" for c in s):
+            return bytes(ord(c) - 0xDC00 for c in s), end
+    elif all(c >= 128 for c in s):
+        return "".join(chr(0xDC00 + c) for c in s), end
+    raise e
+
+
+_errors = {"strict": strict_errors, "ignore": ignore_errors, "replace": replace_errors, "xmlcharrefreplace": xmlcharrefreplace_errors,
+           "backslashreplace": backslashreplace_errors, "namereplace": namereplace_errors, "surrogateescape": _surrogateescape}
+_viper.add_error("namereplace", namereplace_errors)
+
+
+def register_error(name, handler):
+    if not callable(handler):
+        raise TypeError("handler must be callable")
+    _errors[name] = handler
+    _viper.add_error(name, handler)
+
+
+def lookup_error(name):
+    if name not in _errors:
+        raise LookupError(f"unknown error handler name '{name}'")
+    return _errors[name]
+
+
 def iterdecode(iterator, encoding, errors="strict", **kwargs):
     d = getincrementaldecoder(encoding)(errors)
     for x in iterator:

@@ -144,7 +144,7 @@ static void init_builtins() {
     C_type = mkcls("type", {O}, K_NONOBJ, FN { if (a.n == 1) return type_of(a[0]); if (a.n != 3) raise(E_TypeError, "type() takes 1 or 3 arguments"); if (!uw(a[2]).is(K_DICT)) raise(E_TypeError, "type.__new__() argument 3 must be dict, not " + tname(a[2])); AttrMap m; m.d = a[2]; return make_class(to_str(a[0]).c_str(), to_vec(a[1]), m, nullptr, a.kw ? *a.kw : KW()); });
     C_int = mkcls("int", {O}, K_NONOBJ, to_int); C_int->native_scalar = true; C_float = mkcls("float", {O}, K_NONOBJ, to_float); C_float->native_scalar = true;
     C_bool = mkcls("bool", {V(C_int)}, K_NONOBJ, FN { a.need(0, 1, "bool"); return V::Bool(a.n && truth(a[0])); });
-    C_str = mkcls("str", {O}, K_STR, FN { if (!a.n) return str(""); if (uw(a[0]).is(K_BYTES) && (a.n > 1 || a.kw)) return codec_decode(uw(a[0]), enc_arg(a, 1), err_arg(a, 2)); if (a.n > 1 || (a.kw && a.n && !a.kw->v.empty())) raise(E_TypeError, uw(a[0]).is(K_STR) ? "decoding str is not supported" : "decoding to str: need a bytes-like object, " + tname(a[0]) + " found"); return a[0].is(K_STR) ? a[0] : str(to_str(a[0])); });
+    C_str = mkcls("str", {O}, K_STR, FN { V ob = a.n ? V() : a.kwget("object"); if (ob.set()) { std::vector<V> v{ob}; KW k; for (auto& p : a.kw->v) if (name_str(p.first) != "object") k.v.push_back(p); return call(V(C_str), Args{v.data(), 1, k.v.empty() ? nullptr : &k}); } if (!a.n) return str(""); if (uw(a[0]).is(K_BYTES) && (a.n > 1 || a.kw)) return codec_decode(uw(a[0]), enc_arg(a, 1), err_arg(a, 2)); if (a.n > 1 || (a.kw && a.n && !a.kw->v.empty())) raise(E_TypeError, uw(a[0]).is(K_STR) ? "decoding str is not supported" : "decoding to str: need a bytes-like object, " + tname(a[0]) + " found"); return a[0].is(K_STR) ? a[0] : str(to_str(a[0])); });
     C_bytes = mkcls("bytes", {O}, K_BYTES, FN { return mkbytes(a, false); }); C_bytearray = mkcls("bytearray", {O}, K_BYTES, FN { return mkbytes(a, true); });
     C_list = mkcls("list", {O}, K_LIST, FN { a.need(0, 1, "list"); return list(a.n ? to_vec(a[0]) : std::vector<V>()); });
     C_tuple = mkcls("tuple", {O}, K_TUPLE, FN { a.need(0, 1, "tuple"); if (a.n && a[0].is(K_TUPLE)) return a[0]; return tuple(a.n ? to_vec(a[0]) : std::vector<V>()); });
@@ -356,11 +356,14 @@ static void init_coll() {
         a.need(2, 3, "__get__"); V owner = a.n > 2 ? a[2] : V::Nil(); if (a[1].none() && owner.none()) raise(E_TypeError, "__get__(None, None) is invalid");
         return a[0].is(K_CLASSM) ? bind_attr(a[0], owner.none() ? type_of(a[1]) : owner) : a[1].none() && !a[0].is(K_STATICM) ? a[0] : bind_attr(a[0], a[1]); });
     reg(K_VIEW, "isdisjoint", FN { a.need(2, 2, "isdisjoint"); ForIter it(a[1]); V x; while (it.next(x)) if (contains(a[0], x)) return V::Bool(false); return V::Bool(true); });
-    reg(K_PROP, "__set_name__", FN { a.need(3, 3, "__set_name__"); return V::Nil(); });
-    reg(K_PROP, "__get__", FN { return a[1].none() ? a[0] : bind_attr(a[0], a[1]); });
-    reg(K_PROP, "__set__", FN { a.need(3, 3, "__set__"); V f = a[0].as<PropObj>()->set; if (!f.set() || f.none()) raise(E_AttributeError, "property of '" + tname(a[1]) + "' object has no setter"); callv(f, a[1], a[2]); return V::Nil(); });
-    reg(K_PROP, "__delete__", FN { V f = a[0].as<PropObj>()->del; if (!f.set() || f.none()) raise(E_AttributeError, "property of '" + tname(a[1]) + "' object has no deleter"); callv(f, a[1]); return V::Nil(); });
-    reg(K_PROP, "setter", FN { auto p = new PropObj(*a[0].as<PropObj>()); p->rc = 0; p->set = a[1]; return V(p); }); reg(K_PROP, "getter", FN { auto p = new PropObj(*a[0].as<PropObj>()); p->rc = 0; p->get = a[1]; return V(p); }); reg(K_PROP, "deleter", FN { auto p = new PropObj(*a[0].as<PropObj>()); p->rc = 0; p->del = a[1]; return V(p); });
+    // property: also in the class itself, for the classes derived from it
+    auto prop = [](const char* n, NF f) { reg(K_PROP, n, f); auto x = new NativeObj(n, f); x->meth = true; C_prop->attrs.put(intern(n), V(x)); };
+#define PROP auto p = uw(a[0]).as<PropObj>()
+    prop("__set_name__", FN { a.need(3, 3, "__set_name__"); PROP; p->name = a[2]; return V::Nil(); });
+    prop("__get__", FN { PROP; if (a[1].none()) return a[0]; return bind_attr(V(p), a[1]); });
+    prop("__set__", FN { a.need(3, 3, "__set__"); PROP; V f = p->set; if (!f.set() || f.none()) prop_error(p, a[1], "setter"); callv(f, a[1], a[2]); return V::Nil(); });
+    prop("__delete__", FN { PROP; V f = p->del; if (!f.set() || f.none()) prop_error(p, a[1], "deleter"); callv(f, a[1]); return V::Nil(); });
+    prop("getter", FN { return prop_with(a, 0); }); prop("setter", FN { return prop_with(a, 1); }); prop("deleter", FN { return prop_with(a, 2); });
     reg(K_ITER, "__next__", FN { V o; if (iter_next(a[0], o)) return o; if (auto g = as_gen(a[0])) g->stop(); throw_exc(mkexc(E_StopIteration, {})); });
 #define GEN auto g = as_gen(a[0]); if (!g) raise(E_AttributeError, "'" + tname(a[0]) + "' object has no such attribute")
     reg(K_ITER, "send", FN { GEN; return g->send(a[1]); }); reg(K_ITER, "throw", FN { GEN; return g->throw_(a[1]); }); reg(K_ITER, "close", FN { GEN; g->close(); return V::Nil(); });
@@ -583,6 +586,7 @@ static V mod_viper() {                                                 // hooks 
         return tuple({tuple(names), V::Int(fi->npos), V::Int(fi->nposonly), V::Int(fi->nkw), V::Bool(fi->vararg), V::Bool(fi->kwarg), V::Int(fi->gen), tuple(f->defs), kd}); });
     mfn(m, "import_module", FN { V r = find_module(S(a[0])); return r.set() ? r : V::Nil(); });
     mfn(m, "resource", FN { std::string p = to_str(a[0]); auto i = resources().find(p); if (i != resources().end()) return bytes(i->second); auto r = resource_at(p); return r ? bytes(*r) : V::Nil(); });
+    mfn(m, "add_error", FN { err_handlers()[S(a[0])] = a[1]; return V::Nil(); });
     mfn(m, "add_codec", FN { hooks()[S(a[0])] = Hook{a[2], a[3], S(a[1])}; return V::Nil(); });
     mfn(m, "enc_name", FN { std::string n = enc_canon(S(a[0])); return n.empty() ? V::Nil() : str(n); });
     mfn(m, "hypot", FN { return V::Flt(cm::hypot(num(a[0]), num(a[1]))); });      // of the C library: math.hypot is more exact

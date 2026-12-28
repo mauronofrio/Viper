@@ -7,6 +7,7 @@ as in Python. Type annotations are never required and never trusted.
 import ast
 import os
 import builtins as _builtins
+import csv
 import http
 import importlib.util
 import json
@@ -824,7 +825,7 @@ class Compiler:
         self.loading = []
         self.mentioned = {"keys", "write"}                       # the runtime itself calls these: dict(x), print(file=x)
         self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
-        self.binary = {}
+        self.binary, self.dists = {}, {}
         self.failed, self.full_opt, self.eval_ann = {}, False, False
         self.absent, self.lacking, self.evaluating = {}, set(), set()
         self.waiting_for_user, self.user_words = {}, set()      # as `waiting`, but for words of the user's program only
@@ -848,6 +849,10 @@ class Compiler:
             for p, pkg in ((base / rel / "__init__.py", True), (base / (rel + ".py"), False)):
                 if p.is_file() and self.same_case(base, p):
                     return p, pkg
+        for base in self.search + self.external:                 # a folder without __init__.py: a namespace package
+            d = base / rel
+            if d.is_dir() and self.same_case(base, d) and next(d.rglob("*.py"), None):
+                return d / "__init__.py", True
         return None
 
     def compiled(self, folder):
@@ -880,7 +885,7 @@ class Compiler:
         self.loading.append(name)
         before, done = list(self.modules), len(self.order)
         try:
-            src = path.read_text(encoding="utf-8-sig")
+            src = path.read_text(encoding="utf-8-sig") if path.is_file() or not is_pkg else ""
             for old, new in PATCHES.get(name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
                 src = src.replace(old, new) if isinstance(old, str) else old.sub(lambda m: new, src)
             src = REPLACED.get(name, src)
@@ -987,6 +992,33 @@ class Compiler:
                 self.mention("getregentry")
         if not stdlib and "_cjkcodecs" not in self.preload and words & cjk_names() and attempt("_cjkcodecs"):
             self.preload.append("_cjkcodecs")
+
+    def distributions(self):
+        """(name, .dist-info folder, top-level modules) of the packages that are part of the program."""
+        used, found = frozenset(n.split(".")[0] for n in self.modules), []
+        if used in self.dists:
+            return self.dists[used]
+        for base in self.search + self.external:
+            for d in sorted(base.glob("*.dist-info")):
+                meta, record = d / "METADATA", d / "RECORD"
+                if not meta.is_file():
+                    continue
+                files = [f[0] for f in csv.reader(record.read_text("utf-8").splitlines()) if f] if record.is_file() else []
+                tops = {f.split("/")[0].removesuffix(".py") for f in files if f.endswith(".py") and not f.startswith("..")}
+                name = re.sub(r"[-_.]+", "-", re.search(r"^Name:\s*(\S+)", meta.read_text("utf-8", "replace"), re.M | re.I).group(1)).lower()
+                if tops & used and name not in [x[0] for x in found]:
+                    found.append((name, d, tops))
+        self.dists[used] = found
+        return found
+
+    def package_metadata(self):
+        """Embeds the metadata of those packages, for importlib.metadata."""
+        for name, d, tops in self.distributions():
+            self.resources[f"dist-info/{name}/METADATA"] = d / "METADATA"
+            self.resources[f"dist-info/{name}/tops"] = "\n".join(sorted(tops)).encode()
+            if (d / "entry_points.txt").is_file():
+                self.resources[f"dist-info/{name}/entry_points.txt"] = d / "entry_points.txt"
+        self.resources["dist-info/INDEX"] = "\n".join(x[0] for x in self.distributions()).encode()
 
     @staticmethod
     def wants_others(path, leaf):
@@ -1140,6 +1172,12 @@ class Compiler:
     def load_reachable(self):
         alive = set()
         while True:
+            if "importlib.metadata" in self.modules and "entry_points" in self.mentioned:      # what the entry points load
+                for _, d, _ in self.distributions():
+                    if (d / "entry_points.txt").is_file():
+                        for module, attr in re.findall(r"=\s*([\w.]+)\s*:\s*([\w.]+)", (d / "entry_points.txt").read_text("utf-8")):
+                            if module in self.modules:
+                                self.mention(attr)
             for word in [x for x in self.waiting_for_user if x in self.user_words]:
                 self.waiting.setdefault(word, []).extend(self.waiting_for_user.pop(word))
                 self.mentioned.add(word)
@@ -2594,13 +2632,17 @@ class Compiler:
         self.emit(f"{self.gvar('__name__')} = {self.const(self.modname(m))};")
         self.emit(f"{self.gvar('__package__')} = {self.const(None if m is self.main else m.package)};")
         where = m.name.replace(".", "/") + ("/__init__.py" if m.is_pkg else ".py") if m is not self.main else m.path.name
-        self.emit(f"{self.gvar('__file__')} = virtual_path({cstr(where)});")
+        self.emit(f"{self.gvar('__file__')} = {'V::Nil()' if m.is_pkg and not m.path.is_file() else f'virtual_path({cstr(where)})'};")
         if m.is_pkg:
             self.emit(f"{self.gvar('__path__')} = list({{virtual_path({cstr(where.rpartition('/')[0])})}});")
         self.emit(f"{self.gvar('__doc__')} = {self.const(ast.get_docstring(m.tree))};")
         if "__annotations__" in m.scope.bound:
             self.emit(f"{self.gvar('__annotations__')} = dict();")
         self.stmts(m.tree.body)
+        if m.path.parent == PYLIB and self.written_in_c(m.name):
+            for st in m.tree.body:
+                if isinstance(st, ast.FunctionDef) and st.name in m.scope.bound and not st.decorator_list:
+                    self.emit(f"c_function({self.gvar(st.name)});")
         for name in m.scope.bound:
             self.protos.append(f"static V {self.gvar(name)};")
         pairs = ", ".join(f"{{{cstr(x)}, &{self.gvar(x)}}}" for x in m.scope.bound)
@@ -2621,6 +2663,14 @@ class Compiler:
                 f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m);", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im;") + " run();" + ("" if m is self.main or "." not in m.name else " bind_submodule(m);"), "    }", "    return m;", "}", "}",
                 f"const vp::V& vpu::{me}() {{ return m_{me[4:]}::imp(); }}", ""]
         return Unit(m.name, "\n".join(out), self.external_module(m) and not self.full_opt)
+
+    @staticmethod
+    def written_in_c(name):
+        try:
+            spec = importlib.util.find_spec(name)
+        except (ImportError, ValueError):
+            return False
+        return spec is not None and (spec.origin == "built-in" or str(spec.origin).endswith((".pyd", ".so")))
 
     def imp(self, m):
         return "imp_" + cname(self.modname(m))
@@ -2646,8 +2696,10 @@ class Compiler:
         out += [f'    add_native("{x}", mod{x});' for x in exts]
         if dynamic:
             out += [f"    add_compiled({cstr(m.name)}, {self.imp(m)});" for m in self.order]
+        if "importlib.metadata" in self.modules:
+            self.package_metadata()
         for name, path in self.resources.items():
-            data = path.read_bytes()
+            data = path if isinstance(path, bytes) else path.read_bytes()
             out.append(f"    add_resource({cstr(name)}, std::string({tables.lit(data)}, {len(data)}));")
         out += [f"    {self.imp(self.modules[x])}();" for x in self.preload]
         out += [f"    {self.imp(self.main)}();", "}", "",

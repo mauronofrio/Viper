@@ -37,20 +37,29 @@ static std::string uni_err_str(const V& cls, const std::vector<V>& a) {
     else { if (one) { uint32_t c = cps(S(a[1]))[s]; std::snprintf(t, 16, c < 0x100 ? "\\x%02x" : c < 0x10000 ? "\\u%04x" : "\\U%08x", c); h += std::string("encode character '") + t + "'"; } else h += "encode characters"; }
     return h + " in position " + std::to_string(s) + (one ? "" : "-" + std::to_string(e - 1)) + ": " + to_str(a[4]);
 }
+// Handlers of codecs.register_error. The answer: what to put in place of the characters from a to b, and where to go on.
+static std::unordered_map<std::string, V>& err_handlers() { static auto* m = new std::unordered_map<std::string, V>(); return *m; }
+static V handle_text(const V& f, bool dec, const std::string& enc, const V& obj, int64_t a, int64_t b, const std::string& why, int64_t n, int64_t& next) {
+    V r = callv(f, mkexc(dec ? E_UnicodeDecodeError : E_UnicodeEncodeError, {str(enc), obj, V::Int(a), V::Int(b), str(why)}));
+    if (!r.is(K_TUPLE) || T(r).size() != 2 || !is_int(T(r)[1]) || !(T(r)[0].is(K_STR) || (!dec && T(r)[0].is(K_BYTES)))) raise(E_TypeError, dec ? "decoding error handler must return (str, int) tuple" : "encoding error handler must return (str/bytes, int) tuple");
+    next = index_of(T(r)[1]); if (next < 0) next += n; if (next < 0 || next > n) raise(E_IndexError, "position " + std::to_string(index_of(T(r)[1])) + " from error handler out of bounds"); return T(r)[0];
+}
+struct Resume { int64_t at; };                     // a handler that goes on from somewhere else
 struct Dec {                                       // collects output and applies the error handler
-    std::string name; V obj; const std::string& er; std::string out;
+    std::string name; V obj; const std::string& er; std::string out; int64_t at = 0;
     void fail(int64_t a, int64_t b, const char* why) {
         const std::string& s = obj.as<BytesObj>()->s;
         if (er == "ignore") return; if (er == "replace") { put_u8(out, 0xFFFD); return; }
         if (er == "backslashreplace") { char t[8]; for (int64_t i = a; i < b; ++i) { std::snprintf(t, 8, "\\x%02x", (unsigned char)s[i]); out += t; } return; }
         if (er == "surrogateescape") { bool ok = true; for (int64_t i = a; i < b; ++i) ok &= (s[i] & 0x80) != 0; if (ok) { for (int64_t i = a; i < b; ++i) put_u8(out, 0xDC00 + (unsigned char)s[i]); return; } }
+        else if (auto h = err_handlers().find(er); h != err_handlers().end()) { V f = h->second; int64_t next; out += S(handle_text(f, true, name, obj, a, b, why, (int64_t)s.size(), next)); if (next != b) throw Resume{next}; return; }
         else if (er != "strict" && er != "surrogatepass") raise(E_LookupError, "unknown error handler name '" + er + "'");
         bad_text(E_UnicodeDecodeError, name, obj, a, b, why);
     }
 };
 static void dec_utf8(Dec& d, const std::string& s) {
     int64_t n = s.size();
-    for (int64_t p = 0; p < n;) {
+    for (int64_t p = d.at; p < n;) {
         unsigned char c = s[p]; if (c < 0x80) { int64_t q = p; while (q < n && !(s[q] & 0x80)) ++q; d.out.append(s, p, q - p); p = q; continue; }
         int k = c >= 0xF0 && c < 0xF5 ? 3 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xC2 && c < 0xE0 ? 1 : 0; if (!k) { d.fail(p, p + 1, "invalid start byte"); ++p; continue; }
         unsigned lo = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80, hi = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF; if (c == 0xED && d.er == "surrogatepass") hi = 0xBF;
@@ -84,7 +93,7 @@ static const Hook* find_hook(const std::string& key) {
 }
 static void dec_escape(Dec& d, const std::string& s, bool raw) {      // unicode-escape and raw-unicode-escape
     int64_t n = s.size();
-    for (int64_t p = 0; p < n;) {
+    for (int64_t p = d.at; p < n;) {
         unsigned char c = s[p]; if (c != '\\') { put_u8(d.out, c); ++p; continue; }
         char e = p + 1 < n ? s[p + 1] : 0; int64_t q = p + 2;
         if (raw && e != 'u' && e != 'U') { d.out += '\\'; ++p; if (e == '\\') { d.out += '\\'; ++p; } continue; }
@@ -110,20 +119,22 @@ static std::string enc_escape(const std::string& s, bool raw) {
 }
 static V codec_decode(const V& b, const std::string& enc, const std::string& er) {
     std::string k = enc_key(enc), n = enc_native(k); const std::string s = b.as<BytesObj>()->s; Dec d{n, b, er, {}};
+    for (;;) try {
     if (n == "utf-8") { bool ok = true; for (char c : s) if (c & 0x80) { ok = false; break; } if (ok) return str(s); dec_utf8(d, s); }
     else if (n == "utf-8-sig") { bool bom = !s.compare(0, 3, "\xef\xbb\xbf"); d.name = "utf-8"; V rest = bom ? bytes(s.substr(3)) : b; d.obj = rest; dec_utf8(d, rest.as<BytesObj>()->s); }
-    else if (n == "ascii") { for (size_t i = 0; i < s.size(); ++i) if (s[i] & 0x80) d.fail(i, i + 1, "ordinal not in range(128)"); else d.out += s[i]; }
+    else if (n == "ascii") { for (size_t i = d.at; i < s.size(); ++i) if (s[i] & 0x80) d.fail(i, i + 1, "ordinal not in range(128)"); else d.out += s[i]; }
     else if (n == "latin-1") for (unsigned char c : s) put_u8(d.out, c);
     else if (n == "unicode-escape" || n == "raw-unicode-escape") { d.name = n[0] == 'r' ? "rawunicodeescape" : "unicodeescape"; dec_escape(d, s, n[0] == 'r'); }
     else if (!n.empty()) {
         int w = n[4] == '1' ? 2 : 4; bool big = n.find("-be") != std::string::npos; int64_t p = 0;
         if (n.size() == 6) { static const std::string L2("\xff\xfe"), B2("\xfe\xff"), L4("\xff\xfe\0\0", 4), B4("\0\0\xfe\xff", 4); if (!s.compare(0, w, w == 2 ? L2 : L4)) p = w; else if (!s.compare(0, w, w == 2 ? B2 : B4)) { p = w; big = true; } if (!p) d.name = n + "-le"; else d.name = n + (big ? "-be" : "-le"); if (s.size() < (size_t)w && s.size()) d.name = n + "-le"; }
-        dec_wide(d, s, w, big, p);
+        dec_wide(d, s, w, big, std::max(p, d.at));
     }
-    else if (auto m = charmap(k)) { d.name = "charmap"; for (size_t i = 0; i < s.size(); ++i) { uint16_t c = m->to[(unsigned char)s[i]]; if (c == 0xFFFE) d.fail(i, i + 1, "character maps to <undefined>"); else put_u8(d.out, c); } }
+    else if (auto m = charmap(k)) { d.name = "charmap"; for (size_t i = d.at; i < s.size(); ++i) { uint16_t c = m->to[(unsigned char)s[i]]; if (c == 0xFFFE) d.fail(i, i + 1, "character maps to <undefined>"); else put_u8(d.out, c); } }
     else if (auto h = find_hook(k)) { V dec = h->dec; return getitem(callv(dec, b, str(er)), V::Int(0)); }
     else raise(E_LookupError, "unknown encoding: " + enc);
     return str(d.out);
+    } catch (Resume& r) { d.at = r.at; }
 }
 static V codec_encode(const V& v, const std::string& enc, const std::string& er) {
     std::string k = enc_key(enc), n = enc_native(k); const std::string& s = S(v); std::string out, name = n; const char* why = "";
@@ -145,8 +156,14 @@ static V codec_encode(const V& v, const std::string& enc, const std::string& er)
         if (er == "replace") { put('?'); continue; }
         if (er == "surrogateescape" && u[i] >= 0xDC80 && u[i] < 0xDD00) { out += (char)(u[i] - 0xDC00); continue; }
         if (er == "xmlcharrefreplace" || er == "backslashreplace") { char t[16]; uint32_t c = u[i]; if (er[0] == 'x') std::snprintf(t, 16, "&#%u;", c); else std::snprintf(t, 16, c < 0x100 ? "\\x%02x" : c < 0x10000 ? "\\u%04x" : "\\U%08x", c); for (char* p = t; *p; ++p) put((unsigned char)*p); continue; }
-        if (er != "strict" && er != "surrogateescape" && er != "surrogatepass") raise(E_LookupError, "unknown error handler name '" + er + "'");
-        int64_t e = i + 1; while (e < z) { size_t keep = out.size(); if (put(u[e])) { out.resize(keep); break; } ++e; } bad_text(E_UnicodeEncodeError, name, v, i, e, why);
+        auto h = err_handlers().find(er); if (h == err_handlers().end() && er != "strict" && er != "surrogateescape" && er != "surrogatepass") raise(E_LookupError, "unknown error handler name '" + er + "'");
+        int64_t e = i + 1; while (e < z) { size_t keep = out.size(); if (put(u[e])) { out.resize(keep); break; } ++e; }
+        if (h != err_handlers().end()) {
+            V f = h->second; int64_t next; V r = handle_text(f, false, name, v, i, e, why, z, next);
+            if (r.is(K_BYTES)) out += r.as<BytesObj>()->s; else for (uint32_t c : cps(S(r))) if (!put(c)) bad_text(E_UnicodeEncodeError, name, v, i, e, why);
+            i = next - 1; continue;
+        }
+        bad_text(E_UnicodeEncodeError, name, v, i, e, why);
     }
     return bytes(out);
 }

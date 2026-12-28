@@ -117,6 +117,16 @@ class Gaps(Base):
         r = self.viper("import vipertest_gap\nprint(vipertest_gap.text)\n", "--fetch")
         self.assertEqual(r.stdout, "uno due\n", r.stderr)
 
+    def test_package_metadata(self):
+        self.package(__init__="from importlib import metadata\ndef plugins(): return {e.name: e.load()() for e in metadata.entry_points(group='gap.plugins')}\n",
+                     plug="def hello(): return 'hello'\n")
+        with zipfile.ZipFile(self.dir / "wheels" / "vipertest_gap-1.0-py3-none-any.whl", "a") as z:
+            z.writestr("vipertest_gap-1.0.dist-info/entry_points.txt", "[gap.plugins]\none = vipertest_gap.plug:hello\n")
+        r = self.viper("import vipertest_gap, vipertest_gap.plug\nfrom importlib.metadata import version, metadata, PackageNotFoundError, packages_distributions\n"
+                       "print(version('vipertest-GAP'), metadata('vipertest_gap')['Name'], vipertest_gap.plugins(), packages_distributions())\n"
+                       "try: version('nothing')\nexcept PackageNotFoundError as e: print(e, e.name)\n", "--fetch")
+        self.assertEqual(r.stdout, "1.0 vipertest_gap {'one': 'hello'} {'vipertest_gap': ['vipertest_gap']}\nNo package metadata was found for nothing nothing\n", r.stderr)
+
     def test_data_files_of_the_standard_library_are_left_out(self):
         sys.path.insert(0, str(ROOT))
         import compiler

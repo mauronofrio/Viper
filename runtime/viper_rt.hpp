@@ -159,6 +159,7 @@ struct FuncObj : Obj {
 };
 struct NativeObj : Obj { const char* name; NF fn; const char* mod = nullptr; Kind kind = K_NONOBJ; bool meth = false;   /* methods bind to the instance, builtin functions do not */
     NativeObj(const char* n, NF f) : Obj(K_NATIVE), name(n), fn(f) {} };
+inline void c_function(const V& f) { if (f.is(K_FUNC)) f.as<FuncObj>()->nobind = true; }      // f is written in C in CPython: no method when found in a class
 struct BoundObj : Obj { V self, fn; BoundObj(const V& s, const V& f) : Obj(K_BOUND), self(s), fn(f) {} };
 struct ClassObj : Obj {
     std::string name, qual; std::vector<V> bases; std::vector<ClassObj*> mro;
@@ -183,7 +184,7 @@ struct TbEntry { int line, fn; };                  // one call in a traceback; f
 struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) {} virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
 struct IterObj : Obj { const char* tname = "iterator"; IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; };
 struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; bool absent = false; ModuleObj() : Obj(K_MODULE) {} };
-struct PropObj : Obj { V get, set, del, doc; PropObj() : Obj(K_PROP) {} };
+struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) {} };
 struct WrapObj : Obj { V fn; WrapObj(Kind k, const V& f) : Obj(k), fn(f) {} };
 struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) {} };
 struct ViewObj : Obj { V d; int what; ViewObj(const V& x, int w) : Obj(K_VIEW), d(x), what(w) {} };
