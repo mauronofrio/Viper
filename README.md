@@ -61,7 +61,8 @@ package. Nothing is installed in your Python.
   help programs that wait, not those that compute. `multiprocessing` does not work.
 - `asyncio`: tasks, streams, servers, UDP, child processes. On Windows every loop uses `select()`; named pipes are missing.
 - `subprocess` and `os.popen` work on Windows only, for now.
-- **Do not work**: `ctypes`, `bz2`, `lzma`, `marshal`, `tkinter`, and packages made mostly of C such as `pandas` and `scipy`. If a library imports an
+- `ctypes`: types, structures, calls and callbacks on Windows x64; on Linux callbacks and structures passed by value are missing.
+- **Do not work**: `bz2`, `lzma`, `marshal`, `tkinter`, and packages made mostly of C such as `pandas` and `scipy`. If a library imports an
   unsupported module, the program is built with a warning and gets an `ImportError` only if it uses it.
 
 The first build of a big package is slow (`requests`: about 3 minutes), then its modules come from a cache (6 seconds).

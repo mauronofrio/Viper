@@ -236,6 +236,13 @@ bool bare_raise(const V& e);                       // e comes from a bare `raise
 [[noreturn]] void reraise();                       // bare `raise`
 bool exc_match(const V& exc, const V& spec);
 V current_exc();                                   // the exception being handled, or an unset value
+// memoryview: a window on a bytes or bytearray
+struct MemObj : Obj {
+    V base, snap; int64_t off, n, step; bool ro, open = true;
+    MemObj(const V& b, int64_t o, int64_t k, int64_t s, bool r) : Obj(K_MEM), base(b), off(o), n(k), step(s), ro(r) {}
+    char& at(int64_t i) { auto& s = base.as<BytesObj>()->s; int64_t p = off + i * step; if (!open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (p < 0 || p >= (int64_t)s.size()) raise(E_IndexError, "memoryview: underlying buffer was resized"); return s[p]; }
+    std::string copy() { if (!open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (step == 1 && off + n <= (int64_t)base.as<BytesObj>()->s.size()) return base.as<BytesObj>()->s.substr(off, n); std::string r; for (int64_t i = 0; i < n; ++i) r += at(i); return r; }
+};
 struct ExcBase { V exc; ExcBase* up; };
 struct ExcScope { V prev; explicit ExcScope(const V& e); ~ExcScope(); };
 [[noreturn]] void unbound(const char* n, bool local);
@@ -262,6 +269,9 @@ struct Unlocked {                                  // no V may be created, copie
     bool on; int line; int64_t depth; ExcBase* top; V exc;
     Unlocked(); ~Unlocked();                       // keeps errno and GetLastError()
 };
+struct Locked { explicit Locked(int64_t depth); ~Locked(); };   // native code calling back: takes the lock on any thread
+void use_threads();                                // from now on Unlocked really gives the lock away
+extern void (*on_fault)();                         // called first on a memory fault; may jump away
 struct Importing { Importing(); ~Importing(); };   // no switch in tick(): others would see half a module
 void helper_thread(void (*f)(void*), void* p);      // native code only, never holds the global lock: memory from malloc
 void start_thread(const V& f);                     // calls f() on a new thread

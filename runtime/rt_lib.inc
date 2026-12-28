@@ -132,7 +132,7 @@ static V prefixed(const V& v, int base, const char* p) { V i = is_int(v) ? pos(v
     std::wstring w(p ? p : L"Windows Error", p ? n : 13); if (p) LocalFree(p); while (!w.empty() && (w.back() <= L' ' || w.back() == L'.')) w.pop_back();
     int c = e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_CURRENT_DIRECTORY ? EACCES : e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS ? EEXIST : e == ERROR_DIR_NOT_EMPTY ? ENOTEMPTY : e == ERROR_NOT_SAME_DEVICE ? EXDEV : e == ERROR_INVALID_HANDLE ? EBADF : e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA ? EPIPE : e == ERROR_NOT_ENOUGH_MEMORY ? ENOMEM : e == ERROR_DISK_FULL ? ENOSPC : e == ERROR_BAD_NETPATH || e == ERROR_INVALID_DRIVE || e == ERROR_NO_MORE_FILES || e == ERROR_BAD_PATHNAME || e == ERROR_FILENAME_EXCED_RANGE ? ENOENT : e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_NO_ASSOCIATION ? ENOENT : EINVAL; throw_exc(callv(E_OSError, V::Int(c), str(pathstr(std::filesystem::path(w))), path.empty() ? V::Nil() : str(path), V::Int((int64_t)e)));
 }
-namespace ext { [[noreturn]] void win_error(int code) { SetLastError((DWORD)code); win_err(); } }
+namespace ext { std::string type_name(const V& v) { return tname(v); } [[noreturn]] void win_error(int code) { SetLastError((DWORD)code); win_err(); } }
 static DWORD parent_pid() { DWORD r = 0, me = GetCurrentProcessId(); HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); PROCESSENTRY32 e; e.dwSize = sizeof e; for (int ok = Process32First(h, &e); ok; ok = Process32Next(h, &e)) if (e.th32ProcessID == me) { r = e.th32ParentProcessID; break; } CloseHandle(h); return r; }
 #endif
 static V dunder_import(const Args& a);
@@ -595,6 +595,9 @@ static V mod_viper() {                                                 // hooks 
 #ifdef _WIN32
 #ifdef _WIN32
     mfn(m, "find_first", FN { std::string p = to_str(a[0]); WIN32_FIND_DATAW d; HANDLE h = FindFirstFileW(upath(p).c_str(), &d); if (h == INVALID_HANDLE_VALUE) win_err(p); FindClose(h); return str(pathstr(std::filesystem::path(d.cFileName))); });
+#ifdef _WIN32
+    mfn(m, "full_path", FN { std::string p = S(a[0]); if (p.find('\0') != std::string::npos) raise(E_ValueError, "embedded null character"); std::wstring w = to_wide(p), r(512, L'\0'); DWORD n = GetFullPathNameW(w.c_str(), (DWORD)r.size(), &r[0], nullptr); if (n > r.size()) { r.resize(n); n = GetFullPathNameW(w.c_str(), n, &r[0], nullptr); } if (!n) win_err(); r.resize(n); return str(from_wide(r)); });
+#endif
     mfn(m, "final_path", FN {                          // for ntpath.realpath
         std::string p = to_str(a[0]); std::wstring w = upath(p).wstring(); HANDLE h = CreateFileW(w.c_str(), 0, 0, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr); if (h == INVALID_HANDLE_VALUE) win_err(p);
         std::wstring r(512, L'\0'); DWORD n = GetFinalPathNameByHandleW(h, &r[0], (DWORD)r.size(), 0); if (n > r.size()) { r.resize(n); n = GetFinalPathNameByHandleW(h, &r[0], n, 0); } DWORD e = GetLastError(); CloseHandle(h); if (!n) { SetLastError(e); win_err(p); } r.resize(n); return str(pathstr(std::filesystem::path(r))); });
@@ -907,12 +910,13 @@ static void sync_env() {
 extern "C" int __cdecl __wgetmainargs(int*, wchar_t***, wchar_t***, int, int*);     // the arguments as Unicode
 #endif
 static const char* file_name(int line);
+static void on_crash(int sig);
 [[noreturn]] static void on_terminate() {              // an error of the runtime itself: say where the program was
     const char* what = "unknown error"; try { if (auto e = std::current_exception()) std::rethrow_exception(e); } catch (std::exception& e) { what = e.what(); } catch (...) {}
     std::fflush(stdout); std::fprintf(stderr, "Viper: internal error at %s, line %d: %s (this is a Viper bug, please report it)\n", file_name(cur_line), cur_line & 0xFFFFF, what); std::_Exit(134);
 }
 void rt_init(int argc, char** argv) {
-    std::set_terminate(on_terminate); std::signal(SIGSEGV, [](int) { std::fprintf(stderr, "Viper: segmentation fault at %s, line %d (this is a Viper bug, please report it)\n", file_name(cur_line), cur_line & 0xFFFFF); std::_Exit(139); });
+    std::set_terminate(on_terminate); std::signal(SIGSEGV, [](int) { if (on_fault) { std::signal(SIGSEGV, on_crash); on_fault(); } std::fprintf(stderr, "Viper: segmentation fault at %s, line %d (this is a Viper bug, please report it)\n", file_name(cur_line), cur_line & 0xFFFFF); std::_Exit(139); });
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY); _setmode(0, _O_BINARY); SetConsoleOutputCP(65001); SetConsoleCP(65001);
 #endif
@@ -997,6 +1001,7 @@ static int body_guard(void (*body)(), const std::vector<const char*>& files) {
     std::fflush(stdout); std::fflush(stderr); return rc;
 }
 static void on_crash(int sig) {
+    if (sig == SIGSEGV && on_fault) { std::signal(SIGSEGV, on_crash); on_fault(); }
     int f = cur_line >> 20; std::fflush(stdout); std::fprintf(stderr, "Viper: the program crashed (signal %d) near file \"%s\", line %d. This is a Viper bug, please report it.\n", sig, f < (int)file_names().size() ? file_names()[f] : "?", cur_line & 0xfffff); std::fflush(stderr); std::_Exit(139);
 }
 int run_main(int argc, char** argv, void (*body)()) {

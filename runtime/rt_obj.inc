@@ -146,19 +146,34 @@ static V call_func(FuncObj* f, const Args& a) {
     if (!miss.empty()) raise(E_TypeError, fname() + " missing " + std::to_string(miss.size()) + " required keyword-only argument" + (miss.size() == 1 ? "" : "s") + ": " + and_list(miss));
     return f->body(s.data());
 }
+#ifdef _WIN32
+static int64_t win_errno(int64_t w) {                 // the errno Python gives to a Windows error
+    if (w >= 10000 && w < 12000) switch (w) { case 10004: return 4; case 10009: return 9; case 10013: return 13; case 10014: return 14; case 10022: return 22; case 10024: return 24; default: return w; }
+    if ((w >= 19 && w <= 36)) return 13; if (w >= 188 && w <= 202) return 8;
+    switch (w) {
+        case 2: case 3: case 15: case 18: case 53: case 67: case 161: case 206: return 2; case 4: return 24; case 5: case 16: case 65: case 82: case 83: case 108: case 132: case 158: case 167: return 13;
+        case 6: case 114: case 130: return 9; case 7: case 8: case 9: case 1816: return 12; case 10: return 7; case 11: return 8; case 17: return 18; case 80: case 183: return 17; case 89: case 164: case 215: return 11;
+        case 109: case 232: return 32; case 112: return 28; case 128: case 129: return 10; case 145: return 41; case 258: return 138; case 267: return 20; case 1113: return 42;
+    }
+    return 22;
+}
+#endif
 // args of an exception; OSError(errno, text, file) and ImportError(name=...) keep the rest as attributes
 static void exc_args(InstObj* o, const Args& a) {
     static int fn = intern("filename"), f2 = intern("filename2"), nm = intern("name"), pt = intern("path"); auto c = o->c(); int n = a.n;
     if (n >= 3 && n <= 5 && c->subof(E_OSError.as<ClassObj>())) {
 #ifdef _WIN32
-        static int we = intern("winerror"); if (n >= 4 && a[3].t == INT) o->attrs.put(we, a[3]);
+        static int we = intern("winerror"); if (n >= 4) o->attrs.put(we, a[3]);
 #endif
-        if (!a[2].none()) { o->attrs.put(fn, a[2]); if (n == 5 && !a[4].none()) o->attrs.put(f2, a[4]); } n = 2; }
+        if (!a[2].none()) { o->attrs.put(fn, a[2]); if (n == 5 && !a[4].none()) o->attrs.put(f2, a[4]); n = 2; } }
     if (a.kw) for (auto& p : a.kw->v) {
         static int ob = intern("obj"); if (p.first == nm ? c->subof(E_ImportError.as<ClassObj>()) || c->subof(E_NameError.as<ClassObj>()) || c->subof(E_AttributeError.as<ClassObj>()) : p.first == pt ? c->subof(E_ImportError.as<ClassObj>()) : p.first == ob && c->subof(E_AttributeError.as<ClassObj>())) o->attrs.put(p.first, p.second);
         else if (!c->core().init && !c->core().neu) raise(E_TypeError, c->name + "() takes no keyword arguments");
     }
     o->payload = tuple(std::vector<V>(a.a, a.a + n));
+#ifdef _WIN32
+    if (a.n >= 4 && a.n <= 5 && a[3].t == INT && c->subof(E_OSError.as<ClassObj>())) T(o->payload)[0] = V::Int(win_errno(a[3].i));
+#endif
 }
 static std::vector<std::string> abstract_names(ClassObj* c) {
     static int abs = intern("__isabstractmethod__"); std::vector<std::string> m; std::vector<int> seen;
@@ -193,14 +208,18 @@ static V instantiate(ClassObj* c, const Args& a) {
         KW kw; if (a.kw) kw = *a.kw; kw.v.emplace_back(intern("metaclass"), V(c)); return make_class(name_str(intern(S(a[0]))).c_str(), to_vec(a[1]), ns, nullptr, kw);
     }
     if (c->builtin && !c->is_exc && c->ctor) return c->ctor(a);
-    if (c == E_OSError.as<ClassObj>() && a.n >= 2 && a.n <= 5 && a[0].t == INT) {      // OSError(errno, msg) picks the specific subclass
+    int64_t code = a.n && a[0].t == INT ? a[0].i : -1;
+#ifdef _WIN32
+    if (a.n >= 4 && a[3].t == INT && c->is_exc) code = win_errno(a[3].i);
+#endif
+    if (c == E_OSError.as<ClassObj>() && a.n >= 2 && a.n <= 5 && code >= 0) {      // OSError(errno, msg) picks the specific subclass
         const V* s = nullptr; static const std::map<int, const V*> M = {{ENOENT, &E_FileNotFoundError}, {EEXIST, &E_FileExistsError}, {EPERM, &E_PermissionError}, {EACCES, &E_PermissionError}, {ENOTDIR, &E_NotADirectoryError}, {EISDIR, &E_IsADirectoryError}, {EINTR, &E_InterruptedError}, {ECHILD, &E_ChildProcessError}, {ESRCH, &E_ProcessLookupError}, {EPIPE, &E_BrokenPipeError}, {EAGAIN, &E_BlockingIOError},
 #ifdef _WIN32
-            {10035, &E_BlockingIOError}, {10036, &E_BlockingIOError}, {10037, &E_BlockingIOError}, {10053, &E_ConnectionAbortedError}, {10054, &E_ConnectionResetError}, {10058, &E_BrokenPipeError}, {10060, &E_TimeoutError}, {10061, &E_ConnectionRefusedError}, {10013, &E_PermissionError}, {10004, &E_InterruptedError}};
+            {138, &E_TimeoutError}, {10035, &E_BlockingIOError}, {10036, &E_BlockingIOError}, {10037, &E_BlockingIOError}, {10053, &E_ConnectionAbortedError}, {10054, &E_ConnectionResetError}, {10058, &E_BrokenPipeError}, {10060, &E_TimeoutError}, {10061, &E_ConnectionRefusedError}, {10013, &E_PermissionError}, {10004, &E_InterruptedError}};
 #else
             {EINPROGRESS, &E_BlockingIOError}, {EALREADY, &E_BlockingIOError}, {ESHUTDOWN, &E_BrokenPipeError}, {ETIMEDOUT, &E_TimeoutError}, {ECONNABORTED, &E_ConnectionAbortedError}, {ECONNRESET, &E_ConnectionResetError}, {ECONNREFUSED, &E_ConnectionRefusedError}};
 #endif
-        auto hit = M.find((int)a[0].i); if (hit != M.end()) s = hit->second;
+        auto hit = M.find((int)code); if (hit != M.end()) s = hit->second;
         if (s) c = s->as<ClassObj>();
     }
     const V *nw = c->core().neu, *in = c->core().init; V o;
@@ -338,7 +357,7 @@ bool try_getattr(const V& o, int id, V& out) {
             if (id == cl) { out = i->cls; return true; }
             if (id == dc && !c->slotted) { out = i->attrs.live(); return true; }
             if (c->is_exc && c->subof(E_UnicodeError.as<ClassObj>()) && T(i->payload).size() == 5) { static const int U[] = {intern("encoding"), intern("object"), intern("start"), intern("end"), intern("reason")}; for (int k = 0; k < 5; ++k) if (id == U[k]) { out = T(i->payload)[k]; return true; } }
-            if (c->is_exc) { if (id == ar) { out = i->payload; return true; } if (id == tb) { out = traceback_of(o); return true; } if (id == ID_cause || id == ID_ctx) { out = V::Nil(); return true; } static int sup = intern("__suppress_context__"); if (id == sup) { out = V::Bool(i->attrs.get(ID_cause)); return true; } auto& a = T(i->payload); if (id == val && c->subof(E_StopIteration.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } static int code = intern("code"); if (id == code && c->subof(E_SystemExit.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } if (c->subof(E_OSError.as<ClassObj>()) && a.size() == 2) { static int en = intern("errno"), se = intern("strerror"); if (id == en) { out = a[0]; return true; } if (id == se) { out = a[1]; return true; } }
+            if (c->is_exc) { if (id == ar) { out = i->payload; return true; } if (id == tb) { out = traceback_of(o); return true; } if (id == ID_cause || id == ID_ctx) { out = V::Nil(); return true; } static int sup = intern("__suppress_context__"); if (id == sup) { out = V::Bool(i->attrs.get(ID_cause)); return true; } auto& a = T(i->payload); if (id == val && c->subof(E_StopIteration.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } static int code = intern("code"); if (id == code && c->subof(E_SystemExit.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } if (c->subof(E_OSError.as<ClassObj>()) && a.size() >= 2 && a.size() <= 5) { static int en = intern("errno"), se = intern("strerror"); if (id == en) { out = a[0]; return true; } if (id == se) { out = a[1]; return true; } }
                 static int none_os[] = {intern("errno"), intern("strerror"), intern("filename"), intern("filename2")}, none_im[] = {intern("name"), intern("path")}, ms = intern("msg");
 #ifdef _WIN32
                 static int we = intern("winerror"); if (id == we && c->subof(E_OSError.as<ClassObj>())) { out = V::Nil(); return true; }

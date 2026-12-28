@@ -20,7 +20,7 @@ import tables
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap"}      # native modules linked only when used
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError"} | {"__import__"}
 GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen", "eval": "_pyexec", "exec": "_pyexec", "compile": "_pyexec"}      # builtins written in pylib
@@ -615,6 +615,11 @@ if sys.platform == "win32":
     "markdown.htmlparser": [("htmlparser = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(htmlparser)", "import html.parser as htmlparser")],
     # Signal handlers in Python are not supported: Ctrl+C ends the program at once.
     "concurrent.futures": [("def __getattr__(name):", "from concurrent.futures.thread import ThreadPoolExecutor\n\n\ndef __getattr__(name):")],
+    # The three functions CPython reaches through their address.
+    "ctypes": [("PyDLL(\"python dll\", None, _sys.dllhandle)", "PyDLL(\"python dll\", None, _exe_handle)"), ("from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr", "from _ctypes import _memmove_addr, _memset_addr, _string_at, _cast"),
+               ("from struct import calcsize as _calcsize", "from struct import calcsize as _calcsize\nfrom _ctypes import _exe_handle"),
+               ("_cast = PYFUNCTYPE(py_object, c_void_p, py_object, py_object)(_cast_addr)\n", ""), ("_string_at = PYFUNCTYPE(py_object, c_void_p, c_int)(_string_at_addr)\n", ""),
+               ("from _ctypes import _wstring_at_addr", "from _ctypes import _wstring_at"), ("    _wstring_at = PYFUNCTYPE(py_object, c_void_p, c_int)(_wstring_at_addr)\n", "")],
     "threading": [("def main_thread():", "import _viper\n_viper.at_shutdown(_shutdown)\n\n\ndef main_thread():")],
     "typing": [("import types\n", "import types\nimport _annoteval\n"), ("compile(arg_to_compile, '<string>', 'eval')", "_annoteval.parse(arg_to_compile)"),
                ("eval(self.__forward_code__, globalns, localns)", "_annoteval.run(self.__forward_code__, globalns, localns)")],
@@ -1193,8 +1198,6 @@ class Compiler:
     def installed(self, name):
         """Whether Python has the top-level package of `name`, even if Viper cannot translate it."""
         top = name.split(".")[0]
-        if top in ("_ctypes", "ctypes"):      # libraries try it and have an alternative
-            return False
         return self.find(top) is not None or top in sys.stdlib_module_names or importlib.util.find_spec(top) is not None
 
     def asyncgen(self, mod):

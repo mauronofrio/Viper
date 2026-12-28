@@ -1,11 +1,5 @@
 // Text encodings and memoryview. Charmap tables come from the building Python (see build.py).
 #include "gen_charmap.inc"
-struct MemObj : Obj {
-    V base, snap; int64_t off, n, step; bool ro, open = true;
-    MemObj(const V& b, int64_t o, int64_t k, int64_t s, bool r) : Obj(K_MEM), base(b), off(o), n(k), step(s), ro(r) {}
-    char& at(int64_t i) { auto& s = base.as<BytesObj>()->s; int64_t p = off + i * step; if (!open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (p < 0 || p >= (int64_t)s.size()) raise(E_IndexError, "memoryview: underlying buffer was resized"); return s[p]; }
-    std::string copy() { if (!open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (step == 1 && off + n <= (int64_t)base.as<BytesObj>()->s.size()) return base.as<BytesObj>()->s.substr(off, n); std::string r; for (int64_t i = 0; i < n; ++i) r += at(i); return r; }
-};
 static const V& mem_snap(const V& v) { auto m = v.as<MemObj>(); m->snap = bytes(m->copy()); return m->snap; }
 static int64_t mem_len(const V& v) { auto m = v.as<MemObj>(); if (!m->open) raise(E_ValueError, "operation forbidden on released memoryview object"); return m->n; }
 static V mem_get(const V& c, const V& k) {

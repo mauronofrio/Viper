@@ -6,6 +6,12 @@ def _getdiskusage(path): return _viper.disk_usage(path)
 def _getfinalpathname(path): return _viper.final_path(os.fspath(path))
 def _findfirstfile(path): return _viper.find_first(os.fspath(path))
 def readlink(path, *, dir_fd=None): return os.readlink(path)          # asked by ntpath while `os` is still loading
+def _getfullpathname(path):
+    path = path.__fspath__() if hasattr(path, "__fspath__") else path
+    return _viper.full_path(path.decode()).encode() if isinstance(path, bytes) else _viper.full_path(path)
+
+
+_LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, _LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x100, 0x1000
 def __getattr__(name): return getattr(os, name)
 
 
