@@ -200,7 +200,7 @@ static V obj_new(ClassObj* c, const Args& a) {                       // object._
     }
     InstObj* o = c->is_exc ? new ExcObj : new InstObj; V r(o); o->cls = V(c);
     if (c->is_exc) { if (!c->core().init) unicode_args(c, a.n); exc_args(o, a); }
-    else if (c->native_scalar || c->native == K_CPLX || c->native == K_ITER || c->native == K_STR || c->native == K_TUPLE || c->native == K_BYTES) { for (auto k : c->mro) if (k->builtin && k->ctor && k != C_object) { o->payload = k->ctor(a); break; } }
+    else if (c->native_scalar || c->native == K_CPLX || c->native == K_ITER || c->native == K_STR || c->native == K_TUPLE || c->native == K_BYTES) { for (auto k : c->mro) if (k->builtin && k->ctor && k != C_object) { o->payload = V(uw(k->ctor(a))); break; } }
     else if (c->native == K_PROP) o->payload = V(new PropObj); else if (c->native == K_DEQUE) o->payload = V(new DequeObj); else if (c->native == K_LIST) o->payload = list({}); else if (c->native == K_DICT) o->payload = dict(); else if (c->native == K_SET) { for (auto k : c->mro) if (k == C_frozenset) { o->payload = C_frozenset->ctor(a); return r; } o->payload = set_(); }
     return r;
 }
@@ -210,6 +210,7 @@ static void obj_init(const V& self, const Args& a) {                 // object._
     if (c->is_exc) { unicode_args(c, a.n); exc_args(o, a); return; }
     if (c->native == K_MODULE) { a.need(1, 2, "module"); o->attrs.put(intern("__name__"), a[0]); o->attrs.put(intern("__doc__"), a.opt(1, "doc").set() ? a.opt(1, "doc") : V::Nil()); return; }
     if (c->native == K_PROP) return prop_init(self, a);
+    if (c->native == K_STATICM || c->native == K_CLASSM) { a.need(1, 1, c->native == K_STATICM ? "staticmethod" : "classmethod"); o->payload = V(new WrapObj(c->native, a[0])); return; }
     if (c->native == K_DEQUE) return deque_init(o->payload.as<DequeObj>(), a);
     if (c->native == K_LIST) { L(o->payload).clear(); if (a.n) L(o->payload) = to_vec(a[0]); return; }
     if (c->native == K_DICT) { if (a.n) merge_dict(o->payload, a[0]); if (a.kw) for (auto& p : a.kw->v) o->payload.as<DictObj>()->put(name_val(p.first), p.second); return; }
@@ -236,8 +237,8 @@ static V instantiate(ClassObj* c, const Args& a) {
         auto hit = M.find((int)code); if (hit != M.end()) s = hit->second;
         if (s) c = s->as<ClassObj>();
     }
-    const V *nw = c->core().neu, *in = c->core().init; V o;
-    if (nw) { V f = nw->is(K_STATICM) ? nw->as<WrapObj>()->fn : *nw; std::vector<V> b; b.push_back(V(c)); b.insert(b.end(), a.a, a.a + a.n); V inf = in ? *in : V(); o = call(f, Args{b.data(), (int)b.size(), a.kw}); if (!o.is(K_INST) || !o.as<InstObj>()->c()->subof(c)) return o; if (!inf.set()) return o; }
+    const V *nw = c->core().neu, *in; V o;
+    if (nw) { V f = nw->is(K_STATICM) ? nw->as<WrapObj>()->fn : *nw; std::vector<V> b; b.push_back(V(c)); b.insert(b.end(), a.a, a.a + a.n); o = call(f, Args{b.data(), (int)b.size(), a.kw}); if (!o.is(K_INST) || !o.as<InstObj>()->c()->subof(c)) return o; c = o.as<InstObj>()->c(); if (!c->core().init) return o; }
     else o = obj_new(c, a);
     in = c->core().init;
     if (in) { V f = *in; V sb[8]; std::vector<V> hb; V* b = sb; if (a.n + 1 > 8) { hb.resize(a.n + 1); b = hb.data(); } b[0] = o; for (int i = 0; i < a.n; ++i) b[i + 1] = a.a[i]; V r = f.is(K_FUNC) || f.is(K_NATIVE) ? call(f, Args{b, a.n + 1, a.kw}) : call(bind_attr(f, o), a); if (!r.none()) raise(E_TypeError, "__init__() should return None, not '" + tname(r) + "'"); }
@@ -386,6 +387,7 @@ bool try_getattr(const V& o, int id, V& out) {
                 if ((c->subof(E_NameError.as<ClassObj>()) && id == none_im[0])) { out = V::Nil(); return true; }
                 if (c->subof(E_ImportError.as<ClassObj>())) { for (int x : none_im) if (id == x) { out = V::Nil(); return true; } if (id == ms) { out = a.size() == 1 ? a[0] : V::Nil(); return true; } }
             }
+            if (i->payload.is(K_STATICM) || i->payload.is(K_CLASSM)) { static int part[] = {intern("__func__"), intern("__wrapped__"), intern("__name__"), intern("__qualname__"), intern("__doc__"), intern("__module__")}; for (int k : part) if (id == k) return try_getattr(i->payload, id, out); }
             if (i->payload.is(K_PROP)) { static int part[] = {intern("fget"), intern("fset"), intern("fdel")}; for (int k : part) if (id == k) return try_getattr(i->payload, id, out); }
             if (!c->is_exc && i->payload.set() && kind_method(i->payload, id)) { out = V(new BoundObj(keeps_self(id, i->payload) ? o : i->payload, V(new NativeObj(name_str(id).c_str(), native_method(i->payload, id))))); return true; }
             if (i->payload.set() && (is_num(i->payload) || i->payload.is(K_CPLX))) { static int part[] = {intern("real"), intern("imag"), intern("numerator"), intern("denominator")}; for (int k : part) if (id == k && try_getattr(i->payload, id, out)) return true; }
@@ -611,7 +613,7 @@ WeakObj::~WeakObj() { if (!target) return; auto r = weaks().equal_range(target);
 static void clear_weak(Obj* o) {
     auto r = weaks().equal_range(o); if (r.first == r.second) return; std::vector<std::pair<V, V>> cbs;
     for (auto i = r.first; i != r.second; ++i) { i->second->target = nullptr; --weak_n; if (i->second->cb.set() && !i->second->cb.none()) cbs.push_back({i->second->cb, i->second->owner ? V(i->second->owner) : V::Nil()}); }
-    weaks().erase(o); for (auto& c : cbs) try { callv(c.first, c.second); } catch (PyExc&) {}
+    weaks().erase(o); if (cbs.empty()) return; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); for (auto& c : cbs) try { callv(c.first, c.second); } catch (PyExc&) { tb_on = false; }
 }
 void destroy(Obj* o) {
     if (o->kind == K_INST) {

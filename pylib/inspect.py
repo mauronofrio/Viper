@@ -201,7 +201,34 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False):
 def currentframe(): return None
 def stack(context=1): return []
 def trace(context=1): return []
-def getfile(object): raise TypeError("source files are not available in a program compiled by Viper")
+def getfile(object):
+    """The path the file would have next to the program; the file itself is not there."""
+    if ismodule(object):
+        if getattr(object, "__file__", None):
+            return object.__file__
+        raise TypeError(f"{object!r} is a built-in module")
+    if isclass(object):
+        path = getattr(sys.modules.get(object.__module__), "__file__", None)
+        if path:
+            return path
+        if object.__module__ == "__main__":
+            raise OSError("source code not available")
+        raise TypeError(f"{object!r} is a built-in class")
+    if ismethod(object):
+        object = object.__func__
+    if isfunction(object):
+        path = getattr(sys.modules.get(object.__module__), "__file__", None) or ""
+        name = object.__code__.co_filename
+        return path if path.replace("\\", "/").rsplit("/", 1)[-1] == name else name
+    if istraceback(object):
+        object = object.tb_frame
+    if isframe(object):
+        object = object.f_code
+    if iscode(object):
+        return object.co_filename
+    raise TypeError(f"module, class, method, function, traceback, frame, or code object was expected, got {type(object).__name__}")
+
+
 def getsourcefile(object): return None
 def getsource(object): raise OSError("could not get source code")
 def getsourcelines(object): raise OSError("could not get source code")

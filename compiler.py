@@ -14,6 +14,7 @@ import json
 import re
 import sys
 import sysconfig
+import types
 from pathlib import Path
 
 import tables
@@ -813,9 +814,11 @@ class MissingPackage(CompileError):
 class Compiler:
     def __init__(self, main_path, search=None, packages=None):
         self.main_path = Path(main_path).resolve()
-        self.search = [self.main_path.parent] + [Path(p).resolve() for p in (search or [])]
+        given = [Path(p).resolve() for p in (search or [])]
+        installed = [p for p in given if next(p.glob("*.dist-info"), None)]      # a folder where pip installs is one of packages, not of the user's modules
+        self.search = [self.main_path.parent] + [p for p in given if p not in installed]
         self.external = [Path(p) for p in dict.fromkeys(
-            [*(packages or ()), sysconfig.get_path("purelib"), sysconfig.get_path("platlib"), sysconfig.get_path("stdlib")]) if p]
+            [*installed, *(packages or ()), sysconfig.get_path("purelib"), sysconfig.get_path("platlib"), sysconfig.get_path("stdlib")]) if p]
         self.modules, self.order = {}, []
         self.n = 0
         self.attr_stores = set()
@@ -825,7 +828,7 @@ class Compiler:
         self.loading = []
         self.mentioned = {"keys", "write"}                       # the runtime itself calls these: dict(x), print(file=x)
         self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
-        self.binary, self.dists = {}, {}
+        self.binary, self.dists, self.named, self.sites = {}, {}, set(), set()
         self.failed, self.full_opt, self.eval_ann = {}, False, False
         self.absent, self.lacking, self.evaluating = {}, set(), set()
         self.waiting_for_user, self.user_words = {}, set()      # as `waiting`, but for words of the user's program only
@@ -977,8 +980,11 @@ class Compiler:
         if ("importlib.resources" in src or "get_data(" in src or "__file__" in src) and mod.package and not stdlib and self.external_module(mod):
             top = mod.path.parent
             for f in sorted(top.rglob("*")):
-                if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed") and "__pycache__" not in f.parts:
+                if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed", ".po") and "__pycache__" not in f.parts:
                     self.resources[f"{mod.package.replace('.', '/')}/{f.relative_to(top).as_posix()}"] = f
+                    self.template_words(f)
+        if not self.external_module(mod) and re.search(r"^\s*(?:from|import)\s+(?:flask|django|jinja2)\b", src, re.M):
+            self.site_files(mod, embed=not re.search(r"^\s*(?:from|import)\s+jinja2\b", src, re.M))
         if mod.name == "zoneinfo._common" and importlib.util.find_spec("tzdata"):      # the time zones, as `pip install tzdata` brought them
             top = Path(importlib.util.find_spec("tzdata").origin).parent
             for f in [top / "zones", *(top / "zoneinfo").rglob("*")]:
@@ -992,6 +998,28 @@ class Compiler:
                 self.mention("getregentry")
         if not stdlib and "_cjkcodecs" not in self.preload and words & cjk_names() and attempt("_cjkcodecs"):
             self.preload.append("_cjkcodecs")
+
+    def template_words(self, path):
+        """What a template uses can be used."""
+        if path.suffix in (".html", ".htm", ".txt", ".xml", ".jinja", ".jinja2", ".j2", ".tmpl", ".svg", ".js"):
+            for part in re.findall(r"\{\{.*?\}\}|\{%.*?%\}", path.read_text("utf-8", "replace"), re.S):
+                for word in re.findall(r"[A-Za-z_]\w*", part):
+                    self.mention(word)
+
+    def site_files(self, mod, embed=True):
+        """The templates and the static files of a site, next to the modules of the user that make it."""
+        top = mod.path.parent
+        files = [f for d in ("templates", "jinja2", "static", "locale", "fixtures") for f in sorted((top / d).rglob("*")) if f.is_file()]
+        if top in self.sites or not files:
+            return
+        self.sites.add(top)
+        for f in files:
+            self.template_words(f)
+        if embed and sum(f.stat().st_size for f in files) > 50_000_000:
+            self.warnings.append(f"{top}: more than 50 MB of templates and static files: they are not embedded, ship them next to the program")
+        elif embed:
+            for f in files:
+                self.resources["/".join([*(mod.package.split(".") if mod.package else ()), f.relative_to(top).as_posix()])] = f
 
     def distributions(self):
         """(name, .dist-info folder, top-level modules) of the packages that are part of the program."""
@@ -1026,12 +1054,69 @@ class Compiler:
         tops = re.findall(r"^(?:from|import) (\w+)", path.read_text("utf-8", "replace"), re.M)
         return any(t == leaf.strip("_") and t not in sys.stdlib_module_names for t in tops)
 
+    def wait(self, mod, word, name, table=None):
+        """Loads the module `name` once `word` is mentioned."""
+        node = ast.Import([ast.alias(name)], lineno=1, col_offset=0, end_lineno=1, end_col_offset=0)
+        (self.waiting if table is None else table).setdefault(word, []).append((mod, ast.If(ast.Constant(True), [node], [], lineno=1, col_offset=0)))
+
+    def named_module(self, mod, text):
+        """A string with the name of a module, or of something in it, for a package that imports by name: "django.middleware.common.CommonMiddleware".
+
+        The words waited for are "import" and "import <package>": `wait_dynamic` mentions them for the packages that do so.
+        """
+        if text in self.named or not re.fullmatch(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)+", text):
+            return
+        parts, own = text.split("."), not self.external_module(mod)
+        if parts[0] in sys.stdlib_module_names or not own and (self.is_stdlib(mod) or parts[0] != mod.name.split(".")[0]):
+            return
+        word, k = "import" if own else "import " + parts[0], len(parts)
+        while k and not self.find(".".join(parts[:k])):
+            k -= 1
+        name = ".".join(parts[:k])
+        if not k or name == mod.name:
+            return
+        self.named.add(text)
+        self.wait(mod, word, name)
+        self.waiting[word].append((mod, ast.Tuple([ast.Name(x) for x in parts[k:]])))
+        path, is_pkg = self.find(name)
+        if is_pkg and k == len(parts):                  # import_module("%s.base" % name)
+            for f in path.parent.glob("*.py"):
+                if f.stem != "__init__":
+                    self.wait(mod, "import ." + f.stem, f"{name}.{f.stem}")
+
+    def django_app(self, mod, name):
+        """What Django looks for by itself in an application."""
+        while name and not self.find(name):
+            name = name.rpartition(".")[0]
+        if name and not self.find(name)[1]:             # "shop.apps.ShopConfig"
+            name = name.rpartition(".")[0]
+        if not name or ("app", name) in self.named:
+            return
+        self.named.add(("app", name))
+        top = self.find(name)[0].parent
+        for f in sorted(top.rglob("*")):
+            if any(top.is_relative_to(b) for b in self.external) and f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".po") and "__pycache__" not in f.parts:
+                self.resources[f"{name.replace('.', '/')}/{f.relative_to(top).as_posix()}"] = f
+                self.template_words(f)
+            if f.suffix != ".py":
+                continue
+            parts = f.relative_to(top).with_suffix("").parts
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+            if not parts or name != "django.templatetags" and parts[0] not in ("locale",) * (name == "django.conf") + ("apps", "models", "admin", "templatetags", "migrations", "management"):
+                continue
+            word = "autodiscover" if parts[0] == "admin" else parts[-1] if name.startswith("django.") and parts[0] in ("management", "migrations") else "import"
+            if parts[0] == "management" and len(parts) == 3:        # call_command("migrate")
+                self.wait(mod, parts[-1], ".".join((name, *parts)), self.waiting_for_user)
+            self.wait(mod, "execute_from_command_line" if parts[0] == "management" else "migrate" if word != "import" and parts[0] == "migrations" else word, ".".join((name, *parts)))
+
     def wait_dynamic(self, mod, src):
         """Modules imported by a name made at run time: loaded once the part of the name that varies, or the key of the table, is mentioned."""
-        def wait(word, name, table=self.waiting):
-            node = ast.Import([ast.alias(name)], lineno=1, col_offset=0, end_lineno=1, end_col_offset=0)
-            table.setdefault(word, []).append((mod, ast.If(ast.Constant(True), [node], [], lineno=1, col_offset=0)))
-        if "import_module(" in src or "__import__(" in src:
+        def wait(word, name, table=None):
+            self.wait(mod, word, name, table)
+        if "import_module(" in src or "__import__(" in src or "import_string(" in src:
+            self.mentioned.update(("import", "import " + mod.name.split(".")[0]))
+            self.mentioned.update("import ." + x for x in re.findall(r"""import_module\(\s*f?["'](?:%s|\{\w+\})\.(\w+)["']""", src))
             heads = {c.value for c in ast.walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str) and re.fullmatch(r"[\w.]*\w\.", c.value)
                      and c.value.split(".")[0] in ("", mod.name.split(".")[0])}
             for c in ast.walk(mod.tree):                # import_module("pkg.readers." + name), import_module(f"pkg._{name}")
@@ -1112,6 +1197,7 @@ class Compiler:
                 if n.attr in ("eval", "exec") and isinstance(n.value, ast.Name) and n.value.id == "builtins":
                     self.written_builtin(mod, n.attr)
             elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                self.named_module(mod, n.value)
                 if not self.external_module(mod):
                     self.user_words.add(n.value)
                 if n.value.isidentifier():
@@ -1125,6 +1211,15 @@ class Compiler:
                         self.mention(x)
                 elif "%s" in n.value and n.value.split("%s")[0].isidentifier() and n.value.split("%s")[0].endswith("_") and len(n.value.split("%s")[0]) > 2:
                     self.prefixes.add(n.value.split("%s")[0])
+            if isinstance(n, (ast.Assign, ast.AugAssign, ast.keyword)) and not self.external_module(mod):
+                target = n.arg if isinstance(n, ast.keyword) else getattr(n.targets[0] if isinstance(n, ast.Assign) else n.target, "id", None)
+                if target == "INSTALLED_APPS":
+                    self.django_app(mod, "django.core")
+                    self.django_app(mod, "django.conf")
+                    self.django_app(mod, "django.templatetags")
+                    for c in ast.walk(n.value):
+                        if isinstance(c, ast.Constant) and isinstance(c.value, str):
+                            self.django_app(mod, c.value)
             if isinstance(n, (ast.Import, ast.ImportFrom)):
                 for a in n.names:
                     if a.asname not in (None, a.name) or not self.external_module(mod):      # a library that only passes a function on does not use it
@@ -1986,7 +2081,7 @@ class Compiler:
         self.infos.append(f"static const FuncInfo fi_{s.uid}{{{cstr(n.name)}, fn_{s.uid}, {len(pos)}, {len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, "
                           f"0, {cstr(self.qualname(n.name))}, {cstr(self.shown_name(self.mod))}, file_ | {n.lineno}}};")
         value = lambda d: "V()" if d is None else self.const(d.value) if isinstance(d, ast.Constant) else "V::Nil()"
-        return self.tmp(f"mkfunc(&fi_{s.uid}, [](const V*) -> V {{ return left_out(); }}, {{{', '.join(map(value, a.defaults))}}}, {{{', '.join(map(value, a.kw_defaults))}}})")
+        return self.tmp(f"mkfunc(&fi_{s.uid}, [](const V*) -> V {{ return left_out({cstr(n.name)}); }}, {{{', '.join(map(value, a.defaults))}}}, {{{', '.join(map(value, a.kw_defaults))}}})")
 
     def make_function(self, n, name, body):
         a, s = n.args, self.mod.scopes[n]
@@ -2639,9 +2734,10 @@ class Compiler:
         if "__annotations__" in m.scope.bound:
             self.emit(f"{self.gvar('__annotations__')} = dict();")
         self.stmts(m.tree.body)
-        if m.path.parent == PYLIB and self.written_in_c(m.name):
+        if m.path.is_relative_to(PYLIB):
+            c = self.written_in_c(m.name)
             for st in m.tree.body:
-                if isinstance(st, ast.FunctionDef) and st.name in m.scope.bound and not st.decorator_list:
+                if isinstance(st, ast.FunctionDef) and st.name in m.scope.bound and not st.decorator_list and (c is None or st.name in c):
                     self.emit(f"c_function({self.gvar(st.name)});")
         for name in m.scope.bound:
             self.protos.append(f"static V {self.gvar(name)};")
@@ -2666,11 +2762,16 @@ class Compiler:
 
     @staticmethod
     def written_in_c(name):
+        """The functions of a standard module that are written in C, None if all are."""
+        if name.split(".")[0] not in sys.stdlib_module_names:
+            return ()
         try:
-            spec = importlib.util.find_spec(name)
-        except (ImportError, ValueError):
-            return False
-        return spec is not None and (spec.origin == "built-in" or str(spec.origin).endswith((".pyd", ".so")))
+            m = importlib.import_module(name)
+        except ImportError:
+            return ()
+        if not str(getattr(m, "__file__", "")).endswith(".py"):
+            return None
+        return {k for k, v in vars(m).items() if isinstance(v, (types.BuiltinFunctionType, type))}
 
     def imp(self, m):
         return "imp_" + cname(self.modname(m))
@@ -2695,7 +2796,7 @@ class Compiler:
                "static void program() {", f"    using namespace vp; using namespace vpu; python_version({', '.join(map(str, sys.version_info[:3]))});"]
         out += [f'    add_native("{x}", mod{x});' for x in exts]
         if dynamic:
-            out += [f"    add_compiled({cstr(m.name)}, {self.imp(m)});" for m in self.order]
+            out += [f"    add_compiled({cstr(m.name)}, {self.imp(m)}, {0 if not m.is_pkg else 1 if m.path.is_file() else 2});" for m in self.order]
         if "importlib.metadata" in self.modules:
             self.package_metadata()
         for name, path in self.resources.items():

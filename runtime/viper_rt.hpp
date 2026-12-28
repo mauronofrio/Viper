@@ -462,9 +462,9 @@ void prepare_class(const char* name, const std::vector<V>& bases, AttrMap& ns, c
 V make_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const Cell* cell, const KW& kw);
 V super_(const V& cls, const V& self);
 V absent(const char* name);                        // module (or name in it) that could not be translated
-V left_out();                      // library function the compiler found unused
+V left_out(const char* name);                      // library function the compiler found unused
 void add_native(const char* name, V (*make)());     // modules of linked extensions
-void add_compiled(const char* name, const V& (*get)());   // translated modules, for importlib
+void add_compiled(const char* name, const V& (*get)(), int package);   // translated modules, for importlib; package: 1 with an __init__.py, 2 without
 void add_resource(const char* name, std::string data);     // package data files
 V native_module(const char* name);                 // UNDEF if unknown
 void add_module(const V& m);                        // in sys.modules

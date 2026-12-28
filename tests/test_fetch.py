@@ -127,6 +127,28 @@ class Gaps(Base):
                        "try: version('nothing')\nexcept PackageNotFoundError as e: print(e, e.name)\n", "--fetch")
         self.assertEqual(r.stdout, "1.0 vipertest_gap {'one': 'hello'} {'vipertest_gap': ['vipertest_gap']}\nNo package metadata was found for nothing nothing\n", r.stderr)
 
+    def test_modules_named_in_strings(self):
+        """Frameworks are told by name what to load: "package.module", "package.module.Class", the "base" module of a package."""
+        self.package(__init__="from importlib import import_module\nDEFAULT = 'vipertest_gap.first.make'\ndef load(path):\n    m, _, a = path.rpartition('.')\n    return getattr(import_module(m), a)()\n"
+                              "def base(name): return import_module('%s.base' % name).NAME\n",
+                     first="def make(): return 'first'\n", second="def make(): return 'second'\n", third="def make(): return 'third'\n")
+        with zipfile.ZipFile(self.dir / "wheels" / "vipertest_gap-1.0-py3-none-any.whl", "a") as z:
+            z.writestr("vipertest_gap/db/__init__.py", "")
+            z.writestr("vipertest_gap/db/base.py", "NAME = 'db'\n")
+        (self.dir / "app" / "mine.py").write_text("def make(): return 'mine'\n", encoding="utf-8")
+        r = self.viper("import vipertest_gap as g\nprint(g.load(g.DEFAULT), g.load('vipertest_gap.second.make'), g.load('mine.make'), g.base('vipertest_gap.db'))\n"
+                       "try: g.load('vipertest_gap.' + 'third.make')\nexcept ModuleNotFoundError as e: print(e)\n", "--fetch")
+        self.assertEqual(r.stdout, "first second mine db\nNo module named 'vipertest_gap.third'\n", r.stderr)
+
+    def test_folder_of_installed_packages(self):
+        """-I with a folder made by pip install --target: its modules are a library's, so the odd import in them does not stop the build."""
+        site = self.dir / "site"
+        site.mkdir()
+        (site / "vipertest_lib-1.0.dist-info").mkdir()
+        (site / "vipertest_lib.py").write_text("import sys\nNEW = sys.version_info >= (3, 99)\nif NEW:\n    import vipertest_future\ndef f(): return 'ok'\n", encoding="utf-8")
+        r = self.viper("import vipertest_lib\nprint(vipertest_lib.f())\n", "-I", site)
+        self.assertEqual((r.stdout, r.returncode), ("ok\n", 0), r.stderr)
+
     def test_data_files_of_the_standard_library_are_left_out(self):
         sys.path.insert(0, str(ROOT))
         import compiler

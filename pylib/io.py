@@ -1,4 +1,5 @@
 import _viper
+import abc as _abc
 
 SEEK_SET, SEEK_CUR, SEEK_END = 0, 1, 2
 DEFAULT_BUFFER_SIZE = 8192
@@ -15,7 +16,7 @@ def text_encoding(encoding, stacklevel=2):
     return "utf-8" if encoding is None else encoding
 
 
-class IOBase:
+class _IOBase:
     closed = False
 
     def close(self):
@@ -93,7 +94,7 @@ class IOBase:
             self.write(x)
 
 
-class RawIOBase(IOBase):
+class _RawIOBase(_IOBase):
     def read(self, size=-1):
         if size is None or size < 0:
             return self.readall()
@@ -110,7 +111,7 @@ class RawIOBase(IOBase):
             parts.append(b)
 
 
-class BufferedIOBase(IOBase):
+class _BufferedIOBase(_IOBase):
     def detach(self): raise UnsupportedOperation("detach")
 
     def readinto(self, b):
@@ -124,11 +125,11 @@ class BufferedIOBase(IOBase):
         return len(data)
 
 
-class TextIOBase(IOBase):
+class _TextIOBase(_IOBase):
     encoding = errors = newlines = None
 
 
-class FileIO(RawIOBase):
+class FileIO(_RawIOBase):
     """Really a native object; only subclasses are made of this."""
     def __new__(cls, file=None, mode="r", closefd=True, opener=None, *args, **kwargs):
         return _raw(file, mode, closefd, opener) if cls is FileIO else super().__new__(cls)
@@ -173,7 +174,7 @@ def _raw(file, mode, closefd, opener):
     return _open(file, mode if "b" in mode else mode + "b", 0, closefd=closefd, opener=opener)
 
 
-class _Buffered(BufferedIOBase):
+class _Buffered(_BufferedIOBase):
     def __init__(self, raw, buffer_size=DEFAULT_BUFFER_SIZE):
         if buffer_size <= 0:
             raise ValueError("invalid buffer size")
@@ -352,7 +353,7 @@ class BufferedWriter(_Buffered):
 class BufferedRandom(BufferedReader): pass
 
 
-class BufferedRWPair(BufferedIOBase):
+class BufferedRWPair(_BufferedIOBase):
     def __init__(self, reader, writer, buffer_size=DEFAULT_BUFFER_SIZE):
         self.reader, self.writer = BufferedReader(reader, buffer_size), BufferedWriter(writer, buffer_size)
 
@@ -455,7 +456,7 @@ class _Memory:
     def seekable(self): return True
 
 
-class StringIO(_Memory, TextIOBase):
+class StringIO(_Memory, _TextIOBase):
     encoding = errors = None
     line_buffering = False
     _closed_text = "I/O operation on closed file"
@@ -525,7 +526,7 @@ class StringIO(_Memory, TextIOBase):
         return super().seek(pos, whence)
 
 
-class BytesIO(_Memory, BufferedIOBase):
+class BytesIO(_Memory, _BufferedIOBase):
     _view = None
 
     def __init__(self, initial_bytes=b""):
@@ -586,7 +587,7 @@ class BytesIO(_Memory, BufferedIOBase):
     read1 = _Memory.read
 
 
-class TextIOWrapper(TextIOBase):
+class TextIOWrapper(_TextIOBase):
     def __new__(cls, buffer=None, encoding=None, errors=None, newline=None, line_buffering=False, write_through=False, *args, **kwargs):
         if cls is TextIOWrapper and _viper.file_layer(buffer) == 2:
             return _viper.file_text(buffer, "utf-8" if encoding in (None, "locale") else encoding, errors or "strict", newline, line_buffering, write_through)
@@ -713,6 +714,18 @@ class TextIOWrapper(TextIOBase):
                 self.flush()
             finally:
                 self.buffer.close()
+
+
+# The classes above are written in C in CPython; these are the ones to derive from, and to register others in.
+class IOBase(_IOBase, metaclass=_abc.ABCMeta): pass
+class RawIOBase(_RawIOBase, IOBase): pass
+class BufferedIOBase(_BufferedIOBase, IOBase): pass
+class TextIOBase(_TextIOBase, IOBase): pass
+
+
+for _base, _types in ((RawIOBase, (FileIO,)), (BufferedIOBase, (BytesIO, BufferedReader, BufferedWriter, BufferedRandom, BufferedRWPair)), (TextIOBase, (StringIO, TextIOWrapper))):
+    for _t in _types:
+        _base.register(_t)
 
 
 class IncrementalNewlineDecoder:

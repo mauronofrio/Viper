@@ -339,10 +339,10 @@ std::string repr(const V& v) {
         case K_NATIVE: return std::string("<built-in function ") + v.as<NativeObj>()->name + ">";
         case K_BOUND: { auto b = v.as<BoundObj>(); if (b->fn.is(K_NATIVE)) return "<built-in method " + std::string(b->fn.as<NativeObj>()->name) + " of " + tname(b->self) + " object at " + addr(b->self) + ">"; static int id = intern("__qualname__"); V q; return "<bound method " + (try_getattr(b->fn, id, q) ? to_str(q) : std::string("?")) + " of " + repr(b->self) + ">"; }
         case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); auto c = v.as<ClassObj>(); return "<class '" + (c->builtin && !c->module.set() ? "" : (c->module.set() ? to_str(c->module) : std::string("__main__")) + ".") + (c->qual.empty() ? c->name : c->qual) + "'>"; }
-        case K_NOTIMPL: return "NotImplemented"; case K_ELLIPSIS: return "Ellipsis"; case K_MODULE: return "<module '" + v.as<ModuleObj>()->name + "'>";
+        case K_NOTIMPL: return "NotImplemented"; case K_ELLIPSIS: return "Ellipsis"; case K_MODULE: { static int fi = intern("__file__"); V f; std::string s = "<module '" + v.as<ModuleObj>()->name + "'"; if (try_getattr(v, fi, f) && f.is(K_STR)) return s + " from " + repr(f) + ">"; const auto& n = v.as<ModuleObj>()->name; return s + (n == "sys" || n == "math" || n == "builtins" || n == "time" ? " (built-in)>" : ">"); }
         case K_VIEW: { static const char* N[] = {"dict_keys([", "dict_values([", "dict_items(["}; return N[v.as<ViewObj>()->what] + join_repr(to_vec(v)) + "])"; }
         case K_INST: {
-            V r; if (user_dunder(v, "__repr__", r)) { if (!r.is(K_STR)) raise(E_TypeError, "__repr__ returned non-string (type " + tname(r) + ")"); return S(r); }
+            V r; if (user_dunder(v, "__repr__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__repr__ returned non-string (type " + tname(r) + ")"); return S(uw(r)); }
             auto c = v.as<InstObj>()->c(); const V& p = v.as<InstObj>()->payload;
             if (c->is_exc) return c->name + "(" + join_repr(T(p)) + ")";
             if (p.is(K_DEQUE)) return deque_repr(p, c->name, g.again); if (p.set()) return p.is(K_SET) ? c->name + "(" + (p.as<SetObj>()->used ? repr(copy_set(p, false)) : "") + ")" : repr(p);

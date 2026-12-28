@@ -89,7 +89,7 @@ static std::string enc_native(const std::string& k) {
 static const Hook* find_hook(const std::string& key) {
     auto i = hooks().find(key); if (i != hooks().end()) return &i->second;
     auto j = compiled().find("encodings." + key); if (j == compiled().end()) return nullptr;     // translated standard codec: idna, punycode
-    V info = callm(j->second(), intern("getregentry")); return &(hooks()[key] = Hook{getattr(info, intern("encode")), getattr(info, intern("decode")), to_str(getattr(info, intern("name")))});
+    V info = callm(j->second.get(), intern("getregentry")); return &(hooks()[key] = Hook{getattr(info, intern("encode")), getattr(info, intern("decode")), to_str(getattr(info, intern("name")))});
 }
 static void dec_escape(Dec& d, const std::string& s, bool raw) {      // unicode-escape and raw-unicode-escape
     int64_t n = s.size();
