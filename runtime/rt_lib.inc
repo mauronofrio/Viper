@@ -665,8 +665,18 @@ static V chain_class() {
     c = V(k); k->module = str("itertools"); iter_classes()["itertools.chain"] = k; auto f = new NativeObj("from_iterable", FN { a.need(2, 2, "from_iterable"); a.nokw("from_iterable"); V r = callv(a[0]); uw(r).as<ChainIter>()->src = iter(a[1]); return r; }); f->meth = true;
     k->attrs.put(intern("from_iterable"), V(new WrapObj(K_CLASSM, V(f)))); ++class_ver; return c;
 }
+static V lru_call(const Args& a) {                                    // _lru_cache_wrapper.__call__ of pylib/_functools.py
+    static const int F = intern("_f"), MAX = intern("_max"), TYPED = intern("_typed"), CACHE = intern("_cache"), HITS = intern("_hits"), MISSES = intern("_misses"), SLOW = intern("_call"); auto& at = a[0].as<InstObj>()->attrs;
+    V *max = at.get(MAX), *typed = at.get(TYPED), *cache = at.get(CACHE); const bool kw = a.kw && !a.kw->v.empty();
+    if (kw || !typed || truth(*typed) || !max || !(max->none() || (max->t == INT && max->i > 0)) || !cache || !cache->is(K_DICT)) { V f = getattr(a[0], SLOW); return call(f, Args{a.a + 1, a.n - 1, a.kw}); }
+    V self = a[0], keep = *cache, key = a.n == 2 && (a[1].t == INT || a[1].is(K_STR)) ? a[1] : tuple(std::vector<V>(a.a + 1, a.a + a.n)), limit = *max; auto d = keep.as<DictObj>(); auto add = [&](int id) { V n = V::Int(1); if (V* x = at.get(id)) n = vp::add(*x, n); at.put(id, n); };
+    if (V* p = d->get(key)) { V r = *p; add(HITS); if (!limit.none() && d->live > 1) { size_t i = d->es.size(); while (i && !d->es[i - 1].k.set()) --i; if (!i || !is_same(d->es[i - 1].k, key)) { V k = key; int64_t e = d->find(key, hash(key)); if (e >= 0) k = d->es[e].k; d->erase(key); d->put(k, r); } } return r; }       // the most recent one goes last
+    add(MISSES); V f = *at.get(F), r = call(f, Args{a.a + 1, a.n - 1, nullptr});
+    if (!limit.none() && d->live >= limit.i && !d->get(key)) { size_t i = 0; while (i < d->es.size() && !d->es[i].k.set()) ++i; if (i < d->es.size()) { V k = d->es[i].k; d->erase(k); } }
+    d->put(key, r); return r;
+}
 static V mod_viper() {                                                 // hooks for pylib
-    V m = new_module("_viper", {}); m.as<ModuleObj>()->attrs.put(intern("chain"), chain_class());
+    V m = new_module("_viper", {}); m.as<ModuleObj>()->attrs.put(intern("chain"), chain_class()); { auto f = new NativeObj("__call__", lru_call); f->meth = true; m.as<ModuleObj>()->attrs.put(intern("lru_call"), V(f)); }
     mfn(m, "isinst", FN { return V::Bool(issub(class_of(a[0]), a[1].as<ClassObj>())); }); mfn(m, "issub", FN { return V::Bool(issub(a[0].as<ClassObj>(), a[1].as<ClassObj>())); });
     mfn(m, "abc_check", FN { if (!a[1].is(K_CLASS)) raise(E_TypeError, "issubclass() arg 1 must be a class"); return V::Bool(abc_check(a[0].as<ClassObj>(), a[1])); });
     mfn(m, "new_code", FN { static std::deque<std::string> keep; keep.push_back(to_str(a[0])); keep.push_back(to_str(a[1])); return code_object(keep[keep.size() - 2].c_str(), keep.back().c_str(), (int)index_of(a[2]), nullptr); });

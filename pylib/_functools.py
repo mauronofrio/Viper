@@ -95,7 +95,9 @@ class _lru_cache_wrapper:
         self._f, self._max, self._typed, self._info = user_function, maxsize, typed, cache_info_type
         self._cache, self._hits, self._misses = {}, 0, 0
 
-    def __call__(self, /, *args, **kwargs):
+    __call__ = _viper.lru_call                    # the calls without keywords and `typed`; the others come here
+
+    def _call(self, /, *args, **kwargs):
         key = (args, _missing, *kwargs.items()) if kwargs else args
         if self._typed:
             key = (key, tuple([type(a) for a in args]), tuple([type(a) for a in kwargs.values()]))
@@ -140,3 +142,5 @@ class _lru_cache_wrapper:
 _lru_cache_wrapper.__module__ = "functools"
 for _f in (reduce, cmp_to_key):
     _viper.nobind(_f)
+
+_lru_cache_wrapper._call                          # asked for by _viper.lru_call: named here, or it would be left out

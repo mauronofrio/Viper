@@ -98,6 +98,15 @@ V mod_sqlite() {
     def(m, "parameters", FN { auto s = st(a[0]); std::vector<V> r; for (int i = 1, n = q_bind_parameter_count(s); i <= n; ++i) { auto p = q_bind_parameter_name(s, i); r.push_back(p ? str(p) : V::Nil()); } return tuple(std::move(r)); });
     def(m, "columns", FN { auto s = st(a[0]); std::vector<V> r; for (int i = 0, n = q_column_count(s); i < n; ++i) { auto t = q_column_decltype(s, i); r.push_back(tuple({str(q_column_name(s, i)), t ? str(t) : V::Nil()})); } return list(std::move(r)); });
     // row(statement, text as bytes) ; raw(statement) gives every column as bytes or None
+    def(m, "rows", FN {                            // (statement at a row, list, how many or 0) -> what the last step said
+        auto s = st(a[0]); V keep = a[0], out = a[1]; int64_t limit = integer(a[2]); int n = q_column_count(s), code = 100;
+        for (int64_t k = 0; code == 100 && (!limit || k < limit); ++k) {
+            std::vector<V> r; r.reserve(n);
+            for (int i = 0; i < n; ++i) switch (q_column_type(s, i)) { case 1: r.push_back(V::Int(q_column_int64(s, i))); break; case 2: r.push_back(V::Flt(q_column_double(s, i))); break;
+                case 3: { auto p = (const char*)q_column_text(s, i); std::string t(p, q_column_bytes(s, i)); if (!utf8_ok(t)) return V::Int(100); r.push_back(str(std::move(t))); break; } case 4: { auto p = q_column_blob(s, i); r.push_back(blob(p, q_column_bytes(s, i))); break; } default: r.push_back(V::Nil()); }
+            out.as<ListObj>()->v.push_back(tuple(std::move(r))); { Away w; code = q_step(s); }
+        }
+        return V::Int(code); });
     def(m, "row", FN { auto s = st(a[0]); bool rawtext = truth(a[1]); int n = q_column_count(s); std::vector<V> r; r.reserve(n);
         for (int i = 0; i < n; ++i) switch (q_column_type(s, i)) { case 1: r.push_back(V::Int(q_column_int64(s, i))); break; case 2: r.push_back(V::Flt(q_column_double(s, i))); break;
             case 3: { auto p = (const char*)q_column_text(s, i); std::string t(p, q_column_bytes(s, i)); r.push_back(rawtext || !utf8_ok(t) ? tuple({bytes(t)}) : str(t)); break; } case 4: { auto p = q_column_blob(s, i); r.push_back(blob(p, q_column_bytes(s, i))); break; } default: r.push_back(V::Nil()); }

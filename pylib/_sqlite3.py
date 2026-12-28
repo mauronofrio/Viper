@@ -447,16 +447,37 @@ class Cursor:
 
     def fetchone(self): return next(self, None)
 
-    def fetchmany(self, size=None):
+    def _rows(self, n):
+        """The next n rows, all of them if 0."""
         out = []
-        for _ in range(self.arraysize if size is None else size):
+        self._check()
+        st, c = self._st, self.connection
+        if st is not None and c.text_factory is str and self.row_factory is None and not (self._conv and any(self._conv)):
+            r = _sqlite.rows(st.handle, out, n)          # stops at a row that is not simple
+            if r != 100:
+                if r != 101:
+                    try:
+                        c._fail()
+                    finally:
+                        self._drop()
+                if st.dml:
+                    self.rowcount = _sqlite.changes(c._db)
+                self._drop()
+        while len(out) != n or not n:
             r = next(self, self)
             if r is self:
                 break
             out.append(r)
         return out
 
-    def fetchall(self): return [r for r in self]
+    def fetchmany(self, size=None):
+        if size is None:
+            size = self.arraysize
+        elif not hasattr(type(size), "__index__"):
+            raise TypeError(f"'{type(size).__name__}' object cannot be interpreted as an integer")
+        return self._rows(max(size.__index__(), 0))
+
+    def fetchall(self): return self._rows(0)
 
     def close(self):
         self.connection._check()
