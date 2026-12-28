@@ -581,7 +581,11 @@ V make_class(const char* name, const std::vector<V>& bases0, AttrMap& ns, const 
 void bad_kind(const V& v, const char* want) { raise(E_TypeError, std::string("expected ") + want + ", got " + tname(v)); }
 V super_(const V& cls, const V& self) { auto s = new SuperObj; s->cls = cls; s->self = self; return V(s); }
 static std::vector<std::pair<ClassObj*, ClassObj*>> abc_registry;   // (abstract class, registered class); both kept alive
-static bool issub(ClassObj* s, ClassObj* c) { if (s->subof(c)) return true; for (auto& p : abc_registry) if (p.first->subof(c) && s->subof(p.second)) return true; return false; }
+static bool issub_slow(ClassObj* s, ClassObj* c) { if (s->subof(c)) return true; for (auto& p : abc_registry) if (p.first->subof(c) && s->subof(p.second)) return true; return false; }
+static bool issub(ClassObj* s, ClassObj* c) {
+    if (s == c) return true; static struct { ClassObj *s, *c; int64_t ver; size_t regs; bool r; } known[1024]; auto& k = known[((uintptr_t)s >> 4 ^ (uintptr_t)c >> 6) & 1023];
+    if (k.s != s || k.c != c || k.ver != class_ver || k.regs != abc_registry.size()) k = {s, c, class_ver, abc_registry.size(), issub_slow(s, c)}; return k.r;
+}
 static bool abc_check(ClassObj* c, const V& s) {      // ABCMeta.__subclasscheck__: inheritance, register() and __subclasshook__, also of the subclasses
     if (issub(s.as<ClassObj>(), c)) return true;
     static std::map<std::pair<ClassObj*, ClassObj*>, bool> known; static int64_t ver = -1; static size_t regs = 0; if (ver != class_ver || regs != abc_registry.size()) { known.clear(); ver = class_ver; regs = abc_registry.size(); }
@@ -623,7 +627,7 @@ void destroy(Obj* o) {
         auto i = static_cast<InstObj*>(o); const V* f = i->cls.set() && !(i->state & 1) ? i->c()->core().del : nullptr;      // once only
         if (f) { o->state |= 1; o->rc = 1; { V self(o); V g = *f; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); try { call_unbound(g, self); } catch (PyExc&) { tb_on = false; } } if (--o->rc > 0) return; }
     }
-    o->rc = 1 << 30; if (weak_n) clear_weak(o); delete o;
+    o->rc = 1 << 30; if (o->state & 4) clear_weak(o); delete o;
 }
 
 // ---------- iteration ----------

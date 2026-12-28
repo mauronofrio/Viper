@@ -5,7 +5,7 @@
 // too much, never too little. It runs only where a Python function starts or a loop turns, or in gc.collect().
 Obj** gc_tab = nullptr; uint32_t gc_n = 1, gc_lim = 0;           // the tracked objects, from 1; every one knows its place
 static uint32_t gc_cap = 0, gc_next = 20000; static bool gc_on = true, gc_due = false, gc_busy = false; static int64_t gc_runs = 0, gc_freed = 0;
-enum : uint8_t { GC_FINAL = 1, GC_HELD = 2 };                    // Obj::state: __del__ was called; held by the collector
+enum : uint8_t { GC_FINAL = 1, GC_HELD = 2, HAS_WEAK = 4 };      // Obj::state: __del__ was called; held by the collector; there may be weak references
 static void gc_arm() { gc_lim = gc_on && !gc_due ? std::min(gc_cap, gc_next) : gc_cap; }
 void gc_full() {
     if (gc_n >= gc_cap) {
@@ -46,7 +46,7 @@ static int64_t collect() {
         hold(dead, cells); std::optional<TbSaved> ts; if (tb_on) ts.emplace(); bool ran = false;
         if (weak_n) {                              // weak references go first; a callback that is garbage too is not called
             std::vector<std::pair<V, V>> cbs;
-            for (auto o : dead) { auto r = weaks().equal_range(o); if (r.first == r.second) continue;
+            for (auto o : dead) { if (!(o->state & 4)) continue; auto r = weaks().equal_range(o); if (r.first == r.second) continue;
                 for (auto i = r.first; i != r.second; ++i) { auto w = i->second; w->target = nullptr; --weak_n; if (w->cb.set() && !w->cb.none() && !(w->state & GC_HELD)) cbs.push_back({w->cb, w->owner ? V(w->owner) : V::Nil()}); }
                 weaks().erase(o); }
             for (auto& c : cbs) { ran = true; try { callv(c.first, c.second); } catch (PyExc&) { tb_on = false; } }

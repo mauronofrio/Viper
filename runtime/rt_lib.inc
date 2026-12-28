@@ -600,7 +600,7 @@ static V mod_viper() {                                                 // hooks 
         V r = file_over(a[0], L_TEXT); auto f = r.as<FileObj>(); f->set_newline(a[3]); f->set_encoding(S(a[1])); f->errs = S(a[2]); f->line_buf = truth(a[4]); f->through = truth(a[5]); return r; });
     mfn(m, "register", FN { ++a[0].o->rc; ++a[1].o->rc; abc_registry.push_back({a[0].as<ClassObj>(), a[1].as<ClassObj>()}); return a[1]; });
     mfn(m, "weak_new", FN { if (a[0].t != OBJ) raise(E_TypeError, "cannot create weak reference to '" + class_of(a[0])->name + "' object"); Kind k = a[0].kind(); if (k == K_STR || k == K_BIG || k == K_BYTES || k == K_LIST || k == K_TUPLE || k == K_DICT || k == K_RANGE || k == K_SLICE || k == K_CPLX || (a[0].is(K_INST) && a[0].as<InstObj>()->c()->slotted && a[0].as<InstObj>()->c()->native == K_NONOBJ && !settable(a[0].as<InstObj>()->c(), intern("__weakref__")))) raise(E_TypeError, "cannot create weak reference to '" + tname(a[0]) + "' object");
-        auto w = new WeakObj(a[0].o, a[1]); V r(w); if (a.n > 2) w->owner = a[2].o; weaks().insert({a[0].o, w}); ++weak_n; return r; });
+        auto w = new WeakObj(a[0].o, a[1]); V r(w); if (a.n > 2) w->owner = a[2].o; weaks().insert({a[0].o, w}); a[0].o->state |= 4; ++weak_n; return r; });
     mfn(m, "func_info", FN {                                             // for inspect
         if (!a[0].is(K_FUNC)) raise(E_TypeError, "not a Python function"); auto f = a[0].as<FuncObj>(); auto fi = f->fi; int n = fi->npos + fi->nkw + fi->vararg + fi->kwarg;
         std::vector<V> names; for (int i = 0; i < n; ++i) names.push_back(name_val(fi->names[i])); V kd = dict(); for (size_t i = 0; i < f->kwdefs.size(); ++i) if (f->kwdefs[i].set()) kd.as<DictObj>()->put(names[fi->npos + i], f->kwdefs[i]);

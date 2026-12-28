@@ -48,10 +48,11 @@ void Obj::gc_untrack(Obj* o) { vp::gc_untrack(o); }
 struct V {
     Tag t;
     union { bool b; int64_t i; double f; Obj* o; };
-    V() : t(UNDEF), i(0) {}
+    // Inlined also where the code is compiled for size, as that of the libraries is.
+    __attribute__((always_inline)) V() : t(UNDEF), i(0) {}
     V(Obj* p) : t(OBJ), o(p) { ++p->rc; }
     V(const V& x) : t(x.t), i(x.i) { if (t == OBJ) ++o->rc; }
-    V(V&& x) noexcept : t(x.t), i(x.i) { x.t = UNDEF; }
+    __attribute__((always_inline)) V(V&& x) noexcept : t(x.t), i(x.i) { x.t = UNDEF; }
     ~V() { if (t == OBJ && --o->rc == 0) destroy(o); }
     V& operator=(const V& x) {
         if (x.t == OBJ) ++x.o->rc;
@@ -60,7 +61,7 @@ struct V {
         if (ot == OBJ && --oo->rc == 0) destroy(oo);
         return *this;
     }
-    V& operator=(V&& x) noexcept { std::swap(t, x.t); std::swap(i, x.i); return *this; }
+    __attribute__((always_inline)) V& operator=(V&& x) noexcept { std::swap(t, x.t); std::swap(i, x.i); return *this; }
     static V Int(int64_t n) { V v; v.t = INT; v.i = n; return v; }
     static V Flt(double d) { V v; v.t = FLOAT; v.f = d; return v; }
     static V Bool(bool x) { V v; v.t = BOOL; v.i = 0; v.b = x; return v; }
@@ -68,7 +69,7 @@ struct V {
     bool set() const { return t != UNDEF; }
     bool none() const { return t == NONE; }
     Kind kind() const { return t == OBJ ? o->kind : K_NONOBJ; }
-    bool is(Kind k) const { return t == OBJ && o->kind == k; }
+    __attribute__((always_inline)) bool is(Kind k) const { return t == OBJ && o->kind == k; }
     template <class T> T* as() const { return static_cast<T*>(o); }
 };
 
@@ -91,7 +92,7 @@ typedef V (*NF)(const Args&);
 
 // ---------- objects ----------
 struct StrObj : Obj {
-    std::string s; int64_t len; int64_t h = 0; bool hashed = false;
+    std::string s; int64_t len; int64_t h = 0; bool hashed = false; int id = -1;       // id: intern(s), once asked
     explicit StrObj(std::string x);
     ~StrObj() override { delete marks; }
     bool ascii() const { return len == (int64_t)s.size(); }

@@ -11,12 +11,12 @@ const std::string& name_str(int id) { return names()[id]; }
 V name_val(int id) {
     static std::vector<V>* c = new std::vector<V>();
     if ((int)c->size() <= id) c->resize(id + 64);
-    if (!(*c)[id].set()) (*c)[id] = str(names()[id]);
+    if (!(*c)[id].set()) { V s = str(names()[id]); s.as<StrObj>()->id = id; (*c)[id] = s; }
     return (*c)[id];
 }
 static int id_of(const V& s) {
     if (!s.is(K_STR)) raise(E_TypeError, "attribute name must be string, not '" + tname(s) + "'");
-    return intern(s.as<StrObj>()->s);
+    auto o = s.as<StrObj>(); if (o->id < 0) o->id = intern(o->s); return o->id;
 }
 
 static int64_t u8len(const std::string& s) {
@@ -27,7 +27,7 @@ static int64_t u8len(const std::string& s) {
     return r;
 }
 StrObj::StrObj(std::string x) : Obj(K_STR), s(std::move(x)), len(u8len(s)) {}
-void StrObj::append(const StrObj& o) { int64_t n = o.len; s += o.s; len += n; hashed = false; delete marks; marks = nullptr; }
+void StrObj::append(const StrObj& o) { int64_t n = o.len; s += o.s; len += n; hashed = false; id = -1; delete marks; marks = nullptr; }
 V str(std::string s) { return V(new StrObj(std::move(s))); }
 V bytes(std::string s) { return V(new BytesObj(std::move(s))); }
 static V bytes_like(const V& v, std::string s) { return V(new BytesObj(std::move(s), v.as<BytesObj>()->mut)); }   // bytearray in, bytearray out

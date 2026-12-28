@@ -32,19 +32,19 @@ What CPython writes in C is not always faster here: `Decimal`, `datetime`, `io.S
 
 ### Flask and Django
 
-**They run slower than in CPython, for now**: they start 4 to 5 times as fast, then answer more slowly. Requests per second, higher is better:
+**They answer more slowly than in CPython, for now**, but start 4 to 5 times as fast. Requests per second, higher is better:
 
 | | Flask, CPython | **Flask, Viper** | Django, CPython | **Django, Viper** |
 |---|---:|---:|---:|---:|
-| HTML page with 50 rows, no network | 4429 | **1394** | 1101 | **416** |
-| JSON with 20 rows, no network | 9962 | **4466** | 4822 | **2711** |
-| HTML page, development server | 431 | **370** | 656 | **314** |
-| JSON, development server | 432 | **415** | 990 | **719** |
-| Start, first two answers, exit | 0.19 s | **0.05 s** | 0.34 s | **0.07 s** |
-| Memory after 3000 requests | 26 MB | **37 MB** | 44 MB | **404 MB** |
+| HTML page with 50 rows, no network | 4143 | **1382** | 985 | **381** |
+| JSON with 20 rows, no network | 9326 | **4486** | 4271 | **2460** |
+| HTML page, development server | 455 | **353** | 498 | **277** |
+| JSON, development server | 469 | **440** | 755 | **621** |
+| Start, first two answers, exit | 0.26 s | **0.06 s** | 0.46 s | **0.09 s** |
+| Memory after 3000 requests | 26 MB | **36 MB** | 46 MB | **52 MB** |
 
-Django reads its rows from SQLite; the server gets 8 requests at a time. **Memory keeps growing**, by about 0.1 MB for each Django request and
-2 KB for each Flask one: do not use a compiled Django as a long-running server yet. Repeat with `python benchmarks/web.py`.
+Django reads its rows from SQLite; the server gets 8 requests at a time. After 9000 requests memory is still at the same level. Most of the
+time goes into `Decimal`, which CPython has in C, and into Jinja templates, which are interpreted while the program runs. Repeat with `python benchmarks/web.py`.
 
 | | Viper | Nuitka | PyInstaller | Go, C++ |
 |---|---|---|---|---|
@@ -71,7 +71,7 @@ package. Nothing is installed in your Python.
   `m3u8`, `segno`, `narwhals`, `tabulate`, `humanize`, `python-slugify`, `inflection`, `more-itertools`, `sortedcontainers`.
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
   the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. Executables take 80 to 95 MB (Flask: 50 to 60).
-  See [speed and memory](#flask-and-django) before using them as servers.
+  See their [speed](#flask-and-django).
 - **Standard library**: most of it, often CPython's own Python files translated (`typing`, `enum`, `dataclasses`, `decimal`, `asyncio`, `email`,
   `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `bz2`, `lzma`, `hashlib`, `mmap`, `winreg`...).
 - `eval`, `exec`, `compile` and `ast` work: programs that use them get a Python parser and interpreter, also translated to C++ (about 4 MB more).
@@ -102,7 +102,7 @@ OpenSSL is linked into the executable on Windows: rebuild your programs to get i
 - Library functions that nothing names are left out: reaching one dynamically raises `NotImplementedError`.
 - Annotations are evaluated only if the program reads them (`get_type_hints`, `inspect.signature`, `__annotations__`...).
 - Source code and the local variables of other functions are not available (`inspect.getsource`, `f_locals`). Tracebacks list every call, without the source lines.
-- Reference cycles are never freed.
+- Reference cycles are freed as in CPython, except those that pass through the local variables of a suspended generator or coroutine.
 - Text files default to UTF-8 on every system.
 
 ## Development
