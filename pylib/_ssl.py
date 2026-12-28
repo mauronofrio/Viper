@@ -180,10 +180,10 @@ class _SSLContext:
         self._check, self._mode = False, CERT_NONE
         self._host_flags = HOSTFLAG_NO_PARTIAL_WILDCARDS
         self._alpn = None
-        self.sni_callback = self.keylog_filename = self._callback = None
+        self.keylog_filename = self._callback = self._sni = self._sni_keep = None
         self.post_handshake_auth = False
         _tls.options(self._ctx, OP_ALL | OP_NO_SSLv3 | OP_CIPHER_SERVER_PREFERENCE | OP_NO_COMPRESSION
-                     | OP_ENABLE_MIDDLEBOX_COMPAT | OP_IGNORE_UNEXPECTED_EOF)
+                     | OP_ENABLE_MIDDLEBOX_COMPAT)
         _tls.verify_flags(self._ctx, VERIFY_X509_TRUSTED_FIRST)
         self._min, self._max = (768 + protocol - 2,) * 2 if protocol in (3, 4, 5) else (PROTO_TLSv1_2, PROTO_MAXIMUM_SUPPORTED)
         self._versions()
@@ -196,6 +196,19 @@ class _SSLContext:
         return self
 
     def __init__(self, *a, **k): pass
+
+    @property
+    def sni_callback(self): return self._sni
+
+    @sni_callback.setter
+    def sni_callback(self, f):
+        if f is not None and not callable(f):
+            raise TypeError("not a callable object")
+        if self._protocol == PROTOCOL_TLS_CLIENT:
+            raise ValueError("sni_callback cannot be set on TLS_CLIENT context")
+        me = _weakref.ref(self)
+        keep = _tls.on_sni(self._ctx, None if f is None else lambda key, name: _asked(me, key, name))
+        self._sni, self._sni_keep = f, keep
 
     def _versions(self):
         _check(_tls.versions(self._ctx, max(self._min, 0), max(self._max, 0)))
@@ -305,6 +318,33 @@ class _SSLContext:
         raise NotImplementedError("ssl.SSLContext.wrap_bio() is not supported by Viper")
 
 
+_live = _weakref.WeakValueDictionary()          # connections by the address of their native object
+
+
+def _asked(context, key, name):
+    context, s = context(), _live.get(key)
+    if context is None or s is None or context._sni is None:
+        return None
+    sock = s._sock()
+    if sock is None:
+        return 40                                   # handshake failure, as when the callback raises
+    try:
+        r = context._sni(sock, name, context)
+    except BaseException as e:
+        _unraisable(e, context._sni)
+        return 40
+    if r is None or isinstance(r, int):
+        return r
+    _unraisable(TypeError(f"'{type(r).__name__}' object cannot be interpreted as an integer"), r)
+    return 80
+
+
+def _unraisable(e, what):
+    import sys
+    import types
+    sys.unraisablehook(types.SimpleNamespace(exc_type=type(e), exc_value=e, exc_traceback=e.__traceback__, err_msg=None, object=what))
+
+
 class _SSLSocket:
     session = None
     session_reused = False
@@ -319,10 +359,23 @@ class _SSLSocket:
                 raise ValueError("server_hostname cannot be an empty string or start with a leading dot.")
             if not server_hostname.isascii():
                 server_hostname = server_hostname.encode("idna").decode("ascii")
-        self.context, self.server_side, self.server_hostname = context, server_side, server_hostname
+        self._context, self._first = context, context
+        self.server_side, self.server_hostname = server_side, server_hostname
         self._sock, self._done = _weakref.ref(sock), False
         self._ssl = _check(_tls.connection(context._ctx, sock.fileno(), server_side, server_hostname,
                                            context._check and not server_side, context._host_flags))
+
+        _live[_tls.address(self._ssl)] = self
+
+    @property
+    def context(self): return self._context
+
+    @context.setter
+    def context(self, c):
+        if not isinstance(c, _SSLContext):
+            raise TypeError("The value must be a SSLContext")
+        _tls.set_context(self._ssl, c._ctx)
+        self._context = c
 
     def _run(self, what, f, *a):
         sock = self._sock()

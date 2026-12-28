@@ -6,7 +6,7 @@
 #include <lzma.h>
 namespace vp {
 using namespace ext;
-struct Xz { lzma_stream s = LZMA_STREAM_INIT; int check = 16; };
+struct Xz { lzma_stream s = LZMA_STREAM_INIT; int check = 16; std::mutex m; };
 static void xz_free(Xz* x) { lzma_end(&x->s); delete x; }
 // A filter arrives as (id, start_offset or dist or None) or (id, preset, dict_size, lc, lp, pb, mode, nice_len, mf, depth), None where nothing was said.
 struct Chain {
@@ -43,7 +43,7 @@ V mod_lzmart() {
     // run(handle, data, finish, max_length) -> (code, output, unread input, room left in the output, check); max_length < 0: no limit
     def(m, "run", FN {
         Xz* x = get<Xz*>(a[0]); V keep = a[0]; std::string in = data(a[1]), out, buf(1 << 16, 0); auto action = truth(a[2]) ? LZMA_FINISH : LZMA_RUN; int64_t max = integer(a[3]); bool room = true; lzma_ret r = LZMA_OK;
-        x->s.next_in = (const uint8_t*)in.data(); x->s.avail_in = in.size();
+        Exclusive only(x->m); x->s.next_in = (const uint8_t*)in.data(); x->s.avail_in = in.size();
         { Unlocked u;
             for (;;) {
                 size_t n = max < 0 ? buf.size() : std::min<size_t>(buf.size(), (size_t)max - out.size()); if (!n) { room = false; break; }

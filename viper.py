@@ -69,6 +69,10 @@ def main():
     if args.more:
         p.error("pass only the main file: imported modules are compiled automatically")
     src = Path(args.file)
+    if args.output:
+        out = Path(args.output)
+        if out.suffix.lower() in (".py", ".pyw", ".pyi") or out.is_dir() or (out.exists() and src.exists() and out.samefile(src)):
+            p.error(f"-o {args.output}: this is a folder or a Python source, not a name for the program")
     try:
         units, warnings = translate(src, args)
         for w in warnings:

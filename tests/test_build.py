@@ -51,6 +51,21 @@ class CacheSize(unittest.TestCase):
             self.assertEqual(sorted(f.stem for f in build.cache_dir().glob("*.o")), ["new", "recent"])
 
 
+class Output(unittest.TestCase):
+    def test_a_source_file_is_never_overwritten(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, other, noext = Path(d) / "app.py", Path(d) / "other.py", Path(d) / "tool.cpp"
+            for f in (src, other, noext):
+                f.write_text("print(1)\n")
+            for file, out in ((src, "app.py"), (src, "other.py"), (src, "new.py"), (src, "../" + Path(d).name + "/APP.PY"), (src, "."), (noext, "tool.cpp")):
+                r = subprocess.run([sys.executable, ROOT / "viper.py", file, "-o", Path(d) / out], capture_output=True, text=True)
+                self.assertNotEqual(r.returncode, 0, out)
+                self.assertIn("-o", r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+            self.assertEqual({f.read_text() for f in (src, other, noext)}, {"print(1)\n"})
+            self.assertFalse((Path(d) / "new.py").exists())
+
+
 class Embedded(unittest.TestCase):
     def test_private_files_stay_out_and_the_others_are_listed(self):
         with tempfile.TemporaryDirectory() as d:

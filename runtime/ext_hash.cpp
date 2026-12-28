@@ -52,7 +52,9 @@ template <class T> T ror(T x, int k) { return x >> k | x << (sizeof(T) * 8 - k);
 template <class T> T big(const uint8_t* p) { T x = 0; for (size_t i = 0; i < sizeof(T); ++i) x = x << 8 | p[i]; return x; }
 template <class T> void put(std::string& o, T x, bool be) { for (size_t i = 0; i < sizeof(T); ++i) o += (char)(x >> (8 * (be ? sizeof(T) - 1 - i : i))); }
 
+struct Guard { std::mutex m; Guard() {} Guard(const Guard&) {} Guard& operator=(const Guard&) { return *this; } };       // a copy has its own
 struct Hash {
+    Guard guard;
     size_t block, size; uint8_t buf[200]; size_t have = 0; uint64_t total = 0;
     Hash(size_t b, size_t s) : block(b), size(s) {}
     virtual ~Hash() {}
@@ -193,8 +195,8 @@ V mod_hash() {
     def(m, "new", FN { auto h = make(data(a[0])); return h ? hash_of(h.release()) : V::Nil(); });
     def(m, "blake2", FN {                              // wide, digest size, parameter block, key, last node
         size_t n = (size_t)integer(a[1]); std::string p = data(a[2]), k = data(a[3]); bool l = truth(a[4]); return hash_of(truth(a[0]) ? (Hash*)new Blake2<uint64_t>(n, p, k, l) : new Blake2<uint32_t>(n, p, k, l)); });
-    def(m, "update", FN { auto h = get<Hash*>(a[0]); const V& v = unwrapped(a[1]); std::string t; const std::string* s; if (v.is(K_BYTES) && !v.as<BytesObj>()->mut) s = &v.as<BytesObj>()->s; else { t = data(v); s = &t; } if (s->size() > 4096) { Unlocked u; h->update(s->data(), s->size()); } else h->update(s->data(), s->size()); return V::Nil(); });
-    def(m, "digest", FN { return bytes(finish(*get<Hash*>(a[0]), (size_t)integer(a[1]))); }); def(m, "copy", FN { return hash_of(get<Hash*>(a[0])->copy()); });
+    def(m, "update", FN { auto h = get<Hash*>(a[0]); const V& v = unwrapped(a[1]); std::string t; const std::string* s; if (v.is(K_BYTES) && !v.as<BytesObj>()->mut) s = &v.as<BytesObj>()->s; else { t = data(v); s = &t; } Exclusive only(h->guard.m); if (s->size() > 4096) { Unlocked u; h->update(s->data(), s->size()); } else h->update(s->data(), s->size()); return V::Nil(); });
+    def(m, "digest", FN { auto h = get<Hash*>(a[0]); size_t n = (size_t)integer(a[1]); Exclusive only(h->guard.m); return bytes(finish(*h, n)); }); def(m, "copy", FN { auto h = get<Hash*>(a[0]); Exclusive only(h->guard.m); return hash_of(h->copy()); });
     def(m, "hmac", FN { return bytes(Hmac(data(a[2]), data(a[0])).run(data(a[1]))); });
     def(m, "pbkdf2", FN { return bytes(pbkdf2(data(a[0]), data(a[1]), data(a[2]), integer(a[3]), (size_t)integer(a[4]))); });
     def(m, "scrypt", FN {                              // password, salt, n, r, p, length

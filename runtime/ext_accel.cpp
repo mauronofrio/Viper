@@ -49,7 +49,7 @@ struct Reader {
         if (i < n && s[i] == '.' && digit(i + 1)) { fl = true; ++i; while (digit(i)) ++i; }
         if (i < n && (s[i] | 32) == 'e') { size_t j = i + 1; if (j < n && (s[j] == '+' || s[j] == '-')) ++j; if (digit(j)) { fl = true; while (digit(j)) ++j; i = j; } }
         if (!fl && pint.none() && digits < 19) { int64_t x = 0; for (size_t k = b + neg; k < i; ++k) x = x * 10 + (s[k] - '0'); return V::Int(neg ? -x : x); }
-        std::string t = s.substr(b, i - b); if (fl) return pfloat.none() ? V::Flt(std::strtod(t.c_str(), nullptr)) : callv(pfloat, str(t)); return pint.none() ? bigint(t.c_str()) : callv(pint, str(t));
+        std::string t = s.substr(b, i - b); if (fl) return pfloat.none() ? V::Flt(std::strtod(t.c_str(), nullptr)) : callv(pfloat, str(t)); if (pint.none() && digits > 4300) return callv(bi("int"), str(t)); return pint.none() ? bigint(t.c_str()) : callv(pint, str(t));
     }
     V key(size_t& i) { std::string k = text(i); auto f = keys.find(k); if (f != keys.end()) return f->second; V v = str(k); keys.emplace(std::move(k), v); return v; }
     V value(size_t& i) {

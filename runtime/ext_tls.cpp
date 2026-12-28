@@ -32,7 +32,8 @@ static V cert_out(X509* x) {
     if (auto g = (GENERAL_NAMES*)X509_get_ext_d2i(x, NID_subject_alt_name, nullptr, nullptr)) {
         std::vector<V> o; for (int i = 0; i < sk_GENERAL_NAME_num(g); ++i) { auto n = sk_GENERAL_NAME_value(g, i); auto txt = [&](ASN1_STRING* s) { return str(std::string((const char*)ASN1_STRING_get0_data(s), ASN1_STRING_length(s))); };
             if (n->type == GEN_DNS) o.push_back(tuple({str("DNS"), txt(n->d.dNSName)})); else if (n->type == GEN_EMAIL) o.push_back(tuple({str("email"), txt(n->d.rfc822Name)})); else if (n->type == GEN_URI) o.push_back(tuple({str("URI"), txt(n->d.uniformResourceIdentifier)}));
-            else if (n->type == GEN_IPADD) { char t[64]; int k = ASN1_STRING_length(n->d.iPAddress); inet_ntop(k == 4 ? AF_INET : AF_INET6, ASN1_STRING_get0_data(n->d.iPAddress), t, sizeof t); o.push_back(tuple({str("IP Address"), str(t)})); } }
+            else if (n->type == GEN_IPADD) { char t[64]; int k = ASN1_STRING_length(n->d.iPAddress); auto p = ASN1_STRING_get0_data(n->d.iPAddress);
+                if (k == 4) std::snprintf(t, sizeof t, "%d.%d.%d.%d", p[0], p[1], p[2], p[3]); else if (k == 16) { int w = 0; for (int q = 0; q < 16; q += 2) w += std::snprintf(t + w, sizeof t - w, q ? ":%X" : "%X", p[q] << 8 | p[q + 1]); } else std::snprintf(t, sizeof t, "<invalid length=%d>", k); o.push_back(tuple({str("IP Address"), str(t)})); } }
         put("subjectAltName", tuple(o)); GENERAL_NAMES_free(g); }
     return d;
 }
@@ -43,7 +44,7 @@ struct Using { SSL* s; Use& u; explicit Using(SSL* x) : s(x), u(uses[x]) { ++u.n
 template <class F> static int drive(SSL* s, const V& timeout, V& fail, F op) {
     Deadline d(timeout); bool nb = !timeout.none() && number(timeout) == 0; sock_t fd = (sock_t)SSL_get_fd(s); Using use(s);
     for (;;) {
-        int r, se, e; { Unlocked u; std::lock_guard<std::mutex> l(use.u.m); ERR_clear_error(); r = op(); se = sock_err(); e = r > 0 ? 0 : SSL_get_error(s, r); } if (r > 0) return r;
+        int r, se, e; { Away u; std::lock_guard<std::mutex> l(use.u.m); ERR_clear_error(); r = op(); se = sock_err(); e = r > 0 ? 0 : SSL_get_error(s, r); } if (r > 0) return r;
         if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) { if (nb) { fail = failure(e == SSL_ERROR_WANT_READ ? "want_read" : "want_write"); return -1; } net_wait(fd, e == SSL_ERROR_WANT_WRITE, d); continue; }
         if (e == SSL_ERROR_ZERO_RETURN) { fail = failure("zero"); return -1; }
         if (e == SSL_ERROR_SYSCALL) { if (!ERR_peek_error()) { if (r == 0 || !se) { fail = failure("eof"); return -1; } os_error(se); } fail = failure("syscall"); return -1; }
@@ -52,6 +53,12 @@ template <class F> static int drive(SSL* s, const V& timeout, V& fail, F op) {
     }
 }
 static int alpn_pick(SSL*, const unsigned char** out, unsigned char* n, const unsigned char* in, unsigned int k, void* arg) { auto& p = *(std::string*)arg; return SSL_select_next_proto((unsigned char**)out, n, (const unsigned char*)p.data(), (unsigned)p.size(), in, k) == OPENSSL_NPN_NEGOTIATED ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_NOACK; }
+// The Python side gets the address of the connection and the name the client asked for; it answers None or a TLS alert.
+static int on_sni(SSL* s, int* alert, void* f) {
+    Back lock; const char* n = SSL_get_servername(s, TLSEXT_NAMETYPE_host_name); *alert = SSL_AD_INTERNAL_ERROR;
+    try { V r = callv(*(V*)f, V::Int((int64_t)(intptr_t)s), n ? str(n) : V::Nil()); if (r.none()) return SSL_TLSEXT_ERR_OK; *alert = (int)integer(r); } catch (const PyExc&) {}
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
 static int no_password(char*, int, int, void*) { return -1; }
 #define FN [](const Args& a) -> V
 V mod_tls() {
@@ -114,6 +121,11 @@ V mod_tls() {
             ASN1_OCTET_STRING_free(ip); }
         else if (truth(a[4])) raise(E_ValueError, "check_hostname requires server_hostname");
         return r; });
+    def(m, "on_sni", FN {                                               // (ctx, function or None) -> what keeps the function alive
+        auto c = get<SSL_CTX*>(a[0]); if (a[1].none()) { SSL_CTX_set_tlsext_servername_callback(c, nullptr); return V::Nil(); }
+        V* f = new V(a[1]); SSL_CTX_set_tlsext_servername_callback(c, on_sni); SSL_CTX_set_tlsext_servername_arg(c, f); return handle<V*>(f, [](V* x) { delete x; }); });
+    def(m, "address", FN { return V::Int((int64_t)(intptr_t)get<SSL*>(a[0])); });
+    def(m, "set_context", FN { return V::Bool(SSL_set_SSL_CTX(get<SSL*>(a[0]), get<SSL_CTX*>(a[1])) != nullptr); });
     def(m, "handshake", FN { auto s = get<SSL*>(a[0]); V f = V::Nil(); drive(s, a[1], f, [&] { return SSL_do_handshake(s); }); return f; });
     def(m, "read", FN { auto s = get<SSL*>(a[0]); std::string b((size_t)std::min<int64_t>(std::max<int64_t>(integer(a[1]), 0), 1 << 24), '\0'); if (b.empty()) return bytes(""); V f; int n = drive(s, a[2], f, [&] { return SSL_read(s, b.data(), (int)b.size()); }); if (n < 0) return SSL_get_shutdown(s) & SSL_RECEIVED_SHUTDOWN && data(to_vec(f)[0]) == "zero" ? bytes("") : f; b.resize(n); return bytes(b); });
     def(m, "write", FN { auto s = get<SSL*>(a[0]); std::string b = data(a[1]); if (b.empty()) return V::Int(0); V f; int n = drive(s, a[2], f, [&] { return SSL_write(s, b.data(), (int)std::min<size_t>(b.size(), 1 << 30)); }); return n < 0 ? f : V::Int(n); });

@@ -516,6 +516,7 @@ class Connection:
         db = _sqlite.open(name, 6 | (64 if uri else 0), int(timeout * 1000))
         if type(db) is tuple:
             _raise(*db)
+        self._thread = _sqlite.thread() if check_same_thread else None
         self._db, self._detect, self._idle, self._keep = db, detect_types, {}, cached_statements
         self.row_factory, self.text_factory = None, str
         self._autocommit = autocommit
@@ -523,8 +524,13 @@ class Connection:
             self._exec("BEGIN")
 
     def _check(self):
+        self._own_thread()
         if self._db is None:
             raise ProgrammingError("Cannot operate on a closed database.")
+
+    def _own_thread(self):
+        if self._thread is not None and self._thread != _sqlite.thread():
+            raise ProgrammingError(f"SQLite objects created in a thread can only be used in that same thread. The object was created in thread id {self._thread} and this is thread id {_sqlite.thread()}.")
 
     def _fail(self): _raise(*_sqlite.error(self._db))
 
@@ -625,6 +631,7 @@ class Connection:
     def close(self):
         if self._db is None:
             return
+        self._own_thread()
         if self._autocommit is False and not _sqlite.autocommit(self._db):
             self._exec("ROLLBACK")
         for st in self._idle.values():

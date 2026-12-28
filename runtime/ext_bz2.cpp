@@ -3,7 +3,7 @@
 #include <bzlib.h>
 namespace vp {
 using namespace ext;
-struct Bz { bz_stream s{}; bool reads; };
+struct Bz { bz_stream s{}; bool reads; std::mutex m; };
 static void bz_free(Bz* b) { if (b->reads) BZ2_bzDecompressEnd(&b->s); else BZ2_bzCompressEnd(&b->s); delete b; }
 #define FN [](const Args& a) -> V
 V mod_bz2rt() {
@@ -13,7 +13,7 @@ V mod_bz2rt() {
     // run(handle, data, finish, max_length) -> (code, output, unread input, room left in the output); max_length < 0: no limit
     def(m, "run", FN {
         Bz* b = get<Bz*>(a[0]); V keep = a[0]; std::string in = data(a[1]), out; bool finish = truth(a[2]); int64_t max = integer(a[3]); size_t at = 0; int r = BZ_OK; bool room = true;
-        std::string buf(1 << 16, 0); b->s.next_in = &in[0]; b->s.avail_in = 0;
+        std::string buf(1 << 16, 0); Exclusive only(b->m); b->s.next_in = &in[0]; b->s.avail_in = 0;
         { Unlocked u;
             for (;;) {
                 if (!b->s.avail_in) { size_t n = std::min<size_t>(in.size() - at, 1u << 30); b->s.avail_in = (unsigned)n; at += n; }

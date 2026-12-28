@@ -1,8 +1,10 @@
 """Tests of --fetch against a local folder of packages, without network: python tests/test_fetch.py"""
+import hashlib
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -63,6 +65,65 @@ class Fetch(Base):
         r = self.viper("import vipertest_shout\nprint(vipertest_shout.version)\n", "--fetch",
                        requirements="# comment\nother>=3\nVipertest-Shout == 1.0  # pinned\n")
         self.assertEqual(r.stdout, "1.0\n", r.stderr)
+
+    def digest(self, name): return "--hash=sha256:" + hashlib.sha256((self.dir / "wheels" / f"{name}-py3-none-any.whl").read_bytes()).hexdigest()
+
+    SHOUT = "import vipertest_shout as v, vipertest_dep\nprint(v.version, vipertest_dep.up('x'))\n"
+
+    def test_requirements_choose_the_version_of_what_a_package_needs(self):
+        wheel(self.dir / "wheels", "vipertest_dep", "2.0", {"vipertest_dep.py": "def up(s): return 'new'\n"})
+        code = "import vipertest_shout as v\nprint(v.shout('x'))\n"
+        self.assertEqual(self.viper(code, "--fetch").stdout, "new!\n")
+        self.assertEqual(self.viper(code, "--fetch", requirements="vipertest_dep==1.0\n").stdout, "X!\n")
+
+    def test_requirements_markers_continuations_and_other_files(self):
+        (self.dir / "app" / "base.txt").write_text("vipertest_shout==1.0\n")
+        for text in ("vipertest_shout==2.0; python_version < '3'\nvipertest_shout==1.0; python_version >= '3'\n",
+                     "vipertest_shout \\\n  ==1.0\n", "-r base.txt\n", "--requirement=base.txt\n", "vipertest_shout (==1.0)\n"):
+            r = self.viper(self.SHOUT, "--fetch", requirements=text)
+            self.assertEqual(r.stdout, "1.0 X\n", text + r.stderr)
+
+    def test_requirements_hashes_are_checked(self):
+        shout, dep = self.digest("vipertest_shout-1.0"), self.digest("vipertest_dep-1.0")
+        r = self.viper(self.SHOUT, "--fetch", requirements=f"vipertest_shout==1.0 \\\n    {shout}\nvipertest_dep==1.0 {dep}\n")
+        self.assertEqual(r.stdout, "1.0 X\n", r.stderr)
+        for text in (f"vipertest_shout==1.0 {dep}\nvipertest_dep==1.0 {dep}\n", f"vipertest_shout==1.0 {shout}\n"):
+            r = self.viper(self.SHOUT, "--fetch", requirements=text)
+            self.assertNotEqual(r.returncode, 0, text)
+            self.assertIn("hash", r.stderr.lower())
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_requirements_that_are_not_understood_are_reported(self):
+        r = self.viper(self.SHOUT, "--fetch", requirements="--index-url https://example.invalid/simple\n-e ./here\nvipertest_shout==1.0\n")
+        self.assertEqual(r.stdout, "1.0 X\n", r.stderr)
+        self.assertIn("--index-url", r.stderr)
+        self.assertIn("-e ./here", r.stderr)
+        r = self.viper(self.SHOUT, "--fetch", requirements="vipertest_shout @ https://example.invalid/a.whl\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("example.invalid", r.stderr)
+
+    def test_a_damaged_download_is_not_used(self):
+        self.assertEqual(self.viper(self.SHOUT, "--fetch").stdout, "2.0 X\n")
+        for how in (lambda f: f.write_text("def up(s): return 'changed'\n"), lambda f: f.unlink()):
+            for f in (self.dir / "fetched").rglob("vipertest_dep.py"):
+                how(f)
+            r = self.viper(self.SHOUT, "--fetch")
+            self.assertEqual(r.stdout, "2.0 X\n", r.stderr)
+
+    def test_new_versions_are_looked_for(self):
+        self.assertEqual(self.viper(self.SHOUT, "--fetch").stdout, "2.0 X\n")
+        wheel(self.dir / "wheels", "vipertest_shout", "3.0", {"vipertest_shout.py": "version = '3.0'\n"})
+        self.assertEqual(self.viper(self.SHOUT, "--fetch").stdout, "2.0 X\n")         # just downloaded
+        def older():
+            for d in (self.dir / "fetched").iterdir():
+                os.utime(d, (time.time() - 10 * 86400,) * 2)
+        older()
+        self.assertEqual(self.viper(self.SHOUT, "--fetch").stdout, "3.0 X\n")
+        older()
+        (self.dir / "wheels").rename(self.dir / "gone")                               # no network: what is here still serves
+        r = self.viper(self.SHOUT, "--fetch")
+        self.assertEqual(r.stdout, "3.0 X\n", r.stderr)
+        self.assertIn("could not look for new versions", r.stderr)
 
     def test_package_with_another_name_and_several_packages(self):
         r = self.viper("import vipertest_dep, usb\nprint(usb.name, vipertest_dep.up('x'))\n", "--fetch")

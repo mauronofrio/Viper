@@ -3,6 +3,8 @@
 #include "viper_rt.hpp"
 #include <chrono>
 #include <cstring>
+#include <memory>
+#include <mutex>
 namespace vp::ext {
 std::string text(const V& v, const char* error = "embedded null character");   // as data(), for C functions that stop at a NUL
 std::string data(const V& v);                      // contents of a str or bytes-like value
@@ -18,6 +20,12 @@ void def(const V& mod, const char* name, const V& v);
 template <class T> struct Handle : Obj { T h; void (*del)(T); Handle(T x, void (*d)(T)) : Obj(K_ELLIPSIS), h(x), del(d) {} ~Handle() override { if (h) del(h); } };
 template <class T> V handle(T x, void (*d)(T)) { return V(new Handle<T>(x, d)); }
 template <class T> T& get(const V& v) { auto p = v.t == OBJ ? dynamic_cast<Handle<T>*>(v.o) : nullptr; if (!p || !p->h) raise(E_ValueError, "operation on a closed or invalid handle"); return p->h; }
+// A native object that one thread at a time may use. Take it before giving the global lock away.
+struct Exclusive { std::mutex& m; explicit Exclusive(std::mutex& x) : m(x) { if (!m.try_lock()) { Unlocked u; m.lock(); } } ~Exclusive() { m.unlock(); } };
+// Away gives the global lock away around native code that may call back; Back, in the callback, takes it again.
+inline thread_local bool away = false; inline thread_local int64_t away_depth = 0;
+struct Away { bool was = away; Unlocked u; Away() { away = u.on; away_depth = u.depth; } ~Away() { away = was; } };
+struct Back { bool was = away; std::unique_ptr<Locked> l; Back() { if (was) l.reset(new Locked(away_depth)); away = false; } ~Back() { l.reset(); away = was; } };
 typedef std::chrono::steady_clock Clock;
 struct Deadline {                                  // built from a Python timeout: None waits forever
     bool forever; Clock::time_point t;

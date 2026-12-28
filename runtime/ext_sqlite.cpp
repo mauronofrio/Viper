@@ -66,17 +66,17 @@ static bool utf8_ok(const std::string& s) {
 static void drop(void* p) { delete (V*)p; }
 static V arguments(int n, sqlite3_value** v) { std::vector<V> r; for (int i = 0; i < n; ++i) r.push_back(value(v[i])); return tuple(std::move(r)); }
 // Exceptions must not cross SQLite's C code: the Python side gets SQLite's error, as in CPython.
-static void on_call(sqlite3_context* c, int n, sqlite3_value** v) { try { if (result(c, callv(*(V*)q_user_data(c), arguments(n, v)))) return; } catch (const PyExc&) {} q_result_error(c, "user-defined function raised exception", -1); }
+static void on_call(sqlite3_context* c, int n, sqlite3_value** v) { Back lock; try { if (result(c, callv(*(V*)q_user_data(c), arguments(n, v)))) return; } catch (const PyExc&) {} q_result_error(c, "user-defined function raised exception", -1); }
 static void on_step(sqlite3_context* c, int n, sqlite3_value** v) {
-    V** p = (V**)q_aggregate_context(c, sizeof(V*)); const V& make = *(V*)q_user_data(c); const char* what = "user-defined aggregate's '__init__' method raised error";
+    Back lock; V** p = (V**)q_aggregate_context(c, sizeof(V*)); const V& make = *(V*)q_user_data(c); const char* what = "user-defined aggregate's '__init__' method raised error";
     try { if (!p) return; if (!*p) *p = new V(callv(make, V::Nil())); what = "user-defined aggregate's 'step' method raised error"; callv(make, **p, arguments(n, v)); } catch (const PyExc&) { q_result_error(c, what, -1); }
 }
 static void on_final(sqlite3_context* c) {
-    V** p = (V**)q_aggregate_context(c, 0); if (!p || !*p) { q_result_null(c); return; }
+    Back lock; V** p = (V**)q_aggregate_context(c, 0); if (!p || !*p) { q_result_null(c); return; }
     try { if (!result(c, callv(getattr(**p, intern("finalize"))))) q_result_error(c, "user-defined aggregate's 'finalize' method raised error", -1); } catch (const PyExc&) { q_result_error(c, "user-defined aggregate's 'finalize' method raised error", -1); }
     delete *p; *p = nullptr;
 }
-static int on_compare(void* f, int n, const void* a, int m, const void* b) { try { V r = callv(*(V*)f, str(std::string((const char*)a, n)), str(std::string((const char*)b, m))); int64_t k = integer(r); return k < 0 ? -1 : k > 0; } catch (const PyExc&) { return 0; } }
+static int on_compare(void* f, int n, const void* a, int m, const void* b) { Back lock; try { V r = callv(*(V*)f, str(std::string((const char*)a, n)), str(std::string((const char*)b, m))); int64_t k = integer(r); return k < 0 ? -1 : k > 0; } catch (const PyExc&) { return 0; } }
 V mod_sqlite() {
     load_library(); V m = new_module("_sqlite", {});
     def(m, "version", str(q_libversion()));
@@ -87,7 +87,8 @@ V mod_sqlite() {
     // prepare(db, sql) -> (code, statement or None, unread text)
     def(m, "prepare", FN { std::string s = data(a[1]); sqlite3_stmt* t = nullptr; const char* rest = nullptr; int r = q_prepare_v2(db(a[0]), s.c_str(), (int)s.size() + 1, &t, &rest); return tuple({V::Int(r), t ? handle<sqlite3_stmt*>(t, [](sqlite3_stmt* x) { q_finalize(x); }) : V::Nil(), str(rest ? rest : "")}); });
     def(m, "finalize", FN { sqlite3_stmt*& s = st(a[0]); q_finalize(s); s = nullptr; return V::Nil(); });
-    def(m, "step", FN { return V::Int(q_step(st(a[0]))); }); def(m, "reset", FN { return V::Int(q_reset(st(a[0]))); }); def(m, "clear", FN { q_clear_bindings(st(a[0])); return V::Nil(); });
+    def(m, "thread", FN { static int64_t last = 0; static thread_local int64_t me = 0; if (!me) me = ++last; return V::Int(me); });
+    def(m, "step", FN { auto s = st(a[0]); int r; { Away w; r = q_step(s); } return V::Int(r); }); def(m, "reset", FN { return V::Int(q_reset(st(a[0]))); }); def(m, "clear", FN { q_clear_bindings(st(a[0])); return V::Nil(); });
     def(m, "bind", FN { return V::Int(bind(st(a[0]), (int)integer(a[1]), a[2])); });
     // bind_all(statement, values) -> index of the first value that did not fit, or -1
     def(m, "bind_all", FN { auto s = st(a[0]); auto v = to_vec(a[1]); for (size_t i = 0; i < v.size(); ++i) if (bind(s, (int)i + 1, v[i])) return V::Int((int64_t)i); return V::Int(-1); });
