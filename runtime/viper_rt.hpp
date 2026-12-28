@@ -223,6 +223,7 @@ VP_EXC(X)
 [[noreturn]] void raise_from(const V& exc, const V& cause);
 [[noreturn]] void reraise();                       // bare `raise`
 bool exc_match(const V& exc, const V& spec);
+V current_exc();                                   // the exception being handled, or an unset value
 struct ExcBase { V exc; ExcBase* up; };
 struct ExcScope { V prev; explicit ExcScope(const V& e); ~ExcScope(); };
 [[noreturn]] void unbound(const char* n, bool local);

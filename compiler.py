@@ -1770,6 +1770,7 @@ class Compiler:
             return
 
         def cleanup(k):
+            self.emit(f"ExcScope fs_{k}(ex_{k}.set() ? ex_{k} : current_exc());")
             self.stmts(n.finalbody)
             self.emit(f"if (ex_{k}.set()) throw PyExc(ex_{k}, ln_{k});")
         self.protected(lambda: self.try_except(n) if n.handlers else self.nested(n.body), cleanup)

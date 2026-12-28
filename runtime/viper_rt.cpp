@@ -43,6 +43,7 @@ extern char** environ;
 #include <sys/ioctl.h>
 #include <unistd.h>
 #endif
+#include "rt_unwind.inc"
 namespace cm {
 #ifdef _WIN32
 static void* ucrt(const char* n) { static HMODULE h = LoadLibraryA("ucrtbase.dll"); return h ? (void*)GetProcAddress(h, n) : nullptr; }

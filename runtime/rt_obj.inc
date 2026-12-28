@@ -10,6 +10,7 @@ int64_t class_ver = 0;
 static V cur_exc;                                  // the exception being handled here
 static ExcBase* exc_base = nullptr;                // and by the callers of the running generators
 static const V& handled() { if (cur_exc.t == OBJ) return cur_exc; for (auto b = exc_base; b; b = b->up) if (b->exc.t == OBJ) return b->exc; return cur_exc; }
+V current_exc() { return cur_exc; }
 ExcScope::ExcScope(const V& e) : prev(cur_exc) { cur_exc = e; }
 ExcScope::~ExcScope() { cur_exc = prev; }
 
