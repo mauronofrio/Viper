@@ -334,6 +334,11 @@ bool try_getattr(const V& o, int id, V& out) {
                 static int we = intern("winerror"); if (id == we && c->subof(E_OSError.as<ClassObj>())) { out = V::Nil(); return true; }
 #endif
                 if (c->subof(E_OSError.as<ClassObj>())) for (int x : none_os) if (id == x) { out = V::Nil(); return true; }
+                if (static int ob = intern("obj"); (id == ob || id == none_im[0]) && c->subof(E_AttributeError.as<ClassObj>())) { out = V::Nil(); return true; }
+                if (c->subof(E_SyntaxError.as<ClassObj>())) {
+                    static const int F[] = {ms, none_os[2], intern("lineno"), intern("offset"), intern("text"), intern("end_lineno"), intern("end_offset"), intern("print_file_and_line")};
+                    for (int k = 0; k < 8; ++k) if (id == F[k]) { out = V::Nil(); if (!k) out = a.empty() ? V::Nil() : a[0]; else if (a.size() == 2 && k < 7) { auto t = to_vec(a[1]); if (k - 1 < (int)t.size()) out = t[k - 1]; } return true; }
+                }
                 if ((c->subof(E_NameError.as<ClassObj>()) && id == none_im[0])) { out = V::Nil(); return true; }
                 if (c->subof(E_ImportError.as<ClassObj>())) { for (int x : none_im) if (id == x) { out = V::Nil(); return true; } if (id == ms) { out = a.size() == 1 ? a[0] : V::Nil(); return true; } }
             }
@@ -383,16 +388,20 @@ bool try_getattr(const V& o, int id, V& out) {
     return false;
 }
 [[noreturn]] static void not_translated(const V& m, const std::string& what) { raise(E_ImportError, "'" + m.as<ModuleObj>()->name + what + "' is needed here, but Viper cannot translate that module"); }
+[[noreturn]] static void raise_attr(const V& o, int id, const std::string& msg) {
+    static int nm = intern("name"), ob = intern("obj"); V e = mkexc(E_AttributeError, {str(msg)}); auto& at = e.as<InstObj>()->attrs; at.put(nm, name_val(id)); at.put(ob, o); throw_exc(e);
+}
 V getattr(const V& o, int id) {
     if (o.is(K_INST)) { auto i = o.as<InstObj>(); if (i->c()->own_get && !plain_get) return own_getattr(o, id); const V* p = i->c()->lookup(id); if (!p || !(p->is(K_PROP) || p->is(K_INST))) if (V* x = i->attrs.get(id)) { plain_get = false; return *x; } }
     V r; if (try_getattr(o, id, r)) return r;
-    if (o.is(K_CLASS)) raise(E_AttributeError, "type object '" + o.as<ClassObj>()->name + "' has no attribute '" + name_str(id) + "'");
+    if (o.is(K_CLASS)) raise_attr(o, id, "type object '" + o.as<ClassObj>()->name + "' has no attribute '" + name_str(id) + "'");
     if (o.is(K_MODULE) && o.as<ModuleObj>()->absent && name_str(id).rfind("__", 0) != 0) return absent((o.as<ModuleObj>()->name + "." + name_str(id)).c_str());   // stops when called
     if (o.is(K_MODULE)) if (const V* f = module_getattr(o, id)) return callv(*f, str(name_str(id)));      // raises its own message
-    if (o.is(K_MODULE)) raise(E_AttributeError, "module '" + o.as<ModuleObj>()->name + "' has no attribute '" + name_str(id) + "'");
-    raise(E_AttributeError, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
+    if (o.is(K_MODULE)) raise_attr(o, id, "module '" + o.as<ModuleObj>()->name + "' has no attribute '" + name_str(id) + "'");
+    raise_attr(o, id, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
 }
 static bool settable(ClassObj* c, int id); [[noreturn]] static void no_slot(const V& o, int id);
+[[noreturn]] static void no_dict(const V& o, int id) { raise_attr(o, id, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "' and no __dict__ for setting new attributes"); }
 static void raw_setattr(const V& o, int id, const V& v) {
     static int cl = intern("__class__"), ar = intern("args");
     if (o.is(K_INST)) {
@@ -407,9 +416,10 @@ static void raw_setattr(const V& o, int id, const V& v) {
     if (o.is(K_FUNC)) { o.as<FuncObj>()->attrs.put(id, v); return; }
     if (o.is(K_PROP) && id == intern("__doc__")) { o.as<PropObj>()->doc = v; return; }
     if (o.is(K_MODULE)) { auto m = o.as<ModuleObj>(); auto it = m->ext.find(id); if (it != m->ext.end()) *it->second = v; else m->attrs.put(id, v); return; }
+    if (o.is(K_CLASS)) raise(E_TypeError, "cannot set '" + name_str(id) + "' attribute of immutable type '" + o.as<ClassObj>()->name + "'");
     V t; if (try_getattr(o, id, t) && !t.is(K_BOUND) && !t.is(K_NATIVE) && !t.is(K_FUNC)) raise(E_AttributeError, "attribute '" + name_str(id) + "' of '" + tname(o) + "' objects is not writable");
     if (t.set()) raise(E_AttributeError, "'" + tname(o) + "' object attribute '" + name_str(id) + "' is read-only");
-    raise(E_AttributeError, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
+    no_dict(o, id);
 }
 void setattr(const V& o, int id, const V& v) { if (o.is(K_INST)) { if (const V* f = o.as<InstObj>()->c()->core().seta) { call_unbound(*f, o, name_val(id), v); return; } } raw_setattr(o, id, v); }
 // The class has no say on plain attribute `id`: neither property nor descriptor.
@@ -433,10 +443,13 @@ void setattr_miss(const V& o, int id, const V& v, Site& s) {
     site_fill(i, id, s);
 }
 void delattr(const V& o, int id) {
-    if (o.is(K_INST)) { static int did = intern("__delattr__"); if (const V* f = class_lookup(o, did)) { call_unbound(*f, o, name_val(id)); return; } const V* p = o.as<InstObj>()->c()->lookup(id); if (p && p->is(K_PROP)) { V f = p->as<PropObj>()->del; if (f.set() && !f.none()) { callv(f, o); return; } raise(E_AttributeError, "property '" + name_str(id) + "' of '" + tname(o) + "' object has no deleter"); } if (o.as<InstObj>()->attrs.erase(id)) return; }
+    if (o.is(K_INST)) { static int did = intern("__delattr__"); if (const V* f = class_lookup(o, did)) { call_unbound(*f, o, name_val(id)); return; } const V* p = o.as<InstObj>()->c()->lookup(id); if (p && p->is(K_PROP)) { V f = p->as<PropObj>()->del; if (f.set() && !f.none()) { callv(f, o); return; } raise(E_AttributeError, "property '" + name_str(id) + "' of '" + tname(o) + "' object has no deleter"); } if (o.as<InstObj>()->attrs.erase(id)) return;
+        if (o.as<InstObj>()->c()->slotted) { if (!settable(o.as<InstObj>()->c(), id)) no_slot(o, id); raise(E_AttributeError, name_str(id)); } raise(E_AttributeError, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'"); }
     if (o.is(K_CLASS) && o.as<ClassObj>()->attrs.erase(id)) { ++class_ver; return; }
     if (o.is(K_FUNC) && o.as<FuncObj>()->attrs.erase(id)) return;
-    raise(E_AttributeError, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
+    if (o.is(K_CLASS)) { if (o.as<ClassObj>()->builtin) raise(E_TypeError, "cannot set '" + name_str(id) + "' attribute of immutable type '" + o.as<ClassObj>()->name + "'"); raise_attr(o, id, "type object '" + o.as<ClassObj>()->name + "' has no attribute '" + name_str(id) + "'"); }
+    if (o.is(K_FUNC) || o.is(K_MODULE)) raise_attr(o, id, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
+    V t; if (try_getattr(o, id, t)) raise(E_AttributeError, "'" + tname(o) + "' object attribute '" + name_str(id) + "' is read-only"); no_dict(o, id);
 }
 
 // ---------- classes ----------
@@ -462,7 +475,7 @@ static void set_slots(ClassObj* c) {
     c->slotted = !open;
 }
 static bool settable(ClassObj* c, int id) { return !c->slotted || std::find(c->slots.begin(), c->slots.end(), id) != c->slots.end(); }
-[[noreturn]] static void no_slot(const V& o, int id) { auto c = o.as<InstObj>()->c(); raise(E_AttributeError, "'" + c->name + "' object " + (c->lookup(id) ? "attribute '" + name_str(id) + "' is read-only" : "has no attribute '" + name_str(id) + "' and no __dict__ for setting new attributes")); }
+[[noreturn]] static void no_slot(const V& o, int id) { auto c = o.as<InstObj>()->c(); if (c->lookup(id)) raise(E_AttributeError, "'" + c->name + "' object attribute '" + name_str(id) + "' is read-only"); no_dict(o, id); }
 static V type_new(const std::string& name, std::vector<V> bases, const AttrMap& ns, const V& meta) {
     auto c = new ClassObj; V r(c); c->name = name; if (bases.empty()) bases.push_back(V(C_object)); c->bases = bases; c->meta = meta; c->attrs = ns;
     for (auto& b : bases) { if (!b.is(K_CLASS)) raise(E_TypeError, "bases must be types"); auto k = b.as<ClassObj>(); if (k == C_bool || k == C_none || k == C_range || k == C_func) raise(E_TypeError, "type '" + k->name + "' is not an acceptable base type"); c->is_exc |= k->is_exc; c->native_scalar |= k->native_scalar; if (k->native != K_NONOBJ) c->native = k->native; if (!c->meta.set() && k->meta.set()) c->meta = k->meta; }

@@ -124,6 +124,7 @@ static std::string pathstr(const std::filesystem::path& p) { auto u = p.u8string
 #include "rt_deque.inc"
 #include "rt_re.inc"
 #include "rt_thread.inc"
+#include "rt_signal.inc"
 #include "rt_lib.inc"
 #include "rt_generic.inc"
 }  // namespace vp

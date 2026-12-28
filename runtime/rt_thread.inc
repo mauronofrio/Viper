@@ -5,7 +5,7 @@ static bool gl_held = true, gl_used = false; static int gl_waiting = 0; static u
 static void lock_take() {
     std::unique_lock<std::mutex> l(gl_m); ++gl_waiting;
     while (gl_held) if (gl_free.wait_for(l, std::chrono::milliseconds(5)) == std::cv_status::timeout && gl_held) lock_wanted = true;
-    --gl_waiting; gl_held = true; ++gl_turn; lock_wanted = false; gl_taken.notify_all();
+    --gl_waiting; gl_held = true; ++gl_turn; lock_wanted = signals_pending(); if (lock_wanted) rec_limit = -1; gl_taken.notify_all();
 }
 static void lock_drop(bool hand_over) {            // hand_over: wait until somebody else had the lock
     std::unique_lock<std::mutex> l(gl_m); uint64_t t = gl_turn; gl_held = false; gl_free.notify_one();
@@ -23,7 +23,7 @@ Unlocked::~Unlocked() {
 #endif
     state_in(*this); errno = e;
 }
-void lock_yield() { if (importing) return; Unlocked u; if (u.on) { std::unique_lock<std::mutex> l(gl_m); uint64_t t = gl_turn; while (gl_waiting && gl_turn == t) gl_taken.wait(l); } }
+void lock_yield() { run_signals(); if (importing) return; Unlocked u; if (u.on) { std::unique_lock<std::mutex> l(gl_m); uint64_t t = gl_turn; while (gl_waiting && gl_turn == t) gl_taken.wait(l); } }
 Importing::Importing() { ++importing; } Importing::~Importing() { --importing; }
 static void thread_main(V* f) {
     lock_take(); cur_line = 0; rec_depth = 0; exc_base = nullptr; cur_exc = V();

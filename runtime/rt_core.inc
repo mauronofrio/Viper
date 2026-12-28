@@ -247,6 +247,12 @@ static bool parse_int(std::string s, int base, V& out) {
     if (isbig) { r.neg = neg; out = from_big(r); } else out = V::Int(neg ? -acc : acc);
     return true;
 }
+static int64_t max_digits = 4300;                                       // sys.set_int_max_str_digits
+static void check_digits(const std::string& s, int base) {
+    if (!max_digits || (int64_t)s.size() <= max_digits || (base & (base - 1)) == 0 && base) return;
+    if (base == 0 && s.find_first_of("xXoObB") != std::string::npos) return; int64_t n = 0; for (char c : s) n += std::isalnum((unsigned char)c) != 0;
+    if (n > max_digits) raise(E_ValueError, "Exceeds the limit (" + std::to_string(max_digits) + " digits) for integer string conversion: value has " + std::to_string(n) + " digits; use sys.set_int_max_str_digits() to increase the limit");
+}
 V bigint(const char* dec) { V r; parse_int(dec, 10, r); return r; }
 
 static std::string float_repr(double d) {
@@ -263,8 +269,12 @@ static std::string float_repr(double d) {
     else o = dg.substr(0, ex + 1) + "." + dg.substr(ex + 1);
     return (neg ? "-" : "") + o;
 }
-static std::string int_str(const V& v, int base = 10) {
-    if (v.is(K_BIG)) return bstr(to_big(v), base);
+static std::string int_str(const V& v, int base = 10, bool free = false) {
+    if (v.is(K_BIG)) {
+        auto text = [&] { return bstr(to_big(v), base); }; if (base != 10 || free || !max_digits) return text();
+        auto over = [&] { return (int64_t)(std::max(v.as<BigObj>()->d.size(), (size_t)1) - 1) * 32 * 0.30102999 > (double)max_digits; }; std::string s; if (!over()) s = text();
+        if (s.empty() || (int64_t)s.size() - (s[0] == '-') > max_digits) raise(E_ValueError, "Exceeds the limit (" + std::to_string(max_digits) + " digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit"); return s;
+    }
     if (base == 10) return std::to_string(small(v));
     return bstr(big_i(small(v)), base);
 }

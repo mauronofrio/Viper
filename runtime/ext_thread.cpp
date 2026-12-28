@@ -24,12 +24,13 @@ V mod_lock() {
     def(m, "acquire", FN {                         // (lock, seconds; negative: for ever)
         Lock* l = get<Lock*>(a[0]); if (!l->held) return V::Bool(l->held = true);
         double s = number(a[1]); if (s == 0) return V::Bool(false);
-        auto end = Clock::now() + std::chrono::microseconds((int64_t)(std::min(s, 1e9) * 1e6)); bool late = false; ++l->waiting;
+        auto end = Clock::now() + std::chrono::microseconds((int64_t)(std::min(s, 1e9) * 1e6)); bool late = false, main = main_waits(); if (s < 0) end = Clock::now() + std::chrono::hours(1 << 20); ++l->waiting;
         while (l->held && !late) {                 // m is taken before the global lock is given away, so no release is missed
             uint64_t seen; Unlocked* u; alignas(Unlocked) char room[sizeof(Unlocked)];
             { std::unique_lock<std::mutex> k(l->m); seen = l->released; u = new (room) Unlocked;
-              auto free = [&] { return l->released != seen; }; if (s < 0) l->cv.wait(k, free); else late = !l->cv.wait_until(k, end, free); }
-            u->~Unlocked();                        // after m is free again: a releasing thread may want it
+              auto free = [&] { return l->released != seen; }; if (s < 0 && !main) l->cv.wait(k, free); else {
+                  auto stop = main ? std::min(end, Clock::now() + std::chrono::milliseconds(50)) : end; if (!l->cv.wait_until(k, stop, free)) late = stop == end; } }     // the main thread looks for signals
+            u->~Unlocked(); if (main) try { run_signals(); } catch (...) { --l->waiting; throw; }                        // after m is free again: a releasing thread may want it
         }
         --l->waiting; if (l->held) return V::Bool(false); return V::Bool(l->held = true); });
     def(m, "release", FN { Lock* l = get<Lock*>(a[0]); if (!l->held) return V::Bool(false); l->held = false; if (l->waiting) { std::lock_guard<std::mutex> k(l->m); ++l->released; l->cv.notify_one(); } return V::Bool(true); });

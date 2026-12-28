@@ -99,9 +99,9 @@ V mod_net() {
         std::vector<pollfd> p; for (auto& e : to_vec(a[0])) { auto t = to_vec(e); pollfd x{}; x.fd = fd_of(t[0]); x.events = (truth(t[1]) ? POLLIN : 0) | (truth(t[2]) ? POLLOUT : 0); p.push_back(x); }
         Deadline d(a[1]);
 #ifdef _WIN32
-        if (p.empty()) { if (!d.forever) { int t = d.ms(); Unlocked u; Sleep(t); } return list({}); }
+        if (p.empty()) { if (!d.forever) wait_seconds(d.ms() / 1000.0); return list({}); }
 #endif
-        int r; for (;;) { { int t = d.ms(); Unlocked u; r = poll(p.data(), (unsigned long)p.size(), t); } if (r >= 0) break; int e = sock_err(); if (!SOCK_INTR(e)) os_error(e); }
+        int r; for (;;) { int t = d.ms(), cut = main_waits() && (t < 0 || t > 100) ? 100 : t; { Unlocked u; r = poll(p.data(), (unsigned long)p.size(), cut); } int e = r < 0 ? sock_err() : 0; run_signals(); if (r > 0 || (r == 0 && cut == t)) break; if (r < 0 && !SOCK_INTR(e)) os_error(e); }
         std::vector<V> o; for (auto& x : p) if (x.revents) { bool bad = x.revents & (POLLERR | POLLHUP | POLLNVAL); o.push_back(tuple({V::Int((int64_t)x.fd), V::Bool((x.events & POLLIN) && (bad || (x.revents & POLLIN))), V::Bool((x.events & POLLOUT) && (bad || (x.revents & POLLOUT)))})); } return list(o); });
 #define C(n) def(m, #n, V::Int((int64_t)n));
     C(AF_UNSPEC) C(AF_INET) C(AF_INET6) C(SOCK_STREAM) C(SOCK_DGRAM) C(SOCK_RAW) C(IPPROTO_TCP) C(IPPROTO_UDP) C(IPPROTO_IP) C(IPPROTO_IPV6) C(IPPROTO_ICMP) C(TCP_NODELAY) C(SOL_SOCKET) C(SO_REUSEADDR) C(SO_KEEPALIVE) C(SO_BROADCAST) C(SO_ERROR) C(SO_RCVBUF) C(SO_SNDBUF) C(SO_LINGER) C(SO_TYPE)

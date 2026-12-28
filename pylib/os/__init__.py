@@ -217,6 +217,26 @@ def symlink(src, dst, target_is_directory=False, **kw):
     _os.symlink(fspath(src), fspath(dst), target_is_directory)
 
 
+def link(src, dst, **kw): _os.link(fspath(src), fspath(dst))
+
+
+def truncate(path, length):
+    if isinstance(path, int):
+        ftruncate(path, length)
+    else:
+        _os.truncate(fspath(path), length)
+
+
+def times():
+    global times_result
+    import _time
+    if "times_result" not in globals():
+        from collections import namedtuple
+        times_result = namedtuple("times_result", "user system children_user children_system elapsed", module=name)
+    t = _time.process_time()
+    return times_result(t, 0.0, 0.0, 0.0, 0.0 if name == "nt" else _time.monotonic())
+
+
 def readlink(path, **kw):
     return _os.readlink(fspath(path))
 

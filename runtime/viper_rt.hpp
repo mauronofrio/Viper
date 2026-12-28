@@ -246,7 +246,8 @@ extern int64_t rec_depth, rec_limit;
 [[noreturn]] void too_deep();
 struct Frame {
     int saved, fn;
-    explicit Frame(int f = 0) : saved(cur_line), fn(f) { if (__builtin_expect(++rec_depth > rec_limit, 0)) { --rec_depth; too_deep(); } }
+    explicit Frame(int f = 0) : saved(cur_line), fn(f) { if (__builtin_expect(++rec_depth > rec_limit, 0)) deep(); }
+    static void deep();
     ~Frame() { --rec_depth; if (__builtin_expect(tb_on, 0)) tb_add(fn); cur_line = saved; }
 };
 
@@ -255,6 +256,7 @@ struct Frame {
 // block (Unlocked) and, when others wait, between iterations of compiled loops (tick).
 extern std::atomic<bool> lock_wanted;
 void lock_yield();
+void run_signals(); bool signals_pending(); bool main_waits(); void wait_seconds(double s);
 inline void tick() { if (__builtin_expect(lock_wanted.load(std::memory_order_relaxed), 0)) lock_yield(); }
 struct Unlocked {                                  // no V may be created, copied or destroyed while one is alive
     bool on; int line; int64_t depth; ExcBase* top; V exc;

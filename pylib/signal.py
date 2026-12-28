@@ -1,4 +1,5 @@
-"""Signal numbers and default handling. Handlers written in Python are not supported."""
+"""Signals: the runtime takes note of them and calls the handler on the main thread. The handler gets None as its frame."""
+import _viper
 import enum
 import sys
 
@@ -39,11 +40,44 @@ else:
 def default_int_handler(signalnum, frame, /): raise KeyboardInterrupt
 
 
-def getsignal(signalnum, /): return default_int_handler if signalnum == 2 else SIG_DFL
+NSIG = 23 if sys.platform == "win32" else 65
+_handlers = {SIGINT: default_int_handler}
+_WORDS = {2: "Interrupt", 4: "Illegal instruction", 8: "Floating-point exception", 11: "Segmentation fault", 15: "Terminated",
+          21: "Break", 22: "Aborted"} if sys.platform == "win32" else {
+          1: "Hangup", 2: "Interrupt", 3: "Quit", 4: "Illegal instruction", 6: "Aborted", 8: "Floating point exception",
+          9: "Killed", 11: "Segmentation fault", 13: "Broken pipe", 14: "Alarm clock", 15: "Terminated"}
+
+
+def _check(signalnum):
+    if not hasattr(signalnum, "__index__"):
+        raise TypeError(f"'{type(signalnum).__name__}' object cannot be interpreted as an integer")
+    if not 1 <= signalnum < NSIG:
+        raise ValueError("signal number out of range")
+    return int(signalnum)
+
+
+def getsignal(signalnum, /): return _handlers.get(_check(signalnum), SIG_DFL)
 
 
 def signal(signalnum, handler, /):
-    old = getsignal(signalnum)
-    if handler != old:
-        raise NotImplementedError("Viper does not support changing signal handlers")
+    if not hasattr(signalnum, "__index__"):
+        _check(signalnum)
+    if sys.platform == "win32" and signalnum not in valid_signals():
+        raise ValueError("invalid signal value")
+    n = _check(signalnum)
+    if handler == SIG_DFL or handler == SIG_IGN:
+        handler = Handlers(int(handler))
+    elif not callable(handler):
+        raise TypeError("signal handler must be signal.SIG_IGN, signal.SIG_DFL, or a callable object")
+    old = getsignal(n)
+    _viper.sig_set(n, int(handler) if isinstance(handler, Handlers) else handler)
+    _handlers[n] = handler
     return old
+
+
+def raise_signal(signalnum, /): _viper.sig_raise(signalnum)
+def strsignal(signalnum, /): return _WORDS.get(_check(signalnum))
+
+
+def valid_signals():
+    return {Signals(n) for n in _WORDS}

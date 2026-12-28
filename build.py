@@ -38,6 +38,7 @@ EXTENSIONS = {
     "_nd": ("ext_nd.cpp", [], []),
     "_sqlite": ("ext_sqlite.cpp", [], ["-ldl"]),
     "_accel": ("ext_accel.cpp", [], []),
+    "_xml": ("ext_xml.cpp", [], []),
     "_lock": ("ext_thread.cpp", [], ["-pthread"]),
     "_proc": ("ext_proc.cpp", [], ["-pthread"]),
     "_net": ("ext_net.cpp", ["-lws2_32"], []),

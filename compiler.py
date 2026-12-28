@@ -20,7 +20,7 @@ import tables
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_hash", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel"}      # native modules linked only when used
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} | {"__import__"}
 GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen"}      # builtins written in pylib
@@ -513,6 +513,9 @@ def _frozen_get_del_attr(cls, fields, func_builder):
             func_builder.add(_viper.dc_order(cls, compared, i), 'Consider using functools.total_ordering')
 
 ''')],
+    # Decimal has no limit on the digits of an int.
+    "_pydecimal": [("import math as _math", "import math as _math; from _viper import free_str as _str, free_int as _int"),
+                   (re.compile(r"\bstr\("), "_str("), (re.compile(r"\bint\("), "_int(")],
     "_pydatetime": [('__all__ = ("date"', '__name__ = "datetime"\n__all__ = ("date"')],
     # The version comes from sys.getwindowsversion, not from running `ver`.
     "platform": [("supported_platforms=('win32', 'win16', 'dos')", "supported_platforms=()")],
@@ -549,7 +552,6 @@ if sys.platform == "win32":
     # It loads a second copy of html.parser to change it; here the program shares one, changed.
     "markdown.htmlparser": [("htmlparser = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(htmlparser)", "import html.parser as htmlparser")],
     # Signal handlers in Python are not supported: Ctrl+C ends the program at once.
-    "asyncio.runners": [("signal.getsignal(signal.SIGINT) is signal.default_int_handler", "False")],
     "concurrent.futures": [("def __getattr__(name):", "from concurrent.futures.thread import ThreadPoolExecutor\n\n\ndef __getattr__(name):")],
     "threading": [("def main_thread():", "import _viper\n_viper.at_shutdown(_shutdown)\n\n\ndef main_thread():")],
     "typing": [("import types\n", "import types\nimport _annoteval\n"), ("compile(arg_to_compile, '<string>', 'eval')", "_annoteval.parse(arg_to_compile)"),

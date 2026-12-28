@@ -14,6 +14,14 @@ static V lit_value(const char*& p) {
 V literal(const char* p) { return lit_value(p); }
 // Builtin functions, methods of builtin types, native modules, program entry.
 static V codec_decode(const V& b, const std::string& enc, const std::string& er); static V codec_encode(const V& v, const std::string& enc, const std::string& er); static std::string enc_canon(const std::string& e); static std::string enc_arg(const Args& a, int i); static std::string err_arg(const Args& a, int i);
+static bool read_cut(FILE* fp) {                                        // did a signal end the read, and not the end of the file?
+#ifdef _WIN32
+    if (GetLastError() != ERROR_OPERATION_ABORTED) return false; WaitForSingleObject(sig_event, 100);        // Ctrl+C arrives on another thread
+#else
+    if (!std::ferror(fp) || errno != EINTR) return false;
+#endif
+    std::clearerr(fp); return true;
+}
 struct FileObj : Obj {
     FILE* fp; std::string name, mode; bool rd = false, wr = false, bin = false, closed = false, std_ = false; std::string buf; size_t pos = 0; bool loaded = false; std::string enc = "utf-8", errs = "strict";
     FileObj(FILE* f, std::string n, std::string m) : Obj(K_FILE), fp(f), name(std::move(n)), mode(std::move(m)) {}
@@ -22,7 +30,7 @@ struct FileObj : Obj {
     void chk(bool w) { if (closed) raise(E_ValueError, "I/O operation on closed file."); if (w ? !wr : !rd) raise(E_OSError, w ? "not writable" : "not readable"); }
     void load() { if (loaded) return; loaded = true; { std::string r; { Unlocked u; char t[65536]; size_t n; while ((n = std::fread(t, 1, sizeof t, fp)) > 0) r.append(t, n); } buf += r; } if (!bin) { buf = S(codec_decode(bytes(buf), enc, errs)); size_t w = 0; for (size_t r = 0; r < buf.size(); ++r) { if (buf[r] == '\r') { buf[w++] = '\n'; if (r + 1 < buf.size() && buf[r + 1] == '\n') ++r; } else buf[w++] = buf[r]; } buf.resize(w); } }
     bool line(std::string& o) {
-        if (std_) { std::fflush(stdout); o.clear(); Unlocked u; int c; while ((c = std::getc(fp)) != EOF) { if (c == '\r') continue; o += (char)c; if (c == '\n') break; } return !o.empty(); }
+        if (std_) { std::fflush(stdout); for (;;) { o.clear(); bool cut = false; { Unlocked u; int c; while ((c = std::getc(fp)) != EOF) { if (c == '\r') continue; o += (char)c; if (c == '\n') break; } if (o.empty()) cut = read_cut(fp); } if (!cut) return !o.empty(); run_signals(); } }
         load(); if (pos >= buf.size()) return false; size_t e = buf.find('\n', pos); e = e == std::string::npos ? buf.size() : e + 1; o = buf.substr(pos, e - pos); pos = e; return true;
     }
     void write(const std::string& s0) {
@@ -48,7 +56,7 @@ V bi(const char* n) { auto it = builtins().find(n); if (it == builtins().end()) 
 
 static V to_int(const Args& a) {
     a.need(0, 2, "int"); if (!a.n) return V::Int(0); V b = a.opt(1, "base"); const V& x = a[0]; const V& v = uw(x);
-    if (v.is(K_STR) || v.is(K_BYTES)) { int base = b.set() ? (int)index_of(b) : 10; const std::string& s = v.is(K_STR) ? S(v) : v.as<BytesObj>()->s; V r; if (!parse_int(s, base, r)) raise(E_ValueError, "invalid literal for int() with base " + std::to_string(base) + ": " + repr(v)); return r; }
+    if (v.is(K_STR) || v.is(K_BYTES)) { int base = b.set() ? (int)index_of(b) : 10; const std::string& s = v.is(K_STR) ? S(v) : v.as<BytesObj>()->s; V r; check_digits(s, base); if (!parse_int(s, base, r)) raise(E_ValueError, "invalid literal for int() with base " + std::to_string(base) + ": " + repr(v)); return r; }
     if (b.set()) raise(E_TypeError, "int() can't convert non-string with explicit base");
     if (v.t == FLOAT) return int_from_double(v.f); if (v.t == BOOL) return V::Int(v.b); if (is_int(v)) return v;
     V r; if (user_dunder(x, "__int__", r) || user_dunder(x, "__index__", r) || user_dunder(x, "__trunc__", r)) return r;
@@ -180,7 +188,7 @@ static V py_open(const Args& a) {
 }
 static V dunder_import(const Args& a);
 static void init_builtins() {
-    C_object = mkcls("object", {}, K_NONOBJ, FN { a.need(0, 0, "object"); auto o = new InstObj; o->cls = V(C_object); return V(o); }); V O(C_object);
+    C_object = mkcls("object", {}, K_NONOBJ, FN { a.need(0, 0, "object"); auto o = new InstObj; o->cls = V(C_object); return V(o); }); C_object->slotted = true; V O(C_object);
     C_type = mkcls("type", {O}, K_NONOBJ, FN { a.need(1, 3, "type"); if (a.n == 1) return type_of(a[0]); AttrMap m; for (auto& e : a[2].as<DictObj>()->es) if (e.k.set()) m.put(id_of(e.k), e.v); return make_class(S(a[0]).c_str(), to_vec(a[1]), m, nullptr, KW()); });
     C_int = mkcls("int", {O}, K_NONOBJ, to_int); C_int->native_scalar = true; C_float = mkcls("float", {O}, K_NONOBJ, to_float); C_float->native_scalar = true;
     C_bool = mkcls("bool", {V(C_int)}, K_NONOBJ, FN { a.need(0, 1, "bool"); return V::Bool(a.n && truth(a[0])); });
@@ -407,7 +415,7 @@ static NF object_method(int id) {
         d("__setattr__", FN { raw_setattr(a[0], id_of(a[1]), a[2]); return V::Nil(); }); d("__getattribute__", FN { int id = id_of(a[1]); plain_get = a[0].is(K_INST) && a[0].as<InstObj>()->c()->own_get; return getattr(a[0], id); }); d("__delattr__", FN { if (!a[0].as<InstObj>()->attrs.erase(id_of(a[1]))) raise(E_AttributeError, to_str(a[1])); return V::Nil(); });
         d("__eq__", FN { return is_same(a[0], a[1]) ? V::Bool(true) : NotImplemented; }); d("__ne__", FN { return is_same(a[0], a[1]) ? V::Bool(false) : NotImplemented; }); d("__hash__", FN { return V::Int((int64_t)((uintptr_t)a[0].o >> 4)); });
         d("__repr__", FN { if (a[0].is(K_INST)) { auto i = a[0].as<InstObj>(); if (i->c()->is_exc) return str(i->c()->name + "(" + join_repr(T(i->payload)) + ")"); if (i->payload.set()) return str(repr(i->payload)); return str("<" + (i->c()->module.set() ? to_str(i->c()->module) : std::string("__main__")) + "." + (i->c()->qual.empty() ? i->c()->name : i->c()->qual) + " object at " + addr(a[0]) + ">"); } return str(repr(a[0])); });
-        d("__str__", FN { if (a[0].is(K_INST) && a[0].as<InstObj>()->c()->is_exc) { auto& v = T(a[0].as<InstObj>()->payload); return str(v.empty() ? "" : v.size() == 1 ? to_str(v[0]) : repr(a[0].as<InstObj>()->payload)); } return str(repr(a[0])); }); d("__format__", FN { return str(format(str(to_str(a[0])), S(a[1]))); });
+        d("__str__", FN { return str(repr(a[0])); }); { auto x = new NativeObj("__str__", FN { return str(exc_str(a[0])); }); x->meth = true; E_BaseException.as<ClassObj>()->attrs.put(intern("__str__"), V(x)); } d("__format__", FN { return str(format(str(to_str(a[0])), S(a[1]))); });
         d("__call__", FN { if (a[0].is(K_CLASS)) return instantiate(a[0].as<ClassObj>(), Args{a.a + 1, a.n - 1, a.kw}); raise(E_TypeError, "object is not callable"); }); d("with_traceback", FN { static int id = intern("__traceback__"); a[0].as<InstObj>()->attrs.put(id, a[1]); return a[0]; }); d("add_note", FN { static int nid = intern("__notes__"); if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "note must be a str, not '" + tname(a[1]) + "'"); auto& at = a[0].as<InstObj>()->attrs; V* l = at.get(nid); if (!l) { at.put(nid, list({a[1]})); } else L(*l).push_back(a[1]); return V::Nil(); });
         d("mro", FN { std::vector<V> v; for (auto k : a[0].as<ClassObj>()->mro) v.push_back(V(k)); return list(v); }); d("__subclasses__", FN { std::vector<V> v; for (auto k : ClassObj::all()) for (auto& b : k->bases) if (b.o == a[0].o) { v.push_back(V(k)); break; } return list(v); });
     }
@@ -477,6 +485,18 @@ static V mod_sys() {
         auto& t = r.as<InstObj>()->attrs; t.put(intern("service_pack_major"), V::Int(v.wServicePackMajor)); t.put(intern("service_pack_minor"), V::Int(v.wServicePackMinor));
         t.put(intern("suite_mask"), V::Int(v.wSuiteMask)); t.put(intern("product_type"), V::Int(v.wProductType)); t.put(intern("platform_version"), tuple({a1, b, c})); return r; });
 #endif
+    mfn(m, "get_int_max_str_digits", FN { return V::Int(max_digits); });
+    mfn(m, "set_int_max_str_digits", FN { int64_t n = index_of(a.n ? a[0] : a.kwget("maxdigits")); if (n && n < 640) raise(E_ValueError, "maxdigits must be 0 or larger than 640"); max_digits = n; return V::Nil(); });
+    mfn(m, "getswitchinterval", FN { return V::Flt(0.005); }); mfn(m, "setswitchinterval", FN { if (num(a[0]) <= 0) raise(E_ValueError, "switch interval must be strictly positive"); return V::Nil(); });
+    mfn(m, "_is_gil_enabled", FN { return V::Bool(true); }); mfn(m, "_is_interned", FN { return V::Bool(false); }); mfn(m, "getallocatedblocks", FN { return V::Int(0); }); mfn(m, "addaudithook", FN { return V::Nil(); });
+    mfn(m, "_getframemodulename", FN { return V::Nil(); }); mfn(m, "displayhook", FN { if (!a[0].none()) py_stdout.as<FileObj>()->write(repr(a[0]) + "\n"); return V::Nil(); }); mset(m, "__displayhook__", getattr(m, intern("displayhook")));
+    mfn(m, "unraisablehook", FN { static int et = intern("exc_value"); std::vector<Obj*> seen; std::fflush(stdout); print_error(getattr(a[0], et), seen); return V::Nil(); }); mset(m, "__unraisablehook__", getattr(m, intern("unraisablehook")));
+    mset(m, "pycache_prefix", V::Nil()); mset(m, "orig_argv", py_argv); mset(m, "builtin_module_names", tuple({})); mset(m, "_git", tuple({str("CPython"), str(""), str("")})); mset(m, "_framework", str("")); mset(m, "_home", V::Nil()); mset(m, "_base_executable", str(""));
+#ifndef _WIN32
+    mset(m, "platlibdir", str("lib"));
+#else
+    mset(m, "platlibdir", str("DLLs")); mset(m, "_vpath", str("")); mset(m, "winver", str(std::to_string(py_ver[0]) + "." + std::to_string(py_ver[1])));
+#endif
     mset(m, "byteorder", str("little")); mset(m, "path", list({})); mset(m, "modules", modules());
 #ifdef _WIN32
     mset(m, "platform", str("win32"));
@@ -492,7 +512,7 @@ static V mod_sys() {
     mset(m, "float_repr_style", str("short")); mset(m, "api_version", V::Int(1013)); mset(m, "meta_path", list({})); mset(m, "path_hooks", list({})); mset(m, "path_importer_cache", dict()); mset(m, "copyright", str(""));
     { V t = new_module("sys.int_info", {}); mset(t, "bits_per_digit", V::Int(30)); mset(t, "sizeof_digit", V::Int(4)); mset(t, "default_max_str_digits", V::Int(4300)); mset(t, "str_digits_check_threshold", V::Int(640)); mset(m, "int_info", t); }
     { NF none = FN { return V::Nil(); }; mfn(m, "gettrace", none); mfn(m, "getprofile", none); mfn(m, "settrace", none); mfn(m, "setprofile", none); } mfn(m, "getrefcount", FN { return V::Int(a[0].t == OBJ ? a[0].o->rc : 1); });
-    mset(m, "exit", bi("exit")); mfn(m, "setrecursionlimit", FN { rec_limit = std::min<int64_t>(index_of(a[0]), 200000); return V::Nil(); }); mfn(m, "getrecursionlimit", FN { return V::Int(rec_limit); }); mfn(m, "getsizeof", FN { return V::Int(16 + (a[0].t == OBJ ? 48 : 0)); }); mfn(m, "intern", FN { return a[0]; });
+    mset(m, "exit", bi("exit")); mfn(m, "setrecursionlimit", FN { rec_limit = user_rec_limit = std::min<int64_t>(index_of(a[0]), 200000); return V::Nil(); }); mfn(m, "getrecursionlimit", FN { return V::Int(user_rec_limit); }); mfn(m, "getsizeof", FN { return V::Int(16 + (a[0].t == OBJ ? 48 : 0)); }); mfn(m, "intern", FN { return a[0]; });
     mfn(m, "exc_info", FN { V h = handled(); if (h.t != OBJ) return tuple({V::Nil(), V::Nil(), V::Nil()}); return tuple({type_of(h), h, traceback_of(h)}); }); mfn(m, "exception", FN { V h = handled(); return h.t == OBJ ? h : V::Nil(); });
     mfn(m, "get_asyncgen_hooks", FN { return tuple({agen_hooks[0], agen_hooks[1]}); }); mfn(m, "set_asyncgen_hooks", FN { V f = a.opt(0, "firstiter"), z = a.opt(1, "finalizer"); if (f.set()) agen_hooks[0] = f; if (z.set()) agen_hooks[1] = z; return V::Nil(); }); return m;
 }
@@ -529,7 +549,11 @@ static V mod_viper() {                                                 // hooks 
     mfn(m, "enc_name", FN { std::string n = enc_canon(S(a[0])); return n.empty() ? V::Nil() : str(n); });
     mfn(m, "hypot", FN { return V::Flt(cm::hypot(num(a[0]), num(a[1]))); });      // of the C library: math.hypot is more exact
     mfn(m, "set_reduce", FN { reduce_fn = a[0]; state_fn = a[1]; return V::Nil(); });      // pylib/_reduce.py
-    mset(m, "deque", V(C_deque)); mfn(m, "nt_new", nt_new); mfn(m, "dc_init", dc_init); mfn(m, "dc_repr", dc_repr); mfn(m, "dc_eq", dc_eq); mfn(m, "dc_order", dc_order); mfn(m, "dc_hash", dc_hash); mfn(m, "dc_frozen", dc_frozen);
+    mset(m, "deque", V(C_deque)); mfn(m, "sig_set", FN { int s = (int)index_of(a[0]); if (!on_main) raise(E_ValueError, "signal only works in main thread of the main interpreter"); bool dfl = is_int(a[1]) && index_of(a[1]) == 0, ign = is_int(a[1]) && !dfl; V f = dfl || ign ? V() : a[1]; run_signals(); sig_install(s, dfl, ign); sig_fn[s] = f; return V::Nil(); });
+    mfn(m, "sig_raise", FN { int r; { Unlocked u; r = std::raise((int)index_of(a[0])); } if (r) ext::os_error(errno); run_signals(); return V::Nil(); });
+    mfn(m, "free_str", FN { return is_int(a[0]) && a[0].t == OBJ ? str(int_str(a[0], 10, true)) : str(to_str(a[0])); });
+    mfn(m, "free_int", FN { V r; if (a[0].is(K_STR) && parse_int(S(a[0]), 10, r)) return r; return callv(V(C_int), a[0]); });
+    mfn(m, "nt_new", nt_new); mfn(m, "dc_init", dc_init); mfn(m, "dc_repr", dc_repr); mfn(m, "dc_eq", dc_eq); mfn(m, "dc_order", dc_order); mfn(m, "dc_hash", dc_hash); mfn(m, "dc_frozen", dc_frozen);
     mfn(m, "tuplegetter", FN { auto p = new PropObj; V r(p); int64_t i = index_of(a[0]); p->get = mkfunc(new FuncInfo{"<lambda>", new int[1]{intern("self")}, 1, 0, 0, false, false, 0, "<lambda>", "collections", 0}, [i](const V* v) { const V& t = uw(v[0]); if (!t.is(K_TUPLE)) raise(E_TypeError, "descriptor for index '" + std::to_string(i) + "' for tuple subclasses doesn't apply to '" + tname(v[0]) + "' object"); if (i >= (int64_t)T(t).size()) raise(E_IndexError, "tuple index out of range"); return T(t)[i]; }, {}, {}); p->get.as<FuncObj>()->attrs.put(intern("__doc__"), a[1]); p->set = V(new NativeObj("set", FN { raise(E_AttributeError, "can't set attribute"); return V(); })); return r; });
     mfn(m, "nobind", FN { if (a[0].is(K_FUNC)) a[0].as<FuncObj>()->nobind = true; return V::Nil(); });
     mfn(m, "weak_count", FN { auto r = weaks().equal_range(a[0].o); return V::Int(a[0].t == OBJ ? std::distance(r.first, r.second) : 0); }); mfn(m, "weak_list", FN { std::vector<V> v; if (a[0].t == OBJ) { auto r = weaks().equal_range(a[0].o); for (auto i = r.first; i != r.second; ++i) if (i->second->owner) v.push_back(V(i->second->owner)); } return list(v); });
@@ -601,7 +625,7 @@ static V mod_time() {
 #else
         timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return V::Flt(t.tv_sec + t.tv_nsec * 1e-9); });
 #endif
-    mfn(m, "sleep", FN { std::fflush(stdout); double s = num(a[0]); if (s < 0) raise(E_ValueError, "sleep length must be non-negative"); { Unlocked u; std::this_thread::sleep_for(std::chrono::duration<double>(s)); } return V::Nil(); }); mfn(m, "strftime", FN { std::tm t = tm_of(a[1]); std::string f = S(a[0]); if (f.empty()) return str(""); std::vector<char> b(f.size() * 40 + 256); size_t n = std::strftime(b.data(), b.size(), f.c_str(), &t); return str(std::string(b.data(), n)); });
+    mfn(m, "sleep", FN { std::fflush(stdout); double s = num(a[0]); if (s < 0) raise(E_ValueError, "sleep length must be non-negative"); wait_seconds(s); return V::Nil(); }); mfn(m, "strftime", FN { std::tm t = tm_of(a[1]); std::string f = S(a[0]); if (f.empty()) return str(""); std::vector<char> b(f.size() * 40 + 256); size_t n = std::strftime(b.data(), b.size(), f.c_str(), &t); return str(std::string(b.data(), n)); });
     mfn(m, "localtime", FN { std::time_t t = (std::time_t)std::floor(num(a[0])); std::tm* p = std::localtime(&t); if (!p) raise(E_OSError, "[Errno 22] Invalid argument"); return tm_tuple(*p, t); });
     mfn(m, "gmtime", FN { std::time_t t = (std::time_t)std::floor(num(a[0])); std::tm* p = std::gmtime(&t); if (!p) raise(E_OSError, "[Errno 22] Invalid argument"); return tm_tuple(*p, t); });
     mfn(m, "mktime", FN { std::tm t = tm_of(a[0]); auto r = std::mktime(&t); if (r == (std::time_t)-1) raise(E_OverflowError, "mktime argument out of range"); return V::Flt((double)r); });
@@ -693,6 +717,8 @@ static V mod_os() {
     mfn(m, "chmod", FN { std::error_code e; fs::permissions(upath(to_str(a[0])), (fs::perms)(index_of(a[1]) & 07777), e); if (e) fs_err(e, to_str(a[0])); return V::Nil(); });
     mfn(m, "utime", FN { std::error_code e; auto now = fs::file_time_type::clock::now(); if (!a[1].none()) now += std::chrono::duration_cast<fs::file_time_type::duration>(std::chrono::duration<double>(num(a[1]) - std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count())); fs::last_write_time(upath(to_str(a[0])), now, e); if (e) fs_err(e, to_str(a[0])); return V::Nil(); });
     mfn(m, "symlink", FN { std::error_code e; if (truth(a[2])) fs::create_directory_symlink(upath(to_str(a[0])), upath(to_str(a[1])), e); else fs::create_symlink(upath(to_str(a[0])), upath(to_str(a[1])), e); if (e) fs_err(e, to_str(a[0])); return V::Nil(); });
+    mfn(m, "link", FN { std::error_code e; fs::create_hard_link(upath(to_str(a[0])), upath(to_str(a[1])), e); if (e) fs_err(e, to_str(a[0])); return V::Nil(); });
+    mfn(m, "truncate", FN { std::error_code e; fs::resize_file(upath(to_str(a[0])), (uintmax_t)index_of(a[1]), e); if (e) fs_err(e, to_str(a[0])); return V::Nil(); });
     mfn(m, "readlink", FN { std::error_code e; auto p = fs::read_symlink(upath(to_str(a[0])), e); if (e) fs_err(e, to_str(a[0])); return str(pathstr(p)); });
     mfn(m, "system", FN { std::fflush(stdout); sync_env(); return V::Int(std::system(S(a[0]).c_str())); }); mfn(m, "_exit", FN { std::_Exit((int)index_of(a[0])); return V::Nil(); });
     mfn(m, "urandom", FN { static std::random_device rd; std::string r; for (int64_t i = 0, n = index_of(a[0]); i < n; ++i) r += (char)rd(); return V(new BytesObj(r)); });
@@ -824,15 +850,20 @@ static void print_error(const V& e, std::vector<Obj*>& seen) {      // as the in
     V sub; static int sp = intern("split"); if (class_lookup(e, sp) && try_getattr(e, ex, sub) && sub.is(K_TUPLE)) { int k = 0; for (auto& x : to_vec(sub)) if (is_exc_inst(x)) { std::fprintf(stderr, "---------------- %d ----------------\n", ++k); print_error(x, seen); } }
 }
 static std::string exc_text(const V& v) { std::string n = v.as<InstObj>()->c()->name, s; try { s = to_str(v); } catch (PyExc&) { s = "<exception str() failed>"; } return s.empty() ? n : n + ": " + s; }
+#ifdef _WIN32
+static const int KEYBOARD_EXIT = (int)0xC000013A;
+#else
+static const int KEYBOARD_EXIT = 130;
+#endif
 static int body_guard(void (*body)(), const std::vector<const char*>& files) {
     int rc = 0; V v; int line = 0;
     auto show = [&](const V& x, int) { std::vector<Obj*> seen; print_error(x, seen); }; (void)files;
     auto exits = [&](const V& x) { if (!exc_match(x, E_SystemExit)) return false; auto& a = T(x.as<InstObj>()->payload); if (a.empty() || a[0].none()) rc = 0; else if (is_int(a[0])) rc = (int)index_of(a[0]); else { std::fprintf(stderr, "%s\n", to_str(a[0]).c_str()); rc = 1; } return true; };
-    try { body(); } catch (PyExc& e) { v = caught(e, 0); line = e.line; }
+    try { body(); run_signals(); } catch (PyExc& e) { v = caught(e, 0); line = e.line; }
     if (v.set()) {
         std::fflush(stdout); rec_depth = 0; cur_exc = V();
         if (!exits(v)) {
-            rc = 1; V sys = native_module("sys"), hook = getattr(sys, intern("excepthook"));
+            rc = exc_match(v, E_KeyboardInterrupt) ? KEYBOARD_EXIT : 1; V sys = native_module("sys"), hook = getattr(sys, intern("excepthook"));
             if (hook.is(K_NATIVE)) show(v, line); else try { callv(hook, type_of(v), v, traceback_of(v)); } catch (PyExc& e) { V w = caught(e, 0); int l = e.line; std::fflush(stdout); if (!exits(w)) { std::fprintf(stderr, "Error in sys.excepthook:\n"); show(w, l); std::fprintf(stderr, "\nOriginal exception was:\n"); show(v, line); } }
         }
     }
@@ -843,7 +874,7 @@ static void on_crash(int sig) {
 }
 int run_main(int argc, char** argv, void (*body)()) {
     std::signal(SIGSEGV, on_crash); std::signal(SIGILL, on_crash); std::signal(SIGFPE, on_crash);
-    int rc = 0; auto go = [&]() { rt_init(argc, argv); rc = body_guard(body, file_names()); if (shutdown_fn.set()) try { callv(shutdown_fn); } catch (PyExc& e) { std::fprintf(stderr, "%s\n", exc_text(e.v).c_str()); } while (!atexit_fns.empty()) { V f = atexit_fns.back(); atexit_fns.pop_back(); try { callv(f); } catch (PyExc&) {} } };
+    int rc = 0; auto go = [&]() { sig_start(); rt_init(argc, argv); rc = body_guard(body, file_names()); if (shutdown_fn.set()) try { callv(shutdown_fn); } catch (PyExc& e) { std::fprintf(stderr, "%s\n", exc_text(e.v).c_str()); } while (!atexit_fns.empty()) { V f = atexit_fns.back(); atexit_fns.pop_back(); try { callv(f); } catch (PyExc&) {} } };
 #ifdef _WIN32
     go();                                                              // stack size is set by the linker
 #else
