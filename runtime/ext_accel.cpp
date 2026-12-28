@@ -1,0 +1,173 @@
+// _accel: the native half of pylib/_json.py and pylib/_struct.py.
+#include "viper_ext.hpp"
+#include <cmath>
+#include <cstdlib>
+namespace vp {
+using namespace ext;
+#define FN [](const Args& a) -> V
+namespace {
+// ---------- json: reading ----------
+void put_utf8(std::string& o, uint32_t c) {
+    if (c < 0x80) o += (char)c; else if (c < 0x800) { o += (char)(0xC0 | c >> 6); o += (char)(0x80 | (c & 63)); }
+    else if (c < 0x10000) { o += (char)(0xE0 | c >> 12); o += (char)(0x80 | (c >> 6 & 63)); o += (char)(0x80 | (c & 63)); }
+    else { o += (char)(0xF0 | c >> 18); o += (char)(0x80 | (c >> 12 & 63)); o += (char)(0x80 | (c >> 6 & 63)); o += (char)(0x80 | (c & 63)); }
+}
+struct Stop { size_t at; };                        // "Expecting value": becomes StopIteration(index)
+struct Reader {
+    const std::string& s; bool strict; V obj_hook, pairs_hook, pfloat, pint, pconst, fail; std::unordered_map<std::string, V> keys; int depth = 0;
+    int64_t index(size_t b) const { int64_t n = 0; for (size_t i = 0; i < b && i < s.size(); ++i) n += (s[i] & 0xC0) != 0x80; return n; }
+    [[noreturn]] void error(const char* msg, size_t at) { callv(fail, str(msg), str(s), V::Int(index(at))); raise(E_ValueError, msg); }
+    void ws(size_t& i) const { while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i; }
+    char at(size_t i) const { return i < s.size() ? s[i] : 0; }
+    bool hex4(size_t i, uint32_t& n) { n = 0; for (int k = 0; k < 4; ++k) { char c = at(i + k); int d = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; if (d < 0) return false; n = n << 4 | d; } return true; }
+    std::string text(size_t& i) {                  // i: after the opening quote
+        size_t begin = i - 1, b = i; std::string o; bool plain = true;
+        for (;;) {
+            while (i < s.size() && s[i] != '"' && s[i] != '\\' && (unsigned char)s[i] >= 32) ++i;
+            if (i >= s.size()) error("Unterminated string starting at", begin);
+            if (s[i] == '"') { if (plain) o = s.substr(b, i - b); else o.append(s, b, i - b); ++i; return o; }
+            if (s[i] != '\\') { if (strict) error("Invalid control character at", i); ++i; continue; }
+            plain = false; o.append(s, b, i - b); size_t esc = i++; if (i >= s.size()) error("Unterminated string starting at", begin);
+            char c = s[i++];
+            switch (c) {
+                case '"': case '\\': case '/': o += c; break; case 'b': o += '\b'; break; case 'f': o += '\f'; break; case 'n': o += '\n'; break; case 'r': o += '\r'; break; case 't': o += '\t'; break;
+                case 'u': {
+                    uint32_t n, lo; if (!hex4(i, n)) error("Invalid \\uXXXX escape", i - 1); i += 4;
+                    if (n >= 0xD800 && n < 0xDC00 && at(i) == '\\' && at(i + 1) == 'u' && hex4(i + 2, lo) && lo >= 0xDC00 && lo < 0xE000) { n = 0x10000 + ((n - 0xD800) << 10 | (lo - 0xDC00)); i += 6; }
+                    put_utf8(o, n); break;
+                }
+                default: error("Invalid \\escape", esc);
+            }
+            b = i;
+        }
+    }
+    V constant(const char* n, double v) { return pconst.none() ? V::Flt(v) : callv(pconst, str(n)); }
+    V number(size_t& i) {
+        size_t b = i, n = s.size(); bool neg = s[i] == '-', fl = false; if (neg) ++i; if (i >= n || s[i] < '0' || s[i] > '9') { if (neg && s.compare(i, 8, "Infinity") == 0) { i += 8; return constant("-Infinity", -INFINITY); } throw Stop{b}; }
+        if (s[i] == '0') ++i; else while (i < n && s[i] >= '0' && s[i] <= '9') ++i; size_t digits = i - b - neg;
+        auto digit = [&](size_t k) { return k < n && s[k] >= '0' && s[k] <= '9'; };
+        if (i < n && s[i] == '.' && digit(i + 1)) { fl = true; ++i; while (digit(i)) ++i; }
+        if (i < n && (s[i] | 32) == 'e') { size_t j = i + 1; if (j < n && (s[j] == '+' || s[j] == '-')) ++j; if (digit(j)) { fl = true; while (digit(j)) ++j; i = j; } }
+        if (!fl && pint.none() && digits < 19) { int64_t x = 0; for (size_t k = b + neg; k < i; ++k) x = x * 10 + (s[k] - '0'); return V::Int(neg ? -x : x); }
+        std::string t = s.substr(b, i - b); if (fl) return pfloat.none() ? V::Flt(std::strtod(t.c_str(), nullptr)) : callv(pfloat, str(t)); return pint.none() ? bigint(t.c_str()) : callv(pint, str(t));
+    }
+    V key(size_t& i) { std::string k = text(i); auto f = keys.find(k); if (f != keys.end()) return f->second; V v = str(k); keys.emplace(std::move(k), v); return v; }
+    V value(size_t& i) {
+        if (i >= s.size()) throw Stop{i};
+        switch (s[i]) {
+            case '"': ++i; return str(text(i));
+            case '{': { Deep d(*this); return object(i); }
+            case '[': { Deep d(*this); return array(i); }
+            case 'n': if (s.compare(i, 4, "null") == 0) { i += 4; return V::Nil(); } break;
+            case 't': if (s.compare(i, 4, "true") == 0) { i += 4; return V::Bool(true); } break;
+            case 'f': if (s.compare(i, 5, "false") == 0) { i += 5; return V::Bool(false); } break;
+            case 'N': if (s.compare(i, 3, "NaN") == 0) { i += 3; return constant("NaN", NAN); } break;
+            case 'I': if (s.compare(i, 8, "Infinity") == 0) { i += 8; return constant("Infinity", INFINITY); } break;
+            case '-': case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': case '9': return number(i);
+        }
+        throw Stop{i};
+    }
+    struct Deep { Reader& r; explicit Deep(Reader& x) : r(x) { if (++r.depth > 20000) raise(E_RecursionError, "maximum recursion depth exceeded while decoding a JSON object from a unicode string"); } ~Deep() { --r.depth; } };
+    V inner(size_t& i) { try { return value(i); } catch (Stop& e) { error("Expecting value", e.at); } }
+    V object(size_t& i) {
+        V d = pairs_hook.none() ? dict() : V(); std::vector<V> pairs; ++i; ws(i);
+        if (at(i) == '}') ++i;
+        else for (;;) {
+            if (at(i) != '"') error("Expecting property name enclosed in double quotes", i);
+            V k = key(++i); ws(i); if (at(i) != ':') error("Expecting ':' delimiter", i); ++i; ws(i); V v = inner(i);
+            if (d.set()) d.as<DictObj>()->put(k, v); else pairs.push_back(tuple({k, v}));
+            ws(i); if (at(i) == '}') { ++i; break; } if (at(i) != ',') error("Expecting ',' delimiter", i); size_t comma = i++; ws(i); if (at(i) == '}') error("Illegal trailing comma before end of object", comma);
+        }
+        if (!d.set()) return callv(pairs_hook, list(std::move(pairs))); return obj_hook.none() ? d : callv(obj_hook, d);
+    }
+    V array(size_t& i) {
+        std::vector<V> o; ++i; ws(i); if (at(i) == ']') { ++i; return list(std::move(o)); }
+        for (;;) { o.push_back(inner(i)); ws(i); if (at(i) == ']') { ++i; return list(std::move(o)); } if (at(i) != ',') error("Expecting ',' delimiter", i); size_t comma = i++; ws(i); if (at(i) == ']') error("Illegal trailing comma before end of array", comma); }
+    }
+};
+size_t offset(const std::string& s, int64_t idx) { size_t i = 0; while (i < s.size() && idx > 0) { ++i; while (i < s.size() && (s[i] & 0xC0) == 0x80) ++i; --idx; } return idx > 0 ? s.size() + 1 : i; }
+// ---------- json: writing ----------
+void quote(std::string& o, const std::string& s, bool ascii) {
+    static const char* H = "0123456789abcdef"; auto u = [&](uint32_t c) { o += "\\u"; for (int k = 12; k >= 0; k -= 4) o += H[c >> k & 15]; };
+    o += '"'; size_t b = 0, n = s.size();
+    for (size_t i = 0; i < n;) {
+        unsigned char c = s[i]; if (c >= 32 && c != '"' && c != '\\' && (c < 0x7F || !ascii)) { ++i; continue; }
+        o.append(s, b, i - b);
+        if (c < 0x80) { ++i; switch (c) { case '"': o += "\\\""; break; case '\\': o += "\\\\"; break; case '\n': o += "\\n"; break; case '\r': o += "\\r"; break; case '\t': o += "\\t"; break; case '\f': o += "\\f"; break; case '\b': o += "\\b"; break; default: u(c); } }
+        else { int k = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1; uint32_t p = c & (0x3F >> k); for (++i; k-- && i < n; ++i) p = p << 6 | (s[i] & 63); if (p > 0xFFFF) { p -= 0x10000; u(0xD800 | p >> 10); u(0xDC00 | (p & 0x3FF)); } else u(p); }
+        b = i;
+    }
+    o.append(s, b, n - b); o += '"';
+}
+struct Writer {
+    V markers, def, enc; std::string ksep, isep; bool sort, skip, nan; int mode; V indent; std::string o; std::vector<Obj*> open;      // mode: 1 ascii, 2 utf-8, 0 call enc
+    void line(int n) { if (indent.none()) return; o += '\n'; for (std::string i = data(indent); n-- > 0;) o += i; }
+    void text(const V& s) { if (mode) quote(o, data(s), mode == 1); else o += data(callv(enc, s)); }
+    std::string flt(const V& x) { double d = x.f; if (std::isfinite(d)) return repr(x); if (!nan) raise(E_ValueError, "Out of range float values are not JSON compliant: " + repr(x)); return std::isnan(d) ? "NaN" : d > 0 ? "Infinity" : "-Infinity"; }
+    struct Enter { Writer& w; bool on; Enter(Writer& x, const V& v) : w(x), on(!x.markers.none()) { if (on) { for (Obj* p : w.open) if (p == v.o) raise(E_ValueError, "Circular reference detected"); w.open.push_back(v.o); } if (w.open.size() > 5000 || ++w.deep > 5000) raise(E_RecursionError, "maximum recursion depth exceeded while encoding a JSON object"); } ~Enter() { if (on) w.open.pop_back(); --w.deep; } }; int deep = 0, level = 0;
+    void value(const V& v0) {
+        const V& v = plain(v0);
+        switch (v.t) { case NONE: o += "null"; return; case BOOL: o += v.b ? "true" : "false"; return; case INT: o += std::to_string(v.i); return; case FLOAT: o += flt(v); return; default: break; }
+        switch (v.kind()) {
+            case K_STR: text(v); return; case K_BIG: o += repr(v); return;
+            case K_LIST: case K_TUPLE: { Enter e(*this, v0); auto items = to_vec(v); if (items.empty()) { o += "[]"; return; } o += '['; ++level; bool first = true; for (auto& x : items) { if (!first) o += isep; first = false; line(level); value(x); } line(--level); o += ']'; return; }
+            case K_DICT: {
+                Enter e(*this, v0); if (!len(v0)) { o += "{}"; return; } o += '{'; ++level; bool first = true;
+                auto item = [&](const V& k0, const V& x) {
+                    const V& k = plain(k0); std::string t; bool isstr = false;
+                    if (k.is(K_STR)) isstr = true; else if (k.t == FLOAT) t = flt(k); else if (k.t == BOOL) t = k.b ? "true" : "false"; else if (k.none()) t = "null"; else if (k.t == INT || k.is(K_BIG)) t = repr(k);
+                    else if (skip) return; else raise(E_TypeError, "keys must be str, int, float, bool or None, not " + to_str(getattr(type_of(k0), intern("__name__"))));
+                    if (!first) o += isep; first = false; line(level); if (isstr) text(k); else text(str(t)); o += ksep; value(x);
+                };
+                if (sort || v0.is(K_INST)) { static int it = intern("items"); V l = list(to_vec(callm(v0, it))); if (sort) callm(l, intern("sort")); for (auto& p : to_vec(l)) { auto kv = to_vec(p); item(kv[0], kv[1]); } }
+                else { std::vector<std::pair<V, V>> all; for (auto& x : v.as<DictObj>()->es) if (x.k.set()) all.emplace_back(x.k, x.v); for (auto& x : all) item(x.first, x.second); }
+                --level; if (!first) line(level); o += '}'; return;
+            }
+            default: { Enter e(*this, v0); value(callv(def, v0)); }
+        }
+    }
+};
+// ---------- struct ----------
+struct Field { char c; int64_t off, size; };
+struct Format : Obj { bool big = false; std::vector<Field> f; int64_t total = 0; Format() : Obj(K_ELLIPSIS) {} };
+double half(uint16_t h) { int e = h >> 10 & 31, m = h & 1023; double v = e == 31 ? (m ? NAN : INFINITY) : e ? std::ldexp(1024 + m, e - 25) : std::ldexp(m, -24); return h >> 15 ? -v : v; }
+Format& fmt_of(const V& v) { return *static_cast<Format*>(v.o); }
+}
+V mod_accel() {
+    V m = new_module("_accel", {});
+    def(m, "json_scan", FN {                       // (text, index, strict, object_hook, pairs_hook, parse_float, parse_int, parse_constant, fail) -> (value, end), or the index where no value is
+        Reader r{plain(a[0]).as<StrObj>()->s, truth(a[2]), a[3], a[4], a[5], a[6], a[7], a[8]}; bool ascii = (int64_t)r.s.size() == len(a[0]); int64_t idx = integer(a[1]);
+        if (idx < 0) raise(E_ValueError, "idx cannot be negative"); size_t i = ascii ? (size_t)idx : offset(r.s, idx);
+        try { V v = r.value(i); return tuple({v, V::Int(ascii ? (int64_t)i : r.index(i))}); } catch (Stop& e) { return V::Int(ascii ? (int64_t)e.at : r.index(e.at)); } });
+    def(m, "json_string", FN { Reader r{plain(a[0]).as<StrObj>()->s, truth(a[2]), V::Nil(), V::Nil(), V::Nil(), V::Nil(), V::Nil(), a[3]}; size_t i = offset(r.s, integer(a[1])); std::string t = r.text(i); return tuple({str(t), V::Int(r.index(i))}); });
+    def(m, "json_quote", FN { const V& s = plain(a[0]); if (!s.is(K_STR)) raise(E_TypeError, "first argument must be a string, not " + to_str(getattr(type_of(a[0]), intern("__name__")))); std::string o; quote(o, s.as<StrObj>()->s, truth(a[1])); return str(o); });
+    def(m, "json_write", FN { Writer w{a[1], a[2], a[3], data(a[4]), data(a[5]), truth(a[6]), truth(a[7]), truth(a[8]), (int)integer(a[9]), a[10]}; w.value(a[0]); return str(w.o); });
+    def(m, "struct_format", FN { auto f = new Format; V r(f); f->big = truth(a[0]); f->total = integer(a[2]); for (auto& x : to_vec(a[1])) { auto t = to_vec(x); f->f.push_back({data(t[0])[0], integer(t[1]), integer(t[2])}); } return r; });
+    def(m, "struct_unpack", FN {                   // (format, data, offset)
+        auto& f = fmt_of(a[0]); const V& b = plain(a[1]); std::string copy; const std::string* s; if (b.is(K_BYTES)) s = &b.as<BytesObj>()->s; else { copy = data(a[1]); s = &copy; }
+        int64_t at = integer(a[2]); std::vector<V> o; o.reserve(f.f.size()); if (at < 0 || at + f.total > (int64_t)s->size()) raise(E_ValueError, "buffer too small"); auto p = (const unsigned char*)s->data() + at;
+        for (auto& x : f.f) {
+            auto q = p + x.off; if (x.c == 's' || x.c == 'c') { o.push_back(bytes(std::string((const char*)q, x.size))); continue; }
+            if (x.c == 'p') { o.push_back(bytes(x.size ? std::string((const char*)q + 1, std::min<int64_t>(q[0], x.size - 1)) : std::string())); continue; }
+            uint64_t u = 0; for (int k = 0; k < x.size; ++k) u |= (uint64_t)q[f.big ? x.size - 1 - k : k] << 8 * k;
+            switch (x.c) {
+                case 'd': { double d; std::memcpy(&d, &u, 8); o.push_back(V::Flt(d)); break; } case 'f': { float d; uint32_t w = (uint32_t)u; std::memcpy(&d, &w, 4); o.push_back(V::Flt(d)); break; } case 'e': o.push_back(V::Flt(half((uint16_t)u))); break;
+                case '?': o.push_back(V::Bool(u)); break;
+                case 'b': case 'h': case 'i': case 'l': case 'q': case 'n': { int sh = 64 - 8 * (int)x.size; o.push_back(V::Int((int64_t)(u << sh) >> sh)); break; }
+                default: o.push_back(u >> 63 ? bigint(std::to_string(u).c_str()) : V::Int((int64_t)u));
+            }
+        }
+        return tuple(std::move(o)); });
+    def(m, "struct_pack", FN {                     // (format, values) -> bytes, or None: let the Python version decide
+        auto& f = fmt_of(a[0]); auto v = to_vec(a[1]); if (v.size() != f.f.size()) return V::Nil(); std::string o((size_t)f.total, '\0');
+        for (size_t i = 0; i < v.size(); ++i) {
+            auto& x = f.f[i]; const V& w = v[i]; uint64_t u; if (x.size > 8 || x.c == 's' || x.c == 'p' || x.c == 'e' || x.c == 'c') { if (x.c == 's' && w.is(K_BYTES)) { auto& b = w.as<BytesObj>()->s; std::memcpy(&o[x.off], b.data(), std::min<size_t>(b.size(), x.size)); continue; } if (x.c == 'c' && w.is(K_BYTES) && w.as<BytesObj>()->s.size() == 1) { o[x.off] = w.as<BytesObj>()->s[0]; continue; } return V::Nil(); }
+            if (x.c == 'd' || x.c == 'f') { if (w.t != FLOAT && w.t != INT) return V::Nil(); double d = w.t == FLOAT ? w.f : (double)w.i; if (x.c == 'd') std::memcpy(&u, &d, 8); else { float g = (float)d; if (std::isinf(g) && !std::isinf(d)) return V::Nil(); uint32_t k; std::memcpy(&k, &g, 4); u = k; } }
+            else if (x.c == '?') { if (w.t != BOOL) return V::Nil(); u = w.b; }
+            else { int64_t n; if (w.t == INT) n = w.i; else if (w.t == BOOL) n = w.b; else return V::Nil(); int bits = 8 * (int)x.size; bool sg = std::strchr("bhilqn", x.c); if (sg ? bits < 64 && (n < -(1LL << (bits - 1)) || n >= 1LL << (bits - 1)) : n < 0 || (bits < 64 && n >= 1LL << bits)) return V::Nil(); u = (uint64_t)n; }
+            for (int k = 0; k < x.size; ++k) o[x.off + (f.big ? x.size - 1 - k : k)] = (char)(u >> 8 * k);
+        }
+        return bytes(o); });
+    return m;
+}
+}

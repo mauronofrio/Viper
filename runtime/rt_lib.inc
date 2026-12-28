@@ -688,6 +688,7 @@ static std::unordered_map<std::string, V (*)()>& natives() { static std::unorder
 void add_native(const char* n, V (*make)()) { natives()[n] = make; }
 void add_compiled(const char* n, const V& (*get)()) { compiled()[n] = get; }
 namespace ext {
+const V& plain(const V& v) { return uw(v); }
 std::string data(const V& v) { const V& x = uw(v); return x.is(K_STR) ? S(x) : x.is(K_BYTES) ? x.as<BytesObj>()->s : (raise(E_TypeError, "a bytes-like object is required, not '" + tname(v) + "'"), ""); }
 int64_t integer(const V& v) { return index_of(v); }
 double number(const V& v) { return num(v); }

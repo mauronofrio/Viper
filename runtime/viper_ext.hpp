@@ -5,6 +5,7 @@
 #include <cstring>
 namespace vp::ext {
 std::string data(const V& v);                      // contents of a str or bytes-like value
+const V& plain(const V& v);                        // the built-in value inside an instance of a subclass of int, str, dict...
 int64_t integer(const V& v);
 double number(const V& v);
 void def(const V& mod, const char* name, NF f);

@@ -1,3 +1,4 @@
+import _accel
 import _viper
 
 _STD = {"x": 1, "c": 1, "b": 1, "B": 1, "?": 1, "h": 2, "H": 2, "i": 4, "I": 4, "l": 4, "L": 4, "q": 8, "Q": 8,
@@ -40,7 +41,7 @@ def _parse(fmt):
                 if c != "x":
                     ops.append((c, off, size))
                 off += size
-    r = _cache[fmt] = (order, ops, off)
+    r = _cache[fmt] = (order, ops, off, _accel.struct_format(order == "big", ops, off))
     return r
 
 
@@ -49,7 +50,10 @@ def calcsize(fmt):
 
 
 def pack(fmt, *args):
-    order, ops, total = _parse(fmt)
+    order, ops, total, native = _parse(fmt)
+    r = _accel.struct_pack(native, args)
+    if r is not None:
+        return r
     if len(args) != len(ops):
         raise error(f"pack expected {len(ops)} items for packing (got {len(args)})")
     out = bytearray(total)
@@ -85,31 +89,22 @@ def pack(fmt, *args):
 
 
 def unpack_from(fmt, buffer, offset=0):
-    order, ops, total = _parse(fmt)
+    _, _, total, native = _parse(fmt)
+    if offset < 0:
+        if offset + len(buffer) < 0:
+            raise error(f"offset {offset} out of range for {len(buffer)}-byte buffer")
+        offset += len(buffer)
     if len(buffer) - offset < total:
         raise error(f"unpack_from requires a buffer of at least {total + offset} bytes for unpacking {total} bytes "
                     f"at offset {offset} (actual buffer size is {len(buffer)})")
-    out = []
-    for c, off, size in ops:
-        b = bytes(buffer[offset + off:offset + off + size])
-        if c == "s" or c == "c":
-            out.append(b)
-        elif c == "p":
-            out.append(b[1:1 + b[0]])
-        elif c in "efd":
-            out.append(_viper.bits_float(int.from_bytes(b, order), size))
-        elif c == "?":
-            out.append(b != b"\0")
-        else:
-            out.append(int.from_bytes(b, order, signed=c in "bhilqn"))
-    return tuple(out)
+    return _accel.struct_unpack(native, buffer, offset)
 
 
 def unpack(fmt, buffer):
-    n = calcsize(fmt)
+    _, _, n, native = _parse(fmt)
     if len(buffer) != n:
         raise error(f"unpack requires a buffer of {n} bytes")
-    return unpack_from(fmt, buffer)
+    return _accel.struct_unpack(native, buffer, 0)
 
 
 def iter_unpack(fmt, buffer):
