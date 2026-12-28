@@ -20,7 +20,7 @@ import tables
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec"}      # native modules linked only when used
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} | {"__import__"}
 GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen", "eval": "_pyexec", "exec": "_pyexec", "compile": "_pyexec"}      # builtins written in pylib
@@ -561,7 +561,23 @@ def _frozen_get_del_attr(cls, fields, func_builder):
                    (re.compile(r"\bstr\("), "_str("), (re.compile(r"\bint\("), "_int(")],
     "zoneinfo._zoneinfo": [('f"{self.__class__.__name__}(', 'f"{self.__class__.__module__}.{self.__class__.__name__}('), ("class ZoneInfo(tzinfo):\n", "class ZoneInfo(tzinfo):\n    __module__ = 'zoneinfo'\n")],
     "gettext": [(re.compile(r"        ns = \{'_as_int'.*?        return ns\['func'\]\n", re.S), "        from _plural import compile_rule\n        return compile_rule(result, _as_int)\n")],
-    "_pydatetime": [('__all__ = ("date"', '__name__ = "datetime"\n__all__ = ("date"')],
+    "_pydatetime": [('__all__ = ("date"', '__name__ = "datetime"\nimport _dt\n__all__ = ("date"'), (re.compile(r"\Z"), "\n_dt.setup(datetime, timedelta)\n"),
+                    ('        "Add a datetime and a timedelta."\n', '        r = _dt.shift(self, other, 1)\n        if r is not None:\n            return r\n'),
+                    ('        "Subtract two datetimes, or a datetime and a timedelta."\n', '        r = _dt.minus(self, other)\n        if r is None:\n            r = _dt.shift(self, other, -1)\n        if r is not None:\n            return r\n'),
+                    ("    def __add__(self, other):\n        if isinstance(other, timedelta):\n            # for", "    def __add__(self, other):\n        r = _dt.sum(self, other, 1)\n        if r is not None:\n            return r\n        if isinstance(other, timedelta):\n            # for"),
+                    ("    def __sub__(self, other):\n        if isinstance(other, timedelta):\n            # for", "    def __sub__(self, other):\n        r = _dt.sum(self, other, -1)\n        if r is not None:\n            return r\n        if isinstance(other, timedelta):\n            # for"),
+                    ("        frac, t = _math.modf(t)\n", "        if t != t:\n            raise ValueError('Invalid value NaN (not a number)')\n        if not -2**63 <= t < 2**63:\n            raise OverflowError('timestamp out of range for platform time_t')\n        if not utc:\n            r = _dt.from_timestamp(cls, t, tz)\n            if r is not None:\n                return r\n        frac, t = _math.modf(t)\n"),
+                    ('        """Return integer POSIX timestamp."""\n', '        r = _dt.mktime(self)\n        if r is not None:\n            return r\n'),
+                    ('        """Construct a datetime from a string in one of the ISO 8601 formats."""\n', '        r = _dt.parse(cls, date_string)\n        if r is not None:\n            return r\n'),
+                    # the messages of the C version
+                    ('raise OverflowError("timedelta # of days is too large: %d" % d)', 'raise OverflowError("days=%d; must have magnitude <= 999999999" % d if abs(d) < 2**31 else "Python int too large to convert to C int")'),
+                    ("        delta += other\n", "        try:\n            delta += other\n        except OverflowError:\n            raise OverflowError('date value out of range') from None\n"),
+                    ("        else:\n            time_components = [0, 0, 0, 0, None]\n", "        elif len(date_string) > separator_location:\n            raise ValueError(f'Invalid isoformat string: {date_string!r}')\n        else:\n            time_components = [0, 0, 0, 0, None]\n"),
+                    ("'year must be in %d..%d' % (MINYEAR, MAXYEAR), year)", "f'year {year} is out of range')"), ("'day must be in 1..%d' % dim, day)", "'day is out of range for month')"),
+                    (re.compile(r"(?<=raise ValueError\('month must be in 1\.\.12'), month"), ""),
+                    (re.compile(r"(?<=must be in 0\.\.59'), \w+|(?<=in 0\.\.23'), \w+|(?<=0\.\.999999'), \w+|(?<=either 0 or 1'), \w+"), ""),
+                    (re.compile(r'"result out of range"'), '"date value out of range"'), ('"cannot compare naive and aware times"', '"can\'t compare offset-naive and offset-aware times"'),
+                    ('"cannot compare naive and aware datetimes"', '"can\'t compare offset-naive and offset-aware datetimes"'), ('"cannot mix naive and timezone-aware time"', '"can\'t subtract offset-naive and offset-aware datetimes"')],
     # The version comes from sys.getwindowsversion, not from running `ver`.
     "platform": [("supported_platforms=('win32', 'win16', 'dos')", "supported_platforms=()")],
     # Windows: _winapi and msvcrt come from pylib; communicate() reads the pipes with native threads. Elsewhere only the import works.

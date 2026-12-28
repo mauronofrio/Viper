@@ -382,9 +382,11 @@ class _Memory:
     def _init(self, empty, value):
         self._empty, self._parts, self._n, self._pos = empty, [value] if value else [], len(value), 0
 
+    _closed_text = "I/O operation on closed file."
+
     def _check(self):
         if self.closed:
-            raise ValueError("I/O operation on closed file.")
+            raise ValueError(self._closed_text)
 
     def getvalue(self):
         self._check()
@@ -440,7 +442,10 @@ class _Memory:
         return self._pos
 
     def truncate(self, size=None):
+        self._check()
         size = self._pos if size is None else size
+        if size < 0:
+            raise ValueError(f"Negative size value {size}")
         v = self.getvalue()[:size]
         self._parts, self._n = [v], len(v)
         return size
@@ -451,21 +456,122 @@ class _Memory:
 
 
 class StringIO(_Memory, TextIOBase):
+    encoding = errors = None
+    line_buffering = False
+    _closed_text = "I/O operation on closed file"
+
     def __init__(self, initial_value="", newline="\n"):
-        self._init("", initial_value or "")
+        if newline is not None and not isinstance(newline, str):
+            raise TypeError(f"newline must be str or None, not {type(newline).__name__}")
+        if newline not in (None, "", "\n", "\r", "\r\n"):
+            raise ValueError(f"illegal newline value: {newline!r}")
+        if initial_value is not None and not isinstance(initial_value, str):
+            raise TypeError(f"initial_value must be str or None, not {type(initial_value).__name__}")
+        self._newline, self._seen = newline, 0
+        self._init("", self._translate(initial_value or ""))
+
+    def _translate(self, s):
+        """What is stored for a written text."""
+        nl = self._newline
+        if nl == "\n":
+            return s
+        if nl:
+            return s.replace("\n", nl)
+        both = s.count("\r\n")
+        self._seen |= (s.count("\r") > both) | (s.count("\n") > both) << 1 | (both > 0) << 2
+        return s.replace("\r\n", "\n").replace("\r", "\n") if nl is None else s
+
+    @property
+    def newlines(self):
+        found = tuple([x for i, x in enumerate(("\r", "\n", "\r\n")) if self._seen >> i & 1])
+        return None if not found else found[0] if len(found) == 1 else found
 
     def write(self, s):
         if not isinstance(s, str):
             raise TypeError(f"string argument expected, got '{type(s).__name__}'")
-        return self._put(s)
+        if self._newline == "\n":
+            return self._put(s)
+        self._put(self._translate(s))
+        return len(s)
+
+    def readline(self, size=-1):
+        nl = self._newline
+        if nl is None or nl == "\n":
+            return super().readline(size)
+        v = self.getvalue()
+        a = self._pos
+        if a >= self._n:
+            return ""
+        if nl:
+            i = v.find(nl, a)
+            b = self._n if i < 0 else i + len(nl)
+        else:                                      # any of the three
+            b, i = v.find("\n", a) + 1 or self._n, v.find("\r", a)
+            if 0 <= i < b - 1 and v[i:i + 2] != "\r\n":
+                b = i + 1
+        if size is not None and size >= 0:
+            b = min(b, a + size)
+        self._pos = b
+        return v[a:b]
+
+    def seek(self, pos, whence=0):
+        self._check()
+        if whence not in (0, 1, 2):
+            raise ValueError(f"Invalid whence ({whence}, should be 0, 1 or 2)")
+        if whence == 0 and pos < 0:
+            raise ValueError(f"Negative seek position {pos}")
+        if whence and pos:
+            raise OSError("Can't do nonzero cur-relative seeks")
+        return super().seek(pos, whence)
 
 
 class BytesIO(_Memory, BufferedIOBase):
+    _view = None
+
     def __init__(self, initial_bytes=b""):
-        self._init(b"", bytes(initial_bytes or b""))
+        self._init(b"", bytes(memoryview(initial_bytes)) if initial_bytes else b"")
+
+    def _exported(self):
+        """Takes back what was written through getbuffer()."""
+        view, data = self._view
+        try:
+            len(view)
+            released = False
+        except ValueError:
+            released, self._view = True, None
+        self._parts = [bytes(data)]
+        return not released
+
+    def getvalue(self):
+        if self._view is not None:
+            self._check()
+            self._exported()
+        return super().getvalue()
+
+    def _resize(self):
+        if self._view is not None and self._exported():
+            raise BufferError("Existing exports of data: object cannot be re-sized")
 
     def write(self, b):
-        return self._put(bytes(b))
+        if self._view is not None:
+            self._check()
+            self._resize()
+        if type(b) is bytes:
+            return self._put(b)
+        self._check()
+        if isinstance(b, str):
+            raise TypeError("a bytes-like object is required, not 'str'")
+        return self._put(bytes(memoryview(b)))
+
+    def truncate(self, size=None):
+        self._resize()
+        return super().truncate(size)
+
+    def seek(self, pos, whence=0):
+        self._check()
+        if whence == 0 and pos < 0:
+            raise ValueError(f"negative seek value {pos}")
+        return super().seek(pos, whence)
 
     def readinto(self, b):
         data = self.read(len(b))
@@ -473,7 +579,9 @@ class BytesIO(_Memory, BufferedIOBase):
         return len(data)
 
     def getbuffer(self):
-        return memoryview(self.getvalue())
+        data = bytearray(self.getvalue())
+        self._view = memoryview(data), data
+        return self._view[0]
 
     read1 = _Memory.read
 

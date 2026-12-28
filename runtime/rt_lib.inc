@@ -699,27 +699,40 @@ static V stat_row(std::vector<V> v, const int64_t* t, int more) {
 #ifdef _WIN32
 static int64_t win_ns(int64_t t) { return (t - 116444736000000000LL) * 100; }
 static HANDLE open_meta(const std::string& p, DWORD access, bool follow) { HANDLE h = CreateFileW(upath(p).c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), nullptr); return h; }
+static V stat_result(const std::string& p, int fd, const WIN32_FILE_ATTRIBUTE_DATA& d, DWORD links, ULONGLONG volume, const BYTE* file, DWORD tag) {
+    auto ns = [](FILETIME f) { return win_ns((int64_t)((uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime)); }; int64_t t[4] = {ns(d.ftLastAccessTime), ns(d.ftLastWriteTime), ns(d.ftCreationTime), ns(d.ftCreationTime)};
+    DWORD at = d.dwFileAttributes; int mode = at & FILE_ATTRIBUTE_DIRECTORY ? 0040111 : 0100000; mode |= at & FILE_ATTRIBUTE_READONLY ? 0444 : 0666; if (tag == IO_REPARSE_TAG_SYMLINK) mode = (mode & 07777) | 0120000;
+    if (fd < 0 && !(at & FILE_ATTRIBUTE_DIRECTORY) && p.size() > 4) { std::string x = p.substr(p.size() - 4); for (char& c : x) c = (char)std::tolower((unsigned char)c); if (x == ".exe" || x == ".bat" || x == ".com" || x == ".cmd") mode |= 0111; }
+    uint64_t ino; std::memcpy(&ino, file, 8); auto big = [](uint64_t n) { return n >> 63 ? binop(ADD, binop(MUL, V::Int((int64_t)(n >> 1)), V::Int(2)), V::Int((int64_t)(n & 1))) : V::Int((int64_t)n); };
+    V r = stat_row({V::Int(mode), big(ino), big(volume), V::Int(links), V::Int(0), V::Int(0), V::Int((int64_t)((uint64_t)d.nFileSizeHigh << 32 | d.nFileSizeLow))}, t, 1); auto x = to_vec(r); x.push_back(V::Int(at)); x.push_back(V::Int(tag)); return tuple(std::move(x));
+}
 static V file_stat(const std::string& p, int fd, bool follow) {
     HANDLE h; DWORD tag = 0; WIN32_FILE_ATTRIBUTE_DATA d{}; BY_HANDLE_FILE_INFORMATION bi{}; struct { ULONGLONG VolumeSerialNumber; BYTE FileId[16]; } id{};
     if (fd >= 0) {
-        h = (HANDLE)_get_osfhandle(fd); if (h == INVALID_HANDLE_VALUE) { errno = EBADF; fd_err(); } DWORD t = GetFileType(h);
-        if (t != FILE_TYPE_DISK) { std::vector<V> v(7, V::Int(0)); v[0] = V::Int(t == FILE_TYPE_PIPE ? 0010000 : 0020000); int64_t z[4] = {0, 0, 0, 0}; V r = stat_row(v, z, 1); auto x = to_vec(r); x.push_back(V::Int(0)); x.push_back(V::Int(0)); return tuple(std::move(x)); }
+        h = (HANDLE)_get_osfhandle(fd); if (h == INVALID_HANDLE_VALUE) { errno = EBADF; fd_err(); }
     } else {
+        // Windows 11 answers from the name alone, without opening the file.
+        struct ByName { LARGE_INTEGER id, created, accessed, written, changed, allocated, size; ULONG attributes, tag, links, type, traits, unused; LARGE_INTEGER volume; BYTE id128[16]; } n;
+        typedef int(WINAPI * F)(PCWSTR, int, PVOID, ULONG); static const F by_name = [] { HMODULE m = GetModuleHandleW(L"kernelbase.dll"); return m ? (F)(void*)GetProcAddress(m, "GetFileInformationByName") : (F)nullptr; }();
+        if (by_name && by_name(upath(p).c_str(), 3 /* FileStatBasicByNameInfo */, &n, sizeof n) && !(n.attributes & FILE_ATTRIBUTE_REPARSE_POINT) && (n.type == 7 || n.type == 0x24 || (n.type >= 4 && n.type <= 6) || n.type == 2 /* disks */)) {
+            auto ft = [](LARGE_INTEGER x) { FILETIME f; f.dwLowDateTime = x.LowPart; f.dwHighDateTime = (DWORD)x.HighPart; return f; };
+            d.dwFileAttributes = n.attributes; d.ftCreationTime = ft(n.created); d.ftLastAccessTime = ft(n.accessed); d.ftLastWriteTime = ft(n.written); d.nFileSizeHigh = (DWORD)n.size.HighPart; d.nFileSizeLow = n.size.LowPart;
+            bi.nNumberOfLinks = n.links; id.VolumeSerialNumber = (ULONGLONG)n.volume.QuadPart; std::memcpy(id.FileId, n.id128, 16); return stat_result(p, fd, d, bi.nNumberOfLinks, id.VolumeSerialNumber, id.FileId, 0);
+        }
+        DWORD lost = by_name ? GetLastError() : 0; if (by_name && (lost == ERROR_FILE_NOT_FOUND || lost == ERROR_PATH_NOT_FOUND || lost == ERROR_NOT_READY || lost == ERROR_BAD_NET_NAME)) win_err(p);
         h = open_meta(p, FILE_READ_ATTRIBUTES, follow);
         if (h == INVALID_HANDLE_VALUE && follow && GetLastError() == ERROR_CANT_ACCESS_FILE) h = open_meta(p, FILE_READ_ATTRIBUTES, false);
         if (h == INVALID_HANDLE_VALUE) { DWORD e = GetLastError(); if ((e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION) || !GetFileAttributesExW(upath(p).c_str(), GetFileExInfoStandard, &d)) { SetLastError(e); win_err(p); } }
     }
     if (h != INVALID_HANDLE_VALUE) {
+        DWORD t = GetFileType(h);
+        if (t != FILE_TYPE_DISK) { if (fd < 0) CloseHandle(h); std::vector<V> v(7, V::Int(0)); v[0] = V::Int(t == FILE_TYPE_PIPE ? 0010000 : 0020000); int64_t z[4] = {0, 0, 0, 0}; V r = stat_row(v, z, 1); auto x = to_vec(r); x.push_back(V::Int(0)); x.push_back(V::Int(0)); return tuple(std::move(x)); }
         FILE_ATTRIBUTE_TAG_INFO ti{}; bool ok = GetFileInformationByHandle(h, &bi); DWORD e = GetLastError(); if (ok && (bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti)) tag = ti.ReparseTag;
         if (!GetFileInformationByHandleEx(h, (FILE_INFO_BY_HANDLE_CLASS)18 /* FileIdInfo */, &id, sizeof id)) { id.VolumeSerialNumber = bi.dwVolumeSerialNumber; uint64_t n = (uint64_t)bi.nFileIndexHigh << 32 | bi.nFileIndexLow; std::memcpy(id.FileId, &n, 8); }
         if (fd < 0) CloseHandle(h); if (!ok) { SetLastError(e); win_err(p); }
         d.dwFileAttributes = bi.dwFileAttributes; d.ftCreationTime = bi.ftCreationTime; d.ftLastAccessTime = bi.ftLastAccessTime; d.ftLastWriteTime = bi.ftLastWriteTime; d.nFileSizeHigh = bi.nFileSizeHigh; d.nFileSizeLow = bi.nFileSizeLow;
     }
-    auto ns = [](FILETIME f) { return win_ns((int64_t)((uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime)); }; int64_t t[4] = {ns(d.ftLastAccessTime), ns(d.ftLastWriteTime), ns(d.ftCreationTime), ns(d.ftCreationTime)};
-    DWORD at = d.dwFileAttributes; int mode = at & FILE_ATTRIBUTE_DIRECTORY ? 0040111 : 0100000; mode |= at & FILE_ATTRIBUTE_READONLY ? 0444 : 0666; if (tag == IO_REPARSE_TAG_SYMLINK) mode = (mode & 07777) | 0120000;
-    if (fd < 0 && !(at & FILE_ATTRIBUTE_DIRECTORY) && p.size() > 4) { std::string x = p.substr(p.size() - 4); for (char& c : x) c = (char)std::tolower((unsigned char)c); if (x == ".exe" || x == ".bat" || x == ".com" || x == ".cmd") mode |= 0111; }
-    uint64_t ino; std::memcpy(&ino, id.FileId, 8); auto big = [](uint64_t n) { return n >> 63 ? binop(ADD, binop(MUL, V::Int((int64_t)(n >> 1)), V::Int(2)), V::Int((int64_t)(n & 1))) : V::Int((int64_t)n); };
-    V r = stat_row({V::Int(mode), big(ino), big(id.VolumeSerialNumber), V::Int(bi.nNumberOfLinks), V::Int(0), V::Int(0), V::Int((int64_t)((uint64_t)d.nFileSizeHigh << 32 | d.nFileSizeLow))}, t, 1); auto x = to_vec(r); x.push_back(V::Int(at)); x.push_back(V::Int(tag)); return tuple(std::move(x));
+    return stat_result(p, fd, d, bi.nNumberOfLinks, id.VolumeSerialNumber, id.FileId, tag);
 }
 static void set_times(const std::string& p, int fd, bool now, int64_t at, int64_t mt, bool follow) {
     HANDLE h = fd >= 0 ? (HANDLE)_get_osfhandle(fd) : open_meta(p, FILE_WRITE_ATTRIBUTES, follow); if (h == INVALID_HANDLE_VALUE) { if (fd >= 0) { errno = EBADF; fd_err(); } win_err(p); }
