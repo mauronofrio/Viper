@@ -118,6 +118,7 @@ void Args::need(int lo, int hi, const char* f) const {
 }
 void Args::nokw(const char* f) const { if (kw && !kw->v.empty()) raise(E_TypeError, std::string(f) + "() takes no keyword arguments"); }
 V mkfunc(const FuncInfo* fi, Body b, std::vector<V> d, std::vector<V> k) { auto f = new FuncObj; f->fi = fi; f->body = std::move(b); f->defs = std::move(d); f->kwdefs = std::move(k); return V(f); }
+V mkfunc(const FuncInfo* fi, FnCode c, std::initializer_list<Cell> cells, std::vector<V> d, std::vector<V> k) { auto f = new FuncObj; f->fi = fi; f->code = c; f->cells = cells; f->defs = std::move(d); f->kwdefs = std::move(k); return V(f); }
 static std::string and_list(const std::vector<std::string>& m) { std::string s; for (size_t i = 0; i < m.size(); ++i) { if (i) s += m.size() == 2 ? " and " : i + 1 == m.size() ? ", and " : ", "; s += "'" + m[i] + "'"; } return s; }
 static std::string kwgiven(const FuncInfo* fi, const Args& a) {
     int k = 0; if (a.kw) for (auto& p : a.kw->v) for (int i = 0; i < fi->nkw; ++i) k += fi->names[fi->npos + i] == p.first;
@@ -125,7 +126,7 @@ static std::string kwgiven(const FuncInfo* fi, const Args& a) {
 }
 static V call_func(FuncObj* f, const Args& a) {
     const FuncInfo* fi = f->fi; V keep(f);
-    if (a.n == fi->npos && !fi->nkw && !fi->vararg && !fi->kwarg && (!a.kw || a.kw->v.empty())) return f->body(a.a);
+    if (a.n == fi->npos && !fi->nkw && !fi->vararg && !fi->kwarg && (!a.kw || a.kw->v.empty())) return f->run(a.a);
     int total = fi->npos + fi->nkw; std::vector<V> s(total + fi->vararg + fi->kwarg); auto fname = [&] { static int q = intern("__qualname__"); V* own = f->attrs.get(q); return (own ? to_str(*own) : std::string(fi->qual)) + "()"; };
     for (int i = 0; i < a.n && i < fi->npos; ++i) s[i] = a.a[i];
     if (a.n > fi->npos && !fi->vararg) {
@@ -144,7 +145,7 @@ static V call_func(FuncObj* f, const Args& a) {
     if (!miss.empty()) raise(E_TypeError, fname() + " missing " + std::to_string(miss.size()) + " required positional argument" + (miss.size() == 1 ? "" : "s") + ": " + and_list(miss));
     for (int i = 0; i < fi->nkw; ++i) if (!s[fi->npos + i].set()) { if (i < (int)f->kwdefs.size() && f->kwdefs[i].set()) s[fi->npos + i] = f->kwdefs[i]; else miss.push_back(name_str(fi->names[fi->npos + i])); }
     if (!miss.empty()) raise(E_TypeError, fname() + " missing " + std::to_string(miss.size()) + " required keyword-only argument" + (miss.size() == 1 ? "" : "s") + ": " + and_list(miss));
-    return f->body(s.data());
+    return f->run(s.data());
 }
 #ifdef _WIN32
 static int64_t win_errno(int64_t w) {                 // the errno Python gives to a Windows error
@@ -608,7 +609,7 @@ V new_module(const char* name, std::vector<std::pair<const char*, V*>> vars) { a
 V ns_dict(const AttrMap& ns) { return attrs_dict(ns); }
 V names_of(const V& d) { static int s = intern("sort"); V l = list(to_vec(d)); callm(l, s); return l; }
 struct WeakObj : Obj { Obj* target; V cb; Obj* owner = nullptr;      // owner: the Python object around it, given to the callback
-    WeakObj(Obj* t, const V& c) : Obj(K_ELLIPSIS), target(t), cb(c) {} ~WeakObj(); };
+    WeakObj(Obj* t, const V& c) : Obj(K_ELLIPSIS), target(t), cb(c) { gc_track(this); } ~WeakObj(); void gc_visit(const Visitor& g) override { g(cb); } };
 static std::unordered_multimap<Obj*, WeakObj*>& weaks() { static auto* m = new std::unordered_multimap<Obj*, WeakObj*>(); return *m; }
 static size_t weak_n = 0;                                              // number of live weak references, to keep destroy() cheap
 WeakObj::~WeakObj() { if (!target) return; auto r = weaks().equal_range(target); for (auto i = r.first; i != r.second; ++i) if (i->second == this) { weaks().erase(i); --weak_n; break; } }
@@ -619,8 +620,8 @@ static void clear_weak(Obj* o) {
 }
 void destroy(Obj* o) {
     if (o->kind == K_INST) {
-        auto i = static_cast<InstObj*>(o); const V* f = i->cls.set() ? i->c()->core().del : nullptr;
-        if (f) { o->rc = 1; { V self(o); V g = *f; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); try { call_unbound(g, self); } catch (PyExc&) { tb_on = false; } } if (--o->rc > 0) return; }
+        auto i = static_cast<InstObj*>(o); const V* f = i->cls.set() && !(i->state & 1) ? i->c()->core().del : nullptr;      // once only
+        if (f) { o->state |= 1; o->rc = 1; { V self(o); V g = *f; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); try { call_unbound(g, self); } catch (PyExc&) { tb_on = false; } } if (--o->rc > 0) return; }
     }
     o->rc = 1 << 30; if (weak_n) clear_weak(o); delete o;
 }
@@ -634,7 +635,7 @@ static V dict_iter(const V& d, int what) {
     return mkiter([d, i, n, what](V& o) mutable { auto m = d.as<DictObj>(); if (m->live != n) raise(E_RuntimeError, "dictionary changed size during iteration"); while (i < m->es.size() && !m->es[i].k.set()) ++i; if (i >= m->es.size()) return false; auto& e = m->es[i++]; if (what == 0) o = e.k; else if (what == 1) o = e.v; else o = tuple({e.k, e.v}); return true; }, N[what]);
 }
 bool str_next(const V& v, int64_t& byte, V& out) { auto& s = v.as<StrObj>()->s; size_t p = (size_t)byte; if (p >= s.size()) return false; out = chr_v(get_u8(s, p)); byte = (int64_t)p; return true; }
-struct SeqIterBase : IterObj { V v; size_t i = 0; SeqIterBase(const V& x, const char* n) : v(x) { tname = n; } };    // can be copied and pickled; i: a byte offset for str
+struct SeqIterBase : IterObj { V v; size_t i = 0; SeqIterBase(const V& x, const char* n) : v(x) { tname = n; gc_track(this); } void gc_visit(const Visitor& g) override { g(v); } };    // can be copied and pickled; i: a byte offset for str
 template <Kind K> struct SeqIter : SeqIterBase {
     using SeqIterBase::SeqIterBase;
     bool next(V& o) override {

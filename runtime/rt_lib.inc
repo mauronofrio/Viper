@@ -650,6 +650,13 @@ static V mod_viper() {                                                 // hooks 
     mfn(m, "tuplegetter", FN { auto p = new PropObj; V r(p); int64_t i = index_of(a[0]); p->get = mkfunc(new FuncInfo{"<lambda>", new int[1]{intern("self")}, 1, 0, 0, false, false, 0, "<lambda>", "collections", 0}, [i](const V* v) { const V& t = uw(v[0]); if (!t.is(K_TUPLE)) raise(E_TypeError, "descriptor for index '" + std::to_string(i) + "' for tuple subclasses doesn't apply to '" + tname(v[0]) + "' object"); if (i >= (int64_t)T(t).size()) raise(E_IndexError, "tuple index out of range"); return T(t)[i]; }, {}, {}); p->get.as<FuncObj>()->attrs.put(intern("__doc__"), a[1]); p->set = V(new NativeObj("set", FN { raise(E_AttributeError, "can't set attribute"); return V(); })); return r; });
     mfn(m, "nobind", FN { if (a[0].is(K_FUNC)) a[0].as<FuncObj>()->nobind = true; return V::Nil(); });
     mfn(m, "weak_count", FN { auto r = weaks().equal_range(a[0].o); return V::Int(a[0].t == OBJ ? std::distance(r.first, r.second) : 0); }); mfn(m, "weak_list", FN { std::vector<V> v; if (a[0].t == OBJ) { auto r = weaks().equal_range(a[0].o); for (auto i = r.first; i != r.second; ++i) if (i->second->owner) v.push_back(V(i->second->owner)); } return list(v); });
+    mfn(m, "gc_collect", FN { return V::Int(gc::collect()); }); mfn(m, "gc_enable", FN { gc_on = truth(a[0]); gc_due = false; gc_next = std::max(gc_next, gc_n + 20000); gc_arm(); return V::Nil(); }); mfn(m, "gc_enabled", FN { return V::Bool(gc_on); });
+    mfn(m, "gc_stats", FN { return tuple({V::Int(gc_runs), V::Int(gc_freed), V::Int(gc_n - 1)}); }); mfn(m, "gc_finalized", FN { return V::Bool(a[0].t == OBJ && a[0].o->state & GC_FINAL); });
+    mfn(m, "gc_objects", FN { std::vector<V> r; uint32_t n = gc_n; r.reserve(n); for (uint32_t i = 1; i < n; ++i) { Obj* o = gc_tab[i]; if (!gc::busy_object(o) && o->kind != K_ELLIPSIS) r.push_back(V(o)); } return list(std::move(r)); });
+    mfn(m, "gc_inside", FN { static std::vector<V>* to; std::vector<V> r; to = &r; Visitor g; g.obj = [](Obj* o) { if (o->kind != K_ELLIPSIS) to->push_back(V(o)); }; g.cell = [](CellBox* b) { if (b->v.t == OBJ) to->push_back(b->v); }; if (a[0].t == OBJ) a[0].o->gc_visit(g); return list(std::move(r)); });
+    mfn(m, "gc_referrers", FN {
+        static std::vector<Obj*> want; static bool hit; want.clear(); for (auto& x : to_vec(a[0])) if (x.t == OBJ) want.push_back(x.o); std::vector<V> r; Visitor g; g.obj = [](Obj* o) { for (auto w : want) hit |= w == o; }; g.cell = [](CellBox* b) { if (b->v.t == OBJ) for (auto w : want) hit |= w == b->v.o; };
+        for (uint32_t i = 1, n = gc_n; i < n; ++i) { Obj* o = gc_tab[i]; if (gc::busy_object(o) || o == a[0].o || o->kind == K_ELLIPSIS) continue; hit = false; o->gc_visit(g); if (hit) r.push_back(V(o)); } return list(std::move(r)); });
     mfn(m, "weak_get", FN { auto w = static_cast<WeakObj*>(a[0].o); return w->target ? V(w->target) : V::Nil(); });
     mfn(m, "set_asyncgen", FN { agen_class = a[0]; return V::Nil(); }); mfn(m, "is_agen_value", FN { return V::Bool(as_agen_value(a[0])); }); mfn(m, "agen_value", FN { return as_agen_value(a[0])->v; });
     mfn(m, "mark_awaitable", FN { if (auto g = as_gen(a[0])) g->awaitable = true; return a[0]; }); mfn(m, "is_awaitable", FN { auto g = as_gen(a[0]); return V::Bool(g && g->awaitable); });
@@ -980,7 +987,7 @@ void rt_init(int argc, char** argv) {
 }
 static const char* file_name(int line) { auto& f = file_names(); return line >> 20 < (int)f.size() ? f[line >> 20] : "?"; }
 static std::string last_name(const char* q) { std::string s = q; size_t i = s.rfind('.'); return i == std::string::npos ? s : s.substr(i + 1); }
-struct CellInst : InstObj { Cell c; explicit CellInst(const Cell& x) : c(x) {} };
+struct CellInst : InstObj { Cell c; explicit CellInst(const Cell& x) : c(x) {} void gc_visit(const Visitor& g) override { InstObj::gc_visit(g); g(c); } };
 static const V& cell_type() {
     static V t; if (!t.set()) {
         V O(C_object); auto c = mkcls("cell", {O}, K_NONOBJ, nullptr); t = V(c); auto p = new PropObj; V keep(p); auto fn = [](const char* n, NF f) { return V(new NativeObj(n, f)); };

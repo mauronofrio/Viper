@@ -53,8 +53,13 @@ void wait_seconds(double s) {                                           // the w
         run_signals(); if (std::chrono::steady_clock::now() >= end) return;
     }
 }
+static void gc_look() {                                                // at a tick() or Frame
+    if (!sig_any) { lock_wanted = false; rec_limit = user_rec_limit; }
+    if (gc_on) gc::collect(); gc_due = false; gc_arm();
+}
 void Frame::deep() {
     if (sig_any) { --rec_depth; rec_limit = user_rec_limit; run_signals(); ++rec_depth; }
+    if (gc_due) { --rec_depth; gc_look(); ++rec_depth; }
     if (rec_depth > rec_limit) { --rec_depth; too_deep(); }
 }
 static void sig_start() {

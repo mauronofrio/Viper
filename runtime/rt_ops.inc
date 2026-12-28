@@ -14,7 +14,9 @@ static V cplx_op(Op op, const V& a, const V& b); static std::string cplx_repr(co
 static std::string cplx_text(const V& v, char ty, int prec, bool alt, char sep, char sign);
 struct DequeObj : Obj {
     std::vector<V> b; size_t h = 0, n = 0; int64_t maxlen = -1; uint64_t state = 0;      // the size of b is a power of two; state changes with every change of size
-    DequeObj() : Obj(K_DEQUE) {}
+    DequeObj() : Obj(K_DEQUE) { gc_track(this); }
+    void gc_visit(const Visitor& g) override { g(b); }
+    void gc_clear() override { clear(); }
     V& at(size_t i) { return b[(h + i) & (b.size() - 1)]; }
     void grow() { if (n < b.size()) return; std::vector<V> c(b.empty() ? 8 : b.size() * 2); for (size_t i = 0; i < n; ++i) c[i] = std::move(at(i)); b.swap(c); h = 0; }
     void push(const V& v) { V x = v; ++state; if (!maxlen) return; if ((int64_t)n == maxlen) popleft(); grow(); ++n; at(n - 1) = std::move(x); }

@@ -24,13 +24,26 @@ enum Kind : uint8_t {
 
 extern int64_t class_ver;                          // grows whenever a class is created or changed
 
+struct V; struct AttrMap; struct CellBox; struct Cell; struct Obj;
+struct Visitor {                                   // the cycle collector looks at the references inside an object
+    void (*obj)(Obj*); void (*cell)(CellBox*);
+    inline void operator()(const V& v) const; inline void operator()(const AttrMap& m) const; inline void operator()(const std::vector<V>& v) const; inline void operator()(const Cell& c) const;
+};
+// Objects that can be part of a cycle call gc_track in their constructor; gc_visit shows every V they own, gc_clear drops those that can change.
 struct Obj {
-    int64_t rc = 0;
-    Kind kind;
+    int64_t rc = 0; uint32_t gc = 0;               // gc: place in gc_tab, 0 if not tracked
+    Kind kind; uint8_t state = 0;
     explicit Obj(Kind k) : kind(k) {}
-    virtual ~Obj() {}
+    virtual ~Obj() { if (gc) gc_untrack(this); }
+    virtual void gc_visit(const Visitor&) {}
+    virtual void gc_clear() {}
+    static inline void gc_untrack(Obj* o);
 };
 void destroy(Obj* o);
+extern Obj** gc_tab; extern uint32_t gc_n, gc_lim; void gc_full();
+inline void gc_track(Obj* o) { if (__builtin_expect(gc_n >= gc_lim, 0)) gc_full(); gc_tab[gc_n] = o; o->gc = gc_n++; }
+inline void gc_untrack(Obj* o) { Obj* last = gc_tab[--gc_n]; gc_tab[o->gc] = last; last->gc = o->gc; o->gc = 0; }
+void Obj::gc_untrack(Obj* o) { vp::gc_untrack(o); }
 
 struct V {
     Tag t;
@@ -94,12 +107,14 @@ struct BigObj : Obj {
     BigObj() : Obj(K_BIG) {}
 };
 struct BytesObj : Obj { std::string s; bool mut; BytesObj(std::string x, bool m = false) : Obj(K_BYTES), s(std::move(x)), mut(m) {} };
-struct ListObj : Obj { std::vector<V> v; ListObj() : Obj(K_LIST) {} };
-struct TupleObj : Obj { std::vector<V> v; TupleObj() : Obj(K_TUPLE) {} };
+struct ListObj : Obj { std::vector<V> v; ListObj() : Obj(K_LIST) { gc_track(this); } void gc_visit(const Visitor& g) override { g(v); } void gc_clear() override { std::vector<V> old; old.swap(v); } };
+struct TupleObj : Obj { std::vector<V> v; TupleObj() : Obj(K_TUPLE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(v); } };
 struct DictObj : Obj {
     struct E { V k, v; int64_t h; };
     std::vector<E> es; std::vector<int32_t> idx; int64_t live = 0, fill = 0;   // fill: slots of idx in use, dead ones (-2) included
-    DictObj() : Obj(K_DICT) {}
+    DictObj() : Obj(K_DICT) { gc_track(this); }
+    void gc_visit(const Visitor& g) override { for (auto& e : es) { g(e.k); g(e.v); } }
+    void gc_clear() override { clear(); fill = 0; }
     int64_t find(const V& k, int64_t h) const;     // entry index or -1
     V* get(const V& k) const;
     void put(const V& k, const V& v);
@@ -110,7 +125,9 @@ struct DictObj : Obj {
 struct SetObj : Obj {                              // same probing as CPython: same order for ints
     struct E { V k; int64_t h = 0; };
     std::vector<E> tab; int64_t used = 0, fill = 0, finger = 0; bool frozen = false;
-    SetObj() : Obj(K_SET), tab(8) {}
+    SetObj() : Obj(K_SET), tab(8) { gc_track(this); }
+    void gc_visit(const Visitor& g) override { for (auto& e : tab) g(e.k); }
+    void gc_clear() override { clear(); }
     int64_t find(const V& k, int64_t h) const;
     bool has(const V& k) const;
     void add(const V& k); void add(const V& k, int64_t h);
@@ -121,7 +138,7 @@ struct SetObj : Obj {                              // same probing as CPython: s
 };
 struct RangeObj : Obj { int64_t a, b, s, n; RangeObj(int64_t a, int64_t b, int64_t s); };
 struct SliceObj : Obj { V a, b, s; SliceObj() : Obj(K_SLICE) {} };
-struct CellBox { int64_t rc = 0; V v; };
+struct CellBox { int64_t rc = 0; V v; uint32_t gc = 0; int32_t held = 0; };     // gc, held: used by the collector while it runs
 struct Cell {
     CellBox* p;
     Cell() : p(new CellBox) { p->rc = 1; }
@@ -140,6 +157,7 @@ struct AttrMap {                                   // small, insertion ordered
     void put(int id, const V& x) { if (__builtin_expect(d.set(), 0)) live_put(id, x); else if (V* p = get(id)) *p = x; else v.emplace_back(id, x); }
     V* live_get(int id); void live_put(int id, const V& x); bool live_erase(int id);
     const V& live();                               // the object's __dict__
+    void drop() { std::vector<std::pair<int, V>> old; old.swap(v); V x = std::move(d); d = V(); }
     bool erase(int id) {
         if (d.set()) return live_erase(id);
         for (size_t i = 0; i < v.size(); ++i)
@@ -147,20 +165,29 @@ struct AttrMap {                                   // small, insertion ordered
         return false;
     }
 };
+void Visitor::operator()(const V& v) const { if (v.t == OBJ) obj(v.o); }
+void Visitor::operator()(const std::vector<V>& v) const { for (auto& x : v) if (x.t == OBJ) obj(x.o); }
+void Visitor::operator()(const AttrMap& m) const { for (auto& x : m.v) if (x.second.t == OBJ) obj(x.second.o); (*this)(m.d); }
+void Visitor::operator()(const Cell& c) const { cell(c.p); }
 struct FuncInfo {
     const char* name; const int* names;            // positional params, then keyword-only
     int npos; int nposonly; int nkw; bool vararg; bool kwarg; int gen;    // gen: 1 generator, 2 coroutine, 3 async generator
     const char* qual; const char* module; int line;
 };
 typedef std::function<V(const V*)> Body;
+typedef V (*FnCode)(const Cell* cells, const V* args);
 struct FuncObj : Obj {
-    const FuncInfo* fi; Body body; std::vector<V> defs, kwdefs; AttrMap attrs; bool nobind = false;   // nobind: stands in for a C function
-    FuncObj() : Obj(K_FUNC) {}
+    const FuncInfo* fi; FnCode code = nullptr; std::vector<Cell> cells; Body body;      // code with its cells: from Python; body: native
+    V run(const V* a) { return code ? code(cells.data(), a) : body(a); }
+    void gc_visit(const Visitor& g) override { for (auto& c : cells) g(c); g(defs); g(kwdefs); g(attrs); }
+    void gc_clear() override { std::vector<Cell> c; c.swap(cells); std::vector<V> d, k; d.swap(defs); k.swap(kwdefs); attrs.drop(); }
+    std::vector<V> defs, kwdefs; AttrMap attrs; bool nobind = false;   // nobind: stands in for a C function
+    FuncObj() : Obj(K_FUNC) { gc_track(this); }
 };
 struct NativeObj : Obj { const char* name; NF fn; const char* mod = nullptr; Kind kind = K_NONOBJ; bool meth = false;   /* methods bind to the instance, builtin functions do not */
     NativeObj(const char* n, NF f) : Obj(K_NATIVE), name(n), fn(f) {} };
 inline void c_function(const V& f) { if (f.is(K_FUNC)) f.as<FuncObj>()->nobind = true; }      // f is written in C in CPython: no method when found in a class
-struct BoundObj : Obj { V self, fn; BoundObj(const V& s, const V& f) : Obj(K_BOUND), self(s), fn(f) {} };
+struct BoundObj : Obj { V self, fn; BoundObj(const V& s, const V& f) : Obj(K_BOUND), self(s), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(self); g(fn); } };
 struct ClassObj : Obj {
     std::string name, qual; std::vector<V> bases; std::vector<ClassObj*> mro;
     AttrMap attrs; std::unordered_map<int, V> cache; int64_t cache_ver = -1;
@@ -172,7 +199,9 @@ struct ClassObj : Obj {
     NF ctor = nullptr; V meta; V module;
     size_t nattr = 0;                              // attributes of the largest instance so far
     static std::vector<ClassObj*>& all() { static auto* v = new std::vector<ClassObj*>(); return *v; }   // for __subclasses__
-    ClassObj() : Obj(K_CLASS) { all().push_back(this); }
+    ClassObj() : Obj(K_CLASS) { all().push_back(this); gc_track(this); }
+    void gc_visit(const Visitor& g) override { g(bases); g(attrs); for (auto& e : cache) g(e.second); g(meta); g(module); }
+    void gc_clear() override { std::unordered_map<int, V> old; old.swap(cache); cache_ver = -1; for (auto& f : fast) f = Fast(); core_.ver = -1; attrs.drop(); }      // the bases stay: `mro` needs them
     ~ClassObj() override { auto& v = all(); for (size_t i = v.size(); i--;) if (v[i] == this) { v.erase(v.begin() + i); break; } }
     const V* lookup(int id);
     struct Core { int64_t ver = -1; const V *init, *neu, *del, *seta; bool abs; } core_;   // what creating and dropping instances needs
@@ -181,13 +210,14 @@ struct ClassObj : Obj {
     bool subof(const ClassObj* c) const { for (auto m : mro) if (m == c) return true; return false; }
 };
 struct TbEntry { int line, fn; };                  // one call in a traceback; fn: see add_functions
-struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) {} virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
+struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); g(attrs); g(payload); } inline void gc_clear() override; virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
+void InstObj::gc_clear() { attrs.drop(); if (cls.set() && c()->is_exc) { V old = std::move(payload); payload = V(new TupleObj); } }
 struct IterObj : Obj { const char* tname = "iterator"; IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; };
-struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false; ModuleObj() : Obj(K_MODULE) {} };
-struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) {} };
-struct WrapObj : Obj { V fn; WrapObj(Kind k, const V& f) : Obj(k), fn(f) {} };
-struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) {} };
-struct ViewObj : Obj { V d; int what; ViewObj(const V& x, int w) : Obj(K_VIEW), d(x), what(w) {} };
+struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false; ModuleObj() : Obj(K_MODULE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(attrs); g(vars); } void gc_clear() override { attrs.drop(); V x = std::move(vars); vars = V(); } };
+struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) { gc_track(this); } void gc_visit(const Visitor& g) override { g(get); g(set); g(del); g(doc); g(name); } };
+struct WrapObj : Obj { V fn; WrapObj(Kind k, const V& f) : Obj(k), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(fn); } };
+struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); g(self); } };
+struct ViewObj : Obj { V d; int what; ViewObj(const V& x, int w) : Obj(K_VIEW), d(x), what(w) { gc_track(this); } void gc_visit(const Visitor& g) override { g(d); } };
 
 // ---------- exceptions ----------
 extern int cur_line;                               // module index << 20 | line
@@ -289,6 +319,7 @@ V set_const(std::vector<V> v);                     // literal made only of const
 V slice(const V& a, const V& b, const V& s);
 void set_closure(const V& f, std::initializer_list<V> names, std::initializer_list<Cell> cells);
 V mkfunc(const FuncInfo* fi, Body b, std::vector<V> defs = {}, std::vector<V> kwdefs = {});
+V mkfunc(const FuncInfo* fi, FnCode c, std::initializer_list<Cell> cells, std::vector<V> defs, std::vector<V> kwdefs);
 V bi(const char* name);                            // builtin by name
 extern V NotImplemented, EllipsisV;
 

@@ -2109,14 +2109,13 @@ class Compiler:
         self.infos.append(f"static const FuncInfo {info}{{{cstr(name)}, fn_{s.uid}, {len(pos)}, "
                           f"{len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, {s.kind_of_gen if s.is_gen else 0}, "
                           f"{cstr(s.qual)}, {cstr(self.shown_name(self.mod))}, file_ | {min([n.lineno] + [d.lineno for d in getattr(n, 'decorator_list', [])])}}};")
-        cells = [self.cell_ref(d, x) for d, x in s.free]
+        cells, inside = [self.cell_ref(d, x) for d, x in s.free], [f"c[{i}]" for i in range(len(s.free))]
         # s.params order: positional, keyword-only, *args, **kwargs = runtime slot order
-        call = f"f{s.uid}_{cname(cpp)}({', '.join(cells + [f'a[{i}]' for i in range(len(params))])})"
+        call = f"f{s.uid}_{cname(cpp)}({', '.join(inside + [f'a[{i}]' for i in range(len(params))])})"
         code = f"return {call};"
         if s.is_gen:
-            arr = f"const Cell cs[] = {{{', '.join(cells)}}}; " if cells else ""
-            code = f"{arr}return mkgen(f{s.uid}_{cname(cpp)}({'cs' if cells else 'nullptr'}, a), {cstr(name)}, {s.kind_of_gen}, {fn});"
-        f = self.tmp(f"mkfunc(&{info}, [{', '.join(dict.fromkeys(cells))}](const V* a) -> V {{ {code} }}, "
+            code = f"return mkgen(f{s.uid}_{cname(cpp)}(c, a), {cstr(name)}, {s.kind_of_gen}, {fn});"
+        f = self.tmp(f"mkfunc(&{info}, [](const Cell* c, const V* a) -> V {{ {code} }}, {{{', '.join(cells)}}}, "
                         f"{{{', '.join(defs)}}}, {{{', '.join(kwd)}}})")
         if s.free and not self.mentioned.isdisjoint(("__closure__", "co_freevars")):
             by_name = sorted(zip([x for _, x in s.free], cells))
