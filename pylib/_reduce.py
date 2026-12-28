@@ -1,10 +1,14 @@
 """object.__reduce_ex__ and object.__getstate__, for pickle and copy. The runtime calls these for every kind of value."""
 import builtins
 import copyreg
-from _viper import set_reduce
+import _viper
+from _viper import iter_state, set_reduce
 
 _BUILTIN = {range: lambda o: (range, (o.start, o.stop, o.step)), slice: lambda o: (slice, (o.start, o.stop, o.step)),
             bytearray: lambda o: (bytearray, (bytes(o),))}
+
+
+def iter_at(sequence, position): return _viper.iter_at(sequence, position)
 
 
 def _newargs(o):
@@ -49,6 +53,9 @@ def reduce(o, proto, plain):
     t = type(o)
     if t in _BUILTIN:
         return _BUILTIN[t](o)
+    state = iter_state(o)
+    if state is not None:
+        return iter_at, state
     if isinstance(o, BaseException):
         args = o.args
         if isinstance(o, OSError) and len(args) == 2 and o.filename is not None:

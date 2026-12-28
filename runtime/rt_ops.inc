@@ -322,10 +322,12 @@ bool contains(const V& c, const V& x) {
 struct ReprGuard { static std::vector<Obj*>& st() { static std::vector<Obj*> s; return s; } bool again; ReprGuard(Obj* o) { again = std::find(st().begin(), st().end(), o) != st().end(); st().push_back(o); } ~ReprGuard() { st().pop_back(); } };
 static std::string join_repr(const std::vector<V>& v) { std::string s; for (size_t i = 0; i < v.size(); ++i) { if (i) s += ", "; V k = v[i]; s += repr(k); } return s; }
 static std::string addr(const V& v) { char b[32]; std::snprintf(b, 32, "0x%016llX", (unsigned long long)(uintptr_t)v.o); return b; }
+static std::string file_repr(const V& f);
 std::string repr(const V& v) {
     switch (v.t) { case NONE: return "None"; case BOOL: return v.b ? "True" : "False"; case INT: return std::to_string(v.i); case FLOAT: return float_repr(v.f); case UNDEF: return "<undef>"; default: break; }
     ReprGuard g(v.o); Kind k = v.kind();
     switch (k) {
+        case K_FILE: return file_repr(v);
         case K_DEQUE: return deque_repr(v, "deque", g.again); case K_STR: return str_repr(S(v)); case K_BIG: return int_str(v); case K_CPLX: return cplx_repr(v);
         case K_BYTES: return v.as<BytesObj>()->mut ? "bytearray(" + bytes_repr(v.as<BytesObj>()->s) + ")" : bytes_repr(v.as<BytesObj>()->s);
         case K_LIST: return g.again ? "[...]" : "[" + join_repr(L(v)) + "]"; case K_TUPLE: return g.again ? "(...)" : "(" + join_repr(T(v)) + (T(v).size() == 1 ? ",)" : ")");

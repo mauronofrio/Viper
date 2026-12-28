@@ -455,6 +455,9 @@ void add_compiled(const char* name, const V& (*get)());   // translated modules,
 void add_resource(const char* name, std::string data);     // package data files
 V native_module(const char* name);                 // UNDEF if unknown
 void add_module(const V& m);                        // in sys.modules
+void bind_submodule(const V& m);                       // a.b becomes the attribute b of a, once loaded
+bool from_replaced(const V& m, int id, V& out);        // `from m import x` when the module put something else in sys.modules
+V virtual_path(const char* rel);                       // the path a source or data file would have next to the executable
 void python_version(int major, int minor, int micro);   // version whose standard library was translated
 V complex_(double re, double im);
 V module_dict(const V& m);                         // globals()

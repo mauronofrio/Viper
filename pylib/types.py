@@ -32,10 +32,8 @@ class _AsyncGen(type):
     def __instancecheck__(cls, o): return type(o).__name__ == "async_generator"
 
 
-class CodeType: pass
+CodeType, TracebackType, FrameType = _viper.inner_types
 class AsyncGeneratorType(metaclass=_AsyncGen): pass
-class TracebackType: pass
-class FrameType: pass
 class GetSetDescriptorType: pass
 class MemberDescriptorType: pass
 GenericAlias = type(list[int])

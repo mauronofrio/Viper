@@ -1,4 +1,5 @@
 from _time import time, time_ns, monotonic, perf_counter, perf_counter_ns, process_time, thread_time, sleep, timezone, altzone, daylight, tzname
+import _structseq
 import _time
 
 
@@ -10,28 +11,7 @@ def thread_time_ns(): return int(thread_time() * 1_000_000_000)
 _STRUCT_TM_ITEMS = 11
 
 
-class struct_time(tuple):
-    def __new__(cls, v, d=None):
-        v = tuple(v)
-        o = super().__new__(cls, v[:9])
-        o._zone = v[9:11] if len(v) >= 11 else (None, None)
-        return o
-
-    tm_year = property(lambda s: s[0])
-    tm_mon = property(lambda s: s[1])
-    tm_mday = property(lambda s: s[2])
-    tm_hour = property(lambda s: s[3])
-    tm_min = property(lambda s: s[4])
-    tm_sec = property(lambda s: s[5])
-    tm_wday = property(lambda s: s[6])
-    tm_yday = property(lambda s: s[7])
-    tm_isdst = property(lambda s: s[8])
-    tm_zone = property(lambda s: s._zone[0])
-    tm_gmtoff = property(lambda s: s._zone[1])
-
-    def __repr__(self):
-        n = ("year", "mon", "mday", "hour", "min", "sec", "wday", "yday", "isdst")
-        return "time.struct_time(" + ", ".join([f"tm_{a}={b}" for a, b in zip(n, self)]) + ")"
+struct_time = _structseq.make("struct_time", "time", "tm_year tm_mon tm_mday tm_hour tm_min tm_sec tm_wday tm_yday tm_isdst", "tm_zone tm_gmtoff")
 
 
 def localtime(secs=None):

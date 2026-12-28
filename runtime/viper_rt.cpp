@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <unordered_set>
 #include <optional>
 #include <condition_variable>
 #include <mutex>

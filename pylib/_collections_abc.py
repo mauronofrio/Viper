@@ -4,6 +4,18 @@ from abc import abstractmethod, ABCMeta
 __name__ = "collections.abc"
 
 
+def _check_methods(C, *methods):
+    for method in methods:
+        for B in C.__mro__:
+            if method in B.__dict__:
+                if B.__dict__[method] is None:
+                    return NotImplemented
+                break
+        else:
+            return NotImplemented
+    return True
+
+
 class _Sample:
     def method(self): pass
 
@@ -451,3 +463,6 @@ MutableMapping.register(dict)
 KeysView.register(type({}.keys()))
 ItemsView.register(type({}.items()))
 ValuesView.register(type({}.values()))
+
+
+_viper.match_abc(Sequence, Mapping)

@@ -23,7 +23,7 @@ static void mem_set(const V& c, const V& k, const V& v) {
 }
 static bool mem_attr(const V& o, int id, V& out) {
     auto m = o.as<MemObj>(); const std::string& n = name_str(id);
-    if (n == "nbytes") out = V::Int(m->n); else if (n == "itemsize" || n == "ndim") out = V::Int(1); else if (n == "format") out = str("B"); else if (n == "readonly") out = V::Bool(m->ro); else if (n == "obj") out = m->base; else if (n == "shape") out = tuple({V::Int(m->n)}); else if (n == "strides") out = tuple({V::Int(m->step)}); else if (n == "contiguous" || n == "c_contiguous") out = V::Bool(m->step == 1); else return false;
+    if (n == "nbytes") out = V::Int(m->n); else if (n == "itemsize" || n == "ndim") out = V::Int(1); else if (n == "format") out = str("B"); else if (n == "readonly") out = V::Bool(m->ro); else if (n == "obj") out = m->base; else if (n == "shape") out = tuple({V::Int(m->n)}); else if (n == "strides") out = tuple({V::Int(m->step)}); else if (n == "contiguous" || n == "c_contiguous" || n == "f_contiguous") out = V::Bool(m->step == 1); else if (n == "suboffsets") out = tuple({}); else return false;
     return true;
 }
 static V mem_new(const Args& a) { a.need(1, 1, "memoryview"); static int bu = intern("__buffer__"); if (a[0].is(K_INST)) if (const V* f = class_lookup(a[0], bu)) return call_unbound(*f, a[0], V::Int(0)); const V& b = a[0].is(K_INST) ? uw(a[0]) : a[0]; if (b.is(K_MEM)) { auto m = b.as<MemObj>(); mem_len(b); return V(new MemObj(m->base, m->off, m->n, m->step, m->ro)); } if (!b.is(K_BYTES)) raise(E_TypeError, "memoryview: a bytes-like object is required, not '" + tname(a[0]) + "'"); return V(new MemObj(b, 0, len(b), 1, !b.as<BytesObj>()->mut)); }

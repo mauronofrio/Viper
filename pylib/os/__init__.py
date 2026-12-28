@@ -1,4 +1,5 @@
 import sys
+import _structseq
 import _viper
 from _os import name, sep, linesep, getcwd, chdir, cpu_count
 import _os
@@ -47,30 +48,16 @@ def fsencode(p):
     return p if isinstance(p, bytes) else p.encode("utf-8")
 
 
-class stat_result:
-    def __init__(self, t):
-        self._t = t
-        (self.st_mode, self.st_ino, self.st_dev, self.st_nlink, self.st_uid, self.st_gid, self.st_size,
-         self.st_atime, self.st_mtime, self.st_ctime) = t
-        self.st_mtime_ns, self.st_atime_ns, self.st_ctime_ns = [int(x * 1e9) for x in (t[8], t[7], t[9])]
-        self.st_file_attributes = self.st_reparse_tag = 0
-        self.st_birthtime = self.st_ctime
-
-    def __getitem__(self, i):
-        return int(self._t[i])
-
-    def __len__(self):
-        return 10
-
-    def __repr__(self):
-        n = ("mode", "ino", "dev", "nlink", "uid", "gid", "size", "atime", "mtime", "ctime")
-        return "os.stat_result(" + ", ".join([f"st_{a}={int(b)}" for a, b in zip(n, self._t)]) + ")"
+stat_result = _structseq.make("stat_result", "os", "st_mode st_ino st_dev st_nlink st_uid st_gid st_size st_atime st_mtime st_ctime",
+                             "st_atime st_mtime st_ctime st_atime_ns st_mtime_ns st_ctime_ns" + (" st_birthtime st_birthtime_ns st_file_attributes st_reparse_tag" if name == "nt" else " st_blksize st_blocks st_rdev"), unnamed=3)
+for _i, _f in enumerate(("st_atime", "st_mtime", "st_ctime")):      # made from a plain sequence, the times are its items
+    setattr(stat_result, _f, property((lambda i: lambda self: self._extra[i] if i < len(self._extra) and self._extra[i] is not None else self[7 + i])(_i)))
 
 
 def stat(path, *, dir_fd=None, follow_symlinks=True):
     if type(path) is int:
         return fstat(path)
-    return stat_result(_os.stat(fspath(path), follow_symlinks))
+    return _structseq.fast(stat_result, _os.stat(fspath(path), follow_symlinks), 10)
 
 
 def lstat(path, *, dir_fd=None):
@@ -209,8 +196,31 @@ def chmod(path, mode, **kw):
     _os.chmod(fspath(path), mode)
 
 
-def utime(path, times=None, **kw):
-    _os.utime(fspath(path), None if times is None else times[1])
+def utime(path, times=None, *, ns=None, dir_fd=None, follow_symlinks=True):
+    if times is not None and ns is not None:
+        raise ValueError("utime: you may specify either 'times' or 'ns' but not both")
+    if times is not None:
+        if not isinstance(times, tuple) or len(times) != 2:
+            raise TypeError("utime: 'times' must be either a tuple of two ints or None")
+        ns = [_ns(t) for t in times]
+    elif ns is not None:
+        if not isinstance(ns, tuple) or len(ns) != 2:
+            raise TypeError("utime: 'ns' must be a tuple of two ints")
+    _os.utime(path if type(path) is int else fspath(path), *(ns or (None, None)), follow_symlinks)
+
+
+def _ns(t):
+    if isinstance(t, float):
+        whole = t // 1
+        return int(whole) * 1_000_000_000 + int((t - whole) * 1e9)
+    return _index(t) * 1_000_000_000
+
+
+def _index(x):
+    f = getattr(type(x), "__index__", None)
+    if f is None:
+        raise TypeError(f"'{type(x).__name__}' object cannot be interpreted as an integer")
+    return f(x)
 
 
 def symlink(src, dst, target_is_directory=False, **kw):
@@ -227,14 +237,12 @@ def truncate(path, length):
         _os.truncate(fspath(path), length)
 
 
+times_result = _structseq.make("times_result", name, "user system children_user children_system elapsed")
+
+
 def times():
-    global times_result
     import _time
-    if "times_result" not in globals():
-        from collections import namedtuple
-        times_result = namedtuple("times_result", "user system children_user children_system elapsed", module=name)
-    t = _time.process_time()
-    return times_result(t, 0.0, 0.0, 0.0, 0.0 if name == "nt" else _time.monotonic())
+    return times_result((_time.process_time(), 0.0, 0.0, 0.0, 0.0 if name == "nt" else _time.monotonic()))
 
 
 def readlink(path, **kw):
@@ -316,7 +324,7 @@ def isatty(fd, /): return _os.fd_isatty(fd)
 def lseek(fd, position, whence, /): return _os.fd_seek(fd, position, whence)
 def fsync(fd): _os.fd_sync(fd if type(fd) is int else fd.fileno())
 def ftruncate(fd, length, /): _os.fd_truncate(fd, length)
-def fstat(fd): return stat_result(_os.fd_stat(fd))
+def fstat(fd): return _structseq.fast(stat_result, _os.stat(fd, True), 10)
 
 
 def popen(cmd, mode="r", buffering=-1):
@@ -405,33 +413,104 @@ def scandir(path="."):
     return _Scan(fspath(path))
 
 
+_walk_symlinks_as_files = object()
+
 def walk(top, topdown=True, onerror=None, followlinks=False):
-    top = fspath(top)
-    dirs, files = [], []
-    try:
-        entries = list(scandir(top))
-    except OSError as e:
-        if onerror is not None:
-            onerror(e)
-        return
-    for e in entries:
-        (dirs if e.is_dir() else files).append(e.name)
-    if topdown:
-        yield top, dirs, files
-    for d in dirs:
-        p = path.join(top, d)
-        if followlinks or not path.islink(p):
-            yield from walk(p, topdown, onerror, followlinks)
-    if not topdown:
-        yield top, dirs, files
+
+    stack = [fspath(top)]
+    islink, join = path.islink, path.join
+    while stack:
+        top = stack.pop()
+        if isinstance(top, tuple):
+            yield top
+            continue
+
+        dirs = []
+        nondirs = []
+        walk_dirs = []
+
+        # We may not have read permission for top, in which case we can't
+        # get a list of the files the directory contains.
+        # We suppress the exception here, rather than blow up for a
+        # minor reason when (say) a thousand readable directories are still
+        # left to visit.
+        try:
+            scandir_it = scandir(top)
+        except OSError as error:
+            if onerror is not None:
+                onerror(error)
+            continue
+
+        cont = False
+        with scandir_it:
+            while True:
+                try:
+                    try:
+                        entry = next(scandir_it)
+                    except StopIteration:
+                        break
+                except OSError as error:
+                    if onerror is not None:
+                        onerror(error)
+                    cont = True
+                    break
+
+                try:
+                    if followlinks is _walk_symlinks_as_files:
+                        is_dir = entry.is_dir(follow_symlinks=False) and not entry.is_junction()
+                    else:
+                        is_dir = entry.is_dir()
+                except OSError:
+                    # If is_dir() raises an OSError, consider the entry not to
+                    # be a directory, same behaviour as os.path.isdir().
+                    is_dir = False
+
+                if is_dir:
+                    dirs.append(entry.name)
+                else:
+                    nondirs.append(entry.name)
+
+                if not topdown and is_dir:
+                    # Bottom-up: traverse into sub-directory, but exclude
+                    # symlinks to directories if followlinks is False
+                    if followlinks:
+                        walk_into = True
+                    else:
+                        try:
+                            is_symlink = entry.is_symlink()
+                        except OSError:
+                            # If is_symlink() raises an OSError, consider the
+                            # entry not to be a symbolic link, same behaviour
+                            # as os.path.islink().
+                            is_symlink = False
+                        walk_into = not is_symlink
+
+                    if walk_into:
+                        walk_dirs.append(entry.path)
+        if cont:
+            continue
+
+        if topdown:
+            # Yield before sub-directory traversal if going top down
+            yield top, dirs, nondirs
+            # Traverse into sub-directories
+            for dirname in reversed(dirs):
+                new_path = join(top, dirname)
+                # bpo-23605: os.path.islink() is used instead of caching
+                # entry.is_symlink() result during the loop on os.scandir() because
+                # the caller can replace the directory entry during the "yield"
+                # above.
+                if followlinks or not islink(new_path):
+                    stack.append(new_path)
+        else:
+            # Yield after sub-directory traversal if going bottom up
+            stack.append((top, dirs, nondirs))
+            # Traverse into sub-directories
+            for new_path in reversed(walk_dirs):
+                stack.append(new_path)
 
 
-class terminal_size(tuple):
-    columns = property(lambda s: s[0])
-    lines = property(lambda s: s[1])
-
-    def __repr__(self):
-        return f"os.terminal_size(columns={self[0]}, lines={self[1]})"
+terminal_size = _structseq.make("terminal_size", "os", "columns lines")
 
 
 def get_terminal_size(fd=1):

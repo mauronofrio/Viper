@@ -1,17 +1,14 @@
+import _viper
+
 SEEK_SET, SEEK_CUR, SEEK_END = 0, 1, 2
 DEFAULT_BUFFER_SIZE = 8192
 _open = open
+UnsupportedOperation = _viper.UnsupportedOperation
+BlockingIOError = BlockingIOError
+open = _open
 
 
-class UnsupportedOperation(OSError, ValueError):
-    pass
-
-
-def open(*a, **k):
-    return _open(*a, **k)
-
-
-open_code = open
+def open_code(path): return _open(path, "rb")
 
 
 def text_encoding(encoding, stacklevel=2):
@@ -131,7 +128,49 @@ class TextIOBase(IOBase):
     encoding = errors = newlines = None
 
 
-class FileIO(RawIOBase): pass
+class FileIO(RawIOBase):
+    """Really a native object; only subclasses are made of this."""
+    def __new__(cls, file=None, mode="r", closefd=True, opener=None, *args, **kwargs):
+        return _raw(file, mode, closefd, opener) if cls is FileIO else super().__new__(cls)
+
+    def __init__(self, file, mode="r", closefd=True, opener=None): self._f = _raw(file, mode, closefd, opener)
+
+    @property
+    def closed(self): return self._f.closed
+
+    @property
+    def name(self): return self._f.name
+
+    @property
+    def mode(self): return self._f.mode
+
+    @property
+    def closefd(self): return self._f.closefd
+
+    def read(self, size=-1): return self._f.read(size)
+    def readall(self): return self._f.readall()
+    def readinto(self, b): return self._f.readinto(b)
+    def write(self, b): return self._f.write(b)
+    def seek(self, pos, whence=0): return self._f.seek(pos, whence)
+    def tell(self): return self._f.tell()
+    def truncate(self, size=None): return self._f.truncate(size)
+    def fileno(self): return self._f.fileno()
+    def isatty(self): return self._f.isatty()
+    def readable(self): return self._f.readable()
+    def writable(self): return self._f.writable()
+    def seekable(self): return self._f.seekable()
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            self._f.close()
+
+
+def _raw(file, mode, closefd, opener):
+    if mode.replace("b", "", 1).replace("+", "", 1) not in ("r", "w", "a", "x"):
+        raise ValueError(f"invalid mode: {mode}" if set(mode) - set("rwaxb+") else "Must have exactly one of create/read/write/append mode and at most one plus")
+    return _open(file, mode if "b" in mode else mode + "b", 0, closefd=closefd, opener=opener)
 
 
 class _Buffered(BufferedIOBase):
@@ -170,6 +209,11 @@ class _Buffered(BufferedIOBase):
 
 
 class BufferedReader(_Buffered):
+    def __new__(cls, raw=None, buffer_size=DEFAULT_BUFFER_SIZE, *args, **kwargs):
+        if cls is BufferedReader and _viper.file_layer(raw) == 1 and raw.readable() and buffer_size > 0:
+            return _viper.file_buffer(raw, buffer_size)
+        return super().__new__(cls)
+
     def __init__(self, raw, buffer_size=DEFAULT_BUFFER_SIZE):
         if not raw.readable():
             raise OSError('"raw" argument must be readable.')
@@ -262,6 +306,11 @@ class BufferedReader(_Buffered):
 
 
 class BufferedWriter(_Buffered):
+    def __new__(cls, raw=None, buffer_size=DEFAULT_BUFFER_SIZE, *args, **kwargs):
+        if cls is BufferedWriter and _viper.file_layer(raw) == 1 and raw.writable() and buffer_size > 0:
+            return _viper.file_buffer(raw, buffer_size)
+        return super().__new__(cls)
+
     def __init__(self, raw, buffer_size=DEFAULT_BUFFER_SIZE):
         if not raw.writable():
             raise OSError('"raw" argument must be writable.')
@@ -430,6 +479,11 @@ class BytesIO(_Memory, BufferedIOBase):
 
 
 class TextIOWrapper(TextIOBase):
+    def __new__(cls, buffer=None, encoding=None, errors=None, newline=None, line_buffering=False, write_through=False, *args, **kwargs):
+        if cls is TextIOWrapper and _viper.file_layer(buffer) == 2:
+            return _viper.file_text(buffer, "utf-8" if encoding in (None, "locale") else encoding, errors or "strict", newline, line_buffering, write_through)
+        return super().__new__(cls)
+
     def __init__(self, buffer, encoding=None, errors=None, newline=None, line_buffering=False, write_through=False):
         if newline not in (None, "", "\n", "\r", "\r\n"):
             raise ValueError(f"illegal newline value: {newline}")
@@ -563,3 +617,11 @@ class IncrementalNewlineDecoder:
         if t.endswith("\r") and not final:
             t, self._cr = t[:-1], True
         return t.replace("\r\n", "\n").replace("\r", "\n") if self.translate else t
+
+
+# Files opened by the interpreter are native objects, one class for each layer.
+for _base, _types in ((RawIOBase, _viper.file_types[:1]), (BufferedIOBase, _viper.file_types[1:4]), (TextIOBase, _viper.file_types[4:])):
+    for _t in _types:
+        _viper.register(_base, _t)
+for _c, _t in zip((FileIO, BufferedReader, BufferedWriter, BufferedRandom, TextIOWrapper), _viper.file_types):
+    _viper.register(_c, _t)

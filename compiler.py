@@ -19,8 +19,8 @@ import tables
 
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
-NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_hash", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml"}      # native modules linked only when used
+NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_re", "_viper", "builtins"}
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} | {"__import__"}
 GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen"}      # builtins written in pylib
@@ -110,7 +110,7 @@ class Analyzer(ast.NodeVisitor):
     def __init__(self, mod, comp):
         self.m, self.c, self.cls = mod, comp, None
         self.s = mod.scope = Scope("module", mod.tree, None, comp.uid())
-        for n in ("__name__", "__file__", "__doc__", "__package__"):
+        for n in ("__name__", "__file__", "__doc__", "__package__", "__path__"):
             self.s.bind(n)
         for st in mod.tree.body:
             self.visit(st)
@@ -541,6 +541,7 @@ def _frozen_get_del_attr(cls, fields, func_builder):
     "_pydecimal": [("import math as _math", "import math as _math; from _viper import free_str as _str, free_int as _int"),
                    (re.compile(r"\bstr\("), "_str("), (re.compile(r"\bint\("), "_int(")],
     "zoneinfo._zoneinfo": [('f"{self.__class__.__name__}(', 'f"{self.__class__.__module__}.{self.__class__.__name__}('), ("class ZoneInfo(tzinfo):\n", "class ZoneInfo(tzinfo):\n    __module__ = 'zoneinfo'\n")],
+    "gettext": [(re.compile(r"        ns = \{'_as_int'.*?        return ns\['func'\]\n", re.S), "        from _plural import compile_rule\n        return compile_rule(result, _as_int)\n")],
     "_pydatetime": [('__all__ = ("date"', '__name__ = "datetime"\n__all__ = ("date"')],
     # The version comes from sys.getwindowsversion, not from running `ver`.
     "platform": [("supported_platforms=('win32', 'win16', 'dos')", "supported_platforms=()")],
@@ -784,6 +785,7 @@ class Compiler:
         self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
         self.failed, self.full_opt, self.eval_ann = {}, False, False
         self.absent, self.lacking = {}, set()
+        self.waiting_for_user, self.user_words = {}, set()      # as `waiting`, but for words of the user's program only
         self.preload, self.resources, self.optional, self.listings = [], {}, set(), {}
 
     def uid(self):
@@ -915,7 +917,9 @@ class Compiler:
                                 and all(p.isidentifier() for p in c.value.split(".")) and self.find(c.value):
                             attempt(c.value)
         stdlib = self.is_stdlib(mod)
-        if ("importlib.resources" in src or "get_data(" in src) and mod.package and not stdlib:
+        if not stdlib:
+            self.wait_dynamic(mod, src)
+        if ("importlib.resources" in src or "get_data(" in src or "__file__" in src) and mod.package and not stdlib and self.external_module(mod):
             top = mod.path.parent
             for f in sorted(top.rglob("*")):
                 if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed") and "__pycache__" not in f.parts:
@@ -933,6 +937,44 @@ class Compiler:
                 self.mention("getregentry")
         if not stdlib and "_cjkcodecs" not in self.preload and words & cjk_names() and attempt("_cjkcodecs"):
             self.preload.append("_cjkcodecs")
+
+    def wait_dynamic(self, mod, src):
+        """Modules imported by a name made at run time: loaded once the part of the name that varies, or the key of the table, is mentioned."""
+        def wait(word, name, table=self.waiting):
+            node = ast.Import([ast.alias(name)], lineno=1, col_offset=0, end_lineno=1, end_col_offset=0)
+            table.setdefault(word, []).append((mod, ast.If(ast.Constant(True), [node], [], lineno=1, col_offset=0)))
+        if "import_module(" in src or "__import__(" in src:
+            heads = {c.value for c in ast.walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str) and re.fullmatch(r"[\w.]*\w\.", c.value)}
+            for c in ast.walk(mod.tree):                # import_module("pkg.readers." + name), import_module(f"pkg._{name}")
+                if isinstance(c, ast.Call) and c.args and ast.unparse(c.func).split(".")[-1] in ("import_module", "__import__"):
+                    arg = c.args[0]
+                    head = arg.left if isinstance(arg, ast.BinOp) and isinstance(arg.op, (ast.Add, ast.Mod)) else arg.values[0] if isinstance(arg, ast.JoinedStr) and arg.values else None
+                    if isinstance(head, ast.Constant) and isinstance(head.value, str) and "." in head.value:
+                        heads.add(head.value.split("%")[0])
+            for head in sorted(heads):
+                pkg, _, start = head.rpartition(".")
+                pkg = pkg if not head.startswith(".") else (mod.package + "." + pkg.lstrip(".")).rstrip(".")
+                path = self.find(pkg) if pkg else None
+                if path and path[1]:
+                    for f in sorted(path[0].parent.iterdir()):
+                        leaf = f.stem if f.suffix == ".py" else f.name if (f / "__init__.py").is_file() else ""
+                        if leaf.startswith(start) and leaf.isidentifier() and leaf != "__init__":
+                            wait(leaf[len(start):], f"{pkg}.{leaf}")
+        for d in [c for c in ast.walk(mod.tree) if isinstance(c, ast.Dict)]:      # {"Name": "pkg.module"}, {"Name": ("pkg.module", label, aliases)}
+            for k, v in zip(d.keys, d.values):
+                first = v.elts[0] if isinstance(v, (ast.Tuple, ast.List)) and v.elts else v
+                if not (isinstance(k, ast.Constant) and isinstance(k.value, str) and isinstance(first, ast.Constant) and isinstance(first.value, str)):
+                    continue
+                name = first.value
+                if "." not in name or not all(x.isidentifier() for x in name.lstrip(".").split(".")):
+                    continue
+                name = f"{mod.package}{name}" if name.startswith(".") else name
+                if name != mod.name and name.split(".")[0] == mod.name.split(".")[0] and self.find(name):
+                    wait(k.value, name)
+                    if first is not v:                  # looked up by another name too: get_lexer_by_name("python")
+                        for c in ast.walk(v):
+                            if isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value != first.value:
+                                wait(c.value, name, self.waiting_for_user)
 
     def load_imports(self, mod):
         """Load every module reachable from `mod`; missing ones are fatal unless guarded by try.
@@ -952,6 +994,8 @@ class Compiler:
             elif isinstance(n, ast.Attribute):
                 self.mention(n.attr)
             elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                if not self.external_module(mod):
+                    self.user_words.add(n.value)
                 if n.value.isidentifier():
                     self.mention(n.value)
                     if n.value.endswith("_") and len(n.value) > 2:      # getattr(self, "visit_" + name)
@@ -1009,6 +1053,9 @@ class Compiler:
     def load_reachable(self):
         alive = set()
         while True:
+            for word in [x for x in self.waiting_for_user if x in self.user_words]:
+                self.waiting.setdefault(word, []).extend(self.waiting_for_user.pop(word))
+                self.mentioned.add(word)
             ready = [x for x in self.waiting if x in self.mentioned or x.startswith(tuple(self.prefixes)) or x.endswith(tuple(self.suffixes))]
             if not ready:
                 break
@@ -1040,6 +1087,8 @@ class Compiler:
                     self.optional.add(name)
                 elif self.external_module(mod) and (not self.installed(name) or isinstance(n, ast.ImportFrom) and n.names[0].name == "*"):
                     pass          # ImportError when the module runs
+                elif self.external_module(mod) and name in ("_bz2", "_lzma", "greenlet._greenlet"):     # those who ask can do without
+                    self.lacking.add(name)
                 elif self.external_module(mod):     # fails only if it is used
                     n.viper_absent = getattr(n, "viper_absent", set()) | {name}
                     self.lacking.add(name.split(".")[0])
@@ -1238,7 +1287,15 @@ class Compiler:
                     self.builtins_used.add(name)      # the builtin is visible until the global is assigned
                     g = self.gvar(name)
                     return f"({g}.set() ? {g} : b_{name})"
+                if name in GROUPS and self.mod.name != GROUPS[name]:
+                    g = self.gvar(name)
+                    return f"({g}.set() ? {g} : getattr({self.modref(GROUPS[name])}, {self.nid(name)}))"
                 return f"ckg({self.gvar(name)}, {cstr(name)})"
+            if self.mod.is_pkg and f"{self.mod.name}.{name}" in self.modules and name in BUILTINS and name not in UNSUPPORTED_BUILTINS | set(GROUPS):
+                self.builtins_used.add(name)            # the submodule hides the builtin only once imported
+                t = f"t{self.uid()}"
+                self.emit(f"V {t}; if (!try_getattr({self.imp(self.mod)}(), {self.nid(name)}, {t})) {t} = b_{name};")
+                return t
             if self.mod.is_pkg and f"{self.mod.name}.{name}" in self.modules:
                 return self.tmp(self.modref(f"{self.mod.name}.{name}"))    # submodules become attributes of the package
             if name == "__debug__":
@@ -2254,8 +2311,6 @@ class Compiler:
         cur = top
         for i in range(1, len(parts)):
             sub = self.tmp(self.modref(".".join(parts[:i + 1])))
-            if parts[0] not in NATIVE_MODULES:
-                self.emit(f"setattr({cur}, {self.nid(parts[i])}, {sub});")
             cur = sub
         return top, cur
 
@@ -2297,13 +2352,14 @@ class Compiler:
         for src, dst in names:
             sub = f"{name}.{src}"
             if sub in self.modules:
-                s = self.tmp(self.modref(sub))
-                self.emit(f"{{ V o; if (!try_getattr({m}, {self.nid(src)}, o)) setattr({m}, {self.nid(src)}, {s}); }}")
+                self.emit(f"{{ V o; if (!try_getattr({m}, {self.nid(src)}, o)) {self.modref(sub)}; }}")
             t = f"t{self.uid()}"
             self.emit(f"V {t};")
             msg = cstr(f"cannot import name {src!r} from {name!r}")
             fail = ";" if n.names[0].name == "*" else f"raise(E_ImportError, {msg});"
-            self.emit(f"if (!try_getattr({m}, {self.nid(src)}, {t})) {fail}")
+            if sub in self.modules:                     # being imported right now: not an attribute yet
+                fail = f"{t} = {self.modref(sub)};"
+            self.emit(f"if (!try_getattr({m}, {self.nid(src)}, {t}) && !from_replaced({m}, {self.nid(src)}, {t})) {fail}")
             self.store_name(self.mg(dst), t)
 
     # ---- match ----
@@ -2414,7 +2470,10 @@ class Compiler:
         self.f.fn = self.fn_id("<module>")
         self.emit(f"{self.gvar('__name__')} = {self.const(self.modname(m))};")
         self.emit(f"{self.gvar('__package__')} = {self.const(None if m is self.main else m.package)};")
-        self.emit(f"{self.gvar('__file__')} = {self.const(m.path.name)};")
+        where = m.name.replace(".", "/") + ("/__init__.py" if m.is_pkg else ".py") if m is not self.main else m.path.name
+        self.emit(f"{self.gvar('__file__')} = virtual_path({cstr(where)});")
+        if m.is_pkg:
+            self.emit(f"{self.gvar('__path__')} = list({{virtual_path({cstr(where.rpartition('/')[0])})}});")
         self.emit(f"{self.gvar('__doc__')} = {self.const(ast.get_docstring(m.tree))};")
         if "__annotations__" in m.scope.bound:
             self.emit(f"{self.gvar('__annotations__')} = dict();")
@@ -2436,7 +2495,7 @@ class Compiler:
         out += self.protos + [body, "static void init() {", *self.const_lines]
         out += [f"    b_{b} = bi(\"{b}\");" for b in sorted(self.builtins_used)]
         out += ["}", "static const V& imp() {", "    static V m;", "    if (!m.set()) {",
-                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m);", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im;") + " run();", "    }", "    return m;", "}", "}",
+                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m);", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im;") + " run();" + ("" if m is self.main or "." not in m.name else " bind_submodule(m);"), "    }", "    return m;", "}", "}",
                 f"const vp::V& vpu::{me}() {{ return m_{me[4:]}::imp(); }}", ""]
         return Unit(m.name, "\n".join(out), self.external_module(m) and not self.full_opt)
 

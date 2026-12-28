@@ -1,3 +1,4 @@
+"""The functions bisect has in C."""
 import _viper
 def bisect_right(a, x, lo=0, hi=None, *, key=None):
     if lo < 0:

@@ -1,42 +1,33 @@
-"""Data files of packages, embedded in the executable by the compiler."""
-import _viper
-import io
+"""Data files of packages. They are embedded in the executable, and `open`, `os` and `pathlib` find them next to it."""
 import os
+import pathlib
 import tempfile
 from contextlib import contextmanager
 
+import _viper
 
-class _File:
-    def __init__(self, path): self._path = path
-
-    @property
-    def name(self): return self._path.rsplit("/", 1)[-1]
-
-    def joinpath(self, *parts): return _File("/".join([self._path, *[str(p) for p in parts]]))
-    def __truediv__(self, part): return self.joinpath(part)
-    def __str__(self): return self._path
-    def is_file(self): return _viper.resource(self._path) is not None
-
-    def read_bytes(self):
-        data = _viper.resource(self._path)
-        if data is None:
-            raise FileNotFoundError(2, f"No such file or directory: {self._path!r}")
-        return data
-
-    def read_text(self, encoding="utf-8", errors="strict"):
-        return self.read_bytes().decode(encoding, errors).replace("\r\n", "\n")
-
-    def open(self, mode="r", encoding="utf-8", errors="strict"):
-        return io.BytesIO(self.read_bytes()) if "b" in mode else io.StringIO(self.read_text(encoding, errors))
+__all__ = ["Package", "Anchor", "as_file", "files", "contents", "is_resource", "open_binary", "open_text", "path", "read_binary", "read_text"]
+Package = Anchor = object
 
 
-def files(package):
-    return _File((package if isinstance(package, str) else package.__name__).replace(".", "/"))
+def files(anchor=None):
+    if anchor is None:
+        raise NotImplementedError("Viper: files() needs the package")
+    if isinstance(anchor, str):
+        where = _viper.virtual_path(anchor.replace(".", "/"))
+        if os.path.isdir(where):
+            return pathlib.Path(where)
+        from importlib import import_module
+        anchor = import_module(anchor)
+    return pathlib.Path(os.path.dirname(anchor.__file__))
 
 
 @contextmanager
 def as_file(path):
-    import pathlib
+    """A real file, also for programs and libraries that do not see the embedded ones."""
+    if _viper.resource(str(path)) is None:
+        yield path
+        return
     name = tempfile.mktemp("-" + path.name)
     try:
         with open(name, "xb") as f:
@@ -49,9 +40,10 @@ def as_file(path):
             pass
 
 
-def path(package, resource): return as_file(files(package).joinpath(resource))
-def read_text(package, resource, encoding="utf-8", errors="strict"): return files(package).joinpath(resource).read_text(encoding, errors)
-def read_binary(package, resource): return files(package).joinpath(resource).read_bytes()
-def open_text(package, resource, encoding="utf-8", errors="strict"): return files(package).joinpath(resource).open("r", encoding, errors)
-def open_binary(package, resource): return files(package).joinpath(resource).open("rb")
-def is_resource(package, name): return files(package).joinpath(name).is_file()
+def path(anchor, *names): return as_file(files(anchor).joinpath(*names))
+def read_text(anchor, *names, encoding="utf-8", errors="strict"): return files(anchor).joinpath(*names).read_text(encoding, errors)
+def read_binary(anchor, *names): return files(anchor).joinpath(*names).read_bytes()
+def open_text(anchor, *names, encoding="utf-8", errors="strict"): return files(anchor).joinpath(*names).open("r", encoding=encoding, errors=errors)
+def open_binary(anchor, *names): return files(anchor).joinpath(*names).open("rb")
+def is_resource(anchor, *names): return files(anchor).joinpath(*names).is_file()
+def contents(anchor, *names): return (p.name for p in files(anchor).joinpath(*names).iterdir())

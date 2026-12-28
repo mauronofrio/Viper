@@ -84,13 +84,19 @@ class Gaps(Base):
         wheel(self.dir / "wheels", "vipertest_gap", "1.0", {f"vipertest_gap/{k}.py": v for k, v in files.items()})
 
     def test_module_that_cannot_be_translated_matters_only_if_used(self):
-        self.package(__init__="import _bz2, _lzma\nkept = _bz2.BZ2Decompressor\nfrom _bz2 import BZ2Compressor\n"
-                              "def ok(): return 'fine'\ndef bad(): return _lzma.LZMACompressor()\ndef worse(): return BZ2Compressor()\n")
+        self.package(__init__="import _tkinter, _overlapped\nkept = _tkinter.TclError\nfrom _tkinter import create\n"
+                              "def ok(): return 'fine'\ndef bad(): return _overlapped.ConnectEx()\ndef worse(): return create()\n")
         r = self.viper("import vipertest_gap as g\nprint(g.ok())\nfor f in (g.bad, g.worse):\n    try: f()\n"
                        "    except ImportError as e: print(e)\n", "--fetch")
-        self.assertEqual(r.stdout, "fine\n'_lzma.LZMACompressor' is needed here, but Viper cannot translate that module\n"
-                                   "'_bz2.BZ2Compressor' is needed here, but Viper cannot translate that module\n", r.stderr)
-        self.assertIn("_lzma", r.stderr)
+        self.assertEqual(r.stdout, "fine\n'_overlapped.ConnectEx' is needed here, but Viper cannot translate that module\n"
+                                   "'_tkinter.create' is needed here, but Viper cannot translate that module\n", r.stderr)
+        self.assertIn("_overlapped", r.stderr)
+
+    def test_missing_compression_modules_fail_at_import(self):
+        """tarfile, zipfile and shutil look for them in a try, and do without."""
+        r = self.viper("import tarfile, io\nb = io.BytesIO()\nt = tarfile.open(fileobj=b, mode='w')\nt.close()\nprint(tarfile.open(fileobj=io.BytesIO(b.getvalue())).getnames())\n"
+                       "try: tarfile.open('x.tar.bz2', 'w:bz2')\nexcept tarfile.CompressionError as e: print(e)\n")
+        self.assertEqual(r.stdout, "[]\nbz2 module is not available\n", r.stderr)
 
     def test_module_not_installed_is_an_import_error(self):
         self.package(__init__="try:\n    from . import extra\nexcept ImportError as e:\n    extra = str(e)\n",
