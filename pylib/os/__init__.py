@@ -416,6 +416,9 @@ P_WAIT, P_NOWAIT, P_NOWAITO = 0, 1, 3 if sys.platform == "win32" else 1
 if sys.platform == "win32":
     P_OVERLAY, P_DETACH = 2, 4
 
+    def get_handle_inheritable(handle, /): return _os.get_handle_inheritable(handle)
+    def set_handle_inheritable(handle, inheritable, /): _os.set_handle_inheritable(handle, inheritable)
+
 
 def spawnv(mode, path, argv, /): return _start("spawnv", mode, path, argv, environ)
 def spawnve(mode, path, argv, env, /): return _start("spawnve", mode, path, argv, env)

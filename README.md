@@ -30,6 +30,22 @@ Ryzen 9 7950X, Windows 11, best of 10 runs, start-up included; the Nuitka column
 Numeric code gains the most; code made of objects, strings and dicts runs 1.5 to 3 times as fast as in CPython.
 What CPython writes in C is not always faster here: `Decimal`, `datetime`, `io.StringIO`, `struct` and regular expressions can take 2 to 10 times as long.
 
+### Flask and Django
+
+**They run slower than in CPython, for now**: they start 4 to 5 times as fast, then answer more slowly. Requests per second, higher is better:
+
+| | Flask, CPython | **Flask, Viper** | Django, CPython | **Django, Viper** |
+|---|---:|---:|---:|---:|
+| HTML page with 50 rows, no network | 4429 | **1394** | 1101 | **416** |
+| JSON with 20 rows, no network | 9962 | **4466** | 4822 | **2711** |
+| HTML page, development server | 431 | **370** | 656 | **314** |
+| JSON, development server | 432 | **415** | 990 | **719** |
+| Start, first two answers, exit | 0.19 s | **0.05 s** | 0.34 s | **0.07 s** |
+| Memory after 3000 requests | 26 MB | **37 MB** | 44 MB | **404 MB** |
+
+Django reads its rows from SQLite; the server gets 8 requests at a time. **Memory keeps growing**, by about 0.1 MB for each Django request and
+2 KB for each Flask one: do not use a compiled Django as a long-running server yet. Repeat with `python benchmarks/web.py`.
+
 | | Viper | Nuitka | PyInstaller | Go, C++ |
 |---|---|---|---|---|
 | Input | Python | Python | Python | rewrite by hand |
@@ -54,7 +70,8 @@ package. Nothing is installed in your Python.
   `click`, `tqdm`, `attrs`, `pluggy`, `tenacity`, `cachetools`, `PyYAML`, `tomlkit`, `toml`, `python-dotenv`, `python-dateutil`, `packaging`, `rsa`,
   `m3u8`, `segno`, `narwhals`, `tabulate`, `humanize`, `python-slugify`, `inflection`, `more-itertools`, `sortedcontainers`.
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
-  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executable is about 95 MB (Flask: 60).
+  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. Executables take 80 to 95 MB (Flask: 50 to 60).
+  See [speed and memory](#flask-and-django) before using them as servers.
 - **Standard library**: most of it, often CPython's own Python files translated (`typing`, `enum`, `dataclasses`, `decimal`, `asyncio`, `email`,
   `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `bz2`, `lzma`, `hashlib`, `mmap`, `winreg`...).
 - `eval`, `exec`, `compile` and `ast` work: programs that use them get a Python parser and interpreter, also translated to C++ (about 4 MB more).
