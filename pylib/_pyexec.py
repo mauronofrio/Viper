@@ -2042,9 +2042,14 @@ def _import(g, name, names, level):
 
 
 # ---------- the builtins ----------
-_FLAGS = _ast.PyCF_ONLY_AST | _ast.PyCF_TYPE_COMMENTS | _ast.PyCF_OPTIMIZED_AST | _ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
+_IMPLY_NO_DEDENT, _INCOMPLETE = 0x200, 0x4000
+_FLAGS = _IMPLY_NO_DEDENT | _INCOMPLETE | _ast.PyCF_ONLY_AST | _ast.PyCF_TYPE_COMMENTS | _ast.PyCF_OPTIMIZED_AST | _ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
 _FUTURE = 0x1FF0000 | 0x200
 _FUTURE_ANNOTATIONS = 0x1000000
+
+
+class _IncompleteInputError(SyntaxError):
+    pass
 
 
 def compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1, *, _feature_version=-1):
@@ -2065,7 +2070,14 @@ def compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1, *,
     else:
         if not isinstance(source, (str, bytes, bytearray, memoryview)):
             raise TypeError("compile() arg 1 must be a string, bytes or AST object")
-        tree = _parse(source, filename, mode)
+        try:
+            tree = _parse(source, filename, mode)
+        except SyntaxError as e:
+            if flags & _INCOMPLETE and getattr(e, "incomplete", False):
+                raise _IncompleteInputError(*e.args) from None
+            raise
+        if flags & _IMPLY_NO_DEDENT and isinstance(source, str) and source.rpartition("\n")[2][:1] in (" ", "\t"):
+            raise _IncompleteInputError("incomplete input", (filename, 1, 1, source, 1, 1))
         if flags & _ast.PyCF_ONLY_AST:
             return tree
         text = source if isinstance(source, str) else bytes(source).decode()

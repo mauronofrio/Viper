@@ -20,9 +20,9 @@ import tables
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt"}      # native modules linked only when used
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
-BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} | {"__import__"}
+BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError"} | {"__import__"}
 GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen", "eval": "_pyexec", "exec": "_pyexec", "compile": "_pyexec"}      # builtins written in pylib
 UNSUPPORTED_BUILTINS = {"globals", "locals", "breakpoint", "help"}
 OPS = {ast.Add: "ADD", ast.Sub: "SUB", ast.Mult: "MUL", ast.Div: "DIV", ast.FloorDiv: "FDIV", ast.Mod: "MOD",
@@ -538,6 +538,7 @@ def _frozen_get_del_attr(cls, fields, func_builder):
 
 ''')],
     # Decimal has no limit on the digits of an int.
+    "codeop": [("import __future__\n", "import __future__\nfrom _pyexec import _IncompleteInputError\n")],
     "_pydecimal": [("##### Setup Specific Contexts", "_dec.setup(Decimal, Inexact, Rounded)\n##### Setup Specific Contexts"),
                    ("    def __eq__(self, other, context=None):\n", "    def __eq__(self, other, context=None):\n        r = _dec.compare(self, other)\n        if r is not None:\n            return r == 0\n"),
                    ("    def __lt__(self, other, context=None):\n", "    def __lt__(self, other, context=None):\n        r = _dec.compare(self, other)\n        if r is not None:\n            return r < 0\n"),
@@ -1046,6 +1047,9 @@ class Compiler:
     def written_builtin(self, mod, name):
         """A builtin that is a function of pylib."""
         if name in GROUPS and mod.name != GROUPS[name]:
+            if any(getattr(s, "name", None) == name or isinstance(s, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in s.targets)
+                   for s in mod.tree.body):                # re.compile is not compile
+                return
             self.require(GROUPS[name])
             if GROUPS[name] == "_pyexec" and mod.name not in self.evaluating:      # the text may name anything the module does
                 self.evaluating.add(mod.name)
@@ -1148,6 +1152,8 @@ class Compiler:
                 n.body = [ast.copy_location(ast.Pass(), n)]
 
     def load_import(self, mod, n, guarded):
+        if isinstance(n, ast.ImportFrom) and n.module == "__future__" and not n.level:
+            return
         if isinstance(n, ast.ImportFrom) and not n.level:      # requests re-exports these under its own name
             for lib in ("urllib3", "idna", "chardet"):
                 if f"{n.module}.".startswith(f"requests.packages.{lib}."):
@@ -1368,7 +1374,7 @@ class Compiler:
                     self.builtins_used.add(name)      # the builtin is visible until the global is assigned
                     g = self.gvar(name)
                     return f"({g}.set() ? {g} : b_{name})"
-                if name in GROUPS and self.mod.name != GROUPS[name]:
+                if name in GROUPS and self.mod.name != GROUPS[name] and GROUPS[name] in self.modules:
                     g = self.gvar(name)
                     return f"({g}.set() ? {g} : getattr({self.modref(GROUPS[name])}, {self.nid(name)}))"
                 return f"ckg({self.gvar(name)}, {cstr(name)})"
@@ -1392,6 +1398,10 @@ class Compiler:
                 return f"b_{name}"
             if not skip and not self.external_module(self.mod):
                 self.warnings.append(f"{self.mod.path}:{self.f.line}: undefined name '{name}'")
+            if self.scope.kind == "class":                # the metaclass may have put it in the namespace
+                t = f"t{self.uid()}"
+                self.emit(f"V {t}; if (V* p = ns_{self.scope.uid}.get({self.nid(name)})) {t} = *p; else {t} = module_name({self.imp(self.mod)}(), {self.nid(name)});")
+                return t
             return self.tmp(f"module_name({self.imp(self.mod)}(), {self.nid(name)})")
         if d.kind == "class" and name != "__class__":
             t = f"t{self.uid()}"
@@ -2005,6 +2015,8 @@ class Compiler:
             self.emit(f"{kw}.v.emplace_back({self.nid(k.arg)}, {self.expr(k.value)});")
         ns = f"ns_{s.uid}"
         self.emit(f"AttrMap {ns};")
+        if n.bases or n.keywords:
+            self.emit(f"prepare_class({cstr(n.name)}, {bases}, {ns}, {kw});")
         cell = None
         if s.class_cell:
             s.cells.add("__class__")

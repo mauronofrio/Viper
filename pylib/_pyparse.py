@@ -44,6 +44,14 @@ class Lexer:
         e = self.s.find("\n", ls)
         raise kind(msg, (self.filename, line, pos - ls + 1, self.s[ls:] if e < 0 else self.s[ls:e + 1], line, pos - ls + 1))
 
+    def unfinished(self, msg, *where):
+        """An error that more text could cure."""
+        try:
+            self.fail(msg, *where)
+        except SyntaxError as e:
+            e.incomplete = True
+            raise
+
     def add(self, op, kind, val, start, end):
         self.ops.append(op)
         self.kinds.append(kind)
@@ -94,7 +102,7 @@ class Lexer:
                 fresh = True
         if self.brackets:
             c, pos, line, ls = self.brackets[-1]
-            self.fail(f"'{c}' was never closed", pos, line, ls)
+            self.unfinished(f"'{c}' was never closed", pos, line, ls)
         if self.ops and self.ops[-1] not in _LAYOUT:
             self.layout(NEWLINE)
         for _ in indents[1:]:
@@ -255,7 +263,7 @@ class Lexer:
                     if j < 0 or 0 <= e < j:
                         self.fail(f"unterminated string literal (detected at line {line + s.count(chr(10), i, e if e > 0 else len(s))})", start, line, ls)
                 elif j < 0:
-                    self.fail(f"unterminated triple-quoted string literal (detected at line {line + s.count(chr(10), i)})", start, line, ls)
+                    self.unfinished(f"unterminated triple-quoted string literal (detected at line {line + s.count(chr(10), i)})", start, line, ls)
                 if not self.escaped(i, j):
                     break
                 j += 1
@@ -496,7 +504,9 @@ class Parser:
         if not self.lexer.ascii:
             col = len(text.encode("utf-8", "surrogatepass")[:col].decode("utf-8", "replace"))
         same = self.el[k] == line
-        raise kind(msg, (self.lexer.filename, line, col + 1, text + "\n" if line < len(lines) else text, self.el[k], self.ec[k] + 1 if same else 0))
+        e = kind(msg, (self.lexer.filename, line, col + 1, text + "\n" if line < len(lines) else text, self.el[k], self.ec[k] + 1 if same else 0))
+        e.incomplete = all([op in (NEWLINE, INDENT, DEDENT, END) for op in self.ops[k:]]) and (kind is IndentationError or self.ops[k] != NEWLINE)
+        raise e
 
     def take(self, op):
         if self.ops[self.i] == op:

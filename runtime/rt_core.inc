@@ -332,7 +332,7 @@ int64_t hash(const V& v) {
         case K_LIST: case K_DICT: case K_SLICE: case K_DEQUE: break;
         case K_INST: {
             V r; auto c = v.as<InstObj>()->c(); static int hid = intern("__hash__"), eid = intern("__eq__");
-            for (auto k : c->mro) { V* h = k->attrs.get(hid); if (h) { if (h->none()) goto bad; r = callv(*h, v); if (r.t == INT) return r.i == -1 ? -2 : r.i; if (!r.is(K_BIG) && r.t != BOOL && !r.is(K_INST)) raise(E_TypeError, "__hash__ method should return an integer"); return hash(r); } if (k->attrs.get(eid)) goto bad; }
+            for (auto k : c->mro) { V* h = k->attrs.get(hid); if (h) { if (h->none()) goto bad; r = callv(*h, v); if (r.t == INT) return r.i == -1 ? -2 : r.i; if (!r.is(K_BIG) && r.t != BOOL && !r.is(K_INST)) raise(E_TypeError, "__hash__ method should return an integer"); return hash(r); } if (k->attrs.get(eid)) goto bad; if (k->builtin && !k->bases.empty() && &uw(v) != &v) break; }
             if (&uw(v) != &v) return hash(uw(v));
             return (int64_t)((uintptr_t)v.o >> 4);
         }

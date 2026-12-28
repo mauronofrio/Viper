@@ -10,6 +10,7 @@ int64_t integer(const V& v);
 double number(const V& v);
 void def(const V& mod, const char* name, NF f);
 void def(const V& mod, const char* name, const V& v);
+[[noreturn]] void win_error(int code);            // OSError for GetLastError() values
 [[noreturn]] void os_error(int code);              // OSError subclass for errno / WSAGetLastError() values
 // Opaque native handle held by pylib code; freed with its last reference.
 template <class T> struct Handle : Obj { T h; void (*del)(T); Handle(T x, void (*d)(T)) : Obj(K_ELLIPSIS), h(x), del(d) {} ~Handle() override { if (h) del(h); } };

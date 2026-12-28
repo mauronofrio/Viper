@@ -137,7 +137,7 @@ struct AttrMap {                                   // small, insertion ordered
     std::vector<std::pair<int, V>> v;
     V d;                                           // set once __dict__ is taken: then the dict holds the attributes
     V* get(int id) { if (__builtin_expect(d.set(), 0)) return live_get(id); for (auto& e : v) if (e.first == id) return &e.second; return nullptr; }
-    void put(int id, const V& x) { if (V* p = get(id)) *p = x; else if (d.set()) live_put(id, x); else v.emplace_back(id, x); }
+    void put(int id, const V& x) { if (__builtin_expect(d.set(), 0)) live_put(id, x); else if (V* p = get(id)) *p = x; else v.emplace_back(id, x); }
     V* live_get(int id); void live_put(int id, const V& x); bool live_erase(int id);
     const V& live();                               // the object's __dict__
     bool erase(int id) {
@@ -447,6 +447,7 @@ struct CallBuf {
 };
 
 // ---------- classes / modules ----------
+void prepare_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const KW& kw);
 V make_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const Cell* cell, const KW& kw);
 V super_(const V& cls, const V& self);
 V absent(const char* name);                        // module (or name in it) that could not be translated

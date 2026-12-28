@@ -51,6 +51,17 @@ class Units(unittest.TestCase):
         self.assertEqual(len({n.lower() for n in used}), len(used))
 
 
+class Size(unittest.TestCase):
+    def test_common_modules_do_not_bring_the_interpreter(self):
+        """eval() needs a parser and an interpreter: 10 MB that `import re` must not cost."""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "a.py"
+            p.write_text("import re, functools, enum, json, dataclasses, logging, argparse, pathlib, datetime\nprint(re.compile('a'), enum.Enum)\n")
+            names = {u.name for u in compiler.translate(p)[0]}
+        self.assertTrue(any("functools" in n for n in names), names)
+        self.assertFalse([n for n in names if "_pyexec" in n or "_pyparse" in n])
+
+
 class Standalone(unittest.TestCase):
     def test_single_file_compiles_alone(self):
         """-o x.cpp needs nothing of Viper, extensions included."""
