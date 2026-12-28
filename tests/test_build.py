@@ -272,6 +272,30 @@ class Quiet(unittest.TestCase):
             self.assertEqual(compiler.translate(p)[1], [])
 
 
+@unittest.skipUnless(sys.platform == "win32", "only Windows has the unwinder of Viper")
+class Exceptions(unittest.TestCase):
+    def test_many_places_take_no_more_memory(self):
+        """What the unwinder remembers about an address stays, also when another address has the same place in its table."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "a.py").write_text("".join(f"def f{i}(n):\n    x = [n]\n    if n: raise ValueError(x)\n    return x\n"
+                                            f"def g{i}(n):\n    try: return f{i}(n)\n    except ValueError: return {i}\n" for i in range(500)) +
+                                    f"all = [{', '.join(f'g{i}' for i in range(500))}]\n"
+                                    "def round():\n    for g in all: g(1)\n"
+                                    "import sys\nfor i in range(20): round()\nprint('ready', flush=True); sys.stdin.readline()\n"
+                                    "for i in range(1000): round()\nprint('done', flush=True); sys.stdin.readline()\n", encoding="utf-8")
+            subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-o", d / "a.exe"], check=True, capture_output=True)
+            with subprocess.Popen([d / "a.exe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
+                sizes = []
+                for word in "ready", "done":
+                    self.assertEqual(p.stdout.readline().strip(), word)
+                    r = subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {p.pid}).PrivateMemorySize64"], capture_output=True, text=True)
+                    sizes.append(int(r.stdout))
+                    p.stdin.write("\n")
+                    p.stdin.flush()
+            self.assertLess(sizes[1] - sizes[0], 1_000_000)
+
+
 class Standalone(unittest.TestCase):
     def test_single_file_compiles_alone(self):
         """-o x.cpp needs nothing of Viper, extensions included."""

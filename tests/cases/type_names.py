@@ -7,3 +7,9 @@ for v in (datetime.datetime(1,1,1), datetime.date(1,1,1), datetime.time(), datet
     except TypeError as e: print(str(e))
 import types
 p = types.MappingProxyType({1: 2}); print(type(p).__name__, type(p), repr(p), types.MappingProxyType.__qualname__)
+def cells(x):
+    def f(): return x, late
+    if x: late = "s"
+    return f.__closure__
+import re
+for c in cells(1) + cells(0): print(re.sub("0x[0-9A-Fa-f]+", "0x", repr(c)), type(c))

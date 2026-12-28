@@ -16,7 +16,8 @@ struct UwRegs { uint64_t r[16]; uint64_t rip; alignas(16) M128A x[10]; };       
 struct UwStep { uint8_t op, reg; uint32_t at; };                                // 0 push, 1 allocate, 2 frame pointer, 3 save, 4 save xmm
 // One return address. A frame whose shape is not plain is left to RtlVirtualUnwind.
 struct UwPc { uint64_t pc, base; RUNTIME_FUNCTION* fn; void* lsda; UwStep* steps; int nsteps; bool plain;
-              const std::type_info* type; bool catches; uint64_t pad, sel; uint64_t hpad, hsel; int64_t hoff; };   // the last four: known result for this exception type
+              const std::type_info* type; bool catches; uint64_t pad, sel; uint64_t hpad, hsel; int64_t hoff;     // the last seven: known result for this exception type
+              UwPc* next; };                      // another address with the same place in the table
 std::atomic<UwPc*> uw_table[1 << 14];
 
 UwPc* uw_make(uint64_t pc) {
@@ -41,9 +42,10 @@ UwPc* uw_make(uint64_t pc) {
     for (auto& x : s) if (x.op == 4 && (x.reg < 6)) e->plain = false;
     e->nsteps = (int)s.size(); e->steps = new UwStep[s.size() + 1]; std::copy(s.begin(), s.end(), e->steps); return e;
 }
-inline UwPc* uw_find(uint64_t pc) {                // entries live for ever: a replaced one may still be in use by another thread
-    auto& slot = uw_table[(pc ^ pc >> 13) & ((1 << 14) - 1)]; UwPc* e = slot.load(std::memory_order_acquire);
-    if (__builtin_expect(e && e->pc == pc, 1)) return e; e = uw_make(pc); slot.store(e, std::memory_order_release); return e;
+inline UwPc* uw_find(uint64_t pc) {                // entries live for ever: another thread may be using them
+    auto& slot = uw_table[(pc ^ pc >> 13) & ((1 << 14) - 1)]; UwPc* first = slot.load(std::memory_order_acquire);
+    for (UwPc* e = first; e; e = e->next) if (__builtin_expect(e->pc == pc, 1)) return e;
+    UwPc* e = uw_make(pc); do e->next = first; while (!slot.compare_exchange_weak(first, e, std::memory_order_acq_rel)); return e;
 }
 // Saved registers are relative to the stack pointer after the prolog, or to the frame pointer when there is one.
 void uw_step(UwRegs& g, const UwPc* e) {

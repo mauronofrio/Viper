@@ -41,10 +41,10 @@ struct Obj {
     static inline void gc_untrack(Obj* o);
 };
 void destroy(Obj* o);
-extern Obj** gc_tab; extern uint32_t gc_n, gc_lim, gc_old; void gc_full();      // from gc_old on: objects made since the last collection
+extern Obj** gc_tab; extern uint32_t gc_n, gc_lim, gc_old, gc_mid; void gc_full();      // from gc_old on: objects made since the last collection; from gc_mid on: not looked at twice yet
 inline void gc_track(Obj* o) { if (__builtin_expect(gc_n >= gc_lim, 0)) gc_full(); gc_tab[gc_n] = o; o->gc = gc_n++; }
 inline void gc_untrack(Obj* o) {                  // the last object of its part takes its place
-    uint32_t i = o->gc; if (i < gc_old) { Obj* x = gc_tab[--gc_old]; gc_tab[i] = x; x->gc = i; i = gc_old; }
+    uint32_t i = o->gc; if (i < gc_mid) { Obj* x = gc_tab[--gc_mid]; gc_tab[i] = x; x->gc = i; i = gc_mid; } if (i < gc_old) { if (i != --gc_old) { Obj* x = gc_tab[gc_old]; gc_tab[i] = x; x->gc = i; } i = gc_old; }
     if (i != --gc_n) { Obj* x = gc_tab[gc_n]; gc_tab[i] = x; x->gc = i; } o->gc = 0;
 }
 void Obj::gc_untrack(Obj* o) { vp::gc_untrack(o); }

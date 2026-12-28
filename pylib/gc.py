@@ -1,4 +1,4 @@
-"""The collector of reference cycles is in the runtime; it has one generation, and runs when the objects have grown by half since last time."""
+"""The collector of reference cycles is in the runtime (rt_gc.inc)."""
 import _viper
 
 DEBUG_STATS, DEBUG_COLLECTABLE, DEBUG_UNCOLLECTABLE, DEBUG_SAVEALL, DEBUG_LEAK = 1, 2, 4, 32, 38

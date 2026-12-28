@@ -1168,7 +1168,8 @@ static const V& cell_type() {
         V O(C_object); auto c = mkcls("cell", {O}, K_NONOBJ, nullptr); t = V(c); auto p = new PropObj; V keep(p); auto fn = [](const char* n, NF f) { return V(new NativeObj(n, f)); };
         p->get = fn("cell_contents", [](const Args& a) -> V { V x = *static_cast<CellInst*>(a[0].as<InstObj>())->c; if (!x.set()) raise(E_ValueError, "cell is empty"); return x; });
         p->set = fn("cell_contents", [](const Args& a) -> V { *static_cast<CellInst*>(a[0].as<InstObj>())->c = a[1]; return V::Nil(); }); p->del = fn("cell_contents", [](const Args& a) -> V { *static_cast<CellInst*>(a[0].as<InstObj>())->c = V(); return V::Nil(); });
-        c->attrs.put(intern("cell_contents"), keep); }
+        c->attrs.put(intern("cell_contents"), keep);
+        c->attrs.put(intern("__repr__"), fn("__repr__", [](const Args& a) -> V { const V& x = *static_cast<CellInst*>(a[0].as<InstObj>())->c; return str("<cell at " + addr(a[0]) + ": " + (x.set() ? tname(x) + " object at " + addr(x) : std::string("empty")) + ">"); })); }
     return t;
 }
 void set_closure(const V& f, std::initializer_list<V> names, std::initializer_list<Cell> cells) {      // only in programs that mention __closure__ or co_freevars
