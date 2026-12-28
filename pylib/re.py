@@ -3,9 +3,22 @@ import enum
 
 
 class error(Exception):
-    pass
+    __module__ = "re"
+
+    def __init__(self, msg, pattern=None, pos=None):
+        self.msg, self.pattern, self.pos = msg, pattern, pos
+        self.lineno = self.colno = None
+        if pattern is not None and pos is not None:
+            msg = f"{msg} at position {pos}"
+            newline = "\n" if isinstance(pattern, str) else b"\n"
+            self.lineno = pattern.count(newline, 0, pos) + 1
+            self.colno = pos - pattern.rfind(newline, 0, pos)
+            if newline in pattern:
+                msg = f"{msg} (line {self.lineno}, column {self.colno})"
+        super().__init__(msg)
 
 
+error.__name__ = error.__qualname__ = "PatternError"
 PatternError = error
 
 
@@ -36,9 +49,10 @@ class Match:
     def __init__(self, pattern, string, spans, pos, endpos):
         self.re = pattern
         self.string = string
+        self._t = string if isinstance(string, (str, bytes, bytearray)) else bytes(string)
         self._s = spans
-        self.pos = pos
-        self.endpos = min(endpos, len(string))
+        self.pos = max(0, min(pos, len(string)))
+        self.endpos = max(0, min(endpos, len(string)))
 
     def _i(self, g):
         if isinstance(g, str):
@@ -51,7 +65,7 @@ class Match:
 
     def _get(self, g, default=None):
         a = self._s[2 * g]
-        return default if a < 0 else self.string[a:self._s[2 * g + 1]] if self.re._empty == "" or type(self.string) is bytes else bytes(self.string[a:self._s[2 * g + 1]])
+        return default if a < 0 else _re.slice(self._t, a, self._s[2 * g + 1])
 
     def group(self, *args):
         if not args:
@@ -81,11 +95,14 @@ class Match:
 
     @property
     def lastindex(self):
-        best, r = -1, None
-        for i in range(1, self.re.groups + 1):
-            if self._s[2 * i + 1] > best:
-                best, r = self._s[2 * i + 1], i
-        return r
+        return self._s[-1] or None
+
+    @property
+    def regs(self):
+        return tuple([self.span(i) for i in range(self.re.groups + 1)])
+
+    def __copy__(self): return self
+    def __deepcopy__(self, memo): return self
 
     @property
     def lastgroup(self):
@@ -169,9 +186,6 @@ def _text(s):
     return s if isinstance(s, str) else bytes(s).decode("latin-1")
 
 
-_last = (None, None)       # bytes searched last and their text form: matching works on str
-
-
 class Pattern:
     def __init__(self, pattern, flags):
         self.pattern, self._bytes = pattern, isinstance(pattern, (bytes, bytearray))
@@ -181,23 +195,25 @@ class Pattern:
         try:
             self._p, self.groups, self.groupindex, f = _re.compile(_text(pattern), int(flags) | (256 if self._bytes else 0))
         except ValueError as e:
-            raise error(str(e)) from None
+            raise error(e.args[0], None if e.args[1] is None else pattern, e.args[1]) from None
         self.flags = f & ~256 | int(flags) & 256 if self._bytes else f | (0 if f & 256 else 32)
 
+    def _subject(self, s):
+        if isinstance(s, str):
+            if self._bytes:
+                raise TypeError("cannot use a bytes pattern on a string-like object")
+            return s
+        if not isinstance(s, (bytes, bytearray)):
+            try:
+                s = bytes(memoryview(s))
+            except TypeError:
+                raise TypeError(f"expected string or bytes-like object, got '{type(s).__name__}'") from None
+        if not self._bytes:
+            raise TypeError("cannot use a string pattern on a bytes-like object")
+        return s
+
     def _run(self, s, pos, endpos, mode):
-        global _last
-        t = s
-        if not isinstance(s, str):
-            if not isinstance(s, (bytes, bytearray, memoryview)):
-                raise TypeError(f"expected string or bytes-like object, got '{type(s).__name__}'")
-            if not self._bytes:
-                raise TypeError("cannot use a string pattern on a bytes-like object")
-            if _last[0] is not s or not isinstance(s, bytes):
-                _last = (s, _text(s))
-            t = _last[1]
-        elif self._bytes:
-            raise TypeError("cannot use a bytes pattern on a string-like object")
-        r = _re.run(self._p, t, pos, endpos, mode)
+        r = _re.run(self._p, self._subject(s), pos, endpos, mode)
         return None if r is None else Match(self, s, r, pos, endpos)
 
     def search(self, string, pos=0, endpos=_BIG):
@@ -220,40 +236,25 @@ class Pattern:
             mode = 4 if a == pos else 0    # after an empty match the next one must advance
 
     def findall(self, string, pos=0, endpos=_BIG):
-        n = self.groups
-        if n == 0:
-            return [m._get(0) for m in self.finditer(string, pos, endpos)]
-        if n == 1:
-            return [m._get(1, self._empty) for m in self.finditer(string, pos, endpos)]
-        return [m.groups(self._empty) for m in self.finditer(string, pos, endpos)]
+        return _re.findall(self._p, self._subject(string), pos, endpos)
 
     def split(self, string, maxsplit=0):
-        out, last, n = [], 0, 0
-        if self._bytes and type(string) is not bytes and isinstance(string, (bytes, bytearray, memoryview)):
-            string = bytes(string)
-        for m in self.finditer(string):
-            if maxsplit and n >= maxsplit:
-                break
-            out.append(string[last:m.start()])
-            out.extend(m.groups())
-            last = m.end()
-            n += 1
-        out.append(string[last:])
-        return out
+        return _re.split(self._p, self._subject(string), maxsplit)
 
     def subn(self, repl, string, count=0):
+        string = self._subject(string)
+        if not callable(repl):
+            parts = _template(self, _text(repl))
+            return _re.sub(self._p, [p.encode("latin-1") if isinstance(p, str) else p for p in parts] if self._bytes else parts, string, count)
         out, last, n = [], 0, 0
-        parts = None if callable(repl) else _template(self, _text(repl))
-        if self._bytes and type(string) is not bytes and isinstance(string, (bytes, bytearray, memoryview)):
-            string = bytes(string)
         for m in self.finditer(string):
             if count and n >= count:
                 break
-            out.append(string[last:m.start()])
-            out.append(repl(m) if parts is None else _expand(parts, m))
+            out.append(_re.slice(string, last, m.start()))
+            out.append(repl(m))
             last = m.end()
             n += 1
-        out.append(string[last:])
+        out.append(_re.slice(string, last, len(string)))
         return self._empty.join(out), n
 
     def sub(self, repl, string, count=0):

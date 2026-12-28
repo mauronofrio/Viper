@@ -145,7 +145,7 @@ def header_dir(cxx, flags):
 
 
 def unit_object(cxx, unit, tmp):
-    flags = [f if f != "-O2" else "-O1" for f in FLAGS] if unit.library else FLAGS
+    flags = [f if f != "-O2" else "-Os" for f in FLAGS] if unit.library else FLAGS
     code = '#include "viper_rt.hpp"\n' + unit.code
     name = re.sub(r"\W", "_", unit.name)
 
@@ -160,14 +160,17 @@ def unit_object(cxx, unit, tmp):
     return obj
 
 
-def clean_cache(days=30):
-    limit = time.time() - days * 86400
-    for f in cache_dir().glob("*.o"):
-        try:
-            if f.stat().st_mtime < limit:
-                f.unlink()
-        except OSError:
-            pass
+def clean_cache(megabytes=2000):
+    """Keeps the cache within a size (VIPER_CACHE_MB), dropping what has not been used for longest. Files of the last hour stay: another build may need them."""
+    room, old = int(os.environ.get("VIPER_CACHE_MB") or megabytes) * 1_000_000, time.time() - 3600
+    files = sorted(((f.stat().st_mtime, f.stat().st_size, f) for f in os.scandir(cache_dir()) if f.name.endswith(".o")), key=lambda x: x[:2], reverse=True)
+    for when, size, f in files:
+        room -= size
+        if room < 0 and when < old:
+            try:
+                os.unlink(f.path)
+            except OSError:
+                pass
 
 
 def runtime_object(cxx):
@@ -178,7 +181,7 @@ def build(units, exe_path):
     """Compile translation units to an executable. Library modules are compiled once and kept in the cache."""
     cxx = find_compiler()
     names = used_extensions(units[-1].code)
-    for flags in {tuple(f if f != "-O2" or not u.library else "-O1" for f in FLAGS) for u in units}:
+    for flags in {tuple(f if f != "-O2" or not u.library else "-Os" for f in FLAGS) for u in units}:
         header_dir(cxx, list(flags))
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(jobs()) as pool:
         tasks = [pool.submit(runtime_object, cxx)]

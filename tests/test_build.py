@@ -3,7 +3,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -32,6 +34,21 @@ class Cache(unittest.TestCase):
                     del os.environ["VIPER_CACHE"]
                 else:
                     os.environ["VIPER_CACHE"] = old
+
+
+class CacheSize(unittest.TestCase):
+    def test_oldest_files_go_first_and_recent_ones_stay(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, VIPER_CACHE=d, VIPER_CACHE_MB="2"):
+            now = time.time()
+            for name, age in (("new", 0), ("recent", 1800), ("used", 7200), ("old", 90000)):
+                f = build.cache_dir() / f"{name}.o"
+                f.write_bytes(bytes(900_000))
+                os.utime(f, (now - age, now - age))
+            build.clean_cache()
+            self.assertEqual(sorted(f.stem for f in build.cache_dir().glob("*.o")), ["new", "recent"])
+            os.environ["VIPER_CACHE_MB"] = "0"
+            build.clean_cache()
+            self.assertEqual(sorted(f.stem for f in build.cache_dir().glob("*.o")), ["new", "recent"])
 
 
 class Units(unittest.TestCase):

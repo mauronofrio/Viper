@@ -97,7 +97,7 @@ python test_suite.py                       # old static engine
 ```
 
 `compiler.py` turns the AST into C++, `runtime/` holds the C++ runtime, `pylib/` the rewritten modules, `build.py`
-runs the compiler (`VIPER_JOBS`: parallel jobs, `VIPER_CACHE`: cache folder, `VIPER_CXXFLAGS`: extra compiler options). `core.py` is the original typed engine,
+runs the compiler (`VIPER_JOBS`: parallel jobs, `VIPER_CACHE`: cache folder, `VIPER_CACHE_MB`: its size, 2000 by default, `VIPER_CXXFLAGS`: extra compiler options). `core.py` is the original typed engine,
 still available with `--static` ([reference](docs/static-engine.md)).
 
 ## License
