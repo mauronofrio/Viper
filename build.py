@@ -40,6 +40,7 @@ EXTENSIONS = {
     "_accel": ("ext_accel.cpp", [], []),
     "_xml": ("ext_xml.cpp", [], []),
     "_hash": ("ext_hash.cpp", [], []),
+    "_dec": ("ext_dec.cpp", [], []),
     "_lock": ("ext_thread.cpp", [], ["-pthread"]),
     "_proc": ("ext_proc.cpp", [], ["-pthread"]),
     "_net": ("ext_net.cpp", ["-lws2_32"], []),

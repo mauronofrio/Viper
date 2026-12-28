@@ -1,5 +1,5 @@
 // Backtracking regular expression engine with Python syntax; used by pylib/re.py.
-bool is_ws(uint32_t c); uint32_t clow(uint32_t c); bool calpha(uint32_t c);
+bool is_ws(uint32_t c); uint32_t clow(uint32_t c); bool calpha(uint32_t c); bool calnum(uint32_t c); uint32_t cup(uint32_t c); int cdecimal(uint32_t c);
 enum ReT { R_CHAR, R_ANY, R_SET, R_BOL, R_EOL, R_ABEG, R_AEND, R_WB, R_NWB, R_GS, R_GE, R_ALT, R_REP1, R_REP, R_LOOP, R_LOOK, R_ATOM, R_BREF, R_COND, R_DONE, R_NOP };
 struct ReN {
     ReT t; ReN* next = nullptr; uint32_t c = 0; bool neg = false, icase = false, dotall = false, multi = false, greedy = true, behind = false, ascii = false;
@@ -105,12 +105,12 @@ struct ReParser {
 };
 struct ReM {
     const std::vector<uint32_t>& s; int64_t end; bool full; std::vector<int64_t> cap, cnt, last; int64_t stop = 0, refuse = -1;   // refuse: position where an empty match is not acceptable
-    static bool word(uint32_t c, bool a) { return c == '_' || (c >= '0' && c <= '9') || (a ? (c < 128 && calpha(c)) : calpha(c)); }
-    static bool incls(char k, uint32_t c, bool a) { return k == 'd' ? c >= '0' && c <= '9' : k == 'w' ? word(c, a) : a ? c == ' ' || (c >= 9 && c <= 13) : is_ws(c); }
+    static bool word(uint32_t c, bool a) { return c == '_' || ((!a || c < 128) && calnum(c)); }
+    static bool incls(char k, uint32_t c, bool a) { return k == 'd' ? (c >= '0' && c <= '9') || (!a && c >= 128 && cdecimal(c) >= 0) : k == 'w' ? word(c, a) : a ? c == ' ' || (c >= 9 && c <= 13) : is_ws(c); }
     static bool inset(const ReN* n, uint32_t c) { for (auto& r : n->rng) if (c >= r.first && c <= r.second) return true; for (auto& k : n->cls) if (incls(k.first, c, n->ascii) != k.second) return true; return false; }
     static bool one(const ReN* n, uint32_t c) {
         if (n->t == R_CHAR) return (n->icase ? clow(c) : c) == n->c; if (n->t == R_ANY) return n->dotall || c != '\n';
-        bool r = inset(n, c); if (!r && n->icase) { uint32_t l = clow(c); r = inset(n, l); if (!r && l >= 'a' && l <= 'z') r = inset(n, l - 32); else if (!r && l > 127) r = inset(n, (uint32_t)std::towupper((wint_t)l)); } return r != n->neg;
+        bool r = inset(n, c); if (!r && n->icase) { uint32_t l = clow(c); r = inset(n, l); if (!r && l >= 'a' && l <= 'z') r = inset(n, l - 32); else if (!r && l > 127) r = inset(n, cup(l)); } return r != n->neg;
     }
     bool wb(int64_t i, bool a) { bool x = i > 0 && word(s[i - 1], a), y = i < (int64_t)s.size() && i < end && word(s[i], a); return x != y; }
     bool m(const ReN* n, int64_t i, bool inner = false) {

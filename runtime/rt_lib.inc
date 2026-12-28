@@ -23,9 +23,10 @@ static ClassObj* mkcls(const char* n, std::vector<V> bases, Kind nat = K_NONOBJ,
 static void init_generic(); static void init_modict();                        // rt_generic.inc
 V bi(const char* n) { auto it = builtins().find(n); if (it == builtins().end()) raise(E_NameError, std::string("name '") + n + "' is not defined"); return it->second; }
 
+std::string plain_digits(const std::string& s);
 static V to_int(const Args& a) {
     a.need(0, 2, "int"); if (!a.n) return V::Int(0); V b = a.opt(1, "base"); const V& x = a[0]; const V& v = uw(x);
-    if (v.is(K_STR) || v.is(K_BYTES)) { int base = b.set() ? (int)index_of(b) : 10; const std::string& s = v.is(K_STR) ? S(v) : v.as<BytesObj>()->s; V r; check_digits(s, base); if (!parse_int(s, base, r)) raise(E_ValueError, "invalid literal for int() with base " + std::to_string(base) + ": " + repr(v)); return r; }
+    if (v.is(K_STR) || v.is(K_BYTES)) { int base = b.set() ? (int)index_of(b) : 10; const std::string s = v.is(K_STR) ? plain_digits(S(v)) : v.as<BytesObj>()->s; V r; check_digits(s, base); if (!parse_int(s, base, r)) raise(E_ValueError, "invalid literal for int() with base " + std::to_string(base) + ": " + repr(v)); return r; }
     if (b.set()) raise(E_TypeError, "int() can't convert non-string with explicit base");
     if (v.t == FLOAT) return int_from_double(v.f); if (v.t == BOOL) return V::Int(v.b); if (is_int(v)) return v;
     V r; if (user_dunder(x, "__int__", r) || user_dunder(x, "__index__", r) || user_dunder(x, "__trunc__", r)) return r;
@@ -34,7 +35,7 @@ static V to_int(const Args& a) {
 static V to_float(const Args& a) {
     a.need(0, 1, "float"); if (!a.n) return V::Flt(0); const V& v = uw(a[0]);
     if (v.is(K_STR) || v.is(K_BYTES)) {
-        std::string s = v.is(K_STR) ? S(v) : v.as<BytesObj>()->s, t; size_t b = s.find_first_not_of(" \t\n\r\f\v"), e = s.find_last_not_of(" \t\n\r\f\v"); if (b != std::string::npos) t = s.substr(b, e - b + 1);
+        std::string s = v.is(K_STR) ? plain_digits(S(v)) : v.as<BytesObj>()->s, t; size_t b = s.find_first_not_of(" \t\n\r\f\v"), e = s.find_last_not_of(" \t\n\r\f\v"); if (b != std::string::npos) t = s.substr(b, e - b + 1);
         std::string l; for (char c : t) if (c != '_') l += (char)std::tolower(c); bool ok = !l.empty() && l.find('x') == std::string::npos && l.find('(') == std::string::npos; char* end = nullptr; double d = ok ? std::strtod(l.c_str(), &end) : 0; if (!ok || *end) raise(E_ValueError, "could not convert string to float: " + repr(v)); return V::Flt(d);
     }
     if (is_num(v)) return V::Flt(num(v)); V r; if (user_dunder(a[0], "__float__", r) || user_dunder(a[0], "__index__", r)) return V::Flt(num(r));
@@ -201,12 +202,35 @@ static void init_builtins() {
     def("dir", FN { a.need(0, 1, "dir"); if (!a.n) return list({}); /* names of the current scope are not tracked */ V r; if (a[0].is(K_INST) && class_lookup(a[0], intern("__dir__")) && user_dunder(a[0], "__dir__", r)) { V l = list(to_vec(r)); static int so = intern("sort"); callm(l, so); return l; } return dir_of(a[0]); });
     def("open", py_open); NF ex = FN { throw_exc(mkexc(E_SystemExit, a.n ? std::vector<V>{a[0]} : std::vector<V>{})); }; def("exit", ex); def("quit", ex);
 }
+#include "rt_unicode.inc"
 bool is_ws(uint32_t c) { return c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xA0 || c == 0x3000 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f; }
-static uint32_t cup(uint32_t c) { if (c < 128) return c >= 'a' && c <= 'z' ? c - 32 : c; if (c == 0xFF) return 0x178; if (c == 0xB5) return 0x39C; if (c < 256) return c >= 0xE0 && c != 0xF7 ? c - 32 : c; return (uint32_t)std::towupper((wint_t)c); }
-uint32_t clow(uint32_t c) { if (c < 128) return c >= 'A' && c <= 'Z' ? c + 32 : c; if (c < 256) return c >= 0xC0 && c <= 0xDE && c != 0xD7 ? c + 32 : c; return (uint32_t)std::towlower((wint_t)c); }
-bool calpha(uint32_t c) { if (c < 128) return std::isalpha((int)c); if (c < 256) return c == 0xAA || c == 0xB5 || c == 0xBA || (c >= 0xC0 && c != 0xD7 && c != 0xF7); return c < 65536 ? std::iswalpha((wint_t)c) : (c >= 0x20000 && c < 0x32000); }
-static bool cupper(uint32_t c) { return calpha(c) && clow(c) != c; } static bool clower(uint32_t c) { return c == 0xDF || (calpha(c) && cup(c) != c); }
-static std::string casemap(const std::string& s, bool up) { std::string o; if (u8len(s) == (int64_t)s.size()) { o = s; for (char& c : o) if (up ? c >= 'a' && c <= 'z' : c >= 'A' && c <= 'Z') c ^= 32; return o; } for (size_t p = 0; p < s.size();) { uint32_t c = get_u8(s, p); if (up && c == 0xDF) o += "SS"; else put_u8(o, up ? cup(c) : clow(c)); } return o; }
+enum { U_ALPHA = 1, U_DIGIT = 2, U_DECIMAL = 4, U_NUMERIC = 8, U_UPPER = 16, U_LOWER = 32, U_TITLE = 64, U_START = 128, U_CONTINUE = 256, U_CASED = 512, U_IGNORABLE = 1024, U_SPECIAL = 2048 };
+static inline const UniRec& urec(uint32_t c) { static const UniRec none{0, -1, 0, 0, 0, 0}; return c < 0x110000 ? uni_recs[uni_blocks[uni_index[c >> 7] << 7 | (c & 127)]] : none; }
+static inline bool uis(uint32_t c, int f) { return urec(c).flags & f; }
+int cdecimal(uint32_t c) { return urec(c).decimal; }
+uint32_t cup(uint32_t c) { return c + (uint32_t)urec(c).up; }
+uint32_t clow(uint32_t c) { return c + (uint32_t)urec(c).low; }
+bool calpha(uint32_t c) { return uis(c, U_ALPHA); }
+bool calnum(uint32_t c) { return uis(c, U_ALPHA | U_DIGIT | U_DECIMAL | U_NUMERIC); }
+static bool cupper(uint32_t c) { return uis(c, U_UPPER); } static bool clower(uint32_t c) { return uis(c, U_LOWER); }
+// Case with the characters that become more than one, and the sigma at the end of a word.
+enum Casing { TO_UPPER, TO_TITLE, TO_LOWER, TO_FOLD };
+static void put_case(std::string& o, const std::vector<uint32_t>& u, size_t i, Casing k) {
+    uint32_t c = u[i];
+    if (c == 0x3A3 && k == TO_LOWER) {
+        size_t a = i, b = i + 1; while (a > 0 && uis(u[a - 1], U_IGNORABLE)) --a; while (b < u.size() && uis(u[b], U_IGNORABLE)) ++b;
+        put_u8(o, a > 0 && uis(u[a - 1], U_CASED) && !(b < u.size() && uis(u[b], U_CASED)) ? 0x3C2 : 0x3C3); return;
+    }
+    auto& r = urec(c);
+    if (r.flags & U_SPECIAL) { auto f = std::lower_bound(std::begin(uni_full), std::end(uni_full), c, [](const UniFull& x, uint32_t y) { return x.c < y; }); o += k == TO_UPPER ? f->up : k == TO_TITLE ? f->title : k == TO_LOWER ? f->low : f->fold; return; }
+    put_u8(o, c + (uint32_t)(k == TO_UPPER ? r.up : k == TO_TITLE ? r.title : k == TO_LOWER ? r.low : r.fold));
+}
+static std::string casemap(const std::string& s, Casing k) {
+    std::string o; if (u8len(s) == (int64_t)s.size()) { o = s; for (char& c : o) if (k == TO_UPPER ? c >= 'a' && c <= 'z' : c >= 'A' && c <= 'Z') c ^= 32; return o; }
+    auto u = cps(s); for (size_t i = 0; i < u.size(); ++i) put_case(o, u, i, k); return o;
+}
+// The decimal digits of other scripts as 0-9, for int() and float().
+std::string plain_digits(const std::string& s) { bool plain = true; for (unsigned char c : s) plain &= c < 128; if (plain) return s; std::string o; for (auto c : cps(s)) if (c >= 128 && is_ws(c)) o += ' '; else if (cdecimal(c) >= 0) o += (char)('0' + cdecimal(c)); else put_u8(o, c); return o; }
 static V strip(const Args& a, int side, const char* nm) {
     a.need(1, 2, nm); if (a[0].is(K_BYTES)) { std::string s = a[0].as<BytesObj>()->s, w = a.n > 1 && !a[1].none() ? to_bytes(a[1]) : " \t\n\r\f\v"; size_t b = side & 1 ? s.find_first_not_of(w) : 0; if (b == std::string::npos) return bytes_like(a[0], ""); size_t e = side & 2 ? s.find_last_not_of(w) : s.size() - 1; return bytes_like(a[0], s.substr(b, e - b + 1)); }
     if (a[0].as<StrObj>()->ascii() && (a.n < 2 || a[1].none())) {
@@ -223,7 +247,7 @@ static V split(const Args& a, bool right) {
     bool by = a[0].is(K_BYTES); std::vector<V> r; auto piece = [&](size_t p, size_t q) { r.push_back(by ? bytes_like(a[0], s.substr(p, q - p)) : str(s.substr(p, q - p))); };
     if (!sep.set() || sep.none()) {
         // length of the space that starts at / ends before a position, 0 if there is none
-        auto after = [&](size_t p) -> size_t { unsigned char c = s[p]; if (c < 128) return c == ' ' || (c >= 9 && c <= 13) || (!by && c >= 28 && c <= 31); if (by) return 0; size_t q = p; return is_ws(get_u8(s, q)) ? q - p : 0; };
+        auto after = [&](size_t p) -> size_t { unsigned char c = s[p]; if (c < 128) return c == ' ' || (c >= 9 && c <= 13) || (!by && c >= 28 && c <= 31); if (by || (c & 0xC0) == 0x80) return 0; size_t q = p; return is_ws(get_u8(s, q)) ? q - p : 0; };
         auto start = [&](size_t e) { size_t p = e - 1; if (!by) while (p > 0 && (s[p] & 0xC0) == 0x80) --p; return p; };
         size_t p = 0, e = s.size();
         if (!right) for (;;) {
@@ -261,11 +285,19 @@ static V affix(const Args& a, bool end) { auto t = [&](const V& p) { std::string
 static V justify(const Args& a, int mode) { std::string s = S(a[0]), f = a.n > 2 ? SA(a[2]) : " ", o; int64_t p = index_of(a[1]) - len(a[0]); if (p <= 0) return a[0]; int64_t w = index_of(a[1]), l = mode == 0 ? 0 : mode == 1 ? p : p / 2 + (p & w & 1); for (int64_t i = 0; i < l; ++i) o += f; o += s; for (int64_t i = l; i < p; ++i) o += f; return str(o); }
 template <class F> static V all_cp(const V& s, F f) { auto u = cps(S(s)); if (u.empty()) return V::Bool(false); for (auto c : u) if (!f(c)) return V::Bool(false); return V::Bool(true); }
 static V part(const Args& a, bool right) { const std::string &s = raw(a[0]), &d = raw(a[1]); if (d.empty()) raise(E_ValueError, "empty separator"); size_t p = right ? s.rfind(d) : s.find(d); V e = same(a[0], ""); if (p == std::string::npos) return right ? tuple({e, e, a[0]}) : tuple({a[0], e, e}); return tuple({same(a[0], s.substr(0, p)), a[1], same(a[0], s.substr(p + d.size()))}); }
-static std::string titled(const std::string& s) { std::string o; bool in = false; for (auto c : cps(s)) { put_u8(o, in ? clow(c) : cup(c)); in = calpha(c); } return o; }
+// Text also breaks at \v \f \x1c \x1d \x1e \x85 \u2028 \u2029.
+static size_t line_break(const std::string& s, size_t p, bool text) {
+    size_t q = s.find_first_of(text ? "\n\r\v\f\x1c\x1d\x1e\xC2\xE2" : "\n\r", p);
+    for (; q != std::string::npos; q = s.find_first_of("\n\r\v\f\x1c\x1d\x1e\xC2\xE2", q + 1)) {
+        if (!(s[q] & 0x80)) return q; if ((unsigned char)s[q] == 0xC2 ? s.compare(q, 2, "\xC2\x85") == 0 : s.compare(q, 3, "\xE2\x80\xA8") == 0 || s.compare(q, 3, "\xE2\x80\xA9") == 0) return q;
+    }
+    return q;
+}
+static std::string titled(const std::string& s) { std::string o; bool in = false; auto u = cps(s); for (size_t i = 0; i < u.size(); ++i) { put_case(o, u, i, in ? TO_LOWER : TO_TITLE); in = uis(u[i], U_CASED); } return o; }
 static void init_str() {
     init_mem();
-    reg(K_STR, "upper", FN { return str(casemap(S(a[0]), true)); }); reg(K_STR, "lower", FN { return str(casemap(S(a[0]), false)); }); reg(K_STR, "casefold", FN { std::string o; for (auto c : cps(S(a[0]))) if (c == 0xDF) o += "ss"; else put_u8(o, clow(c)); return str(o); });
-    reg(K_STR, "title", FN { return str(titled(S(a[0]))); }); reg(K_STR, "capitalize", FN { std::string o; bool f = true; for (auto c : cps(S(a[0]))) { put_u8(o, f ? cup(c) : clow(c)); f = false; } return str(o); }); reg(K_STR, "swapcase", FN { std::string o; for (auto c : cps(S(a[0]))) put_u8(o, cupper(c) ? clow(c) : cup(c)); return str(o); });
+    reg(K_STR, "upper", FN { return str(casemap(S(a[0]), TO_UPPER)); }); reg(K_STR, "lower", FN { return str(casemap(S(a[0]), TO_LOWER)); }); reg(K_STR, "casefold", FN { return str(casemap(S(a[0]), TO_FOLD)); });
+    reg(K_STR, "title", FN { return str(titled(S(a[0]))); }); reg(K_STR, "capitalize", FN { std::string o; auto u = cps(S(a[0])); for (size_t i = 0; i < u.size(); ++i) put_case(o, u, i, i ? TO_LOWER : TO_TITLE); return str(o); }); reg(K_STR, "swapcase", FN { std::string o; auto u = cps(S(a[0])); for (size_t i = 0; i < u.size(); ++i) if (cupper(u[i])) put_case(o, u, i, TO_LOWER); else if (clower(u[i])) put_case(o, u, i, TO_UPPER); else put_u8(o, u[i]); return str(o); });
     for (Kind k : {K_STR, K_BYTES}) {
         reg(k, "strip", FN { return strip(a, 3, "strip"); }); reg(k, "lstrip", FN { return strip(a, 1, "lstrip"); }); reg(k, "rstrip", FN { return strip(a, 2, "rstrip"); });
         reg(k, "split", FN { return split(a, false); }); reg(k, "rsplit", FN { return split(a, true); }); reg(k, "partition", FN { a.need(2, 2, "partition"); return part(a, false); }); reg(k, "rpartition", FN { a.need(2, 2, "rpartition"); return part(a, true); });
@@ -276,15 +308,15 @@ static void init_str() {
         reg(k, "replace", FN { a.need(3, 4, "replace"); const std::string &s = raw(a[0]), &x = raw(a[1]), &y = raw(a[2]); V cv = a.opt(3, "count"); int64_t m = cv.set() ? index_of(cv) : -1; if (m < 0) m = INT64_MAX; std::string o; if (x.empty()) { size_t p = 0; while (m-- > 0) { o += y; if (p >= s.size()) return same(a[0], o); size_t q = p; get_u8(s, q); o += s.substr(p, q - p); p = q; } return same(a[0], o + s.substr(p)); } size_t p = 0, q; while (m-- > 0 && (q = s.find(x, p)) != std::string::npos) { o.append(s, p, q - p); o += y; p = q + x.size(); } if (!p) return a[0].is(K_BYTES) ? same(a[0], s) : a[0]; o.append(s, p, std::string::npos); return same(a[0], o); });
         reg(k, "join", FN { a.need(2, 2, "join"); auto v = to_vec(a[1]); std::string o; auto& d = raw(a[0]); for (size_t i = 0; i < v.size(); ++i) { if (i) o += d; const V& x = uw(v[i]); if (x.kind() == a[0].kind()) { o += raw(x); continue; } static int bu = intern("__buffer__"); bool by = a[0].is(K_BYTES); if (by && v[i].is(K_INST) && class_lookup(v[i], bu)) { o += ext::data(v[i]); continue; } raise(E_TypeError, "sequence item " + std::to_string(i) + (by ? ": expected a bytes-like object, " : ": expected str instance, ") + tname(v[i]) + " found"); } return same(a[0], o); });
         reg(k, "removeprefix", FN { auto &s = raw(a[0]), &d = raw(a[1]); return s.compare(0, d.size(), d) == 0 ? same(a[0], s.substr(d.size())) : a[0]; }); reg(k, "removesuffix", FN { auto &s = raw(a[0]), &d = raw(a[1]); return !d.empty() && s.size() >= d.size() && s.compare(s.size() - d.size(), d.size(), d) == 0 ? same(a[0], s.substr(0, s.size() - d.size())) : a[0]; });
-        reg(k, "splitlines", FN { V kv = a.opt(1, "keepends"); bool keep = kv.set() && truth(kv); auto& s = raw(a[0]); std::vector<V> r; size_t p = 0; while (p < s.size()) { size_t q = s.find_first_of("\n\r", p), e; if (q == std::string::npos) q = e = s.size(); else e = q + (s[q] == '\r' && q + 1 < s.size() && s[q + 1] == '\n' ? 2 : 1); r.push_back(same(a[0], s.substr(p, (keep ? e : q) - p))); p = e; } return list(r); });
+        reg(k, "splitlines", FN { V kv = a.opt(1, "keepends"); bool keep = kv.set() && truth(kv); auto& s = raw(a[0]); std::vector<V> r; size_t p = 0; while (p < s.size()) { size_t q = line_break(s, p, a[0].is(K_STR)), e; if (q == std::string::npos) q = e = s.size(); else e = q + (s[q] == '\r' && q + 1 < s.size() && s[q + 1] == '\n' ? 2 : (s[q] & 0x80) == 0 ? 1 : (unsigned char)s[q] == 0xC2 ? 2 : 3); r.push_back(same(a[0], s.substr(p, (keep ? e : q) - p))); p = e; } return list(r); });
     }
     reg(K_STR, "ljust", FN { a.need(2, 3, "ljust"); return justify(a, 0); }); reg(K_STR, "rjust", FN { a.need(2, 3, "rjust"); return justify(a, 1); }); reg(K_STR, "center", FN { a.need(2, 3, "center"); return justify(a, 2); });
     reg(K_STR, "zfill", FN { std::string s = S(a[0]); int64_t p = index_of(a[1]) - len(a[0]); if (p > 0) s.insert(!s.empty() && (s[0] == '-' || s[0] == '+') ? 1 : 0, p, '0'); return str(s); });
-    reg(K_STR, "isdigit", FN { return all_cp(a[0], [](uint32_t c) { return (c >= '0' && c <= '9') || c == 0xB2 || c == 0xB3 || c == 0xB9; }); }); for (auto n : {"isdecimal", "isnumeric"}) reg(K_STR, n, FN { return all_cp(a[0], [](uint32_t c) { return c >= '0' && c <= '9'; }); });
-    reg(K_STR, "isalpha", FN { return all_cp(a[0], calpha); }); reg(K_STR, "isalnum", FN { return all_cp(a[0], [](uint32_t c) { return calpha(c) || (c >= '0' && c <= '9'); }); }); reg(K_STR, "isspace", FN { return all_cp(a[0], is_ws); });
-    reg(K_STR, "isupper", FN { bool any = false; for (auto c : cps(S(a[0]))) { if (clower(c)) return V::Bool(false); any |= cupper(c); } return V::Bool(any); }); reg(K_STR, "islower", FN { bool any = false; for (auto c : cps(S(a[0]))) { if (cupper(c)) return V::Bool(false); any |= clower(c); } return V::Bool(any); });
-    reg(K_STR, "istitle", FN { bool any = false, in = false; for (auto c : cps(S(a[0]))) { if (cupper(c)) { if (in) return V::Bool(false); in = any = true; } else if (clower(c)) { if (!in) return V::Bool(false); } else in = false; } return V::Bool(any); });
-    reg(K_STR, "isidentifier", FN { auto u = cps(S(a[0])); if (u.empty() || (u[0] < 128 && std::isdigit((int)u[0]))) return V::Bool(false); return all_cp(a[0], [](uint32_t c) { return c == '_' || calpha(c) || (c >= '0' && c <= '9'); }); }); reg(K_STR, "isascii", FN { return V::Bool(a[0].as<StrObj>()->ascii()); }); reg(K_STR, "isprintable", FN { auto& s = S(a[0]); for (size_t p = 0; p < s.size();) if (!printable(get_u8(s, p))) return V::Bool(false); return V::Bool(true); });
+    reg(K_STR, "isdigit", FN { return all_cp(a[0], [](uint32_t c) { return uis(c, U_DIGIT); }); }); reg(K_STR, "isdecimal", FN { return all_cp(a[0], [](uint32_t c) { return uis(c, U_DECIMAL); }); }); reg(K_STR, "isnumeric", FN { return all_cp(a[0], [](uint32_t c) { return uis(c, U_NUMERIC); }); });
+    reg(K_STR, "isalpha", FN { return all_cp(a[0], calpha); }); reg(K_STR, "isalnum", FN { return all_cp(a[0], calnum); }); reg(K_STR, "isspace", FN { return all_cp(a[0], is_ws); });
+    reg(K_STR, "isupper", FN { bool any = false; for (auto c : cps(S(a[0]))) { if (uis(c, U_LOWER | U_TITLE)) return V::Bool(false); any |= cupper(c); } return V::Bool(any); }); reg(K_STR, "islower", FN { bool any = false; for (auto c : cps(S(a[0]))) { if (uis(c, U_UPPER | U_TITLE)) return V::Bool(false); any |= clower(c); } return V::Bool(any); });
+    reg(K_STR, "istitle", FN { bool any = false, in = false; for (auto c : cps(S(a[0]))) { if (uis(c, U_UPPER | U_TITLE)) { if (in) return V::Bool(false); in = any = true; } else if (clower(c)) { if (!in) return V::Bool(false); } else in = false; } return V::Bool(any); });
+    reg(K_STR, "isidentifier", FN { auto u = cps(S(a[0])); if (u.empty() || !uis(u[0], U_START)) return V::Bool(false); return all_cp(a[0], [](uint32_t c) { return uis(c, U_CONTINUE); }); }); reg(K_STR, "isascii", FN { return V::Bool(a[0].as<StrObj>()->ascii()); }); reg(K_STR, "isprintable", FN { auto& s = S(a[0]); for (size_t p = 0; p < s.size();) if (!printable(get_u8(s, p))) return V::Bool(false); return V::Bool(true); });
     reg(K_STR, "format", FN { int i = 0; return str(str_format(S(a[0]), a, i)); }); reg(K_STR, "format_map", FN { KW k; for (auto& e : uw(a[1]).as<DictObj>()->es) if (e.k.set()) k.v.emplace_back(id_of(e.k), e.v); int i = 0; return str(str_format(S(a[0]), Args{a.a, 1, &k}, i)); });
     reg(K_STR, "expandtabs", FN { int64_t t = a.n > 1 ? index_of(a[1]) : 8, col = 0; std::string o; for (char c : S(a[0])) { if (c == '\t') { int64_t n = t > 0 ? t - col % t : 0; o.append(n, ' '); col += n; } else { o += c; col = c == '\n' ? 0 : col + 1; } } return str(o); });
     reg(K_STR, "encode", FN { return codec_encode(a[0], enc_arg(a, 1), err_arg(a, 2)); });

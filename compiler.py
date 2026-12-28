@@ -20,7 +20,7 @@ import tables
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash"}      # native modules linked only when used
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} | {"__import__"}
 GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen", "eval": "_pyexec", "exec": "_pyexec", "compile": "_pyexec"}      # builtins written in pylib
@@ -538,7 +538,26 @@ def _frozen_get_del_attr(cls, fields, func_builder):
 
 ''')],
     # Decimal has no limit on the digits of an int.
-    "_pydecimal": [("import math as _math", "import math as _math; from _viper import free_str as _str, free_int as _int"),
+    "_pydecimal": [("##### Setup Specific Contexts", "_dec.setup(Decimal, Inexact, Rounded)\n##### Setup Specific Contexts"),
+                   ("    def __eq__(self, other, context=None):\n", "    def __eq__(self, other, context=None):\n        r = _dec.compare(self, other)\n        if r is not None:\n            return r == 0\n"),
+                   ("    def __lt__(self, other, context=None):\n", "    def __lt__(self, other, context=None):\n        r = _dec.compare(self, other)\n        if r is not None:\n            return r < 0\n"),
+                   ("    def __le__(self, other, context=None):\n", "    def __le__(self, other, context=None):\n        r = _dec.compare(self, other)\n        if r is not None:\n            return r <= 0\n"),
+                   ("    def __gt__(self, other, context=None):\n", "    def __gt__(self, other, context=None):\n        r = _dec.compare(self, other)\n        if r is not None:\n            return r > 0\n"),
+                   ("    def __ge__(self, other, context=None):\n", "    def __ge__(self, other, context=None):\n        r = _dec.compare(self, other)\n        if r is not None:\n            return r >= 0\n"),
+                   ("    def __add__(self, other, context=None):\n", "    def __add__(self, other, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.arith(0, self, other, context)\n        if r is not None:\n            return r\n"),
+                   ("    def __sub__(self, other, context=None):\n", "    def __sub__(self, other, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.arith(1, self, other, context)\n        if r is not None:\n            return r\n"),
+                   ("    def __mul__(self, other, context=None):\n", "    def __mul__(self, other, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.arith(2, self, other, context)\n        if r is not None:\n            return r\n"),
+                   ("    def __truediv__(self, other, context=None):\n", "    def __truediv__(self, other, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.arith(3, self, other, context)\n        if r is not None:\n            return r\n"),
+                   ("    def __neg__(self, context=None):\n", "    def __neg__(self, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.unary(1, self, context)\n        if r is not None:\n            return r\n"),
+                   ("    def __pos__(self, context=None):\n", "    def __pos__(self, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.unary(0, self, context)\n        if r is not None:\n            return r\n"),
+                   ("    def __abs__(self, round=True, context=None):\n", "    def __abs__(self, round=True, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.unary(2, self, context) if round else None\n        if r is not None:\n            return r\n"),
+                   ("        if isinstance(value, str):\n            m = _parser(", "        if isinstance(value, str):\n            if _dec.parse(self, value):\n                return self\n            m = _parser("),
+                   ("        exp = _convert_other(exp, raiseit=True)\n\n        if context is None:\n            context = getcontext()\n        if rounding is None:\n            rounding = context.rounding\n",
+                    "        exp = _convert_other(exp, raiseit=True)\n\n        if context is None:\n            context = getcontext()\n        if rounding is None:\n            rounding = context.rounding\n        r = _dec.quantize(self, exp, rounding, context)\n        if r is not None:\n            return r\n"),
+                   ("        if self._is_special:\n            if self.is_snan():\n                raise TypeError(", "        r = _dec.hash(self)\n        if r is not None:\n            return r\n        if self._is_special:\n            if self.is_snan():\n                raise TypeError("),
+                   ("        spec = _parse_format_specifier(specifier, _localeconv=_localeconv)\n", "        if type(specifier) is str:\n            r = _dec.fixed(self, specifier, context.rounding)\n            if r is not None:\n                return r\n        spec = _parse_format_specifier(specifier, _localeconv=_localeconv)\n"),
+                   ("        self.flags[error] = 1\n", "        self.flags[error] = True\n        if error is Overflow:                # both come with it\n            self.flags[Inexact] = self.flags[Rounded] = True\n"),
+                   ("import math as _math", "import math as _math; import _dec; from _viper import free_str as _str, free_int as _int"),
                    (re.compile(r"\bstr\("), "_str("), (re.compile(r"\bint\("), "_int(")],
     "zoneinfo._zoneinfo": [('f"{self.__class__.__name__}(', 'f"{self.__class__.__module__}.{self.__class__.__name__}('), ("class ZoneInfo(tzinfo):\n", "class ZoneInfo(tzinfo):\n    __module__ = 'zoneinfo'\n")],
     "gettext": [(re.compile(r"        ns = \{'_as_int'.*?        return ns\['func'\]\n", re.S), "        from _plural import compile_rule\n        return compile_rule(result, _as_int)\n")],
