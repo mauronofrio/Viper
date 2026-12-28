@@ -121,7 +121,11 @@ static V call_func(FuncObj* f, const Args& a) {
 // args of an exception; OSError(errno, text, file) and ImportError(name=...) keep the rest as attributes
 static void exc_args(InstObj* o, const Args& a) {
     static int fn = intern("filename"), f2 = intern("filename2"), nm = intern("name"), pt = intern("path"); auto c = o->c(); int n = a.n;
-    if (n >= 3 && n <= 5 && c->subof(E_OSError.as<ClassObj>())) { if (!a[2].none()) { o->attrs.put(fn, a[2]); if (n == 5 && !a[4].none()) o->attrs.put(f2, a[4]); } n = 2; }
+    if (n >= 3 && n <= 5 && c->subof(E_OSError.as<ClassObj>())) {
+#ifdef _WIN32
+        static int we = intern("winerror"); if (n >= 4 && a[3].t == INT) o->attrs.put(we, a[3]);
+#endif
+        if (!a[2].none()) { o->attrs.put(fn, a[2]); if (n == 5 && !a[4].none()) o->attrs.put(f2, a[4]); } n = 2; }
     if (a.kw) for (auto& p : a.kw->v) {
         if (c->subof(E_ImportError.as<ClassObj>()) && (p.first == nm || p.first == pt)) o->attrs.put(p.first, p.second);
         else if (!c->core().init && !c->core().neu) raise(E_TypeError, c->name + "() takes no keyword arguments");
@@ -265,6 +269,9 @@ bool try_getattr(const V& o, int id, V& out) {
             if (c->is_exc && c->subof(E_UnicodeError.as<ClassObj>()) && T(i->payload).size() == 5) { static const int U[] = {intern("encoding"), intern("object"), intern("start"), intern("end"), intern("reason")}; for (int k = 0; k < 5; ++k) if (id == U[k]) { out = T(i->payload)[k]; return true; } }
             if (c->is_exc) { if (id == ar) { out = i->payload; return true; } if (id == ID_cause || id == ID_ctx || id == tb) { out = V::Nil(); return true; } auto& a = T(i->payload); if (id == val && c->subof(E_StopIteration.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } static int code = intern("code"); if (id == code && c->subof(E_SystemExit.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } if (c->subof(E_OSError.as<ClassObj>()) && a.size() == 2) { static int en = intern("errno"), se = intern("strerror"); if (id == en) { out = a[0]; return true; } if (id == se) { out = a[1]; return true; } }
                 static int none_os[] = {intern("errno"), intern("strerror"), intern("filename"), intern("filename2")}, none_im[] = {intern("name"), intern("path")}, ms = intern("msg");
+#ifdef _WIN32
+                static int we = intern("winerror"); if (id == we && c->subof(E_OSError.as<ClassObj>())) { out = V::Nil(); return true; }
+#endif
                 if (c->subof(E_OSError.as<ClassObj>())) for (int x : none_os) if (id == x) { out = V::Nil(); return true; }
                 if (c->subof(E_ImportError.as<ClassObj>())) { for (int x : none_im) if (id == x) { out = V::Nil(); return true; } if (id == ms) { out = a.size() == 1 ? a[0] : V::Nil(); return true; } }
             }

@@ -330,7 +330,7 @@ std::string to_str(const V& v) {
     if (v.is(K_INST)) {
         V r; if (user_dunder(v, "__str__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__str__ returned non-string (type " + tname(r) + ")"); return S(uw(r)); }
         auto o = v.as<InstObj>(); if (o->c()->is_exc) { auto& a = T(o->payload); if (a.empty()) return ""; if (a.size() == 5 && o->c()->subof(E_UnicodeError.as<ClassObj>())) return uni_err_str(o->cls, a); if (a.size() == 1) return o->c()->subof(E_KeyError.as<ClassObj>()) ? repr(a[0]) : to_str(a[0]); if (a.size() == 2 && o->c()->subof(E_OSError.as<ClassObj>())) {
-            static int fn = intern("filename"), f2 = intern("filename2"); V *f = o->attrs.get(fn), *g = o->attrs.get(f2); std::string s = "[Errno " + to_str(a[0]) + "] " + to_str(a[1]);
+            static int fn = intern("filename"), f2 = intern("filename2"); V *f = o->attrs.get(fn), *g = o->attrs.get(f2); static int we = intern("winerror"); V* w = o->attrs.get(we); std::string s = (w && !w->none() ? "[WinError " + to_str(*w) : "[Errno " + to_str(a[0])) + "] " + to_str(a[1]);
             if (f && !f->none()) { s += ": " + repr(*f); if (g && !g->none()) s += " -> " + repr(*g); } return s;
         } return repr(o->payload); }
         static int rid = intern("__repr__"); if (o->payload.set() && !class_lookup(v, rid)) return to_str(o->payload);

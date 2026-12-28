@@ -20,7 +20,7 @@ import tables
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_hash", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite"}      # native modules linked only when used
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} | {"__import__"}
 GROUPS = {"ExceptionGroup", "BaseExceptionGroup"}      # builtins written in pylib/_exceptiongroup.py
@@ -406,7 +406,7 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
             ('if globals().get("__spec__") is not None:\n    __spec__.submodule_search_locations = []', "")],
     # The version comes from sys.getwindowsversion, not from running `ver`.
     "platform": [("supported_platforms=('win32', 'win16', 'dos')", "supported_platforms=()")],
-    # Running programs needs _winapi or _posixsubprocess: it stops there, but the module can be imported.
+    # Windows: _winapi and msvcrt come from pylib; communicate() reads the pipes with native threads. Elsewhere only the import works.
     "subprocess": [("""try:
     import msvcrt
 except ModuleNotFoundError:
@@ -414,7 +414,26 @@ except ModuleNotFoundError:
 else:
     _mswindows = True""", """_mswindows = sys.platform == "win32"
 if sys.platform == "win32":
-    import msvcrt"""), ("if _mswindows:\n    import _winapi", 'if sys.platform == "win32":\n    import _winapi')],
+    import msvcrt"""), ("if _mswindows:\n    import _winapi", 'if sys.platform == "win32":\n    import _winapi, _viper_pipe'),
+                   ("io.open(p2cwrite, 'wb', bufsize)", "_viper_pipe.open_pipe(p2cwrite, 'w', bufsize)"),
+                   ("io.open(c2pread, 'rb', bufsize)", "_viper_pipe.open_pipe(c2pread, 'r', bufsize)"),
+                   ("io.open(errread, 'rb', bufsize)", "_viper_pipe.open_pipe(errread, 'r', bufsize)"),
+                   (re.compile(r"            # Start reader threads feeding into a list.*?            return \(stdout, stderr\)\n", re.S), '''\
+            for f in (self.stdout, self.stderr):
+                if f:
+                    _viper_pipe.drain(f)
+            if self.stdin:
+                self._stdin_write(input)
+            for f in (self.stdout, self.stderr):
+                if f and not _viper_pipe.drained(f, self._remaining_time(endtime)):
+                    raise TimeoutExpired(self.args, orig_timeout)
+            result = []
+            for f in (self.stdout, self.stderr):
+                result.append(f.read() if f else None)
+                if f:
+                    f.close()
+            return tuple(result)
+''')],
     # The console functions of Windows need ctypes; print() already writes Unicode.
     "click._compat": [("from ._winconsole import _get_windows_console_stream", "_get_windows_console_stream = lambda f, encoding, errors: None")],
     # It loads a second copy of html.parser to change it; here the program shares one, changed.
@@ -496,7 +515,8 @@ class Compiler:
         self.protos, self.bodies, self.infos = [], [], []
         self.warnings = []
         self.loading = []
-        self.mentioned, self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), set(), {}, set()
+        self.mentioned = {"keys", "write"}                       # the runtime itself calls these: dict(x), print(file=x)
+        self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
         self.failed, self.full_opt = {}, False
         self.absent, self.lacking = {}, set()
         self.preload, self.resources, self.optional, self.listings = [], {}, set(), {}
@@ -542,7 +562,7 @@ class Compiler:
         try:
             src = path.read_text(encoding="utf-8-sig")
             for old, new in PATCHES.get(name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
-                src = src.replace(old, new)
+                src = src.replace(old, new) if isinstance(old, str) else old.sub(lambda m: new, src)
             src = REPLACED.get(name, src)
             mod = Module(name, path, src, is_pkg)
             if "six.moves" in src:

@@ -100,15 +100,23 @@ static V powmod(const V& b0, const V& e0, const V& m0) { Big b = to_big(b0), e =
     Big x = big_i(1); bdivmod(b, m, q, b); for (size_t i = 0, n = bbits(e); i < n; ++i) { if (e.d[i / 32] >> (i % 32) & 1) { bdivmod(bmul(x, b), m, q, r); x = r; } bdivmod(bmul(b, b), m, q, r); b = r; } bdivmod(x, m, q, r); return from_big(r); }
 static V prefixed(const V& v, int base, const char* p) { V i = is_int(v) ? pos(v) : V::Int(index_of(v)); std::string s = int_str(i, base); return str(s[0] == '-' ? "-" + std::string(p) + s.substr(1) : p + s); }
 #include "rt_codec.inc"
+[[noreturn]] static void fd_err() { int e = errno; throw_exc(callv(E_OSError, V::Int(e), str(std::strerror(e)))); }
 static V py_open(const Args& a) {
-    std::string p = to_str(a[0]), m = "r"; V mv = a.opt(1, "mode"); if (mv.set()) m = S(mv); bool bin = m.find('b') != std::string::npos; std::string cm; for (char c : m) if (c != 'b' && c != 't') cm += c;
-    if (cm[0] == 'x') { if (std::filesystem::exists(upath(p))) throw_exc(callv(E_OSError, V::Int(EEXIST), str("File exists"), str(p))); cm[0] = 'w'; }
+    bool by_fd = a[0].t == INT; std::string p = to_str(a[0]), m = "r"; V mv = a.opt(1, "mode"); if (mv.set()) m = S(mv); bool bin = m.find('b') != std::string::npos; std::string cm; for (char c : m) if (c != 'b' && c != 't') cm += c;
+    if (cm[0] == 'x' && !by_fd) { if (std::filesystem::exists(upath(p))) throw_exc(callv(E_OSError, V::Int(EEXIST), str("File exists"), str(p))); cm[0] = 'w'; }
+    int cfd = -1; if (by_fd) { V cf = a.opt(6, "closefd"); int fd = (int)a[0].i; if (cf.set() && !truth(cf) && (fd = dup(fd)) < 0) fd_err();
 #ifdef _WIN32
-    FILE* f = _wfopen(upath(p).c_str(), std::wstring(cm.begin(), cm.end()).append(L"b").c_str());
-#else
-    FILE* f = std::fopen(p.c_str(), (cm + "b").c_str());
+        if (_setmode(fd, _O_BINARY) < 0) fd_err();
 #endif
-    int err = errno; bool isdir = std::filesystem::is_directory(upath(p));
+        cfd = fd;
+    }
+#ifdef _WIN32
+    FILE* f = by_fd ? nullptr : _wfopen(upath(p).c_str(), std::wstring(cm.begin(), cm.end()).append(L"b").c_str());
+#else
+    FILE* f = by_fd ? nullptr : std::fopen(p.c_str(), (cm + "b").c_str());
+#endif
+    if (by_fd) f = fdopen(cfd, (cm + "b").c_str());
+    int err = errno; bool isdir = !by_fd && std::filesystem::is_directory(upath(p)); if (!f && by_fd) { errno = err; fd_err(); }
     if (!f || isdir) {
         if (f) std::fclose(f); if (isdir) err = EACCES; else if (!err) err = ENOENT;
         throw_exc(callv(E_OSError, V::Int(err), str(std::strerror(err)), str(p)));
@@ -304,7 +312,8 @@ static void init_coll() {
     reg(K_FILE, "write", FN { auto f = a[0].as<FileObj>(); f->chk(true); if (f->bin ? !uw(a[1]).is(K_BYTES) : !uw(a[1]).is(K_STR)) raise(E_TypeError, f->bin ? "a bytes-like object is required, not '" + tname(a[1]) + "'" : "write() argument must be str, not " + tname(a[1])); f->write(raw(uw(a[1]))); return V::Int(len(a[1])); }); reg(K_FILE, "writelines", FN { auto f = a[0].as<FileObj>(); f->chk(true); for (auto& x : to_vec(a[1])) f->write(raw(x)); return V::Nil(); });
     reg(K_FILE, "read", FN { auto f = a[0].as<FileObj>(); f->chk(false); std::fflush(stdout); f->load(); size_t n = a.n > 1 && !a[1].none() && index_of(a[1]) >= 0 ? index_of(a[1]) : std::string::npos; if (n != std::string::npos && !f->bin) { size_t p = f->pos; for (size_t i = 0; i < n && p < f->buf.size(); ++i) get_u8(f->buf, p); n = p - f->pos; } std::string s = f->buf.substr(std::min(f->pos, f->buf.size()), n); f->pos += s.size(); return f->mk(s); });
     reg(K_FILE, "readinto", FN { auto f = a[0].as<FileObj>(); f->chk(false); f->load(); int64_t n = std::min<int64_t>(len(a[1]), f->buf.size() - std::min(f->pos, f->buf.size())); setitem(a[1], slice(V::Int(0), V::Int(n), V::Nil()), bytes(f->buf.substr(std::min(f->pos, f->buf.size()), n))); f->pos += n; return V::Int(n); });
-    reg(K_FILE, "readline", FN { auto f = a[0].as<FileObj>(); f->chk(false); std::string s; f->line(s); return f->mk(s); }); reg(K_FILE, "readlines", FN { return list(to_vec(a[0])); }); reg(K_FILE, "close", FN { a[0].as<FileObj>()->close(); return V::Nil(); }); reg(K_FILE, "flush", FN { std::fflush(a[0].as<FileObj>()->fp); return V::Nil(); }); reg(K_FILE, "isatty", FN { return V::Bool(false); });
+    reg(K_FILE, "readline", FN { auto f = a[0].as<FileObj>(); f->chk(false); std::string s; f->line(s); return f->mk(s); }); reg(K_FILE, "readlines", FN { return list(to_vec(a[0])); }); reg(K_FILE, "close", FN { a[0].as<FileObj>()->close(); return V::Nil(); }); reg(K_FILE, "flush", FN { std::fflush(a[0].as<FileObj>()->fp); return V::Nil(); }); reg(K_FILE, "fileno", FN { auto f = a[0].as<FileObj>(); if (f->closed) raise(E_ValueError, "I/O operation on closed file"); return V::Int(fileno(f->fp)); }); reg(K_FILE, "isatty", FN { auto f = a[0].as<FileObj>(); if (f->closed) raise(E_ValueError, "I/O operation on closed file"); return V::Bool(isatty(fileno(f->fp)) != 0); });
+    reg(K_FILE, "readable", FN { return V::Bool(a[0].as<FileObj>()->rd); }); reg(K_FILE, "writable", FN { return V::Bool(a[0].as<FileObj>()->wr); });
     reg(K_FILE, "seek", FN { auto f = a[0].as<FileObj>(); if (f->rd) { f->load(); f->pos = index_of(a[1]); } else std::fseek(f->fp, (long)index_of(a[1]), SEEK_SET); return a[1]; }); reg(K_FILE, "tell", FN { auto f = a[0].as<FileObj>(); return V::Int(f->rd ? (int64_t)f->pos : std::ftell(f->fp)); }); reg(K_FILE, "__enter__", FN { return a[0]; }); reg(K_FILE, "__exit__", FN { a[0].as<FileObj>()->close(); return V::Nil(); });
     // ASCII-only bytes methods reuse the str implementation where the other bytes become symbols, which are neither letters nor spaces
 #define BM(nm) reg(K_BYTES, nm, FN { static int id = intern(nm); std::string u; for (unsigned char c : a[0].as<BytesObj>()->s) put_u8(u, c < 128 ? c : 0x2500 + c); std::vector<V> v; for (int i = 1; i < a.n; ++i) v.push_back(a[i].is(K_BYTES) ? str(a[i].as<BytesObj>()->s) : a[i]); V f = getattr(str(u), id), r = call(f, Args{v.data(), (int)v.size(), nullptr}); if (!r.is(K_STR)) return r; std::string o; for (uint32_t c : cps(S(r))) o += (char)(c >= 0x2500 ? c - 0x2500 : c); return V(new BytesObj(o, a[0].as<BytesObj>()->mut)); });
@@ -362,6 +371,9 @@ static NF object_method(int id) {
 }
 
 // ---------- native modules ----------
+static std::string exe_path();
+static V env_dict;                                // os.environ
+static void sync_env();                           // gives the changes of os.environ to child processes
 static V py_argv;
 static void mset(const V& m, const char* n, const V& v) { m.as<ModuleObj>()->attrs.put(intern(n), v); }
 static void mfn(const V& m, const char* n, NF f) { mset(m, n, V(new NativeObj(n, f))); }
@@ -407,8 +419,8 @@ static V mod_sys() {
     V m = new_module("sys", {});
     { V h = new_module("hash_info", {}); mset(h, "modulus", V::Int(((int64_t)1 << 61) - 1)); mset(h, "inf", V::Int(314159)); mset(h, "nan", V::Int(0)); mset(h, "imag", V::Int(1000003)); mset(h, "width", V::Int(64)); mset(m, "hash_info", h);
       V f = new_module("float_info", {}); mset(f, "max", V::Flt(DBL_MAX)); mset(f, "min", V::Flt(DBL_MIN)); mset(f, "epsilon", V::Flt(DBL_EPSILON)); mset(f, "dig", V::Int(15)); mset(f, "mant_dig", V::Int(53)); mset(f, "max_exp", V::Int(1024)); mset(f, "min_exp", V::Int(-1021)); mset(f, "radix", V::Int(2)); mset(m, "float_info", f);
-      V g = new_module("flags", {}); for (auto n : {"bytes_warning", "debug", "dev_mode", "ignore_environment", "interactive", "optimize", "utf8_mode", "verbose"}) mset(g, n, V::Int(0)); mset(m, "flags", g);
-      V i = new_module("implementation", {}); mset(i, "name", str("viper")); mset(i, "cache_tag", V::Nil()); mset(m, "implementation", i); mset(m, "warnoptions", list({})); mset(m, "maxunicode", V::Int(0x10ffff)); mset(m, "executable", str("")); mset(m, "prefix", str("")); mset(m, "stdlib_module_names", tuple({}));
+      V g = new_module("flags", {}); for (auto n : {"bytes_warning", "debug", "dev_mode", "ignore_environment", "interactive", "optimize", "utf8_mode", "verbose", "warn_default_encoding", "inspect", "no_user_site", "no_site", "isolated", "safe_path", "quiet", "dont_write_bytecode", "hash_randomization"}) mset(g, n, V::Int(0)); mset(m, "flags", g);
+      V i = new_module("implementation", {}); mset(i, "name", str("viper")); mset(i, "cache_tag", V::Nil()); mset(m, "implementation", i); mset(m, "warnoptions", list({})); mset(m, "executable", str(exe_path())); mset(m, "_xoptions", dict()); mset(m, "maxunicode", V::Int(0x10ffff)); mset(m, "prefix", str("")); mset(m, "stdlib_module_names", tuple({}));
       NF u = FN { return str("utf-8"); }; mfn(m, "getfilesystemencoding", u); mfn(m, "getdefaultencoding", u); mfn(m, "getfilesystemencodeerrors", FN { return str("strict"); }); mfn(m, "audit", FN { return V::Nil(); }); mfn(m, "is_finalizing", FN { return V::Bool(false); }); } mset(m, "argv", py_argv); mset(m, "maxsize", V::Int(INT64_MAX)); mset(m, "stdout", py_stdout); mset(m, "stderr", py_stderr); mset(m, "stdin", py_stdin); mset(m, "version", str(std::to_string(py_ver[0]) + "." + std::to_string(py_ver[1]) + "." + std::to_string(py_ver[2]) + " (Viper) [C++]")); mset(m, "version_info", record("version_info", {{"major", V::Int(py_ver[0])}, {"minor", V::Int(py_ver[1])}, {"micro", V::Int(py_ver[2])}, {"releaselevel", str("final")}, {"serial", V::Int(0)}}));
 #ifdef _WIN32
     mfn(m, "getwindowsversion", FN {
@@ -555,11 +567,44 @@ static V mod_os() {
 #else
     mset(m, "name", str("posix")); mset(m, "linesep", str("\n")); char** env = environ;
 #endif
-    V ev = dict(); for (char** e = env; e && *e; ++e) { std::string s = *e; size_t p = s.find('=', 1); if (p != std::string::npos) ev.as<DictObj>()->put(str(env_key(s.substr(0, p))), str(s.substr(p + 1))); } mset(m, "environ", ev);
-    mfn(m, "getenv", FN { const char* e = std::getenv(S(a[0]).c_str()); return e ? str(e) : a.n > 1 ? a[1] : V::Nil(); }); mfn(m, "getcwd", FN { return str(pathstr(fs::current_path())); }); mfn(m, "chdir", FN { std::error_code e; fs::current_path(upath(to_str(a[0])), e); if (e) fs_err(e, to_str(a[0])); return V::Nil(); });
+    V ev = dict(); auto put = [&](const std::string& s) { size_t p = s.find('=', 1); if (p != std::string::npos) ev.as<DictObj>()->put(str(env_key(s.substr(0, p))), str(s.substr(p + 1))); };
+#ifdef _WIN32
+    (void)env; if (wchar_t* w = GetEnvironmentStringsW()) { for (wchar_t* e = w; *e; e += wcslen(e) + 1) if (*e != L'=') put(pathstr(std::filesystem::path(e))); FreeEnvironmentStringsW(w); }
+#else
+    for (char** e = env; e && *e; ++e) put(*e);
+#endif
+    env_dict = ev; mset(m, "environ", ev);
+    mfn(m, "getenv", FN { const V* e = env_dict.as<DictObj>()->get(str(env_key(S(a[0])))); return e ? *e : a.n > 1 ? a[1] : V::Nil(); }); mfn(m, "getcwd", FN { return str(pathstr(fs::current_path())); }); mfn(m, "chdir", FN { std::error_code e; fs::current_path(upath(to_str(a[0])), e); if (e) fs_err(e, to_str(a[0])); return V::Nil(); });
     mfn(m, "listdir", FN { std::string p = a.n ? to_str(a[0]) : "."; std::error_code e; std::vector<V> r; fs::directory_iterator it(upath(p), e); if (e) fs_err(e, p); for (auto& x : it) r.push_back(str(pathstr(x.path().filename()))); return list(r); });
     NF rm = FN { std::error_code e; if (!fs::remove(upath(to_str(a[0])), e)) { if (!e) e = std::make_error_code(std::errc::no_such_file_or_directory); fs_err(e, to_str(a[0])); } return V::Nil(); }; mfn(m, "remove", rm); mfn(m, "unlink", rm); mfn(m, "rmdir", rm); mfn(m, "mkdir", FN { std::error_code e; if (!fs::create_directory(upath(to_str(a[0])), e)) { if (!e) e = std::make_error_code(std::errc::file_exists); fs_err(e, to_str(a[0])); } return V::Nil(); });
     mfn(m, "makedirs", FN { std::error_code e; V x = a.kwget("exist_ok"); if (!fs::create_directories(upath(to_str(a[0])), e) && !(x.set() && truth(x))) { if (!e) e = std::make_error_code(std::errc::file_exists); fs_err(e, to_str(a[0])); } return V::Nil(); }); mfn(m, "rename", FN { std::error_code e; fs::rename(upath(to_str(a[0])), upath(to_str(a[1])), e); if (e) fs_err(e, to_str(a[0])); return V::Nil(); }); mfn(m, "cpu_count", FN { return V::Int(std::thread::hardware_concurrency()); });
+    // File descriptors
+    mfn(m, "fd_open", FN {
+        std::string p = to_str(a[0]); int fl = (int)index_of(a[1]), mode = (int)index_of(a[2]);
+#ifdef _WIN32
+        int fd = _wopen(upath(p).c_str(), fl | _O_NOINHERIT, mode & 0600 ? (mode & 0200 ? _S_IREAD | _S_IWRITE : _S_IREAD) : 0);
+#else
+        int fd = ::open(p.c_str(), fl | O_CLOEXEC, mode);
+#endif
+        if (fd < 0) fs_err(std::error_code(errno, std::generic_category()), p); return V::Int(fd); });
+    mfn(m, "fd_read", FN { int64_t n = index_of(a[1]); if (n < 0) { errno = EINVAL; fd_err(); } std::string s((size_t)std::min<int64_t>(n, INT32_MAX), 0); int64_t k = ::read((int)index_of(a[0]), &s[0], (unsigned)s.size()); if (k < 0) fd_err(); s.resize((size_t)k); return bytes(s); });
+    mfn(m, "fd_write", FN { const V& b = uw(a[1]); if (!b.is(K_BYTES)) raise(E_TypeError, "a bytes-like object is required, not '" + tname(a[1]) + "'"); const std::string& s = b.as<BytesObj>()->s; int64_t k = ::write((int)index_of(a[0]), s.data(), (unsigned)std::min<size_t>(s.size(), INT32_MAX)); if (k < 0) fd_err(); return V::Int(k); });
+    mfn(m, "fd_close", FN { if (::close((int)index_of(a[0]))) fd_err(); return V::Nil(); }); mfn(m, "fd_dup", FN { int f = ::dup((int)index_of(a[0])); if (f < 0) fd_err(); return V::Int(f); });
+    mfn(m, "fd_isatty", FN { return V::Bool(isatty((int)index_of(a[0])) != 0); });
+#ifdef _WIN32
+    mfn(m, "fd_pipe", FN { int f[2]; if (_pipe(f, 65536, _O_BINARY | _O_NOINHERIT)) fd_err(); return tuple({V::Int(f[0]), V::Int(f[1])}); });
+    mfn(m, "fd_seek", FN { int64_t r = _lseeki64((int)index_of(a[0]), index_of(a[1]), (int)index_of(a[2])); if (r < 0) fd_err(); return V::Int(r); });
+    mfn(m, "fd_truncate", FN { int e = _chsize_s((int)index_of(a[0]), index_of(a[1])); if (e) { errno = e; fd_err(); } return V::Nil(); });
+    mfn(m, "fd_sync", FN { if (_commit((int)index_of(a[0]))) fd_err(); return V::Nil(); });
+    mfn(m, "fd_stat", FN { struct _stat64 st; if (_fstat64((int)index_of(a[0]), &st)) fd_err();
+#else
+    mfn(m, "fd_pipe", FN { int f[2]; if (::pipe(f)) fd_err(); fcntl(f[0], F_SETFD, FD_CLOEXEC); fcntl(f[1], F_SETFD, FD_CLOEXEC); return tuple({V::Int(f[0]), V::Int(f[1])}); });
+    mfn(m, "fd_seek", FN { int64_t r = ::lseek((int)index_of(a[0]), index_of(a[1]), (int)index_of(a[2])); if (r < 0) fd_err(); return V::Int(r); });
+    mfn(m, "fd_truncate", FN { if (::ftruncate((int)index_of(a[0]), index_of(a[1]))) fd_err(); return V::Nil(); });
+    mfn(m, "fd_sync", FN { if (::fsync((int)index_of(a[0]))) fd_err(); return V::Nil(); });
+    mfn(m, "fd_stat", FN { struct stat st; if (::fstat((int)index_of(a[0]), &st)) fd_err();
+#endif
+        return tuple({V::Int((int64_t)st.st_mode), V::Int((int64_t)st.st_ino), V::Int((int64_t)st.st_dev), V::Int((int64_t)st.st_nlink), V::Int((int64_t)st.st_uid), V::Int((int64_t)st.st_gid), V::Int((int64_t)st.st_size), V::Flt((double)st.st_atime), V::Flt((double)st.st_mtime), V::Flt((double)st.st_ctime)}); });
     mfn(m, "stat", FN {
         std::string p = to_str(a[0]); bool follow = truth(a[1]); std::error_code e; bool link = !follow && fs::is_symlink(upath(p), e);
 #ifdef _WIN32
@@ -573,7 +618,7 @@ static V mod_os() {
     mfn(m, "utime", FN { std::error_code e; auto now = fs::file_time_type::clock::now(); if (!a[1].none()) now += std::chrono::duration_cast<fs::file_time_type::duration>(std::chrono::duration<double>(num(a[1]) - std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count())); fs::last_write_time(upath(to_str(a[0])), now, e); if (e) fs_err(e, to_str(a[0])); return V::Nil(); });
     mfn(m, "symlink", FN { std::error_code e; if (truth(a[2])) fs::create_directory_symlink(upath(to_str(a[0])), upath(to_str(a[1])), e); else fs::create_symlink(upath(to_str(a[0])), upath(to_str(a[1])), e); if (e) fs_err(e, to_str(a[0])); return V::Nil(); });
     mfn(m, "readlink", FN { std::error_code e; auto p = fs::read_symlink(upath(to_str(a[0])), e); if (e) fs_err(e, to_str(a[0])); return str(pathstr(p)); });
-    mfn(m, "system", FN { std::fflush(stdout); return V::Int(std::system(S(a[0]).c_str())); }); mfn(m, "_exit", FN { std::_Exit((int)index_of(a[0])); return V::Nil(); });
+    mfn(m, "system", FN { std::fflush(stdout); sync_env(); return V::Int(std::system(S(a[0]).c_str())); }); mfn(m, "_exit", FN { std::_Exit((int)index_of(a[0])); return V::Nil(); });
     mfn(m, "urandom", FN { static std::random_device rd; std::string r; for (int64_t i = 0, n = index_of(a[0]); i < n; ++i) r += (char)rd(); return V(new BytesObj(r)); });
 #ifdef _WIN32
     mfn(m, "getpid", FN { return V::Int((int64_t)GetCurrentProcessId()); });
@@ -627,6 +672,28 @@ V native_module(const char* n) {
     static std::unordered_map<std::string, V>* c = new std::unordered_map<std::string, V>(); std::string s = n; auto it = c->find(s); if (it != c->end()) return it->second;
     V m; if (s == "math") m = mod_math(); else if (s == "sys") m = mod_sys(); else if (s == "_time") m = mod_time(); else if (s == "_viper") m = mod_viper(); else if (s == "builtins") m = mod_builtins(); else if (s == "_os") m = mod_os(); else if (s == "_random") m = mod_random(); else if (s == "_re") m = mod_re(); else if (s == "_hash") m = mod_hash(); else if (natives().count(s)) m = natives()[s](); (*c)[s] = m; if (s[0] != '_') add_module(m); return m;
 }
+static std::string exe_path() {
+#ifdef _WIN32
+    std::wstring w(32768, 0); w.resize(GetModuleFileNameW(nullptr, &w[0], (DWORD)w.size())); return pathstr(std::filesystem::path(w));
+#else
+    std::error_code e; return pathstr(std::filesystem::read_symlink("/proc/self/exe", e));
+#endif
+}
+static void sync_env() {
+    static std::map<std::string, std::string> now; static bool first = true; std::map<std::string, std::string> want; std::vector<V> it = to_vec(env_dict); for (auto& k : it) want[to_str(k)] = to_str(*env_dict.as<DictObj>()->get(k));
+    auto set = [](const std::string& k, const std::string* v) {
+#ifdef _WIN32
+        _wputenv_s(upath(k).c_str(), v ? upath(*v).c_str() : L"");
+#else
+        if (v) setenv(k.c_str(), v->c_str(), 1); else unsetenv(k.c_str());
+#endif
+    };
+    if (first) { first = false; for (auto& p : want) set(p.first, &p.second); } else { for (auto& p : now) if (!want.count(p.first)) set(p.first, nullptr); for (auto& p : want) { auto f = now.find(p.first); if (f == now.end() || f->second != p.second) set(p.first, &p.second); } }
+    now = want;
+}
+#ifdef _WIN32
+extern "C" int __cdecl __wgetmainargs(int*, wchar_t***, wchar_t***, int, int*);     // the arguments as Unicode
+#endif
 void rt_init(int argc, char** argv) {
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_TEXT); SetConsoleOutputCP(65001); SetConsoleCP(65001);
@@ -634,7 +701,13 @@ void rt_init(int argc, char** argv) {
     std::setlocale(LC_CTYPE, ""); std::setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
     init_builtins(); init_str(); init_coll(); init_dunders();
     auto f = [](FILE* p, const char* n, bool w) { auto o = new FileObj(p, n, w ? "w" : "r"); o->std_ = true; o->rd = !w; o->wr = w; return V(o); }; py_stdout = f(stdout, "<stdout>", true); py_stderr = f(stderr, "<stderr>", true); py_stdin = f(stdin, "<stdin>", false);
-    std::vector<V> av; for (int i = 0; i < argc; ++i) av.push_back(str(argv[i])); py_argv = list(av);
+    std::vector<V> av;
+#ifdef _WIN32
+    (void)argv; (void)argc; int n = 0, info = 0; wchar_t **w = nullptr, **we = nullptr; __wgetmainargs(&n, &w, &we, 0, &info); for (int i = 0; i < n; ++i) av.push_back(str(pathstr(std::filesystem::path(w[i]))));
+#else
+    for (int i = 0; i < argc; ++i) av.push_back(str(argv[i]));
+#endif
+    py_argv = list(av);
 }
 static int body_guard(void (*body)(), const std::vector<const char*>& files) {
     int rc = 0;

@@ -28,7 +28,9 @@
 #undef min
 #undef max
 #else
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <unistd.h>
 extern char** environ;
 #endif

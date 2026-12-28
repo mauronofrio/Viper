@@ -1,0 +1,78 @@
+// _proc: processes and pipes. pylib/_winapi.py, msvcrt.py and _viper_pipe.py build the modules that subprocess needs.
+#include "viper_ext.hpp"
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#include <conio.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/locking.h>
+#else
+#include <unistd.h>
+#define _read read
+#define _write write
+#define _close close
+#endif
+namespace vp {
+using namespace ext;
+#define FN [](const Args& a) -> V
+// Reads a pipe to its end in the background, so the other pipes of the process cannot block. The thread touches no Python object.
+struct Drain { std::mutex m; std::condition_variable cv; std::string s; bool done = false; };
+typedef std::shared_ptr<Drain>* DrainRef;
+static void drain(std::shared_ptr<Drain> d, int fd) {
+    std::unique_ptr<char[]> b(new char[65536]); for (;;) { int n = (int)_read(fd, b.get(), 65536); std::lock_guard<std::mutex> l(d->m); if (n <= 0) break; d->s.append(b.get(), n); }
+    { std::lock_guard<std::mutex> l(d->m); d->done = true; } d->cv.notify_all();
+}
+#ifdef _WIN32
+static HANDLE hv(const V& v) { return (HANDLE)(intptr_t)integer(v); }
+static V vh(HANDLE h) { return V::Int((int64_t)(intptr_t)h); }
+static std::wstring wide(const V& v) { std::string s = data(v); int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0); std::wstring w(n, 0); MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n); if (w.find(L'\0') != std::wstring::npos) raise(E_ValueError, "embedded null character"); return w; }
+// Failures are (code, errno, message) for the Python side, that raises the OSError.
+static V failure() {
+    DWORD e = GetLastError(); wchar_t w[512]; DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, e, 0, w, 512, nullptr); while (n && (w[n - 1] <= L' ' || w[n - 1] == L'.')) --n;
+    char b[2048]; int k = WideCharToMultiByte(CP_UTF8, 0, w, (int)n, b, sizeof b, nullptr, nullptr); int err = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME || e == ERROR_BAD_PATHNAME || e == ERROR_DIRECTORY ? 2 : e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION ? 13 : e == ERROR_INVALID_HANDLE ? 9 : e == ERROR_BAD_EXE_FORMAT ? 8 : e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA ? 32 : 22;
+    if (e == ERROR_DIRECTORY) err = 20; if (e == ERROR_INVALID_NAME || e == ERROR_FILENAME_EXCED_RANGE) err = e == ERROR_INVALID_NAME ? 22 : 2;
+    return tuple({V::Int((int64_t)e), V::Int(err), str(std::string(b, k))});
+}
+static V create(const Args& a) {     // executable, command line, inherit, flags, environment, directory, startup info
+    std::wstring app, cmd, dir, env; bool has_app = !a[0].none(), has_cmd = !a[1].none(), has_dir = !a[5].none(); if (has_app) app = wide(a[0]); if (has_cmd) cmd = wide(a[1]); if (has_dir) dir = wide(a[5]);
+    if (!a[4].none()) { for (auto& kv : to_vec(a[4])) env += wide(kv) + L'\0'; if (env.empty()) env += L'\0'; env += L'\0'; }
+    STARTUPINFOEXW si{}; si.StartupInfo.cb = sizeof si; auto s = to_vec(a[6]); si.StartupInfo.dwFlags = (DWORD)integer(s[0]); si.StartupInfo.hStdInput = hv(s[1]); si.StartupInfo.hStdOutput = hv(s[2]); si.StartupInfo.hStdError = hv(s[3]); si.StartupInfo.wShowWindow = (WORD)integer(s[4]);
+    std::vector<HANDLE> hs; for (auto& h : to_vec(s[5])) hs.push_back(hv(h)); std::vector<char> room; DWORD flags = (DWORD)integer(a[3]) | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT; bool inherit = truth(a[2]);
+    if (!hs.empty()) { SIZE_T n = 0; InitializeProcThreadAttributeList(nullptr, 1, 0, &n); room.resize(n); si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)room.data(); if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &n) || !UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, hs.data(), hs.size() * sizeof(HANDLE), nullptr, nullptr)) return failure(); }
+    PROCESS_INFORMATION pi{}; int ok = CreateProcessW(has_app ? app.c_str() : nullptr, has_cmd ? &cmd[0] : nullptr, nullptr, nullptr, inherit, flags, a[4].none() ? nullptr : &env[0], has_dir ? dir.c_str() : nullptr, &si.StartupInfo, &pi);
+    V r = ok ? tuple({vh(pi.hProcess), vh(pi.hThread), V::Int((int64_t)pi.dwProcessId), V::Int((int64_t)pi.dwThreadId)}) : failure(); if (si.lpAttributeList) DeleteProcThreadAttributeList(si.lpAttributeList); return r;
+}
+#endif
+V mod_proc() {
+    V m = new_module("_proc", {});
+    def(m, "read", FN { int64_t n = integer(a[1]); std::string s((size_t)std::min<int64_t>(n, 1 << 20), 0); int k = (int)_read((int)integer(a[0]), &s[0], (unsigned)s.size()); if (k < 0) os_error(errno); s.resize(k); return bytes(s); });
+    def(m, "write", FN { std::string s = data(a[1]); int k = (int)_write((int)integer(a[0]), s.data(), (unsigned)std::min<size_t>(s.size(), 1 << 20)); if (k < 0) os_error(errno); return V::Int(k); });
+    def(m, "close", FN { if (_close((int)integer(a[0]))) os_error(errno); return V::Nil(); });
+    def(m, "drain", FN { auto d = std::make_shared<Drain>(); std::thread(drain, d, (int)integer(a[0])).detach(); return handle<DrainRef>(new std::shared_ptr<Drain>(d), [](DrainRef p) { delete p; }); });
+    def(m, "drained", FN { auto d = *get<DrainRef>(a[0]); Deadline t(a[1]); std::unique_lock<std::mutex> l(d->m); if (t.forever) d->cv.wait(l, [&] { return d->done; }); else d->cv.wait_until(l, t.t, [&] { return d->done; }); return V::Bool(d->done); });
+    def(m, "take", FN { auto d = *get<DrainRef>(a[0]); std::unique_lock<std::mutex> l(d->m); d->cv.wait(l, [&] { return d->done; }); size_t n = (size_t)integer(a[1]); std::string s = d->s.substr(0, n); d->s.erase(0, n); return bytes(s); });
+#ifdef _WIN32
+    def(m, "create", create);
+    def(m, "pipe", FN { HANDLE r, w; if (!CreatePipe(&r, &w, nullptr, 0)) return failure(); return tuple({vh(r), vh(w)}); });
+    def(m, "close_handle", FN { return CloseHandle(hv(a[0])) ? V::Nil() : failure(); });
+    def(m, "duplicate", FN { HANDLE r; if (!DuplicateHandle(hv(a[0]), hv(a[1]), hv(a[2]), &r, (DWORD)integer(a[3]), truth(a[4]), (DWORD)integer(a[5]))) return failure(); return vh(r); });
+    def(m, "std_handle", FN { HANDLE h = GetStdHandle((DWORD)integer(a[0])); return h ? vh(h) : V::Nil(); });
+    def(m, "file_type", FN { return V::Int((int64_t)GetFileType(hv(a[0]))); });
+    def(m, "wait", FN { return V::Int((int64_t)WaitForSingleObject(hv(a[0]), (DWORD)integer(a[1]))); });
+    def(m, "exit_code", FN { DWORD c; if (!GetExitCodeProcess(hv(a[0]), &c)) return failure(); return V::Int((int64_t)c); });
+    def(m, "terminate", FN { return TerminateProcess(hv(a[0]), (UINT)integer(a[1])) ? V::Nil() : failure(); });
+    def(m, "open_osfhandle", FN { int fd = _open_osfhandle((intptr_t)integer(a[0]), (int)integer(a[1]) | _O_BINARY); if (fd < 0) os_error(errno); return V::Int(fd); });
+    def(m, "get_osfhandle", FN { intptr_t h = _get_osfhandle((int)integer(a[0])); if (h == -1 || h == -2) os_error(EBADF); return V::Int((int64_t)h); });
+    def(m, "setmode", FN { int r = _setmode((int)integer(a[0]), (int)integer(a[1])); if (r < 0) os_error(errno); return V::Int(r); });
+    def(m, "locking", FN { if (_locking((int)integer(a[0]), (int)integer(a[1]), (long)integer(a[2]))) os_error(errno); return V::Nil(); });
+    def(m, "kbhit", FN { return V::Bool(_kbhit()); });
+    def(m, "getch", FN { std::fflush(stdout); int c = truth(a[0]) ? _getwche() : _getwch(); return V::Int(c); });
+    def(m, "putch", FN { std::wstring w = wide(a[0]); for (wchar_t c : w) _putwch(c); return V::Nil(); });
+#endif
+    return m;
+}
+}

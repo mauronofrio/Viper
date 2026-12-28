@@ -1,6 +1,6 @@
 import sys
 import _viper
-from _os import name, sep, linesep, environ, getcwd, chdir, cpu_count
+from _os import name, sep, linesep, getcwd, chdir, cpu_count
 import _os
 
 curdir, pardir, extsep = ".", "..", "."
@@ -8,6 +8,11 @@ altsep, pathsep, devnull, defpath = ("/", ";", "nul", ".;C:\\bin") if name == "n
 F_OK, X_OK, W_OK, R_OK = 0, 1, 2, 4
 SEEK_SET, SEEK_CUR, SEEK_END = 0, 1, 2
 O_RDONLY, O_WRONLY, O_RDWR = 0, 1, 2
+if sys.platform == "win32":
+    O_APPEND, O_CREAT, O_TRUNC, O_EXCL, O_TEXT, O_BINARY, O_NOINHERIT = 8, 0x100, 0x200, 0x400, 0x4000, 0x8000, 0x80
+    O_TEMPORARY, O_SHORT_LIVED, O_RANDOM, O_SEQUENTIAL = 0x40, 0x1000, 0x10, 0x20
+else:
+    O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC, O_APPEND, O_NONBLOCK, O_CLOEXEC = 0o100, 0o200, 0o400, 0o1000, 0o2000, 0o4000, 0o2000000
 error = OSError
 supports_follow_symlinks = supports_fd = supports_dir_fd = supports_effective_ids = set()
 supports_bytes_environ = False
@@ -62,6 +67,8 @@ class stat_result:
 
 
 def stat(path, *, dir_fd=None, follow_symlinks=True):
+    if type(path) is int:
+        return fstat(path)
     return stat_result(_os.stat(fspath(path), follow_symlinks))
 
 
@@ -77,8 +84,86 @@ def access(path, mode, **kw):
     return not (mode & W_OK) or bool(st.st_mode & 0o200)
 
 
+class _Environ:
+    """os.environ: names are case-insensitive on Windows. The native layer hands _data to child processes."""
+
+    def __init__(self, data): self._data = data
+
+    def _key(self, k):
+        if not isinstance(k, str):
+            raise TypeError("str expected, not " + type(k).__name__)
+        return k.upper() if name == "nt" else k
+
+    def __getitem__(self, k):
+        try:
+            return self._data[self._key(k)]
+        except KeyError:
+            raise KeyError(k) from None
+
+    def __setitem__(self, k, v):
+        k = self._key(k)
+        if not isinstance(v, str):
+            raise TypeError("str expected, not " + type(v).__name__)
+        if not k or "=" in k:
+            raise ValueError("illegal environment variable name")
+        self._data[k] = v
+
+    def __delitem__(self, k):
+        try:
+            del self._data[self._key(k)]
+        except KeyError:
+            raise KeyError(k) from None
+
+    def __contains__(self, k): return isinstance(k, str) and self._key(k) in self._data
+    def __iter__(self): return iter(list(self._data))
+    def __len__(self): return len(self._data)
+    def __eq__(self, o): return dict(self.items()) == (dict(o.items()) if hasattr(o, "items") else o)
+    def __repr__(self): return "environ({" + ", ".join(f"{k!r}: {v!r}" for k, v in self._data.items()) + "})"
+    def __or__(self, o): return {**self._data, **o}
+    def __ror__(self, o): return {**o, **self._data}
+
+    def __ior__(self, o):
+        self.update(o)
+        return self
+
+    def get(self, k, default=None): return self._data.get(self._key(k), default)
+    def keys(self): return self._data.keys()
+    def values(self): return self._data.values()
+    def items(self): return self._data.items()
+    def copy(self): return dict(self._data)
+    def clear(self): self._data.clear()
+
+    def setdefault(self, k, v):
+        if k not in self:
+            self[k] = v
+        return self[k]
+
+    def pop(self, k, *default):
+        if k in self:
+            v = self[k]
+            del self[k]
+            return v
+        if default:
+            return default[0]
+        raise KeyError(k)
+
+    def popitem(self):
+        k, v = next(iter(self._data.items()))
+        del self._data[k]
+        return k, v
+
+    def update(self, other=(), **kw):
+        for k, v in (other.items() if hasattr(other, "items") else other):
+            self[k] = v
+        for k, v in kw.items():
+            self[k] = v
+
+
+environ = _Environ(_os.environ)
+
+
 def getenv(key, default=None):
-    return environ.get(key.upper() if name == "nt" else key, default)
+    return environ.get(key, default)
 
 
 def putenv(key, value):
@@ -137,6 +222,55 @@ def readlink(path, **kw):
 
 def getpid():
     return _os.getpid()
+
+
+_open = open
+
+
+def open(path, flags, mode=0o777, *, dir_fd=None): return _os.fd_open(fspath(path), flags, mode)
+def fdopen(fd, mode="r", buffering=-1, encoding=None, *args, **kwargs):
+    if not isinstance(fd, int):
+        raise TypeError(f"invalid fd type ({type(fd)}, expected integer)")
+    return _open(fd, mode, buffering, encoding, *args, **kwargs)
+def read(fd, length, /): return _os.fd_read(fd, length)
+def write(fd, data, /): return _os.fd_write(fd, data)
+def close(fd): _os.fd_close(fd)
+def pipe(): return _os.fd_pipe()
+def dup(fd, /): return _os.fd_dup(fd)
+def isatty(fd, /): return _os.fd_isatty(fd)
+def lseek(fd, position, whence, /): return _os.fd_seek(fd, position, whence)
+def fsync(fd): _os.fd_sync(fd if type(fd) is int else fd.fileno())
+def ftruncate(fd, length, /): _os.fd_truncate(fd, length)
+def fstat(fd): return stat_result(_os.fd_stat(fd))
+
+
+def popen(cmd, mode="r", buffering=-1):
+    import subprocess
+    if not isinstance(cmd, str):
+        raise TypeError(f"invalid cmd type ({type(cmd)}, expected string)")
+    if mode not in ("r", "w"):
+        raise ValueError(f"invalid mode {mode!r}")
+    if mode == "r":
+        p = subprocess.Popen(cmd, shell=True, text=True, stdout=subprocess.PIPE, bufsize=buffering)
+        return _Popened(p.stdout, p)
+    p = subprocess.Popen(cmd, shell=True, text=True, stdin=subprocess.PIPE, bufsize=buffering)
+    return _Popened(p.stdin, p)
+
+
+class _Popened:
+    """The stream of os.popen: closing it waits for the command."""
+
+    def __init__(self, stream, proc): self._stream, self._proc = stream, proc
+
+    def close(self):
+        self._stream.close()
+        r = self._proc.wait()
+        return None if r == 0 else r if name == "nt" else r << 8
+
+    def __enter__(self): return self
+    def __exit__(self, *a): self.close()
+    def __getattr__(self, k): return getattr(self._stream, k)
+    def __iter__(self): return iter(self._stream)
 
 
 def system(command):

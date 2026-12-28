@@ -53,8 +53,9 @@ package. Nothing is installed in your Python.
 - **Standard library**: `socket`, `ssl`, `http.client`, `zlib`, `json`,
   `re`, `datetime`, `decimal`, `pathlib`, `argparse`, `logging`, `csv`, `dataclasses`, `typing`, `enum`,
   `collections`, `itertools`, `functools`, `random`, `hashlib`, `xml.etree` and many more.
-- `sqlite3` works through the SQLite library already in Windows 10 and later (`libsqlite3` on Linux); authorizers, tracing, blobs and window functions written in Python are missing;
-- **Do not work**: `subprocess`, `ctypes` and whatever else needs a C extension missing from `pylib/`;
+- `sqlite3` works through the SQLite library already in Windows 10 and later (`libsqlite3` on Linux); authorizers, tracing, blobs and window functions written in Python are missing.
+- `subprocess` and `os.popen` work on Windows only, for now.
+- **Do not work**: `ctypes` and whatever else needs a C extension missing from `pylib/`;
   `attrs` and `jinja2`, which write Python code at run time. If a library imports an unsupported module, the program is built with
   a warning and gets an `ImportError` only if it uses it.
 
