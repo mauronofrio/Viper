@@ -142,6 +142,13 @@ V mod_accel() {
     def(m, "json_string", FN { Reader r{unwrapped(a[0]).as<StrObj>()->s, truth(a[2]), V::Nil(), V::Nil(), V::Nil(), V::Nil(), V::Nil(), a[3]}; size_t i = offset(r.s, integer(a[1])); std::string t = r.text(i); return tuple({str(t), V::Int(r.index(i))}); });
     def(m, "json_quote", FN { const V& s = unwrapped(a[0]); if (!s.is(K_STR)) raise(E_TypeError, "first argument must be a string, not " + to_str(getattr(type_of(a[0]), intern("__name__")))); std::string o; quote(o, s.as<StrObj>()->s, truth(a[1])); return str(o); });
     def(m, "json_write", FN { Writer w{a[1], a[2], a[3], data(a[4]), data(a[5]), truth(a[6]), truth(a[7]), truth(a[8]), (int)integer(a[9]), a[10]}; w.value(a[0]); return str(w.o); });
+    def(m, "escape", FN {                          // (text, 0 | 1 html.escape with quotes | 2 markupsafe)
+        const V& v = unwrapped(a[0]); const std::string s = data(v); int64_t mode = integer(a[1]); std::string o; size_t from = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            const char* r; switch (s[i]) { case '&': r = "&amp;"; break; case '<': r = "&lt;"; break; case '>': r = "&gt;"; break; case '"': r = mode == 0 ? nullptr : mode == 1 ? "&quot;" : "&#34;"; break; case '\'': r = mode == 0 ? nullptr : mode == 1 ? "&#x27;" : "&#39;"; break; default: continue; }
+            if (r) { o.append(s, from, i - from); o += r; from = i + 1; }
+        }
+        if (!from) return v; o.append(s, from, std::string::npos); return str(std::move(o)); });
     def(m, "b64_encode", FN {
         std::string s = data(a[0]), o; o.reserve(s.size() / 3 * 4 + 5); const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; auto p = (const unsigned char*)s.data(); size_t n = s.size(), i = 0;
         for (; i + 2 < n; i += 3) { uint32_t w = p[i] << 16 | p[i + 1] << 8 | p[i + 2]; char t[4] = {T[w >> 18], T[w >> 12 & 63], T[w >> 6 & 63], T[w & 63]}; o.append(t, 4); }

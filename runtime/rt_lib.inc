@@ -100,8 +100,9 @@ static V reduce_of(const V& v, int64_t proto) {              // object.__reduce_
     if (uw(v).is(K_DEQUE)) return native_method(uw(v), intern("__reduce__"))(Args{&v, 1, nullptr});
     need_reducer(); return callv(reduce_fn, v, V::Int(proto), V::Bool(v.is(K_INST) || is_num(v) || v.is(K_STR) || v.is(K_BYTES) || v.is(K_TUPLE) || v.is(K_LIST) || v.is(K_DICT) || v.is(K_CPLX)));
 }
+static std::unordered_map<std::string, ClassObj*>& iter_classes() { static auto* m = new std::unordered_map<std::string, ClassObj*>(); return *m; }
 static ClassObj* iter_class(const char* n) {                 // the classes of iterators, made when first asked for
-    static std::unordered_map<std::string, ClassObj*> m; auto& c = m[n]; if (c) return c; std::string s = n; size_t d = s.rfind('.'); auto b = builtins().find(s); if (b != builtins().end() && b->second.is(K_CLASS)) return c = b->second.as<ClassObj>();
+    auto& c = iter_classes()[n]; if (c) return c; std::string s = n; size_t d = s.rfind('.'); auto b = builtins().find(s); if (b != builtins().end() && b->second.is(K_CLASS)) return c = b->second.as<ClassObj>();
     c = mkcls(s.substr(d == std::string::npos ? 0 : d + 1).c_str(), {V(C_object)}, K_ITER, [](const Args&) -> V { raise(E_TypeError, "cannot create instances of this iterator type"); return V(); }); if (d != std::string::npos) c->module = str(s.substr(0, d)); return c;
 }
 static V minmax(const Args& a, bool mx) {
@@ -648,8 +649,24 @@ static V code_object(const char* file, const char* qual, int line, const FuncInf
 static const V& inner_type(int i) { static V t[3]; if (!t[0].set()) { V O(C_object); const char* N[] = {"code", "traceback", "frame"}; for (int k = 0; k < 3; ++k) { auto c = mkcls(N[k], {O}, K_NONOBJ, nullptr); c->module = str("builtins"); t[k] = V(c); } } return t[i]; }
 static ClassObj* C_modict;                             // the live dictionary of a module
 static const V& cell_type();
+struct ChainIter : IterObj {                                          // itertools.chain
+    V src; std::optional<ForIter> cur; explicit ChainIter(const V& s) : src(s) { tname = "itertools.chain"; gc_track(this); }
+    void gc_visit(const Visitor& g) override { g(src); if (cur) g(cur->src); }
+    bool next(V& o) override {
+        for (;;) {
+            if (cur) { V keep(this); if (cur->next(o)) return true; cur.reset(); }
+            if (!src.set()) return false; V s = src, x; struct Drop { V& v; bool on = true; ~Drop() { if (on) v = V(); } } drop{src};       // an error ends it, as in CPython
+            if (!iter_next(s, x)) return false; ForIter f(x); drop.on = false; cur.emplace(std::move(f));
+        }
+    }
+};
+static V chain_class() {
+    static V c; if (c.set()) return c; auto k = mkcls("chain", {V(C_object)}, K_ITER, FN { a.nokw("chain"); return V(new ChainIter(iter(tuple(std::vector<V>(a.a, a.a + a.n))))); });
+    c = V(k); k->module = str("itertools"); iter_classes()["itertools.chain"] = k; auto f = new NativeObj("from_iterable", FN { a.need(2, 2, "from_iterable"); a.nokw("from_iterable"); V r = callv(a[0]); uw(r).as<ChainIter>()->src = iter(a[1]); return r; }); f->meth = true;
+    k->attrs.put(intern("from_iterable"), V(new WrapObj(K_CLASSM, V(f)))); ++class_ver; return c;
+}
 static V mod_viper() {                                                 // hooks for pylib
-    V m = new_module("_viper", {});
+    V m = new_module("_viper", {}); m.as<ModuleObj>()->attrs.put(intern("chain"), chain_class());
     mfn(m, "isinst", FN { return V::Bool(issub(class_of(a[0]), a[1].as<ClassObj>())); }); mfn(m, "issub", FN { return V::Bool(issub(a[0].as<ClassObj>(), a[1].as<ClassObj>())); });
     mfn(m, "abc_check", FN { if (!a[1].is(K_CLASS)) raise(E_TypeError, "issubclass() arg 1 must be a class"); return V::Bool(abc_check(a[0].as<ClassObj>(), a[1])); });
     mfn(m, "new_code", FN { static std::deque<std::string> keep; keep.push_back(to_str(a[0])); keep.push_back(to_str(a[1])); return code_object(keep[keep.size() - 2].c_str(), keep.back().c_str(), (int)index_of(a[2]), nullptr); });

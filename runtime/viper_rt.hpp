@@ -41,9 +41,12 @@ struct Obj {
     static inline void gc_untrack(Obj* o);
 };
 void destroy(Obj* o);
-extern Obj** gc_tab; extern uint32_t gc_n, gc_lim; void gc_full();
+extern Obj** gc_tab; extern uint32_t gc_n, gc_lim, gc_old; void gc_full();      // from gc_old on: objects made since the last collection
 inline void gc_track(Obj* o) { if (__builtin_expect(gc_n >= gc_lim, 0)) gc_full(); gc_tab[gc_n] = o; o->gc = gc_n++; }
-inline void gc_untrack(Obj* o) { Obj* last = gc_tab[--gc_n]; gc_tab[o->gc] = last; last->gc = o->gc; o->gc = 0; }
+inline void gc_untrack(Obj* o) {                  // the last object of its part takes its place
+    uint32_t i = o->gc; if (i < gc_old) { Obj* x = gc_tab[--gc_old]; gc_tab[i] = x; x->gc = i; i = gc_old; }
+    if (i != --gc_n) { Obj* x = gc_tab[gc_n]; gc_tab[i] = x; x->gc = i; } o->gc = 0;
+}
 void Obj::gc_untrack(Obj* o) { vp::gc_untrack(o); }
 
 struct V {
@@ -86,7 +89,8 @@ struct Args {
     const V& operator[](int i) const { return a[i]; }
     V kwget(const char* name) const;               // UNDEF if absent
     V opt(int i, const char* name) const;          // positional or keyword
-    void need(int lo, int hi, const char* fname) const;
+    __attribute__((always_inline)) void need(int lo, int hi, const char* fname) const { if (__builtin_expect(n < lo || (hi >= 0 && n > hi), 0)) bad_count(lo, hi, fname); }
+    [[noreturn]] void bad_count(int lo, int hi, const char* fname) const;
     void nokw(const char* fname) const;
 };
 typedef V (*NF)(const Args&);
@@ -158,10 +162,12 @@ struct Cell {
     void drop() { if (--p->rc == 0) delete p; }
 };
 struct AttrMap {                                   // small, insertion ordered
-    std::vector<std::pair<int, V>> v;
+    std::vector<std::pair<int, V>> v;              // new entries only through add()
+    uint64_t seen = 0;                             // one bit for every id that was ever in v: most questions are about names that are not there
     V d;                                           // set once __dict__ is taken: then the dict holds the attributes
-    V* get(int id) { if (__builtin_expect(d.set(), 0)) return live_get(id); for (auto& e : v) if (e.first == id) return &e.second; return nullptr; }
-    void put(int id, const V& x) { if (__builtin_expect(d.set(), 0)) live_put(id, x); else if (V* p = get(id)) *p = x; else v.emplace_back(id, x); }
+    V* get(int id) { if (__builtin_expect(d.set(), 0)) return live_get(id); if (!(seen >> (id & 63) & 1)) return nullptr; for (auto& e : v) if (e.first == id) return &e.second; return nullptr; }
+    void add(int id, const V& x) { v.emplace_back(id, x); seen |= uint64_t(1) << (id & 63); }      // id is not there
+    void put(int id, const V& x) { if (__builtin_expect(d.set(), 0)) live_put(id, x); else if (V* p = get(id)) *p = x; else add(id, x); }
     V* live_get(int id); void live_put(int id, const V& x); bool live_erase(int id);
     const V& live();                               // the object's __dict__
     void drop() { std::vector<std::pair<int, V>> old; old.swap(v); V x = std::move(d); d = V(); }
@@ -210,8 +216,10 @@ struct ClassObj : Obj {
     void gc_visit(const Visitor& g) override { g(bases); g(attrs); for (auto& e : cache) g(e.second); g(meta); g(module); }
     void gc_clear() override { std::unordered_map<int, V> old; old.swap(cache); cache_ver = -1; for (auto& f : fast) f = Fast(); core_.ver = -1; attrs.drop(); }      // the bases stay: `mro` needs them
     ~ClassObj() override { auto& v = all(); for (size_t i = v.size(); i--;) if (v[i] == this) { v.erase(v.begin() + i); break; } }
-    const V* lookup(int id);
-    struct Core { int64_t ver = -1; const V *init, *neu, *del, *seta; bool abs; } core_;   // what creating and dropping instances needs
+    __attribute__((always_inline)) const V* lookup(int id) { Fast& q = fast[id & 63]; return __builtin_expect(q.id == id && cache_ver == class_ver, 1) ? q.p : lookup_slow(id); }
+    const V* lookup_slow(int id);
+    struct Core { int64_t ver = -1; const V *init, *neu, *del, *seta, *hash; bool abs; char hashed; } core_;   // what creating, dropping and hashing instances needs; hashed: see fill_core
+    struct Miss { int id = -1; int64_t ver = -1; } miss[32];       // names that neither the class nor __getattr__ nor object know: see try_getattr
     const Core& core() { if (__builtin_expect(core_.ver != class_ver, 0)) fill_core(); return core_; }
     void fill_core();
     bool subof(const ClassObj* c) const { for (auto m : mro) if (m == c) return true; return false; }
@@ -348,7 +356,8 @@ std::string to_str(const V& v);
 std::string repr(const V& v);
 std::string format(const V& v, const std::string& spec);
 V fstr(std::initializer_list<V> parts);
-int64_t hash(const V& v);
+int64_t hash_slow(const V& v);
+inline int64_t hash(const V& v) { if (v.is(K_STR) && v.as<StrObj>()->hashed) return v.as<StrObj>()->h; return hash_slow(v); }
 bool eq(const V& a, const V& b);
 bool is_(const V& a, const V& b);
 int64_t len(const V& v);
@@ -447,6 +456,7 @@ inline V* site_hit(const V& o, int id, const Site& s) {
 inline V getattr(const V& o, int id, Site& s) { if (V* p = site_hit(o, id, s)) return *p; return getattr_miss(o, id, s); }
 inline void setattr(const V& o, int id, const V& v, Site& s) { if (V* p = site_hit(o, id, s)) { V old = v; std::swap(*p, old); return; } setattr_miss(o, id, v, s); }
 bool try_getattr(const V& o, int id, V& out);
+int name_id(const V& s);                          // of the name of an attribute; TypeError if it is not a str
 void delattr(const V& o, int id);
 
 // ---------- iteration ----------

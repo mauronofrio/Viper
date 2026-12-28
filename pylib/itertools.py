@@ -1,23 +1,4 @@
-class chain:
-    def __init__(self, *iterables):
-        self._it = _chain(iterables)
-
-    @classmethod
-    def from_iterable(cls, iterables):
-        r = cls()
-        r._it = _chain(iterables)
-        return r
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        return next(self._it)
-
-
-def _chain(iterables):
-    for it in iterables:
-        yield from it
+from _viper import chain
 
 
 class count:

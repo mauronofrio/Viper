@@ -1,21 +1,12 @@
 """Context variables. Every thread starts with an empty context."""
 from collections.abc import Mapping as _Mapping
 
+import _lock
 import _thread
 
 _none = object()
-_current = {}                   # thread -> context
-
-
-def _context():
-    me = _thread.get_ident()
-    c = _current.get(me)
-    if c is None:
-        c = _current[me] = Context()
-    return c
-
-
-_thread._at_end.append(lambda: _current.pop(_thread.get_ident(), None))
+_context = _lock.context        # the one of this thread
+_thread._at_end.append(_lock.drop_context)
 
 
 class Token:
@@ -77,12 +68,12 @@ class Context(_Mapping):
     def run(self, f, /, *args, **kwargs):
         if self._entered:
             raise RuntimeError(f"cannot enter context: {self!r} is already entered")
-        me = _thread.get_ident()
-        old, _current[me], self._entered = _context(), self, True
+        old, self._entered = _lock.swap_context(self), True
         try:
             return f(*args, **kwargs)
         finally:
-            _current[me], self._entered = old, False
+            _lock.swap_context(old)
+            self._entered = False
 
     def copy(self):
         c = Context()
@@ -94,7 +85,7 @@ class Context(_Mapping):
     def __iter__(self): return iter(self._data)
     def __len__(self): return len(self._data)
     def __hash__(self): return object.__hash__(self)
-    def __repr__(self): return f"<Context object at 0x{id(self):016X}>"
+    def __repr__(self): return f"<_contextvars.Context object at 0x{id(self):016X}>"
 
 
 def _check(var):
@@ -104,3 +95,8 @@ def _check(var):
 
 
 def copy_context(): return _context().copy()
+
+
+_lock.setup_context(Context, ContextVar)
+for _c in (Context, ContextVar, Token):
+    _c.__module__ = "_contextvars"

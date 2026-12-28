@@ -78,7 +78,7 @@ static void dec_wide(Dec& d, const std::string& s, int w, bool big, int64_t p) {
 }
 struct Hook { V enc, dec; std::string name; };
 static std::unordered_map<std::string, Hook>& hooks() { static auto* m = new std::unordered_map<std::string, Hook>(); return *m; }
-static std::string enc_key(const std::string& n) { std::string s; for (char c : n) if (c != '-' && c != '_' && c != ' ') s += (char)std::tolower((unsigned char)c); return s; }
+static std::string enc_key(const std::string& n) { std::string s; for (char c : n) if (c != '-' && c != '_' && c != ' ') s += c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; return s; }
 static const Charmap* charmap(const std::string& key) { auto lo = std::lower_bound(std::begin(CHARMAP_NAMES), std::end(CHARMAP_NAMES), key, [](const CharmapName& a, const std::string& k) { return k.compare(a.name) > 0; }); return lo != std::end(CHARMAP_NAMES) && key == lo->name ? &CHARMAPS[lo->index] : nullptr; }
 // Canonical names of the native encodings; "" if `n` is not one of them.
 static std::string enc_native(const std::string& k) {
@@ -117,7 +117,11 @@ static std::string enc_escape(const std::string& s, bool raw) {
     }
     return out;
 }
+// The usual spellings of the encodings where ASCII text stays as it is.
+static bool ascii_based(const std::string& e) { for (auto x : {"utf-8", "latin1", "ascii", "utf8", "latin-1", "UTF-8", "iso-8859-1"}) if (e == x) return true; return false; }
+static bool all_ascii(const std::string& s) { const char* p = s.data(); size_t n = s.size(), i = 0; uint64_t w; for (; i + 8 <= n; i += 8) { std::memcpy(&w, p + i, 8); if (w & 0x8080808080808080ull) return false; } for (; i < n; ++i) if (p[i] & 0x80) return false; return true; }
 static V codec_decode(const V& b, const std::string& enc, const std::string& er) {
+    if (const auto& t = b.as<BytesObj>()->s; ascii_based(enc) && all_ascii(t)) return str(t);
     std::string k = enc_key(enc), n = enc_native(k); const std::string s = b.as<BytesObj>()->s; Dec d{n, b, er, {}};
     for (;;) try {
     if (n == "utf-8") { bool ok = true; for (char c : s) if (c & 0x80) { ok = false; break; } if (ok) return str(s); dec_utf8(d, s); }
@@ -137,6 +141,7 @@ static V codec_decode(const V& b, const std::string& enc, const std::string& er)
     } catch (Resume& r) { d.at = r.at; }
 }
 static V codec_encode(const V& v, const std::string& enc, const std::string& er) {
+    if (v.is(K_STR) && v.as<StrObj>()->ascii() && ascii_based(enc)) return bytes(v.as<StrObj>()->s);
     std::string k = enc_key(enc), n = enc_native(k); const std::string& s = S(v); std::string out, name = n; const char* why = "";
     if (n == "utf-8" || n == "utf-8-sig") { std::string pre = n == "utf-8" ? "" : "\xef\xbb\xbf"; bool bad = false; for (size_t p = s.find('\xed'); p != std::string::npos && !bad; p = s.find('\xed', p + 1)) bad = p + 1 < s.size() && (unsigned char)s[p + 1] >= 0xA0; if (!bad || er == "surrogatepass") return bytes(pre + s); out = pre; name = "utf-8"; }
     if (n == "unicode-escape" || n == "raw-unicode-escape") return bytes(enc_escape(s, n[0] == 'r'));

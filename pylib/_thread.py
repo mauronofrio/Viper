@@ -30,19 +30,15 @@ def _seconds(blocking, timeout):
 
 
 class lock:
+    # acquire, release, __enter__ and __exit__ are in ext_thread.cpp; these take over when they would have to wait
     def __init__(self): self._l = _lock.new()
 
     def acquire(self, blocking=True, timeout=-1):
         return _lock.acquire(self._l, -1 if blocking is True and timeout == -1 else _seconds(blocking, timeout))
 
-    def release(self):
-        if not _lock.release(self._l):
-            raise RuntimeError("release unlocked lock")
-
     def locked(self): return _lock.locked(self._l)
     def _at_fork_reinit(self): self._l = _lock.new()
     def __enter__(self): return _lock.acquire(self._l, -1)
-    def __exit__(self, *a): self.release()
     def __repr__(self): return f"<{'locked' if self.locked() else 'unlocked'} _thread.lock object at 0x{id(self):016X}>"
 
 
@@ -50,47 +46,43 @@ LockType = allocate_lock = allocate = lock
 
 
 class RLock:
-    def __init__(self): self._l, self._owner, self._count = _lock.new(), 0, 0
+    # acquire, release, __enter__ and __exit__ are in ext_thread.cpp; these take over when they would have to wait
+    def __init__(self): self._l = _lock.new()
 
     def acquire(self, blocking=True, timeout=-1):
         me = _lock.ident()
-        if self._owner == me:
-            self._count += 1
+        if self._is_owned():
+            _lock.own(self._l, me, _lock.count(self._l) + 1)
             return True
         if not _lock.acquire(self._l, -1 if blocking is True and timeout == -1 else _seconds(blocking, timeout)):
             return False
-        self._owner, self._count = me, 1
+        _lock.own(self._l, me, 1)
         return True
 
-    def release(self):
-        if self._owner != _lock.ident():
-            raise RuntimeError("cannot release un-acquired lock")
-        self._count -= 1
-        if not self._count:
-            self._owner = 0
-            _lock.release(self._l)
-
-    def __enter__(self): return self.acquire()
-    def __exit__(self, *a): self.release()
-    def _is_owned(self): return self._owner == _lock.ident()
-    def _recursion_count(self): return self._count if self._is_owned() else 0
+    def __enter__(self): return RLock.acquire(self)
+    def _is_owned(self): return _lock.count(self._l) > 0 and _lock.owner(self._l) == _lock.ident()
+    def _recursion_count(self): return _lock.count(self._l) if self._is_owned() else 0
     def _at_fork_reinit(self): self.__init__()
 
     def _release_save(self):
-        if not self._count:
+        count, owner = _lock.count(self._l), _lock.owner(self._l)
+        if not count:
             raise RuntimeError("cannot release un-acquired lock")
-        state, self._owner, self._count = (self._count, self._owner), 0, 0
+        _lock.own(self._l, 0, 0)
         _lock.release(self._l)
-        return state
+        return count, owner
 
     def _acquire_restore(self, state):
         _lock.acquire(self._l, -1)
-        self._count, self._owner = state
+        _lock.own(self._l, state[1], state[0])
 
     def __repr__(self):
-        return (f"<{'locked' if self._count else 'unlocked'} _thread.RLock object owner={self._owner} "
-                f"count={self._count} at 0x{id(self):016X}>")
+        count = _lock.count(self._l)
+        return (f"<{'locked' if count else 'unlocked'} _thread.RLock object owner={_lock.owner(self._l) if count else 0} "
+                f"count={count} at 0x{id(self):016X}>")
 
+
+_lock.setup(lock, RLock)
 
 _count_running = 0
 _at_end = []                    # called by every thread when it ends

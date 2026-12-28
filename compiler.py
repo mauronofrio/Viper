@@ -5,6 +5,7 @@ in a temporary, so evaluation order, short-circuiting and `yield` behave exactly
 as in Python. Type annotations are never required and never trusted.
 """
 import ast
+import copy
 import os
 import builtins as _builtins
 import csv
@@ -100,6 +101,13 @@ class Scope:
 
     def bind(self, name):
         self.bound[name] = self.bound.get(name, 0) + 1
+
+
+class Ready(ast.expr):
+    """A value already in a C++ variable."""
+    def __init__(self, var):
+        super().__init__()
+        self.var = var
 
 
 class Unit:
@@ -469,6 +477,8 @@ REPLACED = {    # modules whose source only works with the interpreter's own imp
     "requests.packages": "from .compat import chardet\nimport urllib3, idna\nimport urllib3.exceptions, urllib3.util\n",
 }
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
+    "html": [("import re as _re\n", "import re as _re\nfrom _accel import escape as _escape\n"), ('    s = s.replace("&", "&amp;")', '    if type(s) is str:\n        return _escape(s, 1 if quote else 0)\n    s = s.replace("&", "&amp;")')],
+    "markupsafe._native": [(re.compile(r"(?s)^def _escape_inner\(.*"), "import _accel\n\n\ndef _escape_inner(s, /): return _accel.escape(s, 2)\n")],
     "collections": [(re.compile(r"    namespace = \{\n        '_tuple_new'.*?        __new__\.__defaults__ = defaults\n", re.S), """    __new__ = _nt_new(typename, field_names, defaults)
     __new__.__doc__ = f'Create new instance of {typename}({arg_list})'
 """), (re.compile(r"class _OrderedDictKeysView.*?(?=try:\n    from _collections import OrderedDict)", re.S), ""),
@@ -560,25 +570,10 @@ def _frozen_get_del_attr(cls, fields, func_builder):
 ''')],
     # Decimal has no limit on the digits of an int.
     "codeop": [("import __future__\n", "import __future__\nfrom _pyexec import _IncompleteInputError\n")],
-    "_pydecimal": [("##### Setup Specific Contexts", "_dec.setup(Decimal, Inexact, Rounded)\n##### Setup Specific Contexts"),
-                   ("    def __eq__(self, other, context=None):\n", "    def __eq__(self, other, context=None):\n        r = _dec.compare(self, other)\n        if r is not None:\n            return r == 0\n"),
-                   ("    def __lt__(self, other, context=None):\n", "    def __lt__(self, other, context=None):\n        r = _dec.compare(self, other)\n        if r is not None:\n            return r < 0\n"),
-                   ("    def __le__(self, other, context=None):\n", "    def __le__(self, other, context=None):\n        r = _dec.compare(self, other)\n        if r is not None:\n            return r <= 0\n"),
-                   ("    def __gt__(self, other, context=None):\n", "    def __gt__(self, other, context=None):\n        r = _dec.compare(self, other)\n        if r is not None:\n            return r > 0\n"),
-                   ("    def __ge__(self, other, context=None):\n", "    def __ge__(self, other, context=None):\n        r = _dec.compare(self, other)\n        if r is not None:\n            return r >= 0\n"),
-                   ("    def __add__(self, other, context=None):\n", "    def __add__(self, other, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.arith(0, self, other, context)\n        if r is not None:\n            return r\n"),
-                   ("    def __sub__(self, other, context=None):\n", "    def __sub__(self, other, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.arith(1, self, other, context)\n        if r is not None:\n            return r\n"),
-                   ("    def __mul__(self, other, context=None):\n", "    def __mul__(self, other, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.arith(2, self, other, context)\n        if r is not None:\n            return r\n"),
-                   ("    def __truediv__(self, other, context=None):\n", "    def __truediv__(self, other, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.arith(3, self, other, context)\n        if r is not None:\n            return r\n"),
-                   ("    def __neg__(self, context=None):\n", "    def __neg__(self, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.unary(1, self, context)\n        if r is not None:\n            return r\n"),
-                   ("    def __pos__(self, context=None):\n", "    def __pos__(self, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.unary(0, self, context)\n        if r is not None:\n            return r\n"),
-                   ("    def __abs__(self, round=True, context=None):\n", "    def __abs__(self, round=True, context=None):\n        if context is None:\n            context = getcontext()\n        r = _dec.unary(2, self, context) if round else None\n        if r is not None:\n            return r\n"),
-                   ("        if isinstance(value, str):\n            m = _parser(", "        if isinstance(value, str):\n            if _dec.parse(self, value):\n                return self\n            m = _parser("),
-                   ("        exp = _convert_other(exp, raiseit=True)\n\n        if context is None:\n            context = getcontext()\n        if rounding is None:\n            rounding = context.rounding\n",
-                    "        exp = _convert_other(exp, raiseit=True)\n\n        if context is None:\n            context = getcontext()\n        if rounding is None:\n            rounding = context.rounding\n        r = _dec.quantize(self, exp, rounding, context)\n        if r is not None:\n            return r\n"),
-                   ("        if self._is_special:\n            if self.is_snan():\n                raise TypeError(", "        r = _dec.hash(self)\n        if r is not None:\n            return r\n        if self._is_special:\n            if self.is_snan():\n                raise TypeError("),
-                   ("        spec = _parse_format_specifier(specifier, _localeconv=_localeconv)\n", "        if type(specifier) is str:\n            r = _dec.fixed(self, specifier, context.rounding)\n            if r is not None:\n                return r\n        spec = _parse_format_specifier(specifier, _localeconv=_localeconv)\n"),
+    "_pydecimal": [("##### crud for parsing strings", "_dec.setup(Decimal, Context, DefaultContext, _current_context_var, getcontext, Inexact, Rounded, FloatOperation, _signals)\n##### crud for parsing strings"),
                    ("        self.flags[error] = 1\n", "        self.flags[error] = True\n        if error is Overflow:                # both come with it\n            self.flags[Inexact] = self.flags[Rounded] = True\n"),
+                   ("                return (context._raise_error(DivisionByZero, 'x // 0', sign),\n                        context._raise_error(InvalidOperation, 'x % 0'))",
+                    "                r = context._raise_error(InvalidOperation, 'x % 0')\n                return (context._raise_error(DivisionByZero, 'x // 0', sign), r)"),
                    ("import math as _math", "import math as _math; import _dec; from _viper import free_str as _str, free_int as _int"),
                    (re.compile(r"\bstr\("), "_str("), (re.compile(r"\bint\("), "_int(")],
     "zoneinfo._zoneinfo": [('f"{self.__class__.__name__}(', 'f"{self.__class__.__module__}.{self.__class__.__name__}('), ("class ZoneInfo(tzinfo):\n", "class ZoneInfo(tzinfo):\n    __module__ = 'zoneinfo'\n")],
@@ -1915,6 +1910,8 @@ class Compiler:
             self.emit(f"if ({v}.set()) {d}.as<DictObj>()->put({self.const(name)}, {v});")
         return d
 
+    def x_Ready(self, n): return n.var
+
     def x_Call(self, n):
         fn, args = n.func, n.args
         plain = not n.keywords and not any(isinstance(a, ast.Starred) for a in args)
@@ -2565,12 +2562,42 @@ class Compiler:
         else:
             self.try_except(n)
 
+    def asks_attribute(self, n):
+        """The call in `try: ... getattr(object, name)` / `except AttributeError:` with a handler that cannot tell whether an exception was made."""
+        st, h = n.body[0], n.handlers[0]
+        if len(n.body) > 1 or n.orelse or h.name or not isinstance(st, (ast.Return, ast.Assign, ast.Expr)) or not isinstance(h.type, ast.Name) or h.type.id != "AttributeError":
+            return None
+        for name in ("getattr", "AttributeError"):
+            if resolve(self.scope, name) is not None or name in self.mod.scope.bound or name in self.mod.spelled:
+                return None
+        c = st.value
+        if not isinstance(c, ast.Call) or not isinstance(c.func, ast.Name) or c.func.id != "getattr" or "getattr" in self.attr_stores or len(c.args) != 2 or c.keywords or any(isinstance(a, ast.Starred) for a in c.args):
+            return None
+        b = h.body[0]
+        if len(h.body) == 1 and (isinstance(b, (ast.Pass, ast.Continue, ast.Break)) or isinstance(b, (ast.Return, ast.Assign)) and isinstance(b.value, (ast.Constant, ast.Name, type(None)))
+                                 and (isinstance(b, ast.Return) or all(isinstance(t, ast.Name) for t in b.targets))):
+            return c
+        return None
+
     def try_except(self, n):
         k = self.uid()
-        self.emit(f"V ex_{k}; int ln_{k} = 0;")
+        ask = self.asks_attribute(n)
+        self.emit(f"V ex_{k}; int ln_{k} = 0;" + (f" bool no_{k} = false;" if ask else ""))
         with self.block("try"):
-            self.nested(n.body)
+            if ask:
+                o, name = self.operands(ask.args)
+                t = f"t{self.uid()}"
+                self.emit(f"V {t}; if (!try_getattr({o}, name_id({name}), {t})) no_{k} = true;")
+                with self.block("else"):
+                    st = copy.copy(n.body[0])
+                    st.value = ast.copy_location(Ready(t), ask)
+                    self.nested([st])
+            else:
+                self.nested(n.body)
         self.emit(f"catch (PyExc& e) {{ ex_{k} = caught(e, {self.f.fn}); ln_{k} = e.line; }}")
+        if ask:
+            with self.block(f"if (no_{k})"):
+                self.nested(n.handlers[0].body)
         with self.block(f"if (ex_{k}.set())"):
             self.emit(f"ExcScope sc_{k}(ex_{k}); bool hd_{k} = false;")
             for h in n.handlers:

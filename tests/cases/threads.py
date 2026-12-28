@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, wait, TimeoutEr
 
 out = []
 def work(n, *, k=1):
-    for i in range(3): time.sleep(0.005 * n); out.append((n, i * k))
+    for i in range(3): time.sleep(0.05 * n); out.append((n, i * k))
 ts = [threading.Thread(target=work, args=(n,), kwargs={"k": 2}, name=f"w{n}") for n in range(1, 4)]
 for t in ts: t.start()
 print(all(t.is_alive() for t in ts), threading.active_count())

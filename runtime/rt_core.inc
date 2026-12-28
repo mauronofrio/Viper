@@ -18,6 +18,7 @@ static int id_of(const V& s) {
     if (!s.is(K_STR)) raise(E_TypeError, "attribute name must be string, not '" + tname(s) + "'");
     auto o = s.as<StrObj>(); if (o->id < 0) o->id = intern(o->s); return o->id;
 }
+int name_id(const V& s) { return id_of(s.is(K_INST) ? uw(s) : s); }
 
 static int64_t u8len(const std::string& s) {
     const char* p = s.data(); size_t n = s.size(), i = 0; uint64_t w;
@@ -60,9 +61,10 @@ static V r_at(const RangeObj* r, const V& i) { return add(r_start(r), mul(i, r_s
 // Checked accessors: accept subclasses of the builtin, raise TypeError for anything else.
 [[noreturn]] void bad_kind(const V& v, const char* want);
 static const V& unwrap(const V& v, Kind k, const char* want) { if (v.is(K_INST) && v.as<InstObj>()->payload.is(k)) return v.as<InstObj>()->payload; bad_kind(v, want); }
-static inline const std::string& S(const V& v) { return (__builtin_expect(v.is(K_STR), 1) ? v : unwrap(v, K_STR, "str")).as<StrObj>()->s; }
-static inline std::vector<V>& L(const V& v) { return (__builtin_expect(v.is(K_LIST), 1) ? v : unwrap(v, K_LIST, "list")).as<ListObj>()->v; }
-static inline std::vector<V>& T(const V& v) { return (__builtin_expect(v.is(K_TUPLE), 1) ? v : unwrap(v, K_TUPLE, "tuple")).as<TupleObj>()->v; }
+#define SMALL __attribute__((always_inline)) static inline       // a few instructions, everywhere: a call would cost more
+SMALL const std::string& S(const V& v) { return (__builtin_expect(v.is(K_STR), 1) ? v : unwrap(v, K_STR, "str")).as<StrObj>()->s; }
+SMALL std::vector<V>& L(const V& v) { return (__builtin_expect(v.is(K_LIST), 1) ? v : unwrap(v, K_LIST, "list")).as<ListObj>()->v; }
+SMALL std::vector<V>& T(const V& v) { return (__builtin_expect(v.is(K_TUPLE), 1) ? v : unwrap(v, K_TUPLE, "tuple")).as<TupleObj>()->v; }
 
 static void put_u8(std::string& o, uint32_t c) {
     if (c < 0x80) o += (char)c;
@@ -361,7 +363,7 @@ static int64_t hash_double(double d) {
     int64_t r = (int64_t)x * sg; return r == -1 ? -2 : r;
 }
 static int64_t cplx_hash(const V& v);
-int64_t hash(const V& v) {
+int64_t hash_slow(const V& v) {
     switch (v.t) {
         case INT: { uint64_t u = v.i < 0 ? 0 - (uint64_t)v.i : (uint64_t)v.i; int64_t r = (int64_t)(u % HM); if (v.i < 0) r = -r; return r == -1 ? -2 : r; }
         case BOOL: return v.b;
@@ -383,7 +385,9 @@ int64_t hash(const V& v) {
         case K_RANGE: { auto r = v.as<RangeObj>(); return hash(tuple({r_len(r), r->n ? r_start(r) : V::Nil(), r->n > 1 || r->n < 0 ? r_step(r) : V::Nil()})); }
         case K_LIST: case K_DICT: case K_SLICE: case K_DEQUE: break;
         case K_INST: {
-            V r; auto c = v.as<InstObj>()->c(); static int hid = intern("__hash__"), eid = intern("__eq__");
+            V r; auto c = v.as<InstObj>()->c(); auto& core = c->core(); if (core.hashed == 1) return (int64_t)((uintptr_t)v.o >> 4); if (core.hashed == 3) goto bad;
+            if (core.hashed == 2) { V f = *core.hash; r = callv(f, v); if (r.t == INT) return r.i == -1 ? -2 : r.i; if (!r.is(K_BIG) && r.t != BOOL && !r.is(K_INST)) raise(E_TypeError, "__hash__ method should return an integer"); return hash(r); }
+            static int hid = intern("__hash__"), eid = intern("__eq__");
             for (auto k : c->mro) { V* h = k->attrs.get(hid); if (h) { if (h->none()) goto bad; r = callv(*h, v); if (r.t == INT) return r.i == -1 ? -2 : r.i; if (!r.is(K_BIG) && r.t != BOOL && !r.is(K_INST)) raise(E_TypeError, "__hash__ method should return an integer"); return hash(r); } if (k->attrs.get(eid)) goto bad; if (k->builtin && !k->bases.empty() && &uw(v) != &v) break; }
             if (&uw(v) != &v) return hash(uw(v));
             return (int64_t)((uintptr_t)v.o >> 4);
@@ -440,6 +444,13 @@ static inline size_t slot(int64_t h, size_t m) { return (size_t)h * 0x9E3779B97F
 int64_t DictObj::find(const V& k, int64_t h) const {
     if (idx.empty()) return -1;
     size_t m = idx.size() - 1, i = slot(h, m);
+    if (k.is(K_STR)) {                             // nearly always, and then the keys are strings too: no code of the program runs
+        const std::string& t = k.as<StrObj>()->s; const E* p = es.data();
+        for (;; i = (i + 1) & m) {
+            int32_t j = idx[i]; if (j == -1) return -1; if (j < 0) continue; const E& e = p[j]; if (e.h != h || e.k.t != OBJ) continue;
+            if (e.k.o == k.o) return j; if (e.k.o->kind != K_STR) break; if (e.k.as<StrObj>()->s == t) return j;
+        }
+    }
     while (idx[i] != -1) {
         if (idx[i] >= 0) {
             int64_t j = idx[i]; const E& e = es[j];
