@@ -22,14 +22,14 @@ Seconds, lower is better. The Python source is the same for the first three colu
 
 | Program | CPython 3.13 | **Viper** | Nuitka 4.4 | Node.js 24 | Go 1.25 | C++ `-O2` |
 |---|---:|---:|---:|---:|---:|---:|
-| `fib`: recursive calls | 0.83 | **0.17** | 0.91 | 0.10 | 0.04 | 0.01 |
-| `loops`: integer arithmetic | 1.49 | **0.09** | 1.41 | 0.47 | 0.07 | 0.07 |
-| `nbody`: objects and floats | 0.57 | **0.19** | 0.89 | 0.05 | 0.02 | 0.01 |
-| `words`: strings and dicts | 0.34 | **0.18** | 0.35 | 0.21 | 0.07 | 0.10 |
+| `fib`: recursive calls | 0.82 | **0.17** | 0.91 | 0.10 | 0.04 | 0.01 |
+| `loops`: integer arithmetic | 1.53 | **0.09** | 1.41 | 0.48 | 0.07 | 0.07 |
+| `nbody`: objects and floats | 0.56 | **0.18** | 0.89 | 0.04 | 0.02 | 0.01 |
+| `words`: strings and dicts | 0.35 | **0.16** | 0.35 | 0.21 | 0.07 | 0.10 |
 
 Ryzen 9 7950X, Windows 11, best of 10 runs, start-up included; the Nuitka column comes from an earlier run on the same machine. Repeat with `python benchmarks/run.py`.
 Numeric code gains the most; code made of objects, strings and dicts runs 1.5 to 3 times as fast as in CPython.
-What CPython writes in C is not always faster here: `Decimal`, `datetime`, `io.StringIO`, `struct` and regular expressions can take 2 to 10 times as long.
+Some of what CPython has in C is slower here: `Decimal`, `datetime`, `struct`, `list.pop(0)` and regular expressions on very short strings take 2 to 5 times as long.
 
 ### Flask and Django
 
@@ -37,15 +37,15 @@ What CPython writes in C is not always faster here: `Decimal`, `datetime`, `io.S
 
 | | Flask, CPython | **Flask, Viper** | Django, CPython | **Django, Viper** |
 |---|---:|---:|---:|---:|
-| HTML page with 50 rows, no network | 4431 | **1654** | 1124 | **458** |
-| JSON with 20 rows, no network | 10013 | **5020** | 4893 | **2930** |
-| HTML page, development server | 433 | **392** | 629 | **307** |
-| JSON, development server | 437 | **413** | 986 | **697** |
-| Start, first two answers, exit | 0.19 s | **0.05 s** | 0.34 s | **0.08 s** |
-| Memory after 3000 requests | 26 MB | **36 MB** | 46 MB | **53 MB** |
+| HTML page with 50 rows, no network | 4426 | **2101** | 1097 | **754** |
+| JSON with 20 rows, no network | 9996 | **5561** | 4719 | **3282** |
+| HTML page, development server | 422 | **401** | 581 | **450** |
+| JSON, development server | 438 | **404** | 823 | **730** |
+| Start, first two answers, exit | 0.20 s | **0.05 s** | 0.37 s | **0.08 s** |
+| Memory after 3000 requests | 26 MB | **36 MB** | 45 MB | **55 MB** |
 
-Django reads its rows from SQLite; the server gets 8 requests at a time. After 12000 requests Django takes 52 to 59 MB. Most of the
-time goes into `Decimal`, which CPython has in C, and into Jinja templates, which are interpreted while the program runs. Repeat with `python benchmarks/web.py`.
+Django reads its rows from SQLite; the server gets 8 requests at a time. After 60000 requests Django still takes less than 61 MB.
+Flask's pages lose the most: Jinja templates are interpreted while the program runs. Repeat with `python benchmarks/web.py`.
 
 | | Viper | Nuitka | PyInstaller | Go, C++ |
 |---|---|---|---|---|
