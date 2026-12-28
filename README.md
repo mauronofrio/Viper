@@ -21,13 +21,14 @@ Seconds, lower is better. The Python source is the same for the first three colu
 
 | Program | CPython 3.13 | **Viper** | Nuitka 4.4 | Node.js 24 | Go 1.25 | C++ `-O2` |
 |---|---:|---:|---:|---:|---:|---:|
-| `fib`: recursive calls | 0.94 | **0.15** | 0.91 | 0.11 | 0.04 | 0.02 |
-| `loops`: integer arithmetic | 1.69 | **0.10** | 1.41 | 0.51 | 0.08 | 0.08 |
-| `nbody`: objects and floats | 0.64 | **0.21** | 0.89 | 0.05 | 0.02 | 0.01 |
-| `words`: strings and dicts | 0.40 | **0.20** | 0.35 | 0.25 | 0.08 | 0.12 |
+| `fib`: recursive calls | 0.82 | **0.15** | 0.91 | 0.10 | 0.04 | 0.01 |
+| `loops`: integer arithmetic | 1.51 | **0.09** | 1.41 | 0.48 | 0.07 | 0.07 |
+| `nbody`: objects and floats | 0.56 | **0.19** | 0.89 | 0.04 | 0.02 | 0.01 |
+| `words`: strings and dicts | 0.34 | **0.18** | 0.35 | 0.20 | 0.07 | 0.10 |
 
-Ryzen 9 7950X, Windows 11, best of 10 runs, start-up included. Repeat with `python benchmarks/run.py`.
+Ryzen 9 7950X, Windows 11, best of 10 runs, start-up included; the Nuitka column comes from an earlier run on the same machine. Repeat with `python benchmarks/run.py`.
 Numeric code gains the most; code made of objects, strings and dicts runs 1.5 to 3 times as fast as in CPython.
+What CPython writes in C is not always faster here: `Decimal`, `datetime`, `io.StringIO`, `struct` and regular expressions can take 2 to 10 times as long.
 
 | | Viper | Nuitka | PyInstaller | Go, C++ |
 |---|---|---|---|---|
@@ -48,19 +49,20 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 machine while building; still, check the spelling of what you import, because a misspelled name may belong to a stranger's
 package. Nothing is installed in your Python.
 
-- **Packages tried**: `requests`, `urllib3`, `PyYAML`, `click`, `beautifulsoup4`, `python-dateutil`, `packaging`,
-  `Markdown`, `tabulate`, `humanize`, `python-slugify`, `toml`, `inflection`, `more-itertools`, `sortedcontainers`.
-- **Standard library**: `socket`, `ssl`, `http.client`, `zlib`, `json`,
-  `re`, `datetime`, `decimal`, `pathlib`, `argparse`, `logging`, `csv`, `dataclasses`, `typing`, `enum`,
-  `collections`, `itertools`, `functools`, `random`, `hashlib`, `xml.etree` and many more.
+- **Packages tried** with small programs, comparing the output with CPython: `requests`, `httpx`, `urllib3`, `tornado`, `starlette`, `websockets`, `h11`,
+  `dnspython`, `SQLAlchemy`, `openpyxl`, `fpdf2`, `docutils`, `Pygments`, `Markdown`, `markdown-it-py`, `jinja2`, `beautifulsoup4`, `rich`, `typer`,
+  `click`, `tqdm`, `attrs`, `pluggy`, `tenacity`, `cachetools`, `PyYAML`, `tomlkit`, `toml`, `python-dotenv`, `python-dateutil`, `packaging`, `rsa`,
+  `m3u8`, `segno`, `narwhals`, `tabulate`, `humanize`, `python-slugify`, `inflection`, `more-itertools`, `sortedcontainers`.
+- **Standard library**: most of it, often CPython's own Python files translated (`typing`, `enum`, `dataclasses`, `decimal`, `asyncio`, `email`,
+  `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `hashlib`, `mmap`, `winreg`...).
+- `eval`, `exec`, `compile` and `ast` work: programs that use them get a Python parser and interpreter, also translated to C++ (about 4 MB more).
 - `sqlite3` works through the SQLite library already in Windows 10 and later (`libsqlite3` on Linux); authorizers, tracing, blobs and window functions written in Python are missing.
 - `threading`, `queue`, `concurrent.futures` with threads: one thread at a time runs Python code, as in CPython, so threads
   help programs that wait, not those that compute. `multiprocessing` does not work.
 - `asyncio`: tasks, streams, servers, UDP, child processes. On Windows every loop uses `select()`; named pipes are missing.
 - `subprocess` and `os.popen` work on Windows only, for now.
-- **Do not work**: `ctypes` and whatever else needs a C extension missing from `pylib/`;
-  `attrs` and `jinja2`, which write Python code at run time. If a library imports an unsupported module, the program is built with
-  a warning and gets an `ImportError` only if it uses it.
+- **Do not work**: `ctypes`, `bz2`, `lzma`, `marshal`, `tkinter`, and packages made mostly of C such as `pandas` and `scipy`. If a library imports an
+  unsupported module, the program is built with a warning and gets an `ImportError` only if it uses it.
 
 The first build of a big package is slow (`requests`: about 3 minutes), then its modules come from a cache (6 seconds).
 OpenSSL is linked into the executable on Windows: rebuild your programs to get its security updates.
@@ -75,8 +77,8 @@ OpenSSL is linked into the executable on Windows: rebuild your programs to get i
 
 ## Limits
 
-- Rejected: `eval`, `exec`, `compile`.
-- `pickle` handles built-in types only. Signal handlers written in Python are not supported.
+- `exec` does not accept type parameters (`def f[T]`, `type X = ...`).
+- Signal handlers get `None` instead of the stack frame.
 - Library functions that nothing names are left out: reaching one dynamically raises `NotImplementedError`.
 - Annotations are evaluated only if the program reads them (`get_type_hints`, `inspect.signature`, `__annotations__`...).
 - `inspect` does not know source code or running stack frames. Tracebacks list every call, without the source lines.
@@ -89,9 +91,10 @@ OpenSSL is linked into the executable on Windows: rebuild your programs to get i
 python tests/run_conformance.py [filter]   # compares the output of tests/cases with CPython
 python tests/test_build.py                 # cache and single-file output
 python tests/test_fetch.py                 # --fetch, without network
+python tools/unicode_tables.py             # rebuilds the Unicode tables from the running Python
 python test_suite.py                       # old static engine
 ```
 
 `compiler.py` turns the AST into C++, `runtime/` holds the C++ runtime, `pylib/` the rewritten modules, `build.py`
-runs the compiler (`VIPER_JOBS`: parallel jobs, `VIPER_CACHE`: cache folder). `core.py` is the original typed engine,
+runs the compiler (`VIPER_JOBS`: parallel jobs, `VIPER_CACHE`: cache folder, `VIPER_CXXFLAGS`: extra compiler options). `core.py` is the original typed engine,
 still available with `--static` ([reference](docs/static-engine.md)).
