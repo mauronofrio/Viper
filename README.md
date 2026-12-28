@@ -9,6 +9,7 @@ python viper.py app.py              # builds app.exe (app on Linux)
 python viper.py app.py --run a b    # builds and runs with arguments "a b"
 python viper.py app.py -o out.cpp   # writes one self-contained C++ file instead
 python viper.py app.py -I libdir    # extra folder to search for modules
+python viper.py app.py --licenses notices.txt   # also collects the license notices of what the program contains
 python viper.py app.py --fetch      # downloads imported packages that are not installed
 ```
 
@@ -102,6 +103,7 @@ Your program and its modules as machine code, the C++ runtime, and the data file
 
 - **Files that look private stay out**: `.env`, keys and certificates, databases, backups, hidden files. The build lists what it puts in and what it leaves out: read it before you distribute the program.
 - Text written in the program can be read in the executable, passwords included. Docstrings are there only if the program or a package may read them; the path of your folders is not.
+- **Works of others** (Python's standard library, imported packages, OpenSSL, zlib...) keep their licenses, which usually ask to show a notice: distribute the file that `--licenses` writes with your program, and check the terms of the packages you import.
 - A data file next to the executable is used in place of the one inside.
 
 ## Limits
@@ -132,5 +134,6 @@ still available with `--static` ([reference](docs/static-engine.md)).
 
 ## License
 
-**AGPL v3**. If you use Viper in a network service or distribute it, you must release your source code.  
+**AGPL v3**, with an [exception](LICENSE-EXCEPTION.md) for what you make with it: **programs compiled with Viper are yours**, under any terms, closed source included,
+even though they contain Viper's runtime (the packages you import keep their own licenses). If you distribute Viper itself, modified or not, or offer it as a network service, you must release your source code.  
 Commercial licenses for proprietary use available upon request — contact **mauronofrio** (GitHub).

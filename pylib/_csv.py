@@ -1,34 +1,84 @@
+import _csvrt
 __version__ = "1.0"
 QUOTE_MINIMAL, QUOTE_ALL, QUOTE_NONNUMERIC, QUOTE_NONE, QUOTE_STRINGS, QUOTE_NOTNULL = 0, 1, 2, 3, 4, 5
 _dialects = {}
 _limit = 131072
+_unset = object()
 
 
 class Error(Exception):
-    pass
+    __module__ = "_csv"
+
+
+def _char(name, c, none=True):
+    if c is None and none:
+        return c
+    if not isinstance(c, str):
+        raise TypeError(f'"{name}" must be string{" or None" if none else ""}, not {type(c).__name__}')
+    if len(c) != 1:
+        raise TypeError(f'"{name}" must be a 1-character string')
+    return c
 
 
 class Dialect:
-    def __init__(self, dialect=None, delimiter=None, doublequote=None, escapechar=None, lineterminator=None,
-                 quotechar=None, quoting=None, skipinitialspace=None, strict=None):
+    __module__ = "_csv"
+    __slots__ = ("delimiter", "doublequote", "escapechar", "lineterminator", "quotechar", "quoting", "skipinitialspace", "strict", "_new")
+
+    def __init__(self, dialect=None, delimiter=_unset, doublequote=_unset, escapechar=_unset, lineterminator=_unset,
+                 quotechar=_unset, quoting=_unset, skipinitialspace=_unset, strict=_unset, **unknown):
+        for name in unknown:
+            raise TypeError(f"this function got an unexpected keyword argument '{name}'")
         if isinstance(dialect, str):
             dialect = get_dialect(dialect)
 
         def pick(v, name, default):
-            return v if v is not None else getattr(dialect, name, default) if dialect is not None else default
-        self.delimiter = pick(delimiter, "delimiter", ",")
-        self.doublequote = pick(doublequote, "doublequote", True)
-        self.escapechar = pick(escapechar, "escapechar", None)
-        self.lineterminator = pick(lineterminator, "lineterminator", "\r\n")
-        self.quotechar = pick(quotechar, "quotechar", '"')
-        self.quoting = pick(quoting, "quoting", QUOTE_MINIMAL)
-        self.skipinitialspace = pick(skipinitialspace, "skipinitialspace", False)
-        self.strict = pick(strict, "strict", False)
-        if not isinstance(self.delimiter, str) or len(self.delimiter) != 1:
-            raise TypeError('"delimiter" must be a 1-character string')
+            return v if v is not _unset else getattr(dialect, name, default) if dialect is not None else default
+        put = object.__setattr__
+        delimiter, quotechar = _char("delimiter", pick(delimiter, "delimiter", ","), False), pick(quotechar, "quotechar", _unset)
+        put(self, "delimiter", delimiter)
+        put(self, "doublequote", bool(pick(doublequote, "doublequote", True)))
+        escapechar = _char("escapechar", pick(escapechar, "escapechar", None))
+        put(self, "escapechar", escapechar)
+        end = pick(lineterminator, "lineterminator", "\r\n")
+        if end is None:
+            raise TypeError("lineterminator must be set")
+        if not isinstance(end, str):
+            raise TypeError('"lineterminator" must be a string')
+        put(self, "lineterminator", end)
+        given = pick(quoting, "quoting", _unset)
+        quoting = (QUOTE_NONE if quotechar is None else QUOTE_MINIMAL) if given is _unset else given
+        quotechar = _char("quotechar", '"' if quotechar is _unset else quotechar)
+        put(self, "quotechar", quotechar)
+        if type(quoting) is not int:
+            raise TypeError('"quoting" must be an integer')
+        put(self, "quoting", quoting)
+        skip = bool(pick(skipinitialspace, "skipinitialspace", False))
+        put(self, "skipinitialspace", skip)
+        put(self, "strict", bool(pick(strict, "strict", False)))
+        if not 0 <= quoting <= 5:
+            raise TypeError('bad "quoting" value')
+        if quoting != QUOTE_NONE and quotechar is None:
+            raise TypeError("quotechar must be set if quoting enabled")
+        for name, c, space in (("delimiter", delimiter, True), ("escapechar", escapechar, not skip), ("quotechar", quotechar, not skip)):
+            if c is not None and (c in "\r\n" or c == " " and not space):
+                raise ValueError(f"bad {name} value")
+            if c is not None and c in end:
+                raise ValueError(f"bad {name} or lineterminator value")
+        for a, x, b, y in (("delimiter", delimiter, "escapechar", escapechar), ("delimiter", delimiter, "quotechar", quotechar), ("escapechar", escapechar, "quotechar", quotechar)):
+            if x is not None and x == y:
+                raise ValueError(f"bad {a} or {b} value")
+        put(self, "_new", (delimiter, quotechar, escapechar, end, quoting, self.doublequote, skip, self.strict))
+
+    def __setattr__(self, name, value):
+        raise AttributeError(f"attribute '{name}' of '_csv.Dialect' objects is not writable" if name in Dialect.__slots__ else f"'_csv.Dialect' object has no attribute '{name}'")
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle '_csv.Dialect' object")
 
 
 def register_dialect(name, dialect=None, **kw):
+    if not isinstance(name, str):
+        raise TypeError("dialect name must be a string")
     _dialects[name] = Dialect(dialect, **kw)
 
 
@@ -48,116 +98,84 @@ def list_dialects():
     return list(_dialects)
 
 
-def field_size_limit(new=None):
+def field_size_limit(*new):
     global _limit
+    if len(new) > 1:
+        raise TypeError(f"field_size_limit() takes at most 1 argument ({len(new)} given)")
     old = _limit
-    if new is not None:
-        _limit = new
+    if new:
+        if type(new[0]) is not int:
+            raise TypeError("limit must be an integer")
+        _limit = new[0]
     return old
 
 
-class reader:
-    def __init__(self, f, dialect="excel", **kw):
-        self._it, self.dialect, self.line_num = iter(f), Dialect(dialect, **kw), 0
+class Reader:
+    __module__ = "_csv"
+
+    def __init__(self, f, dialect=None, **kw):
+        self._it = iter(f)
+        self.dialect, self.line_num = Dialect(dialect, **kw), 0
+        self._p = _csvrt.new(*self.dialect._new)
 
     def __iter__(self):
         return self
 
     def __next__(self):
-        d = self.dialect
-        row, cur, quoted, was_quoted, start = [], [], False, False, True
-        q = d.quotechar if d.quoting != QUOTE_NONE else None
+        p = self._p
+        _csvrt.reset(p)
         while True:
             try:
                 line = next(self._it)
             except StopIteration:
-                if quoted:
-                    if d.strict:
-                        raise Error("unexpected end of data") from None
-                    row.append("".join(cur))
-                    return row
-                raise
+                if not _csvrt.unfinished(p):
+                    raise
+                if self.dialect.strict:
+                    raise Error("unexpected end of data") from None
+                _csvrt.save(p)
+                break
+            if not isinstance(line, str):
+                raise Error(f"iterator should return strings, not {type(line).__name__} (the file should be opened in text mode)")
             self.line_num += 1
-            i, n = 0, len(line)
-            if not quoted and q is not None and q not in line and d.escapechar is None and not d.skipinitialspace \
-                    and d.quoting == QUOTE_MINIMAL:
-                line = line.rstrip("\r\n")
-                return line.split(d.delimiter) if line else []
-            while i < n:
-                c = line[i]
-                i += 1
-                if quoted:
-                    if c == d.escapechar and i < n:
-                        cur.append(line[i])
-                        i += 1
-                    elif c == q:
-                        if d.doublequote and i < n and line[i] == q:
-                            cur.append(q)
-                            i += 1
-                        else:
-                            quoted = False
-                    else:
-                        cur.append(c)
-                elif c == d.delimiter:
-                    row.append(self._field(cur, was_quoted))
-                    cur, was_quoted, start = [], False, True
-                elif c in "\r\n":
-                    break
-                elif c == d.escapechar and i < n:
-                    cur.append(line[i])
-                    i += 1
-                    start = False
-                elif c == q and start:
-                    quoted = was_quoted = True
-                    start = False
-                elif c == " " and start and d.skipinitialspace:
-                    pass
-                else:
-                    cur.append(c)
-                    start = False
-            if not quoted:
-                if not row and not cur and not was_quoted:
-                    return []
-                row.append(self._field(cur, was_quoted))
-                return row
-
-    def _field(self, cur, was_quoted):
-        s = "".join(cur)
-        return float(s) if self.dialect.quoting == QUOTE_NONNUMERIC and not was_quoted and s else s
+            bad = _csvrt.line(p, line, _limit)
+            if bad:
+                raise Error(f"field larger than field limit ({_limit})" if bad == 1 else f"'{self.dialect.delimiter}' expected after '{self.dialect.quotechar}'" if bad == 2
+                            else "new-line character seen in unquoted field - do you need to open the file with newline=''?")
+            if _csvrt.complete(p):
+                break
+        return _csvrt.take(p)
 
 
-class writer:
-    def __init__(self, f, dialect="excel", **kw):
-        self._write, self.dialect = f.write, Dialect(dialect, **kw)
+def _is_number(x):
+    t = type(x)
+    return hasattr(t, "__index__") or hasattr(t, "__int__") or hasattr(t, "__float__") or isinstance(x, complex)
 
-    def writerow(self, row):
-        d, out = self.dialect, []
-        q = d.quotechar
-        special = d.delimiter + "\r\n" + (q or "") + (d.escapechar or "") + d.lineterminator
-        row = list(row)
-        for x in row:
-            num = isinstance(x, (int, float))
-            s = "" if x is None else x if isinstance(x, str) else str(x)
-            need = False
-            for c in special:
-                if c in s:
-                    need = True
-                    break
-            if d.quoting == QUOTE_NONE:
-                if need:
-                    if not d.escapechar:
-                        raise Error("need to escape, but no escapechar set")
-                    s = "".join([d.escapechar + c if c in special else c for c in s])
-                out.append(s)
-                continue
-            quote = need or d.quoting == QUOTE_ALL or (d.quoting == QUOTE_NONNUMERIC and not num) \
-                or (d.quoting == QUOTE_STRINGS and isinstance(x, str)) or (d.quoting == QUOTE_NOTNULL and x is not None) \
-                or (not s and len(row) == 1)
-            if quote:
-                s = q + (s.replace(q, q + q) if d.doublequote else s.replace(q, (d.escapechar or "") + q)) + q
-            out.append(s)
-        return self._write(d.delimiter.join(out) + d.lineterminator)
 
-    def writerows(self, rows):
+class Writer:
+    __module__ = "_csv"
+
+    def __init__(self, f, dialect=None, **kw):
+        self.dialect = Dialect(dialect, **kw)
+        self._write = getattr(f, "write", None)
+        if not callable(self._write):
+            raise TypeError('argument 1 must have a "write" method')
+        self._p = _csvrt.new(*self.dialect._new)
+
+    def writerow(self, row, /):
+        try:
+            it = iter(row)
+        except TypeError:
+            raise Error(f"iterable expected, not {type(row).__name__}") from None
+        r = _csvrt.join(self._p, it, _is_number)
+        if type(r) is int:
+            raise Error("need to escape, but no escapechar set" if r == 1 else "single empty field record must be quoted" if r == 3
+                        else "empty field must be quoted if delimiter is a space and skipinitialspace is true")
+        return self._write(r)
+
+    def writerows(self, rows, /):
         for r in rows:
             self.writerow(r)
+
+
+def reader(iterable, /, dialect=None, **kw): return Reader(iterable, dialect, **kw)
+def writer(fileobj, /, dialect=None, **kw): return Writer(fileobj, dialect, **kw)

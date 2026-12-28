@@ -26,7 +26,7 @@ using namespace ext;
 static std::string bio_text(BIO* b) { char* p; long n = BIO_get_mem_data(b, &p); std::string s(p, n); BIO_free(b); return s; }
 // Failures are returned as (kind, library, reason, text, verify code, verify message); pylib raises the right SSLError.
 static V failure(const char* kind, SSL* s = nullptr) {
-    unsigned long e = ERR_peek_last_error(); ERR_clear_error(); long vr = s ? SSL_get_verify_result(s) : X509_V_OK; const char *l = e ? ERR_lib_error_string(e) : nullptr, *r = e ? ERR_reason_error_string(e) : nullptr;
+    unsigned long e = ERR_peek_last_error(); ERR_clear_error(); long vr = s ? SSL_get_verify_result(s) : X509_V_OK; const char *l = !e ? nullptr : ERR_GET_LIB(e) == ERR_LIB_ASN1 ? "ASN1" : ERR_lib_error_string(e), *r = e ? ERR_reason_error_string(e) : nullptr;
     return tuple({str(kind), str(l ? l : ""), str(r ? r : ""), V::Int(e ? (int64_t)ERR_GET_REASON(e) : 0), V::Int(vr), str(vr == X509_V_OK ? "" : X509_verify_cert_error_string(vr))});
 }
 static V name_out(X509_NAME* n) {
@@ -63,6 +63,9 @@ template <class F> static int drive(SSL* s, const V& timeout, V& fail, F op) {
     }
 }
 static int alpn_pick(SSL*, const unsigned char** out, unsigned char* n, const unsigned char* in, unsigned int k, void* arg) { auto& p = *(std::string*)arg; return SSL_select_next_proto((unsigned char**)out, n, (const unsigned char*)p.data(), (unsigned)p.size(), in, k) == OPENSSL_NPN_NEGOTIATED ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_NOACK; }
+// The secrets of the connections, for programs that decrypt recorded traffic. Called by any thread, without the global lock.
+struct Keylog { FILE* f = nullptr; ~Keylog() { if (f) std::fclose(f); } }; static std::mutex keylog_lock; static std::map<const SSL_CTX*, Keylog*> keylogs;
+static void on_keylog(const SSL* s, const char* line) { std::lock_guard<std::mutex> l(keylog_lock); auto i = keylogs.find(SSL_get_SSL_CTX(s)); if (i != keylogs.end()) { std::fprintf(i->second->f, "%s\n", line); std::fflush(i->second->f); } }
 // The Python side gets the address of the connection and the name the client asked for; it answers None or a TLS alert.
 static int on_sni(SSL* s, int* alert, void* f) {
     Back lock; const char* n = SSL_get_servername(s, TLSEXT_NAMETYPE_host_name); *alert = SSL_AD_INTERNAL_ERROR;
@@ -86,10 +89,29 @@ V mod_tls() {
     def(m, "ciphers", FN { if (!SSL_CTX_set_cipher_list(get<SSL_CTX*>(a[0]), text(a[1]).c_str())) { failure("ssl"); return V::Bool(false); } return V::Bool(true); });
     def(m, "alpn", FN { auto c = get<SSL_CTX*>(a[0]); auto p = new std::string(data(a[1])); SSL_CTX_set_alpn_protos(c, (const unsigned char*)p->data(), (unsigned)p->size()); SSL_CTX_set_alpn_select_cb(c, alpn_pick, p); return V::Nil(); });
     def(m, "load_files", FN { std::string f = a[1].none() ? "" : data(a[1]), p = a[2].none() ? "" : data(a[2]); if (!SSL_CTX_load_verify_locations(get<SSL_CTX*>(a[0]), a[1].none() ? nullptr : f.c_str(), a[2].none() ? nullptr : p.c_str())) return failure("ssl"); return V::Nil(); });
-    def(m, "load_data", FN {                                            // PEM text or concatenated DER; returns how many were added
-        auto st = SSL_CTX_get_cert_store(get<SSL_CTX*>(a[0])); std::string d = data(a[1]); BIO* b = BIO_new_mem_buf(d.data(), (int)d.size()); int64_t n = 0; bool der = truth(a[2]);
-        for (;;) { X509* x = der ? d2i_X509_bio(b, nullptr) : PEM_read_bio_X509(b, nullptr, no_password, nullptr); if (!x) break; X509_STORE_add_cert(st, x); X509_free(x); ++n; }
-        BIO_free(b); ERR_clear_error(); return V::Int(n); });
+    def(m, "load_data", FN {                                            // PEM text or concatenated DER; returns None or what went wrong
+        auto st = SSL_CTX_get_cert_store(get<SSL_CTX*>(a[0])); std::string d = data(a[1]); BIO* b = BIO_new_mem_buf(d.data(), (int)d.size()); int64_t n = 0; bool der = truth(a[2]), over = false;
+        for (;;) { over = BIO_eof(b); X509* x = der ? d2i_X509_bio(b, nullptr) : PEM_read_bio_X509(b, nullptr, no_password, nullptr); if (!x) break; X509_STORE_add_cert(st, x); X509_free(x); ++n; }
+        unsigned long e = ERR_peek_last_error(); bool ended = der ? over : ERR_GET_LIB(e) == ERR_LIB_PEM && ERR_GET_REASON(e) == PEM_R_NO_START_LINE; BIO_free(b);
+        if (!n) { ERR_clear_error(); return str("none"); } if (ended || !e) { ERR_clear_error(); return V::Nil(); } return failure("ssl"); });
+    def(m, "ca_certs", FN {                                             // (ctx, as DER)
+        std::vector<V> o; auto l = X509_STORE_get1_objects(SSL_CTX_get_cert_store(get<SSL_CTX*>(a[0])));
+        for (int i = 0; i < sk_X509_OBJECT_num(l); ++i) if (X509* x = X509_OBJECT_get0_X509(sk_X509_OBJECT_value(l, i))) if (X509_check_ca(x)) { if (truth(a[1])) { unsigned char* p = nullptr; int n = i2d_X509(x, &p); o.push_back(bytes(std::string((char*)p, (size_t)n))); OPENSSL_free(p); } else o.push_back(cert_out(x)); }
+        sk_X509_OBJECT_pop_free(l, X509_OBJECT_free); ERR_clear_error(); return list(std::move(o)); });
+    def(m, "store_stats", FN {
+        int64_t n = 0, ca = 0, crl = 0; auto l = X509_STORE_get1_objects(SSL_CTX_get_cert_store(get<SSL_CTX*>(a[0]))); for (int i = 0; i < sk_X509_OBJECT_num(l); ++i) { auto y = sk_X509_OBJECT_value(l, i); if (X509* x = X509_OBJECT_get0_X509(y)) { ++n; ca += X509_check_ca(x) != 0; } else ++crl; }
+        sk_X509_OBJECT_pop_free(l, X509_OBJECT_free); ERR_clear_error(); return tuple({V::Int(n), V::Int(crl), V::Int(ca)}); });
+    def(m, "tickets", FN { auto c = get<SSL_CTX*>(a[0]); if (a[1].none()) return V::Int((int64_t)SSL_CTX_get_num_tickets(c)); return V::Bool(SSL_CTX_set_num_tickets(c, (size_t)integer(a[1]))); });
+    def(m, "keylog", FN {                                               // (ctx, file or None) -> what keeps the file open
+        auto c = get<SSL_CTX*>(a[0]); if (a[1].none()) { SSL_CTX_set_keylog_callback(c, nullptr); return V::Nil(); }
+        auto k = new Keylog; V r = handle<Keylog*>(k, [](Keylog* x) { std::lock_guard<std::mutex> l(keylog_lock); for (auto i = keylogs.begin(); i != keylogs.end();) i = i->second == x ? keylogs.erase(i) : std::next(i); delete x; });
+        std::string s = data(a[1]);
+#ifdef _WIN32
+        std::wstring w((size_t)MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0), L'\0'); MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), (int)w.size()); k->f = _wfopen(w.c_str(), L"ab");
+#else
+        k->f = std::fopen(s.c_str(), "ab");
+#endif
+        if (!k->f) os_error(errno); { std::lock_guard<std::mutex> l(keylog_lock); keylogs[c] = k; } SSL_CTX_set_keylog_callback(c, on_keylog); return r; });
     def(m, "load_default", FN {                                         // paths from the environment; elsewhere than on Windows also the system's
         auto c = get<SSL_CTX*>(a[0]);
 #ifdef _WIN32

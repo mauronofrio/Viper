@@ -90,6 +90,20 @@ def _address(family, address, what):
     return (_host(address[0]),) + tuple(address[1:])
 
 
+def _seconds(value):
+    if not isinstance(value, float):
+        if not hasattr(type(value), "__index__"):
+            raise TypeError(f"'{type(value).__name__}' object cannot be interpreted as an integer")
+        value = value.__index__()
+    if value != value:
+        raise ValueError("Invalid value NaN (not a number)")
+    if value < 0:
+        raise ValueError("Timeout value out of range")
+    if value >= 2**63 / 10**9:
+        raise OverflowError("timestamp out of range for platform time_t" if value >= 2**63 else "timeout doesn't fit into C timeval" if _WIN else "timestamp too large to convert to C PyTime_t")
+    return float(value)
+
+
 class socket:
     _fd = -1
     _timeout = None
@@ -147,9 +161,7 @@ class socket:
 
     def settimeout(self, value):
         if value is not None:
-            value = float(value)
-            if value < 0:
-                raise ValueError("Timeout value out of range")
+            value = _seconds(value)
         _net.setblocking(self._fd, value is None)
         self._timeout = value
 
@@ -180,13 +192,15 @@ class socket:
     def recvfrom(self, bufsize, flags=0): return _net.recvfrom(self._fd, bufsize, int(flags), self._timeout)
 
     def recv_into(self, buffer, nbytes=0, flags=0):
-        data = _net.recv(self._fd, nbytes or len(buffer), int(flags), self._timeout)
-        memoryview(buffer)[:len(data)] = data
+        view, nbytes = _into(buffer, nbytes, "recv_into", "buffer too small for requested bytes")
+        data = _net.recv(self._fd, nbytes, int(flags), self._timeout)
+        view[:len(data)] = data
         return len(data)
 
     def recvfrom_into(self, buffer, nbytes=0, flags=0):
-        data, addr = _net.recvfrom(self._fd, nbytes or len(buffer), int(flags), self._timeout)
-        memoryview(buffer)[:len(data)] = data
+        view, nbytes = _into(buffer, nbytes, "recvfrom_into", "nbytes is greater than the length of the buffer")
+        data, addr = _net.recvfrom(self._fd, nbytes, int(flags), self._timeout)
+        view[:len(data)] = data
         return len(data), addr
 
     def send(self, data, flags=0): return _net.send(self._fd, _data(data), int(flags), self._timeout)
@@ -212,6 +226,21 @@ class socket:
 SocketType = socket
 
 
+def _into(buffer, nbytes, what, small):
+    """Where to receive, and how much."""
+    try:
+        view = memoryview(buffer)
+    except TypeError:
+        view = None
+    if view is None or view.readonly:
+        raise TypeError(f"{what}() argument 1 must be read-write bytes-like object, not {type(buffer).__name__}")
+    if nbytes < 0:
+        raise ValueError(f"negative buffersize in {what}")
+    if nbytes > view.nbytes:
+        raise ValueError(small)
+    return view, nbytes or view.nbytes
+
+
 def _data(d):
     if isinstance(d, str):
         raise TypeError("a bytes-like object is required, not 'str'")
@@ -223,11 +252,11 @@ def getdefaulttimeout(): return _default
 
 def setdefaulttimeout(timeout):
     global _default
-    _default = None if timeout is None else float(timeout)
+    _default = None if timeout is None else _seconds(timeout)
 
 
 def close(fd): _net.close(fd)
-def dup(fd): raise NotImplementedError("socket.dup() is not supported by Viper")
+def dup(fd): return _net.dup(fd)
 def gethostname(): return _net.gethostname()
 
 
@@ -296,16 +325,17 @@ def getprotobyname(name):
         raise OSError("protocol not found") from None
 
 
-def _swap(n, size):
+def _swap(n, size, what=""):
     if n < 0:
-        raise OverflowError("can't convert negative Python int to C " + ("16-bit unsigned integer" if size == 2 else "unsigned long"))
+        raise OverflowError(f"{what}: can't convert negative Python int to C 16-bit unsigned integer" if size == 2 else "can't convert negative value to unsigned int")
     if n >> 8 * size:
-        raise OverflowError("int larger than 32 bits" if size == 4 else "Python int too large to convert to C 16-bit unsigned integer")
+        raise OverflowError(f"{what}: Python int too large to convert to C 16-bit unsigned integer" if size == 2
+                            else "Python int too large to convert to C unsigned long" if _WIN or n >> 64 else "int larger than 32 bits")
     return int.from_bytes(n.to_bytes(size, "big"), _sys.byteorder)
 
 
-def htons(x): return _swap(x, 2)
-def ntohs(x): return _swap(x, 2)
+def htons(x): return _swap(x, 2, "htons")
+def ntohs(x): return _swap(x, 2, "ntohs")
 def htonl(x): return _swap(x, 4)
 def ntohl(x): return _swap(x, 4)
 
@@ -321,17 +351,13 @@ def inet_ntop(family, packed): return _net.ntop(int(family), bytes(packed))
 
 
 def inet_aton(ip):
-    parts = _name(ip).split(".")
-    try:
-        nums = [int(p, 16 if p[:2] in ("0x", "0X") else 8 if p[0] == "0" and len(p) > 1 else 10) for p in parts]
-        if not 1 <= len(nums) <= 4 or any(not 0 <= n < 256 for n in nums[:-1]):
-            raise ValueError
-        return bytes(nums[:-1]) + nums[-1].to_bytes(5 - len(nums), "big")
-    except (ValueError, IndexError, OverflowError):
-        raise OSError("illegal IP address string passed to inet_aton") from None
+    r = _net.aton(_name(ip))
+    if r is None:
+        raise OSError("illegal IP address string passed to inet_aton")
+    return r
 
 
 def inet_ntoa(packed):
     if len(packed) != 4:
-        raise OSError("packed IP wrong length")
+        raise OSError("packed IP wrong length for inet_ntoa")
     return ".".join(str(b) for b in bytes(packed))

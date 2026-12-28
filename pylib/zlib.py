@@ -81,7 +81,7 @@ class _Decompress:
     def _run(self, data, limit):
         code, msg, out, rest = _zlib.run(self._h, data, Z_SYNC_FLUSH, limit)
         if code not in (_OK, _BUF, _END):
-            _fail(code, msg, "decompressing data")
+            _fail(code, msg or "", "decompressing data" if msg is not None else "setting zdict")
         if code == _END:
             self.eof, self.unconsumed_tail = True, b""
             self.unused_data += rest
@@ -114,7 +114,7 @@ class _ZlibDecompressor:
             return b""
         code, msg, out, rest = _zlib.run(self._h, self._in + _bytes(data), Z_SYNC_FLUSH, max(max_length, 0))
         if code not in (_OK, _BUF, _END):
-            _fail(code, msg, "decompressing data")
+            _fail(code, msg or "", "decompressing data" if msg is not None else "setting zdict")
         self.eof = code == _END
         self._in = b"" if self.eof else rest
         if self.eof:

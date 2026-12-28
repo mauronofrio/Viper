@@ -22,7 +22,7 @@ typedef long long i64;
     X(create_collation_v2, int, (sqlite3*, const char*, int, void*, int (*)(void*, int, const void*, int, const void*), void (*)(void*))) X(user_data, void*, (sqlite3_context*)) X(aggregate_context, void*, (sqlite3_context*, int)) \
     X(value_type, int, (sqlite3_value*)) X(value_int64, i64, (sqlite3_value*)) X(value_double, double, (sqlite3_value*)) X(value_text, const unsigned char*, (sqlite3_value*)) X(value_blob, const void*, (sqlite3_value*)) X(value_bytes, int, (sqlite3_value*)) \
     X(result_int64, void, (sqlite3_context*, i64)) X(result_double, void, (sqlite3_context*, double)) X(result_null, void, (sqlite3_context*)) X(result_text, void, (sqlite3_context*, const char*, int, void (*)(void*))) \
-    X(result_blob, void, (sqlite3_context*, const void*, int, void (*)(void*))) X(result_error, void, (sqlite3_context*, const char*, int)) \
+    X(result_blob, void, (sqlite3_context*, const void*, int, void (*)(void*))) X(result_error, void, (sqlite3_context*, const char*, int)) X(result_error_toobig, void, (sqlite3_context*)) X(result_error_nomem, void, (sqlite3_context*)) \
     X(backup_init, sqlite3_backup*, (sqlite3*, const char*, sqlite3*, const char*)) X(backup_step, int, (sqlite3_backup*, int)) X(backup_finish, int, (sqlite3_backup*)) X(backup_remaining, int, (sqlite3_backup*)) X(backup_pagecount, int, (sqlite3_backup*))
 #define X(n, r, args) static r (*q_##n) args;
 API(X)
@@ -42,38 +42,41 @@ static void (*const COPY)(void*) = (void (*)(void*))(intptr_t)-1;      // SQLITE
 static sqlite3*& db(const V& v) { return get<sqlite3*>(v); }
 static sqlite3_stmt*& st(const V& v) { return get<sqlite3_stmt*>(v); }
 static V blob(const void* p, int n) { return bytes(std::string(p ? (const char*)p : "", p ? n : 0)); }
+// Text for SQLite, which wants true UTF-8: a lone surrogate is an error, the one of str.encode().
+static std::string utf8(const V& v) { std::string s = data(v); for (size_t i = 0; (i = s.find('\xed', i)) != std::string::npos; ++i) if ((unsigned char)s[i + 1] > 0x9f) { callv(getattr(v, intern("encode"))); break; } return s; }
 // 0 ok, -1 the type needs an adapter, otherwise SQLite's code
 static int bind(sqlite3_stmt* s, int i, const V& v) {
     if (v.none()) return q_bind_null(s, i); if (v.t == INT) return q_bind_int64(s, i, v.i); if (v.t == BOOL) return q_bind_int64(s, i, v.b); if (v.t == FLOAT) return q_bind_double(s, i, v.f);
     if (v.is(K_BIG)) raise(E_OverflowError, "Python int too large to convert to SQLite INTEGER");
-    if (v.is(K_STR)) { std::string t = data(v); if (t.size() > INT32_MAX) raise(E_OverflowError, "string longer than INT_MAX bytes"); return q_bind_text(s, i, t.data(), (int)t.size(), COPY); }
+    if (v.is(K_STR)) { std::string t = utf8(v); if (t.size() > INT32_MAX) raise(E_OverflowError, "string longer than INT_MAX bytes"); return q_bind_text(s, i, t.data(), (int)t.size(), COPY); }
     if (v.is(K_BYTES) || v.is(K_MEM)) { std::string t = data(v); if (t.size() > INT32_MAX) raise(E_OverflowError, "BLOB longer than INT_MAX bytes"); return q_bind_blob(s, i, t.data(), (int)t.size(), COPY); }
     return -1;
-}
-static V value(sqlite3_value* v) {
-    switch (q_value_type(v)) { case 1: return V::Int(q_value_int64(v)); case 2: return V::Flt(q_value_double(v)); case 3: { auto t = (const char*)q_value_text(v); return str(std::string(t, q_value_bytes(v))); } case 4: { auto p = q_value_blob(v); return blob(p, q_value_bytes(v)); } default: return V::Nil(); }
-}
-static bool result(sqlite3_context* c, const V& v) {
-    if (v.none()) q_result_null(c); else if (v.t == INT) q_result_int64(c, v.i); else if (v.t == BOOL) q_result_int64(c, v.b); else if (v.t == FLOAT) q_result_double(c, v.f);
-    else if (v.is(K_STR)) { std::string t = data(v); q_result_text(c, t.data(), (int)t.size(), COPY); } else if (v.is(K_BYTES) || v.is(K_MEM)) { std::string t = data(v); q_result_blob(c, t.data(), (int)t.size(), COPY); } else return false;
-    return true;
 }
 static bool utf8_ok(const std::string& s) {
     size_t i = 0, n = s.size(); auto c = (const unsigned char*)s.data();
     while (i < n) { if (c[i] < 0x80) { ++i; continue; } int k = c[i] >= 0xf0 && c[i] < 0xf5 ? 3 : c[i] >= 0xe0 && c[i] < 0xf0 ? 2 : c[i] >= 0xc2 && c[i] < 0xe0 ? 1 : 0; if (!k || i + k >= n) return false; if ((c[i] == 0xe0 && c[i + 1] < 0xa0) || (c[i] == 0xed && c[i + 1] > 0x9f) || (c[i] == 0xf0 && c[i + 1] < 0x90) || (c[i] == 0xf4 && c[i + 1] > 0x8f)) return false; for (int j = 1; j <= k; ++j) if ((c[i + j] & 0xc0) != 0x80) return false; i += k + 1; }
     return true;
 }
+static V value(sqlite3_value* v) {
+    switch (q_value_type(v)) { case 1: return V::Int(q_value_int64(v)); case 2: return V::Flt(q_value_double(v)); case 3: { auto t = (const char*)q_value_text(v); std::string s(t, q_value_bytes(v)); if (!utf8_ok(s)) raise(E_ValueError, "not UTF-8"); return str(s); } case 4: { auto p = q_value_blob(v); return blob(p, q_value_bytes(v)); } default: return V::Nil(); }
+}
+static bool result(sqlite3_context* c, const V& v) {
+    if (v.none()) q_result_null(c); else if (v.t == INT) q_result_int64(c, v.i); else if (v.t == BOOL) q_result_int64(c, v.b); else if (v.t == FLOAT) q_result_double(c, v.f);
+    else if (v.is(K_BIG)) raise(E_OverflowError, "Python int too large to convert to SQLite INTEGER"); else if (v.is(K_STR)) { std::string t = utf8(v); q_result_text(c, t.data(), (int)t.size(), COPY); } else if (v.is(K_BYTES) || v.is(K_MEM)) { std::string t = data(v); q_result_blob(c, t.data(), (int)t.size(), COPY); } else return false;
+    return true;
+}
 static void drop(void* p) { delete (V*)p; }
 static V arguments(int n, sqlite3_value** v) { std::vector<V> r; for (int i = 0; i < n; ++i) r.push_back(value(v[i])); return tuple(std::move(r)); }
 // Exceptions must not cross SQLite's C code: the Python side gets SQLite's error, as in CPython.
-static void on_call(sqlite3_context* c, int n, sqlite3_value** v) { Back lock; try { if (result(c, callv(*(V*)q_user_data(c), arguments(n, v)))) return; } catch (const PyExc&) {} q_result_error(c, "user-defined function raised exception", -1); }
+static void failed(sqlite3_context* c, const PyExc& e, const char* what) { if (exc_match(e.v, E_OverflowError)) q_result_error_toobig(c); else if (exc_match(e.v, E_MemoryError)) q_result_error_nomem(c); else q_result_error(c, what, -1); }
+static void on_call(sqlite3_context* c, int n, sqlite3_value** v) { Back lock; try { if (result(c, callv(*(V*)q_user_data(c), arguments(n, v)))) return; } catch (const PyExc& e) { failed(c, e, "user-defined function raised exception"); return; } q_result_error(c, "user-defined function raised exception", -1); }
 static void on_step(sqlite3_context* c, int n, sqlite3_value** v) {
     Back lock; V** p = (V**)q_aggregate_context(c, sizeof(V*)); const V& make = *(V*)q_user_data(c); const char* what = "user-defined aggregate's '__init__' method raised error";
-    try { if (!p) return; if (!*p) *p = new V(callv(make, V::Nil())); what = "user-defined aggregate's 'step' method raised error"; callv(make, **p, arguments(n, v)); } catch (const PyExc&) { q_result_error(c, what, -1); }
+    try { if (!p) return; if (!*p) *p = new V(callv(make, V::Nil())); what = "user-defined aggregate's 'step' method raised error"; callv(make, **p, arguments(n, v)); } catch (const PyExc& e) { failed(c, e, what); }
 }
 static void on_final(sqlite3_context* c) {
     Back lock; V** p = (V**)q_aggregate_context(c, 0); if (!p || !*p) { q_result_null(c); return; }
-    try { if (!result(c, callv(getattr(**p, intern("finalize"))))) q_result_error(c, "user-defined aggregate's 'finalize' method raised error", -1); } catch (const PyExc&) { q_result_error(c, "user-defined aggregate's 'finalize' method raised error", -1); }
+    try { if (!result(c, callv(getattr(**p, intern("finalize"))))) q_result_error(c, "user-defined aggregate's 'finalize' method raised error", -1); } catch (const PyExc& e) { failed(c, e, "user-defined aggregate's 'finalize' method raised error"); }
     delete *p; *p = nullptr;
 }
 static int on_compare(void* f, int n, const void* a, int m, const void* b) { Back lock; try { V r = callv(*(V*)f, str(std::string((const char*)a, n)), str(std::string((const char*)b, m))); int64_t k = integer(r); return k < 0 ? -1 : k > 0; } catch (const PyExc&) { return 0; } }
@@ -85,7 +88,7 @@ V mod_sqlite() {
     def(m, "error", FN { sqlite3* d = db(a[0]); return tuple({V::Int(q_extended_errcode(d)), str(q_errmsg(d))}); });
     def(m, "errstr", FN { return str(q_errstr((int)integer(a[0]))); });
     // prepare(db, sql) -> (code, statement or None, unread text)
-    def(m, "prepare", FN { std::string s = data(a[1]); sqlite3_stmt* t = nullptr; const char* rest = nullptr; int r = q_prepare_v2(db(a[0]), s.c_str(), (int)s.size() + 1, &t, &rest); return tuple({V::Int(r), t ? handle<sqlite3_stmt*>(t, [](sqlite3_stmt* x) { q_finalize(x); }) : V::Nil(), str(rest ? rest : "")}); });
+    def(m, "prepare", FN { std::string s = utf8(a[1]); sqlite3_stmt* t = nullptr; const char* rest = nullptr; int r = q_prepare_v2(db(a[0]), s.c_str(), (int)s.size() + 1, &t, &rest); return tuple({V::Int(r), t ? handle<sqlite3_stmt*>(t, [](sqlite3_stmt* x) { q_finalize(x); }) : V::Nil(), str(rest ? rest : "")}); });
     def(m, "finalize", FN { sqlite3_stmt*& s = st(a[0]); q_finalize(s); s = nullptr; return V::Nil(); });
     def(m, "thread", FN { static int64_t last = 0; static thread_local int64_t me = 0; if (!me) me = ++last; return V::Int(me); });
     def(m, "step", FN { auto s = st(a[0]); int r; { Away w; r = q_step(s); } return V::Int(r); }); def(m, "reset", FN { return V::Int(q_reset(st(a[0]))); }); def(m, "clear", FN { q_clear_bindings(st(a[0])); return V::Nil(); });

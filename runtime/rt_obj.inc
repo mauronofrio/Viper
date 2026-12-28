@@ -518,7 +518,7 @@ static void raw_setattr(const V& o, int id, const V& v) {
         if (__builtin_expect(i->c()->slotted, 0) && !settable(i->c(), id)) no_slot(o, id);
         i->attrs.put(id, v); return;
     }
-    if (o.is(K_CLASS) && !o.as<ClassObj>()->builtin) { static int nm = intern("__name__"); if (id == nm) { o.as<ClassObj>()->name = to_str(v); return; } static int bs = intern("__bases__"); if (id == bs) return set_bases(o.as<ClassObj>(), v); o.as<ClassObj>()->attrs.put(id, v); class_changed(o.as<ClassObj>(), id); return; }
+    if (o.is(K_CLASS) && !o.as<ClassObj>()->builtin) { static int nm = intern("__name__"); static int qn = intern("__qualname__"), md = intern("__module__"); auto c = o.as<ClassObj>(); if (id == nm || id == qn) { if (!uw(v).is(K_STR)) raise(E_TypeError, "can only assign string to " + c->name + "." + name_str(id) + ", not '" + tname(v) + "'"); if (id == nm && c->qual.empty()) c->qual = c->name; (id == nm ? c->name : c->qual) = to_str(v); return; } if (id == md) c->module = v; static int bs = intern("__bases__"); if (id == bs) return set_bases(o.as<ClassObj>(), v); o.as<ClassObj>()->attrs.put(id, v); class_changed(o.as<ClassObj>(), id); return; }
     if (o.is(K_FUNC)) {
         static int df = intern("__defaults__"), kd = intern("__kwdefaults__"); auto f = o.as<FuncObj>();
         if (id == df) { if (!v.none() && !v.is(K_TUPLE)) raise(E_TypeError, "__defaults__ must be set to a tuple object"); f->defs = v.none() ? std::vector<V>() : T(v); if ((int)f->defs.size() > f->fi->npos) f->defs.erase(f->defs.begin(), f->defs.end() - f->fi->npos); return; }
@@ -701,9 +701,12 @@ template <class F> struct FnIter : IterObj { F f; explicit FnIter(F g, const cha
 template <class F> struct RefIter : IterObj { std::vector<ForIter> it; V f; F step; RefIter(std::vector<ForIter> i, const V& g, F s, const char* n) : it(std::move(i)), f(g), step(std::move(s)) { tname = n; gc_track(this); } bool next(V& o) override { return step(it, f, o); } void gc_visit(const Visitor& g) override { g(f); for (auto& i : it) g(i.src); } };
 template <class F> static V over(std::vector<ForIter> it, const V& f, F step, const char* n) { return V(new RefIter<F>(std::move(it), f, std::move(step), n)); }      // zip, map and the like
 template <class F> static V mkiter(F f, const char* n = "iterator") { return V(new FnIter<F>(std::move(f), n)); }
+// The same over an object that the function gets back, so that the collector sees it.
+template <class F> struct SrcIter : IterObj { V v; F f; SrcIter(const V& x, F g, const char* n) : v(x), f(std::move(g)) { tname = n; gc_track(this); } bool next(V& o) override { return f(v, o); } void gc_visit(const Visitor& g) override { g(v); } };
+template <class F> static V mkiter(const V& v, F f, const char* n = "iterator") { return V(new SrcIter<F>(v, std::move(f), n)); }
 static V dict_iter(const V& d, int what) {
     size_t i = 0; int64_t n = d.as<DictObj>()->live; static const char* N[] = {"dict_keyiterator", "dict_valueiterator", "dict_itemiterator"};
-    return mkiter([d, i, n, what](V& o) mutable { auto m = d.as<DictObj>(); if (m->live != n) raise(E_RuntimeError, "dictionary changed size during iteration"); while (i < m->es.size() && !m->es[i].k.set()) ++i; if (i >= m->es.size()) return false; auto& e = m->es[i++]; if (what == 0) o = e.k; else if (what == 1) o = e.v; else o = tuple({e.k, e.v}); return true; }, N[what]);
+    return mkiter(d, [i, n, what](const V& d, V& o) mutable { auto m = d.as<DictObj>(); if (m->live != n) raise(E_RuntimeError, "dictionary changed size during iteration"); while (i < m->es.size() && !m->es[i].k.set()) ++i; if (i >= m->es.size()) return false; auto& e = m->es[i++]; if (what == 0) o = e.k; else if (what == 1) o = e.v; else o = tuple({e.k, e.v}); return true; }, N[what]);
 }
 bool str_next(const V& v, int64_t& byte, V& out) { auto& s = v.as<StrObj>()->s; size_t p = (size_t)byte; if (p >= s.size()) return false; out = chr_v(get_u8(s, p)); byte = (int64_t)p; return true; }
 struct SeqIterBase : IterObj { V v; size_t i = 0; SeqIterBase(const V& x, const char* n) : v(x) { tname = n; gc_track(this); } void gc_visit(const Visitor& g) override { g(v); } };    // can be copied and pickled; i: a byte offset for str
@@ -722,12 +725,12 @@ V iter(const V& v) {
         case K_STR: return V(new SeqIter<K_STR>(v, v.as<StrObj>()->ascii() ? "str_ascii_iterator" : "str_iterator")); case K_BYTES: return V(new SeqIter<K_BYTES>(v, v.as<BytesObj>()->mut ? "bytearray_iterator" : "bytes_iterator"));
         case K_DICT: return dict_iter(v, 0); case K_VIEW: return dict_iter(v.as<ViewObj>()->d, v.as<ViewObj>()->what);
         case K_DEQUE: return deque_iter(v, false);
-        case K_SET: { size_t i = 0; int64_t n = v.as<SetObj>()->used; return mkiter([v, i, n](V& o) mutable { auto s = v.as<SetObj>(); if (s->used != n) raise(E_RuntimeError, "Set changed size during iteration"); while (i < s->tab.size() && !s->tab[i].k.set()) ++i; if (i >= s->tab.size()) return false; o = s->tab[i++].k; return true; }, "set_iterator"); }
+        case K_SET: { size_t i = 0; int64_t n = v.as<SetObj>()->used; return mkiter(v, [i, n](const V& v, V& o) mutable { auto s = v.as<SetObj>(); if (s->used != n) raise(E_RuntimeError, "Set changed size during iteration"); while (i < s->tab.size() && !s->tab[i].k.set()) ++i; if (i >= s->tab.size()) return false; o = s->tab[i++].k; return true; }, "set_iterator"); }
         case K_ITER: if (is_coro(v)) break; return v; case K_FILE: return v; case K_MEM: return iter(mem_snap(v));
         case K_INST: case K_CLASS: {
             static int nid = intern("__next__"), gid = intern("__getitem__"), iid = intern("__iter__"); if (const V* f = class_lookup(v, iid); f && f->none()) break; V r; if (user_dunder(v, "__iter__", r)) { if (r.is(K_ITER) || r.is(K_FILE) || class_lookup(r, nid)) return r; raise(E_TypeError, "iter() returned non-iterator of type '" + tname(r) + "'"); }
             const V& p = uw(v); if (&p != &v) return iter(p);
-            if (class_lookup(v, gid)) { int64_t i = 0; return mkiter([v, i](V& o) mutable { try { o = getitem(v, V::Int(i++)); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_IndexError)) throw; return false; } }); }
+            if (class_lookup(v, gid)) { int64_t i = 0; return mkiter(v, [i](const V& v, V& o) mutable { try { o = getitem(v, V::Int(i++)); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_IndexError)) throw; return false; } }); }
             break;
         }
         default: break;

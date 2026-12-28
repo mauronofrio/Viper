@@ -662,5 +662,8 @@ For more information on this, and how to apply and follow the GNU AGPL, see
 
 ---
 
+Programs compiled with Viper are covered by an additional permission, under
+section 7 of this license: see LICENSE-EXCEPTION.md.
+
 Commercial licenses for proprietary use may be granted by the copyright holder
 on a case-by-case basis. Contact: mauronofrio (GitHub)

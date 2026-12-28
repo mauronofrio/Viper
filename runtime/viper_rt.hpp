@@ -144,7 +144,7 @@ struct RangeObj : Obj {                            // numbers beyond 64 bits are
     bool big() const { return N.set(); }
 };
 int64_t range_len(int64_t a, int64_t b, int64_t s);     // -1: too long
-struct SliceObj : Obj { V a, b, s; SliceObj() : Obj(K_SLICE) {} };
+struct SliceObj : Obj { V a, b, s; SliceObj() : Obj(K_SLICE) {} void gc_visit(const Visitor& g) override { g(a); g(b); g(s); } };      // tracked only when it holds objects
 struct CellBox { int64_t rc = 0; V v; uint32_t gc = 0; int32_t held = 0; };     // gc, held: used by the collector while it runs
 struct Cell {
     CellBox* p;
@@ -277,9 +277,12 @@ V current_exc();                                   // the exception being handle
 // memoryview: a window on a bytes or bytearray
 struct MemObj : Obj {
     V base, snap; int64_t off, n, step; bool ro, open = true;
+    char* raw = nullptr; int64_t size = 0; V owner;             // memory of someone else, alive as long as `base` is
     MemObj(const V& b, int64_t o, int64_t k, int64_t s, bool r) : Obj(K_MEM), base(b), off(o), n(k), step(s), ro(r) {}
-    char& at(int64_t i) { auto& s = base.as<BytesObj>()->s; int64_t p = off + i * step; if (!open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (p < 0 || p >= (int64_t)s.size()) raise(E_IndexError, "memoryview: underlying buffer was resized"); return s[p]; }
-    std::string copy() { if (!open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (step == 1 && off + n <= (int64_t)base.as<BytesObj>()->s.size()) return base.as<BytesObj>()->s.substr(off, n); std::string r; for (int64_t i = 0; i < n; ++i) r += at(i); return r; }
+    MemObj(const MemObj& m, int64_t o, int64_t k, int64_t s, bool r) : MemObj(m.base, o, k, s, r) { raw = m.raw; size = m.size; owner = m.owner; }
+    void release() { open = false; if (raw) { base = V(); owner = V(); } }
+    char& at(int64_t i) { if (raw && open) { int64_t p = off + i * step; if (p < 0 || p >= size) raise(E_IndexError, "memoryview: out of bounds"); return raw[p]; } auto& s = base.as<BytesObj>()->s; int64_t p = off + i * step; if (!open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (p < 0 || p >= (int64_t)s.size()) raise(E_IndexError, "memoryview: underlying buffer was resized"); return s[p]; }
+    std::string copy() { if (!open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (raw) { if (step == 1) return std::string(raw + off, (size_t)n); } else if (step == 1 && off + n <= (int64_t)base.as<BytesObj>()->s.size()) return base.as<BytesObj>()->s.substr(off, n); std::string r; for (int64_t i = 0; i < n; ++i) r += at(i); return r; }
 };
 struct ExcBase { V exc; ExcBase* up; };
 struct ExcScope { V prev; explicit ExcScope(const V& e); ~ExcScope(); };

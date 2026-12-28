@@ -183,6 +183,29 @@ class Embedded(unittest.TestCase):
                 self.assertIn(name, text)
 
 
+class Licenses(unittest.TestCase):
+    def test_notices_of_what_the_program_contains(self):
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d)
+            info = top / "site" / "vipertest_lic-1.0.dist-info"
+            (info / "licenses").mkdir(parents=True)
+            (top / "site" / "vipertest_lic.py").write_text("x = 1\n")
+            (info / "METADATA").write_text("Metadata-Version: 2.1\nName: vipertest_lic\nVersion: 1.0\nLicense-Expression: MIT\n")
+            (info / "RECORD").write_text("vipertest_lic.py,,\n")
+            (info / "licenses" / "LICENSE.txt").write_text("terms of vipertest_lic è", encoding="utf-8")
+            (top / "app.py").write_text("import vipertest_lic, zlib, numpy\nprint(1)\n")
+            r = subprocess.run([sys.executable, ROOT / "viper.py", top / "app.py", "-I", top / "site", "-o", top / "app.exe", "--licenses", top / "notices.txt"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            text = (top / "notices.txt").read_text(encoding="utf-8")
+            for part in ("Viper Runtime Library Exception", "PYTHON SOFTWARE FOUNDATION LICENSE", "vipertest_lic 1.0", "terms of vipertest_lic è", "zlib", "Jean-loup Gailly", "GCC", "NumPy Developers"):
+                self.assertIn(part, text)
+            self.assertNotIn("\nOpenSSL\n===", text)
+            self.assertNotIn(str(top), text)
+            r = subprocess.run([sys.executable, ROOT / "viper.py", top / "app.py", "-I", top / "site", "--licenses", top / "app.py"], capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("import", (top / "app.py").read_text())
+
+
 class Units(unittest.TestCase):
     def test_program_called_main_has_its_own_source_file(self):
         """The unit of main.py and the one with the C++ main() have the same name and are compiled at the same time."""

@@ -23,7 +23,7 @@ import tables
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_bz2rt", "_lzmart"}      # native modules linked only when used
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_bz2rt", "_lzmart"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 LIBRARIES = {"_bz2": "bzlib.h", "_lzma": "lzma.h"}      # modules that need a C library which may not be there
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError"} | {"__import__"}
@@ -106,6 +106,7 @@ class Unit:
     """One C++ translation unit; `library` code is compiled with fewer optimizations."""
     def __init__(self, name, code, library):
         self.name, self.code, self.library = name, code, library
+        self.packages = []          # .dist-info folders of the packages in the program, in its last unit
 
 
 class Module:
@@ -589,11 +590,13 @@ def _frozen_get_del_attr(cls, fields, func_builder):
                     ("    def __sub__(self, other):\n        if isinstance(other, timedelta):\n            # for", "    def __sub__(self, other):\n        r = _dt.sum(self, other, -1)\n        if r is not None:\n            return r\n        if isinstance(other, timedelta):\n            # for"),
                     ("        frac, t = _math.modf(t)\n", "        if t != t:\n            raise ValueError('Invalid value NaN (not a number)')\n        if not -2**63 <= t < 2**63:\n            raise OverflowError('timestamp out of range for platform time_t')\n        if not utc:\n            r = _dt.from_timestamp(cls, t, tz)\n            if r is not None:\n                return r\n        frac, t = _math.modf(t)\n"),
                     ('        """Return integer POSIX timestamp."""\n', '        r = _dt.mktime(self)\n        if r is not None:\n            return r\n'),
-                    ('        """Construct a datetime from a string in one of the ISO 8601 formats."""\n', '        r = _dt.parse(cls, date_string)\n        if r is not None:\n            return r\n'),
+                    (re.compile('        """Construct a date from a string in ISO 8601 format\\."""' + r'\n.*?(?=\n    (?:@classmethod|def ))', re.S), "        if not isinstance(date_string, str):\n            raise TypeError('fromisoformat: argument must be str')\n        r = _dt.iso(0, date_string)\n        if r is None:\n            raise ValueError(f'Invalid isoformat string: {date_string!r}')\n        return cls(*r)\n"),
+                    (re.compile('        """Construct a time from a string in one of the ISO 8601 formats\\."""' + r'\n.*?(?=\n    (?:@classmethod|def ))', re.S), "        if not isinstance(time_string, str):\n            raise TypeError('fromisoformat: argument must be str')\n        r = _dt.iso(1, time_string)\n        if r is None:\n            raise ValueError(f'Invalid isoformat string: {time_string!r}')\n        *r, z = r\n        return cls(*r, z if z is None else timezone.utc if z == (0, 0) else timezone(timedelta(0, *z)))\n"),
+                    (re.compile('        """Construct a datetime from a string in one of the ISO 8601 formats\\."""' + r'\n.*?(?=\n    (?:@classmethod|def ))', re.S), "        r = _dt.parse(cls, date_string)\n        if r is not None:\n            return r\n        if not isinstance(date_string, str):\n            raise TypeError('fromisoformat: argument must be str')\n        r = _dt.iso(2, date_string)\n        if r is None:\n            raise ValueError(f'Invalid isoformat string: {date_string!r}')\n        *r, z = r\n        return cls(*r, z if z is None else timezone.utc if z == (0, 0) else timezone(timedelta(0, *z)))\n"),
                     # the messages of the C version
+                    ('"timedelta(hours=24).")', '"timedelta(hours=24), not %r." % (offset,))'),
                     ('raise OverflowError("timedelta # of days is too large: %d" % d)', 'raise OverflowError("days=%d; must have magnitude <= 999999999" % d if abs(d) < 2**31 else "Python int too large to convert to C int")'),
                     ("        delta += other\n", "        try:\n            delta += other\n        except OverflowError:\n            raise OverflowError('date value out of range') from None\n"),
-                    ("        else:\n            time_components = [0, 0, 0, 0, None]\n", "        elif len(date_string) > separator_location:\n            raise ValueError(f'Invalid isoformat string: {date_string!r}')\n        else:\n            time_components = [0, 0, 0, 0, None]\n"),
                     ("'year must be in %d..%d' % (MINYEAR, MAXYEAR), year)", "f'year {year} is out of range')"), ("'day must be in 1..%d' % dim, day)", "'day is out of range for month')"),
                     (re.compile(r"(?<=raise ValueError\('month must be in 1\.\.12'), month"), ""),
                     (re.compile(r"(?<=must be in 0\.\.59'), \w+|(?<=in 0\.\.23'), \w+|(?<=0\.\.999999'), \w+|(?<=either 0 or 1'), \w+"), ""),
@@ -2887,7 +2890,9 @@ class Compiler:
         out += [f"    {self.imp(self.modules[x])}();" for x in self.preload]
         out += [f"    {self.imp(self.main)}();", "}", "",
                 "int main(int argc, char** argv) { return vp::run_main(argc, argv, program); }", ""]
-        return units + [Unit("main", "\n".join(out), False)]
+        units.append(Unit("main", "\n".join(out), False))
+        units[-1].packages = [folder for _, folder, _ in self.distributions()]
+        return units
 
 
 def translate(path, search=None, packages=None):

@@ -14,6 +14,28 @@ static const CjkMaps& cjk_maps(const Cjk* c) {
     return *m;
 }
 [[noreturn]] static void cjk_bad(const V& cls, const std::string& n, const V& obj, size_t a, size_t b, const char* why) { V e = callv(cls, str(n), obj, V::Int(a), V::Int(b), str(why)); raise_stmt(e); throw 0; }
+// A handler of codecs.register_error (`find` looks it up by name): what to put in place of the characters from a to b, and where to go on.
+static V cjk_handle(const V& find, const V& er, bool dec, const std::string& n, const V& obj, size_t a, size_t b, const char* why, int64_t len, int64_t& next) {
+    V f = callv(find, er), r = callv(f, callv(dec ? E_UnicodeDecodeError : E_UnicodeEncodeError, str(n), obj, V::Int(a), V::Int(b), str(why))); std::vector<V> t; if (r.is(K_TUPLE)) t = to_vec(r);
+    if (t.size() != 2 || !(t[1].t == INT || t[1].t == BOOL) || !(t[0].is(K_STR) || (!dec && t[0].is(K_BYTES)))) raise(E_TypeError, dec ? "decoding error handler must return (str, int) tuple" : "encoding error handler must return (str, int) tuple");
+    next = integer(t[1]); if (next < 0) next += len; if (next < 0 || next > len) raise(E_IndexError, "position " + std::to_string(next) + " from error handler out of bounds"); return t[0];
+}
+static size_t cjk_size(unsigned char h) { return h < 0x80 ? 1 : h < 0xE0 ? 2 : h < 0xF0 ? 3 : 4; }
+static std::string cjk_encode(const CjkMaps& t, const std::string& n, const V& obj, const std::string& er, const V& find) {
+    std::string s = data(obj), o; bool gb = n == "gb18030"; size_t at = 0;
+    for (size_t p = 0; p < s.size(); ++at) {
+        unsigned char h = s[p]; size_t k = cjk_size(h); std::string c = s.substr(p, k); p += k; auto i = t.enc.find(c); if (i != t.enc.end()) { o += i->second; continue; }
+        uint32_t u = k == 1 ? h : k == 2 ? h & 31 : k == 3 ? h & 15 : h & 7; for (size_t j = 1; j < k; ++j) u = u << 6 | (c[j] & 63);
+        if (gb && u > 0xFFFF) { u -= 0x10000; o += (char)(0x90 + u / 12600); u %= 12600; o += (char)(0x30 + u / 1260); u %= 1260; o += (char)(0x81 + u / 10); o += (char)(0x30 + u % 10); continue; }
+        if (er == "replace") o += '?'; else if (er == "xmlcharrefreplace") o += "&#" + std::to_string(u) + ";"; else if (er == "backslashreplace") { char b[16]; std::snprintf(b, 16, u < 0x100 ? "\\x%02x" : u < 0x10000 ? "\\u%04x" : "\\U%08x", u); o += b; } else if (er == "ignore") continue;
+        else if (er == "strict") cjk_bad(E_UnicodeEncodeError, n, obj, at, at + 1, "illegal multibyte sequence");
+        else {
+            int64_t len = 0, next; for (size_t q = 0; q < s.size(); q += cjk_size(s[q])) ++len; V r = cjk_handle(find, str(er), false, n, obj, at, at + 1, "illegal multibyte sequence", len, next);
+            o += r.is(K_BYTES) ? data(r) : cjk_encode(t, n, r, "strict", find); at = (size_t)next; for (p = 0; next > 0; --next) p += cjk_size(s[p]); --at;
+        }
+    }
+    return o;
+}
 #define FN [](const Args& a) -> V
 V mod_cjk() {
     V m = new_module("_cjk", {}); std::vector<V> names; for (auto& c : CJK) names.push_back(str(c.name)); def(m, "names", list(names));
@@ -25,19 +47,14 @@ V mod_cjk() {
             unsigned char b[4] = {0}; size_t left = s.size() - p; for (size_t i = 0; i < 4 && i < left; ++i) b[i] = s[p + i]; auto dig = [](unsigned char c) { return c >= 0x30 && c <= 0x39; }; auto lead = [](unsigned char c) { return c >= 0x81 && c < 0xFF; };
             if (gb && left >= 4 && b[0] >= 0x90 && b[0] <= 0xE3 && dig(b[1]) && lead(b[2]) && dig(b[3])) { uint32_t c = 0x10000 + (b[0] - 0x90) * 12600 + (b[1] - 0x30) * 1260 + (b[2] - 0x81) * 10 + b[3] - 0x30; if (c <= 0x10FFFF) { o += (char)(0xF0 | c >> 18); o += (char)(0x80 | (c >> 12 & 63)); o += (char)(0x80 | (c >> 6 & 63)); o += (char)(0x80 | (c & 63)); p += 4; continue; } }
             bool part = left == 1 ? std::strchr(leads, s[p]) != nullptr && s[p] : left < 4 && (t.prefix.count(s.substr(p)) || (gb && lead(b[0]) && (left < 2 || (dig(b[1]) && (left < 3 || lead(b[2])))))); size_t e = part ? s.size() : p + 1;
-            if (er == "replace") o += "\xef\xbf\xbd"; else if (er == "backslashreplace") { char h[8]; for (size_t i = p; i < e; ++i) { std::snprintf(h, 8, "\\x%02x", (unsigned char)s[i]); o += h; } } else if (er != "ignore") cjk_bad(E_UnicodeDecodeError, n, a[2], p, e, part ? "incomplete multibyte sequence" : "illegal multibyte sequence");
+            if (er == "replace") o += "\xef\xbf\xbd"; else if (er == "backslashreplace") { char h[8]; for (size_t i = p; i < e; ++i) { std::snprintf(h, 8, "\\x%02x", (unsigned char)s[i]); o += h; } } else if (er != "ignore") {
+                const char* why = part ? "incomplete multibyte sequence" : "illegal multibyte sequence"; if (er == "strict") cjk_bad(E_UnicodeDecodeError, n, a[2], p, e, why);
+                int64_t next; o += data(cjk_handle(a[4], a[3], true, n, a[2], p, e, why, (int64_t)s.size(), next)); e = (size_t)next; }
             p = e;
         }
         return str(o); });
     def(m, "encode", FN {
-        const CjkMaps& t = cjk_maps(cjk_find(data(a[0]))); std::string n = data(a[1]), s = data(a[2]), er = data(a[3]), o; bool gb = n == "gb18030"; size_t at = 0;
-        for (size_t p = 0; p < s.size(); ++at) {
-            unsigned char h = s[p]; int k = h < 0x80 ? 1 : h < 0xE0 ? 2 : h < 0xF0 ? 3 : 4; std::string c = s.substr(p, k); p += k; auto i = t.enc.find(c); if (i != t.enc.end()) { o += i->second; continue; }
-            uint32_t u = k == 1 ? h : k == 2 ? h & 31 : k == 3 ? h & 15 : h & 7; for (int j = 1; j < k; ++j) u = u << 6 | (c[j] & 63);
-            if (gb && u > 0xFFFF) { u -= 0x10000; o += (char)(0x90 + u / 12600); u %= 12600; o += (char)(0x30 + u / 1260); u %= 1260; o += (char)(0x81 + u / 10); o += (char)(0x30 + u % 10); continue; }
-            if (er == "replace") o += '?'; else if (er == "xmlcharrefreplace") o += "&#" + std::to_string(u) + ";"; else if (er == "backslashreplace") { char b[16]; std::snprintf(b, 16, u < 0x100 ? "\\x%02x" : u < 0x10000 ? "\\u%04x" : "\\U%08x", u); o += b; } else if (er != "ignore") cjk_bad(E_UnicodeEncodeError, n, a[2], at, at + 1, "illegal multibyte sequence");
-        }
-        return bytes(o); });
+        return bytes(cjk_encode(cjk_maps(cjk_find(data(a[0]))), data(a[1]), a[2], data(a[3]), a[4])); });
     return m;
 }
 }

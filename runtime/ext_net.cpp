@@ -17,6 +17,13 @@ static void set_nonblock(sock_t s, bool on) {
     int f = fcntl(s, F_GETFL); if (f < 0 || fcntl(s, F_SETFL, on ? f | O_NONBLOCK : f & ~O_NONBLOCK) < 0) os_error(errno);
 #endif
 }
+static void not_inherited(sock_t s) {
+#ifdef _WIN32
+    SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+#else
+    fcntl(s, F_SETFD, FD_CLOEXEC);
+#endif
+}
 struct Addr { sockaddr_storage s{}; slen_t n = sizeof(sockaddr_storage); sockaddr* p() { return (sockaddr*)&s; } };
 static V addr_out(Addr& a) {
     char b[64];
@@ -48,13 +55,14 @@ V mod_net() {
     WSADATA w; WSAStartup(MAKEWORD(2, 2), &w);
 #endif
     V m = new_module("_net", {});
-    def(m, "socket", FN { sock_t s = ::socket((int)integer(a[0]), (int)integer(a[1]), (int)integer(a[2])); if (s == INVALID_SOCKET) os_error(sock_err());
+    def(m, "socket", FN { sock_t s = ::socket((int)integer(a[0]), (int)integer(a[1]), (int)integer(a[2])); if (s == INVALID_SOCKET) os_error(sock_err()); not_inherited(s); return V::Int((int64_t)s); });
+    def(m, "dup", FN {
 #ifdef _WIN32
-        SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+        WSAPROTOCOL_INFOW i; if (WSADuplicateSocketW(fd_of(a[0]), GetCurrentProcessId(), &i)) os_error(sock_err()); sock_t s = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &i, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT); if (s == INVALID_SOCKET) os_error(sock_err());
 #else
-        fcntl(s, F_SETFD, FD_CLOEXEC);
+        sock_t s = fcntl(fd_of(a[0]), F_DUPFD_CLOEXEC, 0); if (s < 0) os_error(errno);
 #endif
-        return V::Int((int64_t)s); });
+        not_inherited(s); return V::Int((int64_t)s); });
     def(m, "close", FN { if (closesocket(fd_of(a[0]))) os_error(sock_err()); return V::Nil(); });
     def(m, "setblocking", FN { set_nonblock(fd_of(a[0]), !truth(a[1])); return V::Nil(); });
     def(m, "connect", FN {                                              // (fd, family, address, timeout) -> 0, or a lookup error code
@@ -73,7 +81,7 @@ V mod_net() {
         int err = 0; slen_t n = sizeof err; if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &n)) os_error(sock_err()); if (err) os_error(err); return V::Int(0); });
     def(m, "bind", FN { Addr x; int ge; if (!addr_in((int)integer(a[1]), a[2], x, ge)) return V::Int(ge); if (::bind(fd_of(a[0]), x.p(), x.n)) os_error(sock_err()); return V::Int(0); });
     def(m, "listen", FN { if (::listen(fd_of(a[0]), (int)integer(a[1]))) os_error(sock_err()); return V::Nil(); });
-    def(m, "accept", FN { sock_t s = fd_of(a[0]); Addr x; sock_t c = retry(s, false, a[1], [&] { x.n = sizeof x.s; return ::accept(s, x.p(), &x.n); }); set_nonblock(c, false); return tuple({V::Int((int64_t)c), addr_out(x)}); });
+    def(m, "accept", FN { sock_t s = fd_of(a[0]); Addr x; sock_t c = retry(s, false, a[1], [&] { x.n = sizeof x.s; return ::accept(s, x.p(), &x.n); }); set_nonblock(c, false); not_inherited(c); return tuple({V::Int((int64_t)c), addr_out(x)}); });
     def(m, "recv", FN { sock_t s = fd_of(a[0]); int64_t n = integer(a[1]); if (n < 0) raise(E_ValueError, "negative buffersize in recv"); std::string b((size_t)std::min<int64_t>(n, 1 << 24), '\0'); int f = (int)integer(a[2]); auto r = retry(s, false, a[3], [&] { return ::recv(s, b.data(), (int)b.size(), f); }); b.resize(r); return bytes(b); });
     def(m, "recvfrom", FN { sock_t s = fd_of(a[0]); std::string b((size_t)std::min<int64_t>(std::max<int64_t>(integer(a[1]), 0), 1 << 24), '\0'); int f = (int)integer(a[2]); Addr x; auto r = retry(s, false, a[3], [&] { x.n = sizeof x.s; return ::recvfrom(s, b.data(), (int)b.size(), f, x.p(), &x.n); }); b.resize(r); return tuple({bytes(b), addr_out(x)}); });
     def(m, "send", FN { sock_t s = fd_of(a[0]); std::string b = data(a[1]); int f = (int)integer(a[2]) | MSG_NOSIGNAL; return V::Int((int64_t)retry(s, true, a[3], [&] { return ::send(s, b.data(), (int)std::min<size_t>(b.size(), 1 << 30), f); })); });
@@ -93,8 +101,16 @@ V mod_net() {
     def(m, "gai_strerror", FN { return str(gai_strerrorA((int)integer(a[0]))); });
     def(m, "getnameinfo", FN { Addr x; int ge; if (!addr_in(AF_UNSPEC, a[0], x, ge)) return V::Int(ge); char h[1025], s[32]; int fl = (int)integer(a[1]), e; { Unlocked u; e = getnameinfo(x.p(), x.n, h, sizeof h, s, sizeof s, fl); } if (e) return V::Int(e); return tuple({str(h), str(s)}); });
     def(m, "gethostname", FN { char b[1025] = {0}; if (gethostname(b, 1024)) os_error(sock_err()); return str(b); });
+    def(m, "aton", FN {
+        std::string s = text(a[0]); if (s == "255.255.255.255") return bytes("\xff\xff\xff\xff"); in_addr x;
+#ifdef _WIN32
+        x.s_addr = inet_addr(s.c_str()); if (x.s_addr == INADDR_NONE) return V::Nil();
+#else
+        if (!::inet_aton(s.c_str(), &x)) return V::Nil();
+#endif
+        return bytes(std::string((char*)&x, 4)); });
     def(m, "pton", FN { char b[16]; int f = (int)integer(a[0]); if (inet_pton(f, text(a[1]).c_str(), b) != 1) return V::Nil(); return bytes(std::string(b, f == AF_INET ? 4 : 16)); });
-    def(m, "ntop", FN { char b[64]; int f = (int)integer(a[0]); std::string d = data(a[1]); if (d.size() != (f == AF_INET ? 4u : 16u)) raise(E_ValueError, "invalid length of packed IP address string"); inet_ntop(f, d.data(), b, sizeof b); return str(b); });
+    def(m, "ntop", FN { char b[64]; int f = (int)integer(a[0]); std::string d = data(a[1]); if (f != AF_INET && f != AF_INET6) raise(E_ValueError, "unknown address family " + std::to_string(f)); if (d.size() != (f == AF_INET ? 4u : 16u)) raise(E_ValueError, "invalid length of packed IP address string"); inet_ntop(f, d.data(), b, sizeof b); return str(b); });
     def(m, "poll", FN {                                                 // ([(fd, want_read, want_write)], timeout) -> [(fd, readable, writable)]
         std::vector<pollfd> p; for (auto& e : to_vec(a[0])) { auto t = to_vec(e); pollfd x{}; x.fd = fd_of(t[0]); x.events = (truth(t[1]) ? POLLIN : 0) | (truth(t[2]) ? POLLOUT : 0); p.push_back(x); }
         Deadline d(a[1]);

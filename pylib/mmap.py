@@ -34,7 +34,13 @@ class mmap:
         self._fd, self._access, self._n, self._pos = fileno, access, length, 0
         if sys.platform != "win32" and access == 0 and prot and not prot & 2:
             self._access = ACCESS_READ
-        self._h = _mmap.map(fileno, length, access or ACCESS_WRITE, offset, flags, prot)
+        tag = o.get("tagname")
+        if tag is not None and not isinstance(tag, str):
+            raise TypeError(f"expected str or None for 'tagname', not {type(tag).__name__}")
+        if tag is not None and "\0" in tag:
+            raise ValueError("embedded null character")
+        self._offset = offset
+        self._h = _mmap.map(fileno, length, access or ACCESS_WRITE, offset, flags, prot, tag or None)
 
     @property
     def closed(self): return self._h is None
@@ -51,6 +57,8 @@ class mmap:
 
     def close(self):
         if self._h is not None:
+            if _mmap.views(self._h):
+                raise BufferError("cannot close exported pointers exist")
             h, self._h = self._h, None
             _mmap.close(h)
 
@@ -64,7 +72,7 @@ class mmap:
         self._live()
         return self._n
 
-    def __buffer__(self, flags): return memoryview(_mmap.read(self._live(), 0, self._n))
+    def __buffer__(self, flags): return _mmap.view(self._live(), self._access == ACCESS_READ, self)
     def __bytes__(self): return _mmap.read(self._live(), 0, self._n)
 
     def _index(self, i):
@@ -181,9 +189,18 @@ class mmap:
     def flush(self, offset=0, size=None):
         _mmap.flush(self._live(), offset, self._n - offset if size is None else size)
 
-    def resize(self, newsize): raise SystemError("mmap: resizing not available--no mremap()")
+    def resize(self, newsize):
+        self._live()
+        if _mmap.views(self._h):
+            raise BufferError("mmap can't resize with extant buffers exported.")
+        if self._access in (ACCESS_READ, ACCESS_COPY):
+            raise TypeError("mmap can't resize a readonly or copy-on-write memory map.")
+        if newsize < 0:
+            raise ValueError("new size out of range")
+        _mmap.resize(self._h, self._fd, newsize, self._offset)
+        self._n = newsize
 
     def __repr__(self):
         if self._h is None:
             return "<mmap.mmap closed=True>"
-        return f"<mmap.mmap closed=False, access=ACCESS_{('DEFAULT', 'READ', 'WRITE', 'COPY')[self._access]}, length={self._n}, pos={self._pos}, offset=0>"
+        return f"<mmap.mmap closed=False, access=ACCESS_{('DEFAULT', 'READ', 'WRITE', 'COPY')[self._access]}, length={self._n}, pos={self._pos}, offset={self._offset}>"

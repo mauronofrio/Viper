@@ -41,6 +41,33 @@ V moment(int64_t day, int64_t sec, int64_t us, const V& tz, int64_t fold = 0) {
 bool local(int64_t t, int64_t& out) { std::time_t u = (std::time_t)t; std::tm* p = std::localtime(&u); if (!p) return false; int64_t y = p->tm_year + 1900; if (y < 1 || y > 9999) return false; out = ordinal(y, p->tm_mon + 1, p->tm_mday) * DAY + p->tm_hour * 3600 + p->tm_min * 60 + std::min(p->tm_sec, 59); return true; }
 const int64_t EPOCH = 719163;
 bool digits(const std::string& s, size_t at, int n, int64_t& x) { x = 0; for (int i = 0; i < n; ++i) { char c = at + i < s.size() ? s[at + i] : 0; if (c < '0' || c > '9') return false; x = x * 10 + (c - '0'); } return true; }
+// ---------- ISO 8601 ----------
+int64_t separator(const std::string& s) {           // where the date ends
+    size_t n = s.size(); auto num = [&](size_t i) { return i < n && s[i] >= '0' && s[i] <= '9'; }; if (n <= 7) return n == 7 ? 7 : -1;
+    if (s[4] == '-') { if (s[5] != 'W') return 10; if (n > 8 && s[8] == '-') { if (n == 9) return -1; return n > 10 && num(10) ? 8 : 10; } return 8; }
+    if (s[4] != 'W') return 8; size_t p = 7; while (num(p)) ++p; return p < 9 ? (int64_t)p : p % 2 ? 8 : 7;
+}
+bool iso_date(const std::string& s, int64_t end, int64_t* o) {
+    if (!digits(s, 0, 4, o[0])) return false; size_t p = 4; auto at = [&](size_t i) { return i < s.size() ? s[i] : '\0'; }; bool sep = at(p) == '-'; if (sep) ++p;
+    if (at(p) == 'W') {
+        int64_t w, d = 1; if (!digits(s, p + 1, 2, w)) return false; p += 3; if ((int64_t)p < end) { if (sep && at(p++) != '-') return false; if (!digits(s, p, 1, d)) return false; }
+        if (o[0] < 1 || w < 1 || w > 53 || d < 1 || d > 7) return false; int64_t first = ordinal(o[0], 1, 1), wd = (first + 6) % 7; bool leap = o[0] % 4 == 0 && (o[0] % 100 || o[0] % 400 == 0);
+        if (w == 53 && !(wd == 3 || (wd == 2 && leap))) return false; int64_t monday = first - wd + (wd > 3 ? 7 : 0); civil(monday + (w - 1) * 7 + d - 1, o[0], o[1], o[2]); return true;
+    }
+    if (!digits(s, p, 2, o[1])) return false; p += 2; if (sep && at(p++) != '-') return false; return digits(s, p, 2, o[2]);
+}
+int clock(const std::string& s, size_t p, size_t end, int64_t* o) {      // HH[:MM[:SS[.ffffff]]]; -1 wrong, 1 something follows
+    auto at = [&](size_t i) { return i < s.size() ? s[i] : '\0'; }; bool sep = true;
+    for (int i = 0; i < 3; ++i) {
+        if (!digits(s, p, 2, o[i])) return -1; p += 2; char c = at(p++); if (!i) sep = c == ':'; if (p >= end) return c != '\0';
+        if (sep && c == ':') { if (i == 2) return -1; continue; } if (c == '.' || c == ',') break; if (sep) return -1; --p;
+    }
+    size_t n = std::min<size_t>(end - p, 6); if (!digits(s, p, (int)n, o[3])) return -1; for (size_t i = n; i < 6; ++i) o[3] *= 10; p += n; while (at(p) >= '0' && at(p) <= '9') ++p; return at(p) != '\0';
+}
+bool iso_time(const std::string& s, int64_t* o, int64_t* z, bool& zone) {
+    size_t n = s.size(), k = s.find_first_of("+-Z"); if (k == std::string::npos) k = n; int r = clock(s, 0, k, o); if (r < 0) return false; if (k == n) return !r; zone = true;
+    if (s[k] == 'Z') return k + 1 == n; int64_t t[4] = {0, 0, 0, 0}; if (clock(s, k + 1, n, t)) return false; int64_t g = s[k] == '-' ? -1 : 1; z[0] = g * (t[0] * 3600 + t[1] * 60 + t[2]); z[1] = g * t[3]; return true;
+}
 }
 V mod_dt() {
     V m = new_module("_dt", {});
@@ -65,6 +92,14 @@ V mod_dt() {
         if (n > 19) { if (s[19] != '.' || !digits(s, 20, (int)n - 20, us)) return V::Nil(); if (n == 23) us *= 1000; }
         static const int len[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}; if (y < 1 || mo < 1 || mo > 12 || d < 1 || d > len[mo - 1] + (mo == 2 && y % 4 == 0 && (y % 100 || y % 400 == 0)) || h > 23 || mi > 59 || sec > 59) return V::Nil();
         return moment(ordinal(y, mo, d), h * 3600 + mi * 60 + sec, us, V::Nil()); });
+    // (kind, text): the ISO formats, as the C version of datetime reads them. kind 0 date, 1 time, 2 datetime. None: wrong; else the numbers, and the offset in seconds and microseconds or None
+    def(m, "iso", FN {
+        std::string s = data(a[1]); int64_t kind = integer(a[0]); if (kind == 1 && s[0] == 'T') s.erase(0, 1); int64_t n = (int64_t)s.size(), day[3] = {0, 0, 0}, t[4] = {0, 0, 0, 0}, z[4] = {0, 0, 0, 0}; bool zone = false;
+        if (kind != 1) {
+            int64_t e = kind ? separator(s) : n; if (kind ? n < 7 || e < 0 : n != 7 && n != 8 && n != 10) return V::Nil(); if (e > n) return V::Nil(); if (!iso_date(s, e, day)) return V::Nil();
+            if (n > e) { unsigned char c = s[(size_t)e]; s.erase(0, (size_t)e + (c < 0x80 ? 1 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF0) == 0xF0 ? 4 : 2)); if (!iso_time(s, t, z, zone)) return V::Nil(); }
+        } else if (!iso_time(s, t, z, zone)) return V::Nil();
+        std::vector<V> r; if (kind != 1) for (int64_t x : day) r.push_back(V::Int(x)); if (kind) { for (int64_t x : t) r.push_back(V::Int(x)); r.push_back(zone ? tuple({V::Int(z[0]), V::Int(z[1])}) : V::Nil()); } return tuple(std::move(r)); });
     return m;
 }
 }

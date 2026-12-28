@@ -4,7 +4,7 @@ static const V& mem_snap(const V& v) { auto m = v.as<MemObj>(); m->snap = bytes(
 static int64_t mem_len(const V& v) { auto m = v.as<MemObj>(); if (!m->open) raise(E_ValueError, "operation forbidden on released memoryview object"); return m->n; }
 static V mem_get(const V& c, const V& k) {
     auto m = c.as<MemObj>(); mem_len(c);
-    if (k.is(K_SLICE)) { int64_t a, st, n; slice_idx(k.as<SliceObj>(), m->n, a, st, n); return V(new MemObj(m->base, m->off + a * m->step, n, m->step * st, m->ro)); }
+    if (k.is(K_SLICE)) { int64_t a, st, n; slice_idx(k.as<SliceObj>(), m->n, a, st, n); return V(new MemObj(*m, m->off + a * m->step, n, m->step * st, m->ro)); }
     int64_t i = index_of(k); if (i < 0) i += m->n; if (i < 0 || i >= m->n) raise(E_IndexError, "index out of bounds on dimension 1"); return V::Int((unsigned char)m->at(i));
 }
 static void mem_set(const V& c, const V& k, const V& v) {
@@ -17,15 +17,15 @@ static void mem_set(const V& c, const V& k, const V& v) {
 }
 static bool mem_attr(const V& o, int id, V& out) {
     auto m = o.as<MemObj>(); const std::string& n = name_str(id);
-    if (n == "nbytes") out = V::Int(m->n); else if (n == "itemsize" || n == "ndim") out = V::Int(1); else if (n == "format") out = str("B"); else if (n == "readonly") out = V::Bool(m->ro); else if (n == "obj") out = m->base; else if (n == "shape") out = tuple({V::Int(m->n)}); else if (n == "strides") out = tuple({V::Int(m->step)}); else if (n == "contiguous" || n == "c_contiguous" || n == "f_contiguous") out = V::Bool(m->step == 1); else if (n == "suboffsets") out = tuple({}); else return false;
+    if (n == "nbytes") out = V::Int(m->n); else if (n == "itemsize" || n == "ndim") out = V::Int(1); else if (n == "format") out = str("B"); else if (n == "readonly") out = V::Bool(m->ro); else if (n == "obj") out = m->raw ? m->owner : m->base; else if (n == "shape") out = tuple({V::Int(m->n)}); else if (n == "strides") out = tuple({V::Int(m->step)}); else if (n == "contiguous" || n == "c_contiguous" || n == "f_contiguous") out = V::Bool(m->step == 1); else if (n == "suboffsets") out = tuple({}); else return false;
     return true;
 }
-static V mem_new(const Args& a) { a.need(1, 1, "memoryview"); static int bu = intern("__buffer__"); if (a[0].is(K_INST)) if (const V* f = class_lookup(a[0], bu)) return call_unbound(*f, a[0], V::Int(0)); const V& b = a[0].is(K_INST) ? uw(a[0]) : a[0]; if (b.is(K_MEM)) { auto m = b.as<MemObj>(); mem_len(b); return V(new MemObj(m->base, m->off, m->n, m->step, m->ro)); } if (!b.is(K_BYTES)) raise(E_TypeError, "memoryview: a bytes-like object is required, not '" + tname(a[0]) + "'"); return V(new MemObj(b, 0, len(b), 1, !b.as<BytesObj>()->mut)); }
+static V mem_new(const Args& a) { a.need(1, 1, "memoryview"); static int bu = intern("__buffer__"); if (a[0].is(K_INST)) if (const V* f = class_lookup(a[0], bu)) return call_unbound(*f, a[0], V::Int(0)); const V& b = a[0].is(K_INST) ? uw(a[0]) : a[0]; if (b.is(K_MEM)) { auto m = b.as<MemObj>(); mem_len(b); return V(new MemObj(*m, m->off, m->n, m->step, m->ro)); } if (!b.is(K_BYTES)) raise(E_TypeError, "memoryview: a bytes-like object is required, not '" + tname(a[0]) + "'"); return V(new MemObj(b, 0, len(b), 1, !b.as<BytesObj>()->mut)); }
 static void init_mem() {
     reg(K_MEM, "tobytes", FN { return bytes(a[0].as<MemObj>()->copy()); }); reg(K_MEM, "tolist", FN { return list(to_vec(mem_snap(a[0]))); });
     reg(K_MEM, "hex", FN { static int id = intern("hex"); return callm(mem_snap(a[0]), id); });
-    reg(K_MEM, "release", FN { a[0].as<MemObj>()->open = false; return V::Nil(); }); reg(K_MEM, "__enter__", FN { return a[0]; }); reg(K_MEM, "__exit__", FN { a[0].as<MemObj>()->open = false; return V::Nil(); });
-    reg(K_MEM, "toreadonly", FN { auto m = a[0].as<MemObj>(); return V(new MemObj(m->base, m->off, m->n, m->step, true)); });
+    reg(K_MEM, "release", FN { a[0].as<MemObj>()->release(); return V::Nil(); }); reg(K_MEM, "__enter__", FN { return a[0]; }); reg(K_MEM, "__exit__", FN { a[0].as<MemObj>()->release(); return V::Nil(); });
+    reg(K_MEM, "toreadonly", FN { auto m = a[0].as<MemObj>(); return V(new MemObj(*m, m->off, m->n, m->step, true)); });
     reg(K_MEM, "cast", FN { std::string f = S(a[1]); if (f != "B" && f != "@B") raise(E_NotImplementedError, "memoryview.cast() only supports format 'B' in Viper"); return a[0]; });
 }
 

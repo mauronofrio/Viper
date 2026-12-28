@@ -40,7 +40,7 @@ V set_const(std::vector<V> v) {
     if (v.size() < 3) return a;
     V b = set_(); b.as<SetObj>()->merge(*a.as<SetObj>()); return b;
 }
-V slice(const V& a, const V& b, const V& s) { auto o = new SliceObj; o->a = a; o->b = b; o->s = s; return V(o); }
+V slice(const V& a, const V& b, const V& s) { auto o = new SliceObj; o->a = a; o->b = b; o->s = s; if (a.t == OBJ || b.t == OBJ || s.t == OBJ) gc_track(o); return V(o); }
 int64_t range_len(int64_t x, int64_t y, int64_t z) {
     int64_t n; if (z == 1 && !__builtin_sub_overflow(y, x, &n)) return n < 0 ? 0 : n;
     __int128 d = z > 0 ? (__int128)y - x : (__int128)x - y; uint64_t st = z > 0 ? (uint64_t)z : 0 - (uint64_t)z;

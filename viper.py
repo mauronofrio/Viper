@@ -15,6 +15,7 @@ from pathlib import Path
 import build
 import compiler
 import fetch
+import licenses
 
 
 def static_engine(args):
@@ -61,6 +62,7 @@ def main():
     p.add_argument("-o", "--output", help="output: a .cpp file or an executable (default: next to the source)")
     p.add_argument("-I", "--path", action="append", default=[], help="extra folder to search for modules")
     p.add_argument("--fetch", action="store_true", help="download the imported packages that are not installed (with pip)")
+    p.add_argument("--licenses", metavar="FILE", help="write the license notices of what the program contains, to distribute with it")
     p.add_argument("--static", action="store_true", help="use the old typed C++17 translator")
     p.add_argument("--run", nargs=argparse.REMAINDER, metavar="ARG", help="run the program after building")
     args = p.parse_args()
@@ -69,14 +71,16 @@ def main():
     if args.more:
         p.error("pass only the main file: imported modules are compiled automatically")
     src = Path(args.file)
-    if args.output:
-        out = Path(args.output)
-        if out.suffix.lower() in (".py", ".pyw", ".pyi") or out.is_dir() or (out.exists() and src.exists() and out.samefile(src)):
-            p.error(f"-o {args.output}: this is a folder or a Python source, not a name for the program")
+    for option, value in (("-o", args.output), ("--licenses", args.licenses)):
+        out = Path(value or "")
+        if value and (out.suffix.lower() in (".py", ".pyw", ".pyi") or out.is_dir() or (out.exists() and src.exists() and out.samefile(src))):
+            p.error(f"{option} {value}: this is a folder or a Python source, it cannot be overwritten")
     try:
         units, warnings = translate(src, args)
         for w in warnings:
             print(f"viper: warning: {w}", file=sys.stderr)
+        if args.licenses:
+            Path(args.licenses).write_text(licenses.notices(units), encoding="utf-8")
         if args.output and args.output.endswith((".cpp", ".cc")):
             Path(args.output).write_text(build.standalone(units), encoding="utf-8")
             print(f"Written to {args.output}")

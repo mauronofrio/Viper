@@ -13,10 +13,14 @@ namespace vp {
 using namespace ext;
 #define FN [](const Args& a) -> V
 namespace {
-struct Map { char* p; size_t n; };
+struct Map { char* p; size_t n; int views = 0; void* named = nullptr; };        // named: on Windows the name lasts as long as its handle
+struct View : Obj { V map; Map* m; View(const V& v, Map* x) : Obj(K_ELLIPSIS), map(v), m(x) { ++m->views; } ~View() override { --m->views; } };       // keeps the map open
+#ifdef _WIN32
+std::wstring wide(const V& v) { std::string s = data(v); std::wstring w((size_t)MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0), L'\0'); MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), (int)w.size()); return w; }
+#endif
 void unmap(Map* m) {
 #ifdef _WIN32
-    UnmapViewOfFile(m->p);
+    UnmapViewOfFile(m->p); if (m->named) CloseHandle(m->named);
 #else
     ::munmap(m->p, m->n);
 #endif
@@ -38,17 +42,33 @@ V mod_mmap() {
         struct stat s; if (fstat((int)integer(a[0]), &s)) os_error(errno); return V::Int(s.st_size);
 #endif
     });
-    def(m, "map", FN {                             // (fd or -1, length, access: 1 read, 2 write, 3 copy, offset, POSIX flags or 0, POSIX prot or 0)
+    def(m, "map", FN {                             // (fd or -1, length, access: 1 read, 2 write, 3 copy, offset, POSIX flags or 0, POSIX prot or 0, name or None)
         int fd = (int)integer(a[0]); size_t n = (size_t)integer(a[1]); int64_t access = integer(a[2]), off = integer(a[3]); auto r = new Map{nullptr, n};
 #ifdef _WIN32
-        HANDLE f = fd < 0 ? INVALID_HANDLE_VALUE : (HANDLE)_get_osfhandle(fd); uint64_t end = fd < 0 ? n : off + n; HANDLE h = CreateFileMappingW(f, nullptr, access == 1 ? PAGE_READONLY : access == 3 ? PAGE_WRITECOPY : PAGE_READWRITE, (DWORD)(end >> 32), (DWORD)end, nullptr);
-        if (h) { r->p = (char*)MapViewOfFile(h, access == 1 ? FILE_MAP_READ : access == 3 ? FILE_MAP_COPY : FILE_MAP_WRITE, (DWORD)((uint64_t)off >> 32), (DWORD)off, n); DWORD e = GetLastError(); CloseHandle(h); SetLastError(e); }
+        HANDLE f = fd < 0 ? INVALID_HANDLE_VALUE : (HANDLE)_get_osfhandle(fd); uint64_t end = fd < 0 ? n : off + n; HANDLE h = CreateFileMappingW(f, nullptr, access == 1 ? PAGE_READONLY : access == 3 ? PAGE_WRITECOPY : PAGE_READWRITE, (DWORD)(end >> 32), (DWORD)end, a[6].none() ? nullptr : wide(a[6]).c_str());
+        if (h) { r->p = (char*)MapViewOfFile(h, access == 1 ? FILE_MAP_READ : access == 3 ? FILE_MAP_COPY : FILE_MAP_WRITE, (DWORD)((uint64_t)off >> 32), (DWORD)off, n); DWORD e = GetLastError(); if (r->p && !a[6].none()) r->named = h; else CloseHandle(h); SetLastError(e); }
         if (!r->p) { DWORD e = GetLastError(); delete r; win_error((int)e); }
 #else
         int fl = integer(a[4]) ? (int)integer(a[4]) : access == 3 ? MAP_PRIVATE : MAP_SHARED, pr = integer(a[5]) ? (int)integer(a[5]) : access == 1 ? PROT_READ : PROT_READ | PROT_WRITE; if (fd < 0) fl |= MAP_ANONYMOUS;
         r->p = (char*)::mmap(nullptr, n, pr, fl, fd, off); if (r->p == (char*)MAP_FAILED) { int e = errno; delete r; os_error(e); }
 #endif
         return handle<Map*>(r, unmap); });
+    def(m, "views", FN { return V::Int(map(a[0]).views); });
+    def(m, "view", FN { auto x = &map(a[0]); auto v = new MemObj(V(new View(a[0], x)), 0, (int64_t)x->n, 1, truth(a[1])); v->raw = x->p; v->size = (int64_t)x->n; v->owner = a[2]; return V(v); });       // (map, read only, object to show)
+    def(m, "resize", FN {                          // (map, fd or -1, length, offset): nothing may be looking at it
+        auto& x = map(a[0]); int fd = (int)integer(a[1]); size_t n = (size_t)integer(a[2]); int64_t off = integer(a[3]);
+#ifdef _WIN32
+        HANDLE f = INVALID_HANDLE_VALUE; uint64_t end = (uint64_t)off + n; std::string old;
+        if (fd >= 0) { f = (HANDLE)_get_osfhandle(fd); FlushViewOfFile(x.p, 0); UnmapViewOfFile(x.p); LARGE_INTEGER e; e.QuadPart = (int64_t)end; if (!SetFilePointerEx(f, e, nullptr, FILE_BEGIN) || !SetEndOfFile(f)) { DWORD w = GetLastError(); x.p = nullptr; x.n = 0; win_error((int)w); } }
+        else old.assign(x.p, std::min(n, x.n));
+        HANDLE h = CreateFileMappingW(f, nullptr, PAGE_READWRITE, (DWORD)(end >> 32), (DWORD)end, nullptr); char* p = h ? (char*)MapViewOfFile(h, FILE_MAP_WRITE, (DWORD)((uint64_t)off >> 32), (DWORD)off, n) : nullptr; DWORD w = GetLastError(); if (h) CloseHandle(h);
+        if (!p) { if (fd >= 0) { x.p = nullptr; x.n = 0; } win_error((int)w); } if (fd < 0) { std::memcpy(p, old.data(), old.size()); UnmapViewOfFile(x.p); } x.p = p; x.n = n;
+#elif defined(MREMAP_MAYMOVE)
+        if (fd >= 0 && ftruncate(fd, off + (off_t)n)) os_error(errno); void* p = mremap(x.p, x.n, n, MREMAP_MAYMOVE); if (p == MAP_FAILED) os_error(errno); x.p = (char*)p; x.n = n;
+#else
+        raise(E_SystemError, "mmap: resizing not available--no mremap()");
+#endif
+        return V::Nil(); });
     def(m, "close", FN { Map*& h = get<Map*>(a[0]); Map* x = h; h = nullptr; unmap(x); return V::Nil(); });
     def(m, "read", FN { auto& x = map(a[0]); size_t p = (size_t)integer(a[1]), n = (size_t)integer(a[2]); if (p > x.n || n > x.n - p) raise(E_IndexError, "mmap index out of range"); return bytes(std::string(x.p + p, n)); });
     def(m, "byte", FN { auto& x = map(a[0]); size_t p = (size_t)integer(a[1]); if (p >= x.n) raise(E_IndexError, "mmap index out of range"); return V::Int((unsigned char)x.p[p]); });

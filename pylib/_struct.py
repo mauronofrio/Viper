@@ -105,7 +105,7 @@ def pack(fmt, *args):
         if c in "efd":
             try:
                 v = v if isinstance(v, float) else v.__float__() if isinstance(v, int) or hasattr(type(v), "__float__") else float(v.__index__())
-            except AttributeError:
+            except (AttributeError, OverflowError):
                 raise error("required argument is not a float") from None
             if c == "f" and abs(v) > 3.4028235677973366e38 and fmt[:1] not in ("=", "<", ">", "!", b"=", b"<", b">", b"!"):
                 v = v * float("inf")               # the native format does what C does
