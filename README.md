@@ -21,7 +21,7 @@ Seconds, lower is better. The Python source is the same for the first three colu
 
 | Program | CPython 3.13 | **Viper** | Nuitka 4.4 | Node.js 24 | Go 1.25 | C++ `-O2` |
 |---|---:|---:|---:|---:|---:|---:|
-| `fib`: recursive calls | 0.82 | **0.15** | 0.91 | 0.10 | 0.04 | 0.01 |
+| `fib`: recursive calls | 0.82 | **0.17** | 0.91 | 0.10 | 0.04 | 0.01 |
 | `loops`: integer arithmetic | 1.51 | **0.09** | 1.41 | 0.48 | 0.07 | 0.07 |
 | `nbody`: objects and floats | 0.56 | **0.19** | 0.89 | 0.04 | 0.02 | 0.01 |
 | `words`: strings and dicts | 0.34 | **0.18** | 0.35 | 0.20 | 0.07 | 0.10 |
