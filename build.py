@@ -40,7 +40,7 @@ EXTENSIONS = {
     "_accel": ("ext_accel.cpp", [], []),
     "_xml": ("ext_xml.cpp", [], []),
     "_hash": ("ext_hash.cpp", [], []),
-    "_win": ("ext_win.cpp", ["-lwinmm"], []),
+    "_win": ("ext_win.cpp", [], []),
     "_ctypes_rt": ("ext_ctypes.cpp", [], ["-ldl"]),
     "_mmap": ("ext_mmap.cpp", [], []),
     "_dt": ("ext_dt.cpp", [], []),
@@ -81,8 +81,23 @@ def cache_dir():
     return p
 
 
+def plain(path):
+    """The path in letters the compiler understands: on Windows it reads its arguments in the old code page. The file may not exist yet."""
+    path = Path(path)
+    if sys.platform != "win32" or str(path).isascii():
+        return path
+    import ctypes
+    folder = path if path.is_dir() else path.parent
+    text = ctypes.create_unicode_buffer(32768)
+    if ctypes.windll.kernel32.GetShortPathNameW(str(folder.resolve()), text, len(text)) and text.value.isascii() and (folder == path or path.name.isascii()):
+        return Path(text.value) if folder == path else Path(text.value) / path.name
+    raise BuildError(f"the C++ compiler cannot read the path {path}: set VIPER_CACHE and TEMP to folders with names in plain ASCII letters")
+
+
 def run(cmd):
-    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    temp = str(plain(tempfile.gettempdir()))            # where the compiler puts its own files
+    env = dict(os.environ, TMP=temp, TEMP=temp, TMPDIR=temp)
+    r = subprocess.run([str(plain(c) if isinstance(c, Path) else c) for c in cmd], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     if r.returncode:
         raise BuildError("C++ compiler failed (this is a Viper bug, please report it):\n" + r.stderr[:4000])
 
@@ -99,7 +114,7 @@ def table_dir():
             os.rename(tmp, d)
         except OSError:         # another process was faster
             shutil.rmtree(tmp, ignore_errors=True)
-    return d
+    return in_use(d)
 
 
 @functools.lru_cache(None)
@@ -145,7 +160,18 @@ def cached(cxx, name, content, command):
 
 def cached_object(cxx, source, deps):
     content = " ".join([*FLAGS, table_dir().name]).encode() + b"".join(f.read_bytes() for f in sorted([source, *deps]))
-    return cached(cxx, source.stem, content, lambda out: [cxx, *FLAGS, "-I", table_dir(), "-c", source, "-o", out])
+    # __FILE__, which some macros of OpenSSL mention, must not tell where Viper is on this machine.
+    return cached(cxx, source.stem, b"no paths" + content, lambda out: [cxx, *FLAGS, f"-fmacro-prefix-map={plain(RUNTIME)}{os.sep}=", "-I", table_dir(), "-c", source, "-o", out])
+
+
+def in_use(folder):
+    """For clean_cache: another build may be about to need it."""
+    if time.time() - folder.stat().st_mtime > 60:
+        try:
+            os.utime(folder)
+        except OSError:
+            pass
+    return folder
 
 
 def header_dir(cxx, flags):
@@ -160,18 +186,18 @@ def header_dir(cxx, flags):
             os.rename(tmp, d)
         except OSError:         # another process was faster
             shutil.rmtree(tmp, ignore_errors=True)
-    return d
+    return in_use(d)
 
 
 def unit_object(cxx, unit, tmp):
     flags = [f if f != "-O2" else "-Os" for f in FLAGS] if unit.library else FLAGS
     code = '#include "viper_rt.hpp"\n' + unit.code
-    name = re.sub(r"\W", "_", unit.name)
+    name = re.sub(r"\W", "_", unit.name, flags=re.A)
 
     def command(out):
         src = Path(tmp) / f"{name}_{hashlib.sha256((unit.name + unit.code).encode()).hexdigest()[:12]}{'' if unit.library else '_main'}.cpp"
         src.write_text(code, encoding="utf-8")
-        return [cxx, *flags, "-I", header_dir(cxx, flags), "-c", src, "-o", out]
+        return [cxx, *flags, "-I", header_dir(cxx, tuple(flags)), "-c", src, "-o", out]
     if unit.library:
         return cached(cxx, "lib-" + name, " ".join(flags).encode() + (RUNTIME / "viper_rt.hpp").read_bytes() + code.encode(), command)
     obj = Path(tmp) / f"{name}_{abs(hash(unit.code))}.o"
@@ -182,12 +208,28 @@ def unit_object(cxx, unit, tmp):
 def clean_cache(megabytes=2000):
     """Keeps the cache within a size (VIPER_CACHE_MB), dropping what has not been used for longest. Files of the last hour stay: another build may need them."""
     room, old = int(os.environ.get("VIPER_CACHE_MB") or megabytes) * 1_000_000, time.time() - 3600
-    files = sorted(((f.stat().st_mtime, f.stat().st_size, f) for f in os.scandir(cache_dir()) if f.name.endswith(".o")), key=lambda x: x[:2], reverse=True)
-    for when, size, f in files:
+    files = []
+    for f in os.scandir(cache_dir()):
+        try:
+            when = f.stat().st_mtime
+            if f.name.endswith(".o"):
+                files.append((when, f.stat().st_size, f.path))
+            elif f.name.startswith(("header-", "tables-")):
+                files.append((when, sum(x.stat().st_size for x in os.scandir(f.path)), f.path))
+            elif f.name.startswith("tmp") and when < time.time() - 86400:           # left by a build that was interrupted
+                shutil.rmtree(f.path, ignore_errors=True)
+        except OSError:                                                              # another build is cleaning too
+            pass
+    for when, size, path in sorted(files, reverse=True):
         room -= size
         if room < 0 and when < old:
             try:
-                os.unlink(f.path)
+                if os.path.isdir(path):
+                    gone = tempfile.mkdtemp(dir=cache_dir())                         # all at once: half a folder would look whole
+                    os.rename(path, os.path.join(gone, "old"))
+                    shutil.rmtree(gone, ignore_errors=True)
+                else:
+                    os.unlink(path)
             except OSError:
                 pass
 
@@ -201,7 +243,7 @@ def build(units, exe_path):
     cxx = find_compiler()
     names = used_extensions(units[-1].code)
     for flags in {tuple(f if f != "-O2" or not u.library else "-Os" for f in FLAGS) for u in units}:
-        header_dir(cxx, list(flags))
+        header_dir(cxx, flags)
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(jobs()) as pool:
         tasks = [pool.submit(runtime_object, cxx)]
         tasks += [pool.submit(cached_object, cxx, RUNTIME / EXTENSIONS[n][0], [*RUNTIME.glob("*.hpp"), *RUNTIME.glob(EXTENSIONS[n][0][4:-4] + "_*.inc")]) for n in names]
@@ -213,8 +255,10 @@ def build(units, exe_path):
             pool.shutdown(cancel_futures=True)
             raise
         listing = Path(tmp) / "objects.txt"         # the command line could get too long
-        listing.write_text("\n".join('"' + Path(o).as_posix() + '"' for o in objs), encoding="utf-8")
-        run([cxx, f"@{listing}", "-s", "-o", exe_path, *ext_libs(names), *LINK])
+        listing.write_text("\n".join('"' + plain(o).as_posix() + '"' for o in objs), encoding="utf-8")
+        exe, made = Path(exe_path), Path(tmp) / "program.exe"          # its name may have letters the linker does not know
+        run([cxx, f"@{plain(listing)}", "-s", "-o", made, *ext_libs(names), *LINK])
+        shutil.move(made, exe.with_name(exe.name + ".exe") if sys.platform == "win32" and "." not in exe.name else exe)
     clean_cache()
 
 

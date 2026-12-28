@@ -52,7 +52,7 @@ extern char** environ;
 #include "rt_unwind.inc"
 namespace cm {
 #ifdef _WIN32
-static void* ucrt(const char* n) { static HMODULE h = LoadLibraryA("ucrtbase.dll"); return h ? (void*)GetProcAddress(h, n) : nullptr; }
+static void* ucrt(const char* n) { static HMODULE h = LoadLibraryExA("ucrtbase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); return h ? (void*)GetProcAddress(h, n) : nullptr; }
 #define CM1(f) static double f(double x) { static auto p = (double (*)(double))ucrt(#f); return p ? p(x) : std::f(x); }
 #define CM2(f) static double f(double x, double y) { static auto p = (double (*)(double, double))ucrt(#f); return p ? p(x, y) : std::f(x, y); }
 #else

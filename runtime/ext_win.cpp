@@ -44,7 +44,9 @@ V mod_win() {
     def(m, "set", FN {                             // (key, name, type, bytes)
         std::string b = data(a[3]); check(RegSetValueExW(key(a[0]), a[1].none() ? nullptr : wide(a[1]).c_str(), 0, (DWORD)integer(a[2]), (const BYTE*)b.data(), (DWORD)b.size())); return V::Nil(); });
     def(m, "expand", FN { std::wstring s = wide(a[0]), o(ExpandEnvironmentStringsW(s.c_str(), nullptr, 0), 0); DWORD n = ExpandEnvironmentStringsW(s.c_str(), &o[0], (DWORD)o.size()); if (!n) win_error((int)GetLastError()); return text(o.data(), n - 1); });
-    def(m, "play", FN { bool ok; int64_t f = integer(a[1]); if (a[0].none()) ok = PlaySoundW(nullptr, nullptr, (DWORD)f); else if (f & SND_MEMORY) { std::string b = data(a[0]); Unlocked u; ok = PlaySoundW((LPCWSTR)(const void*)b.data(), nullptr, (DWORD)f); } else { std::wstring w = wide(a[0]); Unlocked u; ok = PlaySoundW(w.c_str(), nullptr, (DWORD)f); } return V::Bool(ok); });
+    def(m, "play", FN { bool ok; int64_t f = integer(a[1]);
+        static auto PlaySoundW = (int(WINAPI*)(LPCWSTR, HMODULE, DWORD))(void*)GetProcAddress(LoadLibraryExA("winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), "PlaySoundW");
+        if (a[0].none()) ok = PlaySoundW(nullptr, nullptr, (DWORD)f); else if (f & SND_MEMORY) { std::string b = data(a[0]); Unlocked u; ok = PlaySoundW((LPCWSTR)(const void*)b.data(), nullptr, (DWORD)f); } else { std::wstring w = wide(a[0]); Unlocked u; ok = PlaySoundW(w.c_str(), nullptr, (DWORD)f); } return V::Bool(ok); });
     def(m, "beep", FN { DWORD f = (DWORD)integer(a[0]), d = (DWORD)integer(a[1]); bool ok; { Unlocked u; ok = Beep(f, d); } return V::Bool(ok); });
     def(m, "message_beep", FN { return V::Bool(MessageBeep((UINT)integer(a[0]))); });
     return m;

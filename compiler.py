@@ -2808,7 +2808,8 @@ class Compiler:
         self.emit(f"{self.gvar('__file__')} = {'V::Nil()' if m.is_pkg and not m.path.is_file() else f'virtual_path({cstr(where)})'};")
         if m.is_pkg:
             self.emit(f"{self.gvar('__path__')} = list({{virtual_path({cstr(where.rpartition('/')[0])})}});")
-        self.emit(f"{self.gvar('__doc__')} = {self.const(ast.get_docstring(m.tree))};")
+        shown = self.uses_doc or any(isinstance(x, ast.Name) and x.id == "__doc__" for x in ast.walk(m.tree))
+        self.emit(f"{self.gvar('__doc__')} = {self.const(ast.get_docstring(m.tree) if shown else None)};")
         if "__annotations__" in m.scope.bound:
             self.emit(f"{self.gvar('__annotations__')} = dict();")
         self.stmts(m.tree.body)
@@ -2862,8 +2863,11 @@ class Compiler:
             raise MissingPackage(self.absent)
         if self.lacking:
             self.warnings.append("these modules cannot be translated, and using them raises ImportError: " + ", ".join(sorted(self.lacking)))
-        self.uses_doc = any(isinstance(x, ast.Attribute) and x.attr == "__doc__"
-                            for m in self.order for x in ast.walk(m.tree) if m.path.parent != PYLIB) or "inspect" in self.modules
+        # Docstrings are part of the program only if something may show them. The standard library copies them around, but works without (python -OO).
+        self.uses_doc = not {"unittest", "doctest", "cmd", "pydoc", "xmlrpc.server"}.isdisjoint(self.modules) or any(
+            isinstance(x, ast.Attribute) and x.attr in ("__doc__", "getdoc") and isinstance(x.ctx, ast.Load) or isinstance(x, ast.alias) and x.name == "getdoc"
+            or isinstance(x, ast.Constant) and x.value == "__doc__" or isinstance(x, ast.Name) and x.id == "help"
+            for m in self.order if not self.is_stdlib(m) for x in ast.walk(m.tree))
         units = [self.compile_module(m) for m in self.order]
         exts = [x for x in sorted(EXTENSIONS) if any(f'native_module("{x}")' in u.code for u in units)]
         dynamic = any(x == "importlib" or x.startswith("encodings.") for x in self.modules) or "__import__" in self.mentioned

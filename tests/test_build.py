@@ -51,6 +51,98 @@ class CacheSize(unittest.TestCase):
             self.assertEqual(sorted(f.stem for f in build.cache_dir().glob("*.o")), ["new", "recent"])
 
 
+class CacheFolders(unittest.TestCase):
+    def test_precompiled_headers_count_and_go_too(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, VIPER_CACHE=d, VIPER_CACHE_MB="2"):
+            now = time.time()
+            for name, age in (("header-new", 60), ("header-used", 7200), ("header-old", 90000), ("tables-old", 90000), ("tmpabandoned", 200000), ("tmpbusy", 60), ("packages", 900000)):
+                f = build.cache_dir() / name
+                f.mkdir()
+                (f / "data").write_bytes(bytes(900_000))
+                os.utime(f, (now - age, now - age))
+            build.clean_cache()
+            self.assertEqual(sorted(f.name for f in build.cache_dir().iterdir()), ["header-new", "header-used", "packages", "tmpbusy"])
+
+    def test_a_header_in_use_becomes_recent(self):
+        d = build.header_dir(build.find_compiler(), build.FLAGS)
+        os.utime(d, (1e9, 1e9))
+        build.header_dir(build.find_compiler(), build.FLAGS)
+        self.assertGreater(d.stat().st_mtime, time.time() - 60)
+
+
+class Private(unittest.TestCase):
+    """What an executable tells about the machine it was made on and about its source."""
+    def make(self, code, *names):
+        with tempfile.TemporaryDirectory() as d:
+            src, exe = Path(d) / "app.py", Path(d) / "app.exe"
+            src.write_text(code, encoding="utf-8")
+            units, _ = compiler.translate(src)
+            build.build(units, exe)
+            text = "\n".join(u.code for u in units)
+            return exe.read_bytes(), text, subprocess.run([exe], capture_output=True, text=True).stdout
+
+    def test_no_path_of_this_machine(self):
+        data, _, out = self.make("import ssl, sqlite3, zlib, ctypes\nprint(1)\n")
+        self.assertEqual(out, "1\n")
+        for folder in {str(ROOT), str(Path.home()), tempfile.gettempdir()}:
+            for text in (folder, folder.replace("\\", "/")):
+                self.assertNotIn(text.lower().encode(), data.lower())
+
+    DOCS = '''"""note of the module"""
+import enum, json, ssl
+def f():
+    """note of the function"""
+class C:
+    """note of the class"""
+    def m(self):
+        """note of the method"""
+'''
+
+    def test_docstrings_nobody_reads_stay_out(self):
+        _, code, out = self.make(self.DOCS + "print(f(), C().m())\n")
+        self.assertEqual(out, "None None\n")
+        self.assertNotIn("note of the", code)
+
+    def test_docstrings_that_are_read_are_there(self):
+        for use, want in (("print(__doc__)", "note of the module"), ("print(f.__doc__, C.__doc__)", "note of the function note of the class"), ("print(getattr(C.m, '__doc__'))", "note of the method"),
+                          ("import inspect; print(inspect.getdoc(C))", "note of the class"), ("print(globals()['__doc__'])", "note of the module"),
+                          ("import unittest\nclass T(unittest.TestCase):\n    def runTest(self):\n        'note of the test'\nprint(T().shortDescription())", "note of the test"),
+                          ("import cmd\nclass S(cmd.Cmd):\n    def do_x(self, a):\n        'note of the command'\nS().onecmd('help x')", "note of the command")):
+            self.assertEqual(self.make(self.DOCS + use + "\n")[2], want + "\n", use)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows")
+    def test_only_system_libraries_that_cannot_be_replaced(self):
+        """Windows looks in the folder of the program first, except for the libraries it knows."""
+        import re
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs") as k:
+            known = {str(winreg.EnumValue(k, i)[1]).lower() for i in range(winreg.QueryInfoKey(k)[1])}
+        data, _, _ = self.make("import ssl, winsound, sqlite3, ctypes, socket, subprocess, mmap, uuid\nprint(1)\n")
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "a.exe"
+            f.write_bytes(data)
+            r = subprocess.run([Path(build.find_compiler()).with_name("objdump.exe"), "-p", f], capture_output=True, text=True).stdout
+        used = {x.lower() for x in re.findall(r"DLL Name: (\S+)", r)}
+        self.assertTrue(used)
+        self.assertEqual(used - known, set())
+
+
+class Accents(unittest.TestCase):
+    def test_folders_and_names_with_any_letters(self):
+        for name in ("Caffè", "日本語 Ω"):
+            with tempfile.TemporaryDirectory() as d:
+                top = Path(d) / name
+                (top / "tmp").mkdir(parents=True)
+                (top / f"mod_è.py").write_text("x = 'ok'\n", encoding="utf-8")
+                (top / f"{name}.py").write_text("import mod_è\nprint(mod_è.x)\n", encoding="utf-8")
+                env = dict(os.environ, TEMP=str(top / "tmp"), TMP=str(top / "tmp"), TMPDIR=str(top / "tmp"), PYTHONUTF8="1", VIPER_CACHE=str(top / "cache"))
+                r = subprocess.run([sys.executable, ROOT / "viper.py", top / f"{name}.py", "--run"], capture_output=True, text=True, encoding="utf-8", env=env)
+                self.assertEqual((r.returncode, r.stdout), (0, "ok\n"), r.stderr)
+                r = subprocess.run([sys.executable, ROOT / "viper.py", top / f"{name}.py", "-o", top / f"{name}.exe"], capture_output=True, text=True, encoding="utf-8", env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(subprocess.run([top / f"{name}.exe"], capture_output=True, text=True).stdout, "ok\n")
+
+
 class Output(unittest.TestCase):
     def test_a_source_file_is_never_overwritten(self):
         with tempfile.TemporaryDirectory() as d:
