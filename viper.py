@@ -14,6 +14,7 @@ from pathlib import Path
 
 import build
 import compiler
+import fetch
 
 
 def static_engine(args):
@@ -38,12 +39,28 @@ def static_engine(args):
         print(code)
 
 
+def translate(src, args):
+    """Compile, downloading the missing packages if --fetch allows it."""
+    missing, packages = set(), []
+    while True:
+        try:
+            return compiler.translate(src, args.path, packages)
+        except compiler.MissingPackage as e:
+            if not args.fetch:
+                raise compiler.CompileError(f"{e}\nInstall with pip, or use --fetch to download from PyPI") from e
+            if missing & set(e.modules):
+                raise compiler.CompileError(f"{e}\nThe packages downloaded for it do not contain it") from e
+            missing |= set(e.modules)
+            packages = [fetch.fetch(missing, src.parent)]
+
+
 def main():
     p = argparse.ArgumentParser(prog="viper", description="Compile Python programs to native executables via C++")
     p.add_argument("file", help="main Python file (its imports are found automatically)")
     p.add_argument("more", nargs="*", help="extra files, only with --static")
     p.add_argument("-o", "--output", help="output: a .cpp file or an executable (default: next to the source)")
     p.add_argument("-I", "--path", action="append", default=[], help="extra folder to search for modules")
+    p.add_argument("--fetch", action="store_true", help="download the imported packages that are not installed (with pip)")
     p.add_argument("--static", action="store_true", help="use the old typed C++17 translator")
     p.add_argument("--run", nargs=argparse.REMAINDER, metavar="ARG", help="run the program after building")
     args = p.parse_args()
@@ -53,7 +70,7 @@ def main():
         p.error("pass only the main file: imported modules are compiled automatically")
     src = Path(args.file)
     try:
-        units, warnings = compiler.translate(src, args.path)
+        units, warnings = translate(src, args)
         for w in warnings:
             print(f"viper: warning: {w}", file=sys.stderr)
         if args.output and args.output.endswith((".cpp", ".cc")):
@@ -72,7 +89,7 @@ def main():
                 return subprocess.run([str(exe.resolve()), *args.run]).returncode
             print(f"Built {exe}")
             return 0
-    except (OSError, compiler.CompileError, build.BuildError) as e:
+    except (OSError, compiler.CompileError, build.BuildError, fetch.FetchError) as e:
         sys.exit(f"viper: {e}")
 
 

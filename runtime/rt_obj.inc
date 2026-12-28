@@ -37,6 +37,7 @@ void ClassObj::fill_core() {
     core_.init = lookup(i); core_.neu = lookup(n); core_.del = lookup(d); core_.seta = lookup(s);
     core_.abs = lookup(a) || (meta.is(K_CLASS) && meta.as<ClassObj>()->lookup(a)); core_.ver = class_ver;
 }
+[[noreturn]] static void not_translated(const V& m, const std::string& what);
 static bool has_class(const V& v) { return v.is(K_INST) || (v.is(K_CLASS) && v.as<ClassObj>()->meta.set()); }
 static const V* class_lookup(const V& v, int id) { if (v.is(K_INST)) return v.as<InstObj>()->c()->lookup(id); if (v.is(K_CLASS) && v.as<ClassObj>()->meta.set()) return v.as<ClassObj>()->meta.as<ClassObj>()->lookup(id); return nullptr; }
 template <class... A> static V call_unbound(const V& f0, const V& self, const A&... a) {
@@ -117,6 +118,16 @@ static V call_func(FuncObj* f, const Args& a) {
     if (!miss.empty()) raise(E_TypeError, fname + " missing " + std::to_string(miss.size()) + " required keyword-only argument" + (miss.size() == 1 ? "" : "s") + ": " + and_list(miss));
     return f->body(s.data());
 }
+// args of an exception; OSError(errno, text, file) and ImportError(name=...) keep the rest as attributes
+static void exc_args(InstObj* o, const Args& a) {
+    static int fn = intern("filename"), f2 = intern("filename2"), nm = intern("name"), pt = intern("path"); auto c = o->c(); int n = a.n;
+    if (n >= 3 && n <= 5 && c->subof(E_OSError.as<ClassObj>())) { if (!a[2].none()) { o->attrs.put(fn, a[2]); if (n == 5 && !a[4].none()) o->attrs.put(f2, a[4]); } n = 2; }
+    if (a.kw) for (auto& p : a.kw->v) {
+        if (c->subof(E_ImportError.as<ClassObj>()) && (p.first == nm || p.first == pt)) o->attrs.put(p.first, p.second);
+        else if (!c->core().init && !c->core().neu) raise(E_TypeError, c->name + "() takes no keyword arguments");
+    }
+    o->payload = tuple(std::vector<V>(a.a, a.a + n));
+}
 static V obj_new(ClassObj* c, const Args& a) {                       // object.__new__ including builtin payloads; a excludes cls
     static int abs = intern("__isabstractmethod__");
     if (c->core().abs) {
@@ -125,14 +136,16 @@ static V obj_new(ClassObj* c, const Args& a) {                       // object._
         if (!m.empty()) { std::sort(m.begin(), m.end()); std::string s; for (auto& x : m) s += (s.empty() ? "'" : ", '") + x + "'"; raise(E_TypeError, "Can't instantiate abstract class " + c->name + " without an implementation for abstract method" + (m.size() > 1 ? "s " : " ") + s); }
     }
     auto o = new InstObj; V r(o); o->cls = V(c);
-    if (c->is_exc) o->payload = tuple(std::vector<V>(a.a, a.a + a.n));
+    if (c->is_exc) exc_args(o, a);
     else if (c->native_scalar || c->native == K_STR || c->native == K_TUPLE || c->native == K_BYTES) { for (auto k : c->mro) if (k->builtin && k->ctor && k != C_object) { o->payload = k->ctor(a); break; } }
     else if (c->native == K_LIST) o->payload = list({}); else if (c->native == K_DICT) o->payload = dict(); else if (c->native == K_SET) { for (auto k : c->mro) if (k == C_frozenset) { o->payload = C_frozenset->ctor(a); return r; } o->payload = set_(); }
     return r;
 }
+void no_module(const char* name) { static int nm = intern("name"); V e = mkexc(E_ModuleNotFoundError, {str("No module named " + str_repr(name))}); e.as<InstObj>()->attrs.put(nm, str(name)); throw_exc(e); }
 static void obj_init(const V& self, const Args& a) {                 // object.__init__ and friends; a excludes self
     auto o = self.as<InstObj>(); auto c = o->c();
-    if (c->is_exc) { o->payload = tuple(std::vector<V>(a.a, a.a + a.n)); return; }
+    if (c->is_exc) { exc_args(o, a); return; }
+    if (c->native == K_MODULE) { a.need(1, 2, "module"); o->attrs.put(intern("__name__"), a[0]); o->attrs.put(intern("__doc__"), a.opt(1, "doc").set() ? a.opt(1, "doc") : V::Nil()); return; }
     if (c->native == K_LIST) { L(o->payload).clear(); if (a.n) L(o->payload) = to_vec(a[0]); return; }
     if (c->native == K_DICT) { if (a.n) merge_dict(o->payload, a[0]); if (a.kw) for (auto& p : a.kw->v) o->payload.as<DictObj>()->put(name_val(p.first), p.second); return; }
     if (c->native == K_SET) { if (a.n && !o->payload.as<SetObj>()->frozen) set_update(o->payload, a[0]); return; }
@@ -144,7 +157,7 @@ static V instantiate(ClassObj* c, const Args& a) {
         KW kw; if (a.kw) kw = *a.kw; kw.v.emplace_back(intern("metaclass"), V(c)); return make_class(name_str(intern(S(a[0]))).c_str(), to_vec(a[1]), ns, nullptr, kw);
     }
     if (c->builtin && !c->is_exc && c->ctor) return c->ctor(a);
-    if (c == E_OSError.as<ClassObj>() && a.n >= 2 && a[0].t == INT) {      // OSError(errno, msg) picks the specific subclass
+    if (c == E_OSError.as<ClassObj>() && a.n >= 2 && a.n <= 5 && a[0].t == INT) {      // OSError(errno, msg) picks the specific subclass
         const V* s = nullptr; static const std::map<int, const V*> M = {{ENOENT, &E_FileNotFoundError}, {EEXIST, &E_FileExistsError}, {EPERM, &E_PermissionError}, {EACCES, &E_PermissionError}, {ENOTDIR, &E_NotADirectoryError}, {EISDIR, &E_IsADirectoryError}, {EINTR, &E_InterruptedError}, {ECHILD, &E_ChildProcessError}, {ESRCH, &E_ProcessLookupError}, {EPIPE, &E_BrokenPipeError}, {EAGAIN, &E_BlockingIOError},
 #ifdef _WIN32
             {10035, &E_BlockingIOError}, {10036, &E_BlockingIOError}, {10037, &E_BlockingIOError}, {10053, &E_ConnectionAbortedError}, {10054, &E_ConnectionResetError}, {10058, &E_BrokenPipeError}, {10060, &E_TimeoutError}, {10061, &E_ConnectionRefusedError}, {10013, &E_PermissionError}, {10004, &E_InterruptedError}};
@@ -177,6 +190,7 @@ V call(const V& f, const Args& a) {
         case K_INST: { static int cid = intern("__call__"); const V* m = class_lookup(f, cid); if (m) return call(bind_attr(*m, f), a); break; }
         default: break;
     }
+    if (f.is(K_MODULE) && f.as<ModuleObj>()->absent) not_translated(f, "");
     raise(E_TypeError, "'" + tname(f) + "' object is not callable");
 }
 static std::vector<NF> mtab[K_COUNT];
@@ -249,7 +263,11 @@ bool try_getattr(const V& o, int id, V& out) {
             if (id == cl) { out = i->cls; return true; }
             if (id == dc) { out = i->attrs.live(); return true; }
             if (c->is_exc && c->subof(E_UnicodeError.as<ClassObj>()) && T(i->payload).size() == 5) { static const int U[] = {intern("encoding"), intern("object"), intern("start"), intern("end"), intern("reason")}; for (int k = 0; k < 5; ++k) if (id == U[k]) { out = T(i->payload)[k]; return true; } }
-            if (c->is_exc) { if (id == ar) { out = i->payload; return true; } if (id == ID_cause || id == ID_ctx || id == tb) { out = V::Nil(); return true; } auto& a = T(i->payload); if (id == val && c->subof(E_StopIteration.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } static int code = intern("code"); if (id == code && c->subof(E_SystemExit.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } if (c->subof(E_OSError.as<ClassObj>()) && a.size() >= 2) { static int en = intern("errno"), se = intern("strerror"); if (id == en) { out = a[0]; return true; } if (id == se) { out = a[1]; return true; } } }
+            if (c->is_exc) { if (id == ar) { out = i->payload; return true; } if (id == ID_cause || id == ID_ctx || id == tb) { out = V::Nil(); return true; } auto& a = T(i->payload); if (id == val && c->subof(E_StopIteration.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } static int code = intern("code"); if (id == code && c->subof(E_SystemExit.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } if (c->subof(E_OSError.as<ClassObj>()) && a.size() == 2) { static int en = intern("errno"), se = intern("strerror"); if (id == en) { out = a[0]; return true; } if (id == se) { out = a[1]; return true; } }
+                static int none_os[] = {intern("errno"), intern("strerror"), intern("filename"), intern("filename2")}, none_im[] = {intern("name"), intern("path")}, ms = intern("msg");
+                if (c->subof(E_OSError.as<ClassObj>())) for (int x : none_os) if (id == x) { out = V::Nil(); return true; }
+                if (c->subof(E_ImportError.as<ClassObj>())) { for (int x : none_im) if (id == x) { out = V::Nil(); return true; } if (id == ms) { out = a.size() == 1 ? a[0] : V::Nil(); return true; } }
+            }
             else if (i->payload.set() && kind_method(i->payload, id)) { static int gi = intern("__getitem__"); out = V(new BoundObj(id == gi ? o : i->payload, V(new NativeObj(name_str(id).c_str(), native_method(i->payload, id))))); return true; }
             if (const V* g = c->lookup(ga)) { out = call_unbound(*g, o, name_val(id)); return true; }
             if (id == doc) { out = V::Nil(); return true; } if (id == mod) { out = c->module.set() ? c->module : str("__main__"); return true; }
@@ -285,10 +303,12 @@ bool try_getattr(const V& o, int id, V& out) {
     if (NF m = native_method(o, id)) { out = V(new BoundObj(o, V(new NativeObj(name_str(id).c_str(), m)))); return true; }
     return false;
 }
+[[noreturn]] static void not_translated(const V& m, const std::string& what) { raise(E_ImportError, "'" + m.as<ModuleObj>()->name + what + "' is needed here, but Viper cannot translate that module"); }
 V getattr(const V& o, int id) {
     if (o.is(K_INST)) { auto i = o.as<InstObj>(); const V* p = i->c()->lookup(id); if (!p || !(p->is(K_PROP) || p->is(K_INST))) if (V* x = i->attrs.get(id)) return *x; }
     V r; if (try_getattr(o, id, r)) return r;
     if (o.is(K_CLASS)) raise(E_AttributeError, "type object '" + o.as<ClassObj>()->name + "' has no attribute '" + name_str(id) + "'");
+    if (o.is(K_MODULE) && o.as<ModuleObj>()->absent && name_str(id).rfind("__", 0) != 0) return absent((o.as<ModuleObj>()->name + "." + name_str(id)).c_str());   // stops when called
     if (o.is(K_MODULE)) raise(E_AttributeError, "module '" + o.as<ModuleObj>()->name + "' has no attribute '" + name_str(id) + "'");
     raise(E_AttributeError, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
 }
@@ -354,7 +374,7 @@ static V type_new(const std::string& name, std::vector<V> bases, const AttrMap& 
     compute_mro(c); ++class_ver; return r;
 }
 V make_class(const char* name, const std::vector<V>& bases0, AttrMap& ns, const Cell* cell, const KW& kw0) {
-    std::vector<V> bases; for (auto& b : bases0) if (b.is(K_CLASS)) bases.push_back(b); else if (b.is(K_INST)) continue; else raise(E_TypeError, "bases must be types");
+    std::vector<V> bases; for (auto& b : bases0) if (b.is(K_CLASS)) bases.push_back(b); else if (b.is(K_INST)) continue; else if (b.is(K_MODULE) && b.as<ModuleObj>()->absent) not_translated(b, ""); else raise(E_TypeError, "bases must be types");
     static int mk = intern("metaclass"); V meta; KW kw; for (auto& p : kw0.v) if (p.first == mk) meta = p.second; else kw.v.push_back(p);
     for (auto& b : bases) { auto m = b.as<ClassObj>()->meta; if (m.set() && (!meta.set() || (meta.is(K_CLASS) && m.as<ClassObj>()->subof(meta.as<ClassObj>())))) meta = m; }
     if (meta.is(K_CLASS) && meta.as<ClassObj>() == C_type) meta = V();

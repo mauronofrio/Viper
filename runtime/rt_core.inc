@@ -30,6 +30,7 @@ StrObj::StrObj(std::string x) : Obj(K_STR), s(std::move(x)), len(u8len(s)) {}
 void StrObj::append(const StrObj& o) { int64_t n = o.len; s += o.s; len += n; hashed = false; delete marks; marks = nullptr; }
 V str(std::string s) { return V(new StrObj(std::move(s))); }
 V bytes(std::string s) { return V(new BytesObj(std::move(s))); }
+static V bytes_like(const V& v, std::string s) { return V(new BytesObj(std::move(s), v.as<BytesObj>()->mut)); }   // bytearray in, bytearray out
 V list(std::vector<V> v) { auto l = new ListObj; l->v = std::move(v); return V(l); }
 V tuple(std::vector<V> v) { auto l = new TupleObj; l->v = std::move(v); return V(l); }
 V dict() { return V(new DictObj); }

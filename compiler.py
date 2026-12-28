@@ -8,6 +8,7 @@ import ast
 import os
 import builtins as _builtins
 import http
+import importlib.util
 import json
 import re
 import sys
@@ -21,9 +22,9 @@ PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_hash", "_re", "_viper", "builtins"}
 EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
-BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")}
+BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} | {"__import__"}
 GROUPS = {"ExceptionGroup", "BaseExceptionGroup"}      # builtins written in pylib/_exceptiongroup.py
-UNSUPPORTED_BUILTINS = {"eval", "exec", "compile", "globals", "locals", "__import__", "breakpoint",
+UNSUPPORTED_BUILTINS = {"eval", "exec", "compile", "globals", "locals", "breakpoint",
                         "aiter", "anext", "help"}
 OPS = {ast.Add: "ADD", ast.Sub: "SUB", ast.Mult: "MUL", ast.Div: "DIV", ast.FloorDiv: "FDIV", ast.Mod: "MOD",
        ast.Pow: "POW", ast.LShift: "LSH", ast.RShift: "RSH", ast.BitAnd: "AND", ast.BitOr: "OR",
@@ -395,6 +396,29 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
                *((f'if hasattr(_socket.socket, "{x}"):', "if sys.version_info < (3, 0):") for x in ("sendmsg", "recvmsg"))],
     "http.client": [("globals().update(http.HTTPStatus.__members__)",
                      "; ".join(f"{x} = http.HTTPStatus.{x}" for x in http.HTTPStatus.__members__))],
+    "six": [('''    exec_("""def raise_from(value, from_value):
+    try:
+        raise value from from_value
+    finally:
+        value = None
+""")''', """    def raise_from(value, from_value):
+        raise value from from_value"""),
+            ('if globals().get("__spec__") is not None:\n    __spec__.submodule_search_locations = []', "")],
+    # The version comes from sys.getwindowsversion, not from running `ver`.
+    "platform": [("supported_platforms=('win32', 'win16', 'dos')", "supported_platforms=()")],
+    # Running programs needs _winapi or _posixsubprocess: it stops there, but the module can be imported.
+    "subprocess": [("""try:
+    import msvcrt
+except ModuleNotFoundError:
+    _mswindows = False
+else:
+    _mswindows = True""", """_mswindows = sys.platform == "win32"
+if sys.platform == "win32":
+    import msvcrt"""), ("if _mswindows:\n    import _winapi", 'if sys.platform == "win32":\n    import _winapi')],
+    # The console functions of Windows need ctypes; print() already writes Unicode.
+    "click._compat": [("from ._winconsole import _get_windows_console_stream", "_get_windows_console_stream = lambda f, encoding, errors: None")],
+    # It loads a second copy of html.parser to change it; here the program shares one, changed.
+    "markdown.htmlparser": [("htmlparser = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(htmlparser)", "import html.parser as htmlparser")],
     "logging": [("_srcfile = os.path.normcase(addLevelName.__code__.co_filename)", "_srcfile = None")],
 }
 
@@ -423,12 +447,48 @@ class LibraryPrune(ast.NodeTransformer):
         return ast.fix_missing_locations(ast.copy_location(new, n))
 
 
+class SixMoves(ast.NodeTransformer):
+    """`from six.moves import x` finds modules at run time: import the real ones instead."""
+    BUILTINS = {"input", "range", "map", "zip", "filter"}
+    NAMES = {"xrange": ("builtins", "range"), "unichr": ("builtins", "chr"), "reduce": ("functools", "reduce"), "intern": ("sys", "intern"),
+             "reload_module": ("importlib", "reload"), "getcwd": ("os", "getcwd"), "getcwdb": ("os", "getcwdb"),
+             "shlex_quote": ("shlex", "quote"), "StringIO": ("io", "StringIO"), "cStringIO": ("io", "StringIO"),
+             "UserDict": ("collections", "UserDict"), "UserList": ("collections", "UserList"), "UserString": ("collections", "UserString"),
+             "zip_longest": ("itertools", "zip_longest"), "filterfalse": ("itertools", "filterfalse")}
+    MODULES = {"cPickle": "pickle", "http_client": "http.client", "http_cookies": "http.cookies", "http_cookiejar": "http.cookiejar",
+               "html_parser": "html.parser", "html_entities": "html.entities", "urllib_parse": "urllib.parse", "urllib_error": "urllib.error",
+               "collections_abc": "collections.abc", "BaseHTTPServer": "http.server", "socketserver": "socketserver"}
+
+    def visit_ImportFrom(self, n):
+        if n.level or not n.module or not f"{n.module}.".startswith("six.moves."):
+            return n
+        rest, out = n.module[len("six.moves"):].lstrip("."), []
+        if rest:
+            n.module = self.MODULES.get(rest, rest)
+            return n
+        for a in n.names:
+            if a.name in self.BUILTINS or a.name in self.NAMES:
+                m, x = self.NAMES.get(a.name, ("builtins", a.name))
+                new = ast.ImportFrom(m, [ast.alias(x, a.asname or a.name)], 0)
+            else:
+                new = ast.Import([ast.alias(self.MODULES.get(a.name, a.name), a.asname or a.name)])
+            out.append(ast.copy_location(new, n))
+        return out
+
+
+class MissingPackage(CompileError):
+    """The program imports packages that are not installed: {module: message}."""
+    def __init__(self, modules):
+        super().__init__("\n".join(modules.values()))
+        self.modules = modules
+
+
 class Compiler:
-    def __init__(self, main_path, search=None):
+    def __init__(self, main_path, search=None, packages=None):
         self.main_path = Path(main_path).resolve()
         self.search = [self.main_path.parent] + [Path(p).resolve() for p in (search or [])]
         self.external = [Path(p) for p in dict.fromkeys(
-            [sysconfig.get_path("purelib"), sysconfig.get_path("platlib"), sysconfig.get_path("stdlib")]) if p]
+            [*(packages or ()), sysconfig.get_path("purelib"), sysconfig.get_path("platlib"), sysconfig.get_path("stdlib")]) if p]
         self.modules, self.order = {}, []
         self.n = 0
         self.attr_stores = set()
@@ -438,6 +498,7 @@ class Compiler:
         self.loading = []
         self.mentioned, self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), set(), {}, set()
         self.failed, self.full_opt = {}, False
+        self.absent, self.lacking = {}, set()
         self.preload, self.resources, self.optional, self.listings = [], {}, set(), {}
 
     def uid(self):
@@ -484,6 +545,8 @@ class Compiler:
                 src = src.replace(old, new)
             src = REPLACED.get(name, src)
             mod = Module(name, path, src, is_pkg)
+            if "six.moves" in src:
+                mod.tree = SixMoves().visit(mod.tree)
             if self.external_module(mod):
                 mod.tree = LibraryPrune().visit(mod.tree)
             self.modules[name] = mod
@@ -548,13 +611,13 @@ class Compiler:
                         if isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value != mod.name \
                                 and all(p.isidentifier() for p in c.value.split(".")) and self.find(c.value):
                             attempt(c.value)
-        if "importlib.resources" in src and mod.path.parent != PYLIB / "importlib":
+        stdlib = PYLIB in mod.path.parents or mod.path.is_relative_to(self.external[-1]) \
+            and "site-packages" not in mod.path.parts
+        if ("importlib.resources" in src or "get_data(" in src) and mod.package and not stdlib:
             top = mod.path.parent
             for f in sorted(top.rglob("*")):
                 if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed") and "__pycache__" not in f.parts:
                     self.resources[f"{mod.package.replace('.', '/')}/{f.relative_to(top).as_posix()}"] = f
-        stdlib = PYLIB in mod.path.parents or mod.path.is_relative_to(self.external[-1]) \
-            and "site-packages" not in mod.path.parts
         words = {c.value.lower().replace("-", "").replace("_", "") for c in ast.walk(mod.tree)
                  if isinstance(c, ast.Constant) and isinstance(c.value, str) and len(c.value) < 20}
         for codec in {"idna", "punycode"} & words:
@@ -600,6 +663,9 @@ class Compiler:
                 self.scan(mod, n.body, True, lazy)
                 self.scan(mod, n.handlers, guarded or self.external_module(mod), lazy)     # fallbacks fail when reached
                 self.scan(mod, n.orelse + n.finalbody, guarded, lazy)
+            elif isinstance(n, ast.If) and static_test(n.test) is None and self.external_module(mod):       # `if PY2: import StringIO`
+                self.scan(mod, [n.test], guarded, lazy)
+                self.scan(mod, n.body + n.orelse, True, lazy)
             elif isinstance(n, ast.If) and static_test(n.test) is not None:
                 live = static_test(n.test)
                 self.scan(mod, n.body, guarded or not live, lazy)
@@ -609,6 +675,8 @@ class Compiler:
             elif lazy and isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "__all__":
                 pass
             else:
+                if isinstance(n, FUNCS) and self.external_module(mod):      # an import in a library function fails if reached
+                    guarded = True
                 self.scan(mod, ast.iter_child_nodes(n), guarded, lazy and not isinstance(n, FUNCS))
 
     def mention(self, name):
@@ -643,13 +711,31 @@ class Compiler:
             except CompileError as e:
                 if guarded:
                     self.optional.add(name)
-                elif not (name in self.optional and self.external_module(mod)):   # `if has_x: from x import y`
+                elif self.external_module(mod) and (not self.installed(name) or isinstance(n, ast.ImportFrom) and n.names[0].name == "*"):
+                    pass          # ImportError when the module runs
+                elif self.external_module(mod):     # fails only if it is used
+                    n.viper_absent = getattr(n, "viper_absent", set()) | {name}
+                    self.lacking.add(name.split(".")[0])
+                    continue
+                else:
                     if "\n" in str(e) or ": " in str(e):
                         raise
+                    top = name.split(".")[0]
+                    if not self.external_module(mod) and not self.installed(name):
+                        self.absent.setdefault(top, f"{mod.path}:{n.lineno}: module '{top}' is not installed")
+                        n.viper_missing = name
+                        continue
                     self.err(mod, n, str(e))
                 if not self.external_module(mod):
                     self.warnings.append(f"{mod.path}:{n.lineno}: optional import '{name}' disabled: {e}")
                 n.viper_missing = name
+
+    def installed(self, name):
+        """Whether Python has the top-level package of `name`, even if Viper cannot translate it."""
+        top = name.split(".")[0]
+        if top in ("_ctypes", "ctypes"):      # libraries try it and have an alternative
+            return False
+        return self.find(top) is not None or top in sys.stdlib_module_names or importlib.util.find_spec(top) is not None
 
     def require(self, name):
         if name in NATIVE_MODULES and not any((b / f"{name}.py").is_file() for b in self.search):
@@ -1275,7 +1361,7 @@ class Compiler:
         info = f"fi_{s.uid}"
         b = lambda x: "true" if x else "false"
         # A plain array: GCC 15 miscompiles static std::vector members here
-        self.infos.append(f"static const int fn_{s.uid}[] = {{{', '.join([self.nid(x) for x in names] + ['0'])}}};")
+        self.infos.append(f"static const int fn_{s.uid}[] = {{{', '.join([self.nid(x) for x in names + [p.arg for p in (a.vararg, a.kwarg) if p]] + ['0'])}}};")
         self.infos.append(f"static const FuncInfo {info}{{{cstr(name)}, fn_{s.uid}, {len(pos)}, "
                           f"{len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, {b(s.is_gen)}}};")
         cells = [self.cell_ref(d, x) for d, x in s.free]
@@ -1666,13 +1752,18 @@ class Compiler:
     def missing(self, n):
         name = getattr(n, "viper_missing", None)
         if name:
-            self.emit(f"raise(E_ModuleNotFoundError, {cstr(f'No module named {name!r}')});")
+            self.emit(f"no_module({cstr(name)});")
         return name
 
     def s_Import(self, n):
         if self.missing(n):
             return
         for a in n.names:
+            if a.name in getattr(n, "viper_absent", ()):
+                top = a.name.split(".")[0]
+                t = self.tmp(f"absent({cstr(a.name if a.asname else top)})") if a.asname or top not in self.modules else self.tmp(self.modref(top))
+                self.store_name(self.mg(a.asname or top), t)
+                continue
             top, leaf = self.import_module(a.name)
             self.store_name(self.mg(a.asname or a.name.split(".")[0]), leaf if a.asname else top)
 
@@ -1680,6 +1771,11 @@ class Compiler:
         if self.missing(n):
             return
         name = self.absname(self.mod, n)
+        if name in getattr(n, "viper_absent", ()):
+            for a in n.names:
+                if a.name != "*":
+                    self.store_name(self.mg(a.asname or a.name), self.tmp(f"absent({cstr(f'{name}.{a.name}')})"))
+            return
         if name == "__future__":
             for a in n.names:
                 self.store_name(a.asname or a.name, "Nil_")
@@ -1824,7 +1920,7 @@ class Compiler:
         out += self.protos + [body, "static void init() {", *self.const_lines]
         out += [f"    b_{b} = bi(\"{b}\");" for b in sorted(self.builtins_used)]
         out += ["}", "static const V& imp() {", "    static V m;", "    if (!m.set()) {",
-                f"        init(); m = new_module({cstr(m.name)}, {{{pairs}}});", "        Frame fr; run();", "    }", "    return m;", "}", "}",
+                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m);", "        Frame fr; run();", "    }", "    return m;", "}", "}",
                 f"const vp::V& vpu::{me}() {{ return m_{me[4:]}::imp(); }}", ""]
         return Unit(m.name, "\n".join(out), self.external_module(m) and not self.full_opt)
 
@@ -1835,16 +1931,20 @@ class Compiler:
         """Return the translation units of the program; the last one holds main()."""
         self.main = self.load(self.main_path.stem, self.main_path)
         self.load_reachable()
+        if self.absent:
+            raise MissingPackage(self.absent)
+        if self.lacking:
+            self.warnings.append("these modules cannot be translated, and using them raises ImportError: " + ", ".join(sorted(self.lacking)))
         self.uses_doc = any(isinstance(x, ast.Attribute) and x.attr == "__doc__"
-                            for m in self.order for x in ast.walk(m.tree) if m.path.parent != PYLIB)
+                            for m in self.order for x in ast.walk(m.tree) if m.path.parent != PYLIB) or "inspect" in self.modules
         units = [self.compile_module(m) for m in self.order]
         exts = [x for x in sorted(EXTENSIONS) if any(f'native_module("{x}")' in u.code for u in units)]
-        dynamic = any(x == "importlib" or x.startswith("encodings.") for x in self.modules)
+        dynamic = any(x == "importlib" or x.startswith("encodings.") for x in self.modules) or "__import__" in self.mentioned
         used = sorted({self.imp(m) for m in self.order}) if dynamic else [self.imp(self.modules[x]) for x in self.preload]
         used = sorted({*used, self.imp(self.main)})
         out = ["namespace vpu { " + " ".join(f"const vp::V& {x}();" for x in used) + " }",
                "namespace vp { " + " ".join(f"V mod{x}();" for x in exts) + " }" if exts else "",
-               "static void program() {", "    using namespace vp; using namespace vpu;"]
+               "static void program() {", f"    using namespace vp; using namespace vpu; python_version({', '.join(map(str, sys.version_info[:3]))});"]
         out += [f'    add_native("{x}", mod{x});' for x in exts]
         if dynamic:
             out += [f"    add_compiled({cstr(m.name)}, {self.imp(m)});" for m in self.order]
@@ -1857,12 +1957,12 @@ class Compiler:
         return units + [Unit("main", "\n".join(out), False)]
 
 
-def translate(path, search=None):
+def translate(path, search=None, packages=None):
     """Return (translation units without the runtime include, list of warnings)."""
     old = sys.getrecursionlimit()
     sys.setrecursionlimit(max(old, 20000))
     try:
-        c = Compiler(path, search)
+        c = Compiler(path, search, packages)
         try:
             return c.compile(), c.warnings
         except SyntaxError as e:

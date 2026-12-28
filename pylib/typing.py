@@ -26,6 +26,10 @@ class _Form:
         return "typing." + self._name
 
 
+class _GenericAlias: pass
+class _UnionGenericAlias(_GenericAlias): pass
+
+
 class Generic:
     pass
 

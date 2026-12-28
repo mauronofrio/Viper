@@ -9,6 +9,7 @@ python viper.py app.py              # builds app.exe (app on Linux)
 python viper.py app.py --run a b    # builds and runs with arguments "a b"
 python viper.py app.py -o out.cpp   # writes one self-contained C++ file instead
 python viper.py app.py -I libdir    # extra folder to search for modules
+python viper.py app.py --fetch      # downloads imported packages that are not installed
 ```
 
 **Requirements**: Python 3.10+ and g++ with C++20; OpenSSL and zlib development files for programs that use them.
@@ -42,10 +43,19 @@ If you need full compatibility or C extensions today, use Nuitka or PyInstaller.
 Imports are looked up next to your program and in `-I` folders, then in `pylib/` (Viper's versions of modules that
 CPython writes in C), then among the installed packages and the standard library.
 
-- **Work**: `requests` and `urllib3` (install them with pip first), `socket`, `ssl`, `http.client`, `zlib`, `json`,
+With `--fetch`, packages that are missing come from PyPI through pip, with what they need. The versions are those of
+`requirements.txt` next to the program, if there is one. Only wheels are accepted, so no package code runs on your
+machine while building; still, check the spelling of what you import, because a misspelled name may belong to a stranger's
+package. Nothing is installed in your Python.
+
+- **Packages tried**: `requests`, `urllib3`, `PyYAML`, `click`, `beautifulsoup4`, `python-dateutil`, `packaging`,
+  `Markdown`, `tabulate`, `humanize`, `python-slugify`, `toml`, `inflection`, `more-itertools`, `sortedcontainers`.
+- **Standard library**: `socket`, `ssl`, `http.client`, `zlib`, `json`,
   `re`, `datetime`, `decimal`, `pathlib`, `argparse`, `logging`, `csv`, `dataclasses`, `typing`, `enum`,
   `collections`, `itertools`, `functools`, `random`, `hashlib`, `xml.etree` and many more.
-- **Do not work**: `numpy`, `sqlite3`, `subprocess` and whatever else needs a C extension missing from `pylib/`.
+- **Do not work**: `numpy`, `sqlite3`, `subprocess`, `ctypes` and whatever else needs a C extension missing from `pylib/`;
+  `attrs` and `jinja2`, which write Python code at run time. If a library imports an unsupported module, the program is built with
+  a warning and gets an `ImportError` only if it uses it.
 
 The first build of a big package is slow (`requests`: about 3 minutes), then its modules come from a cache (6 seconds).
 OpenSSL is linked into the executable on Windows: rebuild your programs to get its security updates.
@@ -55,6 +65,7 @@ OpenSSL is linked into the executable on Windows: rebuild your programs to get i
 - Rejected: `async`/`await`, `except*`, complex numbers, `eval`, `exec`, `globals()`, `locals()`.
 - `Thread.start()` raises; `pickle` handles built-in types only.
 - Library functions that nothing names are left out: reaching one dynamically raises `NotImplementedError`.
+- `inspect` knows signatures, but not annotations of functions, source code or stack frames.
 - Tracebacks show only the line of the error. Reference cycles are never freed.
 - Text files default to UTF-8 on every system.
 
@@ -63,6 +74,7 @@ OpenSSL is linked into the executable on Windows: rebuild your programs to get i
 ```bash
 python tests/run_conformance.py [filter]   # compares the output of tests/cases with CPython
 python tests/test_build.py                 # cache and single-file output
+python tests/test_fetch.py                 # --fetch, without network
 python test_suite.py                       # old static engine
 ```
 

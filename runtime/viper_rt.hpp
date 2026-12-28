@@ -177,7 +177,7 @@ struct ClassObj : Obj {
 };
 struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) {} ClassObj* c() const { return cls.as<ClassObj>(); } };
 struct IterObj : Obj { const char* tname = "iterator"; IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; };
-struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; AttrMap attrs; ModuleObj() : Obj(K_MODULE) {} };
+struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; AttrMap attrs; bool absent = false; ModuleObj() : Obj(K_MODULE) {} };
 struct PropObj : Obj { V get, set, del; PropObj() : Obj(K_PROP) {} };
 struct WrapObj : Obj { V fn; WrapObj(Kind k, const V& f) : Obj(k), fn(f) {} };
 struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) {} };
@@ -216,6 +216,7 @@ struct PyExc { V v; int line; explicit PyExc(const V& x) : v(x), line(cur_line) 
 VP_EXC(X)
 #undef X
 [[noreturn]] void raise(const V& cls, const std::string& msg);
+[[noreturn]] void no_module(const char* name);      // failed import
 [[noreturn]] void raise_key(const V& key);
 [[noreturn]] void raise_stmt(const V& exc);
 [[noreturn]] void raise_from(const V& exc, const V& cause);
@@ -415,11 +416,14 @@ struct CallBuf {
 // ---------- classes / modules ----------
 V make_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const Cell* cell, const KW& kw);
 V super_(const V& cls, const V& self);
+V absent(const char* name);                        // module (or name in it) that could not be translated
 V left_out(const char* name);                      // library function the compiler found unused
 void add_native(const char* name, V (*make)());     // modules of linked extensions
 void add_compiled(const char* name, const V& (*get)());   // translated modules, for importlib
 void add_resource(const char* name, std::string data);     // package data files
 V native_module(const char* name);                 // UNDEF if unknown
+void add_module(const V& m);                        // in sys.modules
+void python_version(int major, int minor, int micro);   // version whose standard library was translated
 V new_module(const char* name, std::vector<std::pair<const char*, V*>> vars);
 bool match_class(const V& subj, const V& cls);
 V match_args(const V& cls);

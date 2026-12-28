@@ -56,21 +56,23 @@ static V num_op(Op op, const V& a, const V& b) {
 }
 static V repeat(const V& s, int64_t n) {
     if (n < 0) n = 0;
-    if (s.is(K_STR) || s.is(K_BYTES)) { const std::string& x = s.is(K_STR) ? S(s) : s.as<BytesObj>()->s; std::string r; r.reserve(x.size() * n); for (int64_t i = 0; i < n; ++i) r += x; return s.is(K_STR) ? str(r) : bytes(r); }
+    if (s.is(K_STR) || s.is(K_BYTES)) { const std::string& x = s.is(K_STR) ? S(s) : s.as<BytesObj>()->s; std::string r; r.reserve(x.size() * n); for (int64_t i = 0; i < n; ++i) r += x; return s.is(K_STR) ? str(r) : bytes_like(s, r); }
     auto& v = s.is(K_LIST) ? L(s) : T(s); std::vector<V> r; r.reserve(v.size() * n); for (int64_t i = 0; i < n; ++i) r.insert(r.end(), v.begin(), v.end());
     return s.is(K_LIST) ? list(std::move(r)) : tuple(std::move(r));
 }
 static bool is_seqk(const V& v) { Kind k = v.kind(); return k == K_STR || k == K_BYTES || k == K_LIST || k == K_TUPLE; }
+static V pct_bytes(const V& f, const V& args);
 static V builtin_op(Op op, const V& a, const V& b) {
     if (is_num(a) && is_num(b)) return num_op(op, a, b);
     if (op == ADD && a.kind() == b.kind()) {
         if (a.is(K_STR)) { std::string r; r.reserve(S(a).size() + S(b).size()); r += S(a); r += S(b); return str(std::move(r)); }
         if (a.is(K_LIST)) { std::vector<V> r; r.reserve(L(a).size() + L(b).size()); r = L(a); r.insert(r.end(), L(b).begin(), L(b).end()); return list(std::move(r)); }
         if (a.is(K_TUPLE)) { std::vector<V> r = T(a); r.insert(r.end(), T(b).begin(), T(b).end()); return tuple(std::move(r)); }
-        if (a.is(K_BYTES)) return bytes(a.as<BytesObj>()->s + b.as<BytesObj>()->s);
+        if (a.is(K_BYTES)) return bytes_like(a, a.as<BytesObj>()->s + b.as<BytesObj>()->s);
     }
     if (op == MUL) { if (is_seqk(a) && is_int(b)) return repeat(a, index_of(b)); if (is_int(a) && is_seqk(b)) return repeat(b, index_of(a)); }
     if (op == MOD && a.is(K_STR)) return pct_format(S(a), b);
+    if (op == MOD && a.is(K_BYTES)) return pct_bytes(a, b);
     if (op == OR && a.is(K_DICT) && b.is(K_DICT)) { V r = dict(); merge_dict(r, a); merge_dict(r, b); return r; }
     if ((op == OR || op == AND || op == SUB || op == XOR)) {
         V x = a, y = b; if (x.is(K_VIEW)) x = mkset(x, false); if (y.is(K_VIEW)) y = mkset(y, false);
@@ -103,6 +105,7 @@ static V try_binop(Op op, const V& a, const V& b) {
         if (rfirst && dunder2(b, rids[op], a, r)) return r;
         if (ia && dunder2(a, ids[op], b, r)) return r;
         if (!rfirst && ib && dunder2(b, rids[op], a, r)) return r;
+        if (op == MOD && uw(a).is(K_BYTES)) return pct_bytes(uw(a), uw(b).is(K_TUPLE) ? uw(b) : b);
         if (op == MOD && uw(a).is(K_STR)) return pct_format(S(a), uw(b).is(K_TUPLE) ? uw(b) : b);
         const V &x = uw(a), &y = uw(b); if (&x != &a || &y != &b) return builtin_op(op, x, y);
         return V();
@@ -123,6 +126,7 @@ void iop(Op op, V& a, const V& b) {
         if (has_class(a)) { static int ids[13]; if (!ids[0]) for (int i = 0; i < 13; ++i) ids[i] = intern(std::string("__i") + OPN[i] + "__"); V r; if (dunder2(a, ids[op], b, r)) { a = r; return; } }
         const V& x = uw(a); const V& y = uw(b);
         if (x.is(K_LIST) && op == ADD) { auto v = to_vec(b); L(x).insert(L(x).end(), v.begin(), v.end()); return; }
+        if (x.is(K_BYTES) && x.as<BytesObj>()->mut && ((op == ADD && y.is(K_BYTES)) || (op == MUL && is_int(y)))) { V r = binop(op, x, y); x.as<BytesObj>()->s = r.as<BytesObj>()->s; return; }
         if (x.is(K_LIST) && op == MUL && is_int(y)) { V r = repeat(x, index_of(y)); L(x).swap(L(r)); return; }
         if (x.is(K_DICT) && op == OR) { merge_dict(x, b); return; }
         if (x.is(K_SET) && !x.as<SetObj>()->frozen && (y.is(K_SET) || y.is(K_VIEW))) {
@@ -225,7 +229,7 @@ V getitem_slow(const V& c, const V& k0) {
     if (k.is(K_SLICE) && (is_seqk(c) || c.is(K_RANGE))) {
         int64_t a, st, n; slice_idx(k.as<SliceObj>(), len(c), a, st, n);
         switch (c.kind()) {
-            case K_LIST: return list(pick(L(c), a, st, n)); case K_TUPLE: return tuple(pick(T(c), a, st, n)); case K_BYTES: return bytes(pick(c.as<BytesObj>()->s, a, st, n));
+            case K_LIST: return list(pick(L(c), a, st, n)); case K_TUPLE: return tuple(pick(T(c), a, st, n)); case K_BYTES: return bytes_like(c, pick(c.as<BytesObj>()->s, a, st, n));
             case K_RANGE: { auto r = c.as<RangeObj>(); return V(new RangeObj(r->a + a * r->s, r->a + (a + n * st) * r->s, r->s * st)); }
             default: { auto s = c.as<StrObj>(); if (st == 1) return str(substr_u(s, a, a + n)); if (s->ascii()) return str(pick(s->s, a, st, n)); auto u = cps(s->s); std::string o; for (int64_t i = 0; i < n; ++i) put_u8(o, u[a + i * st]); return str(o); }
         }
@@ -258,7 +262,7 @@ void setitem_slow(const V& c, const V& k0, const V& v) {
         int64_t n = (int64_t)l.size(), i = index_of(k); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "list assignment index out of range"); l[i] = v; return;
     }
     if (c.is(K_MEM)) return mem_set(c, k, v);
-    if (c.is(K_BYTES) && c.as<BytesObj>()->mut && k.is(K_SLICE)) { int64_t a, st, n; slice_idx(k.as<SliceObj>(), len(c), a, st, n); if (st == 1 && uw(v).is(K_BYTES)) { std::string x = uw(v).as<BytesObj>()->s; c.as<BytesObj>()->s.replace(a, n, x); return; } V t = list(to_vec(c)); setitem(t, k, list(to_vec(v))); c.as<BytesObj>()->s = to_bytes(t); return; }
+    if (c.is(K_BYTES) && c.as<BytesObj>()->mut && k.is(K_SLICE)) { int64_t a, st, n; slice_idx(k.as<SliceObj>(), len(c), a, st, n); if (st == 1 && uw(v).is(K_BYTES)) { std::string x = uw(v).as<BytesObj>()->s; c.as<BytesObj>()->s.replace(a, n, x); return; } std::vector<V> x = to_vec(v); if (st != 1 && (int64_t)x.size() != n) raise(E_ValueError, "attempt to assign bytes of size " + std::to_string(x.size()) + " to extended slice of size " + std::to_string(n)); V t = list(to_vec(c)); setitem(t, k, list(x)); c.as<BytesObj>()->s = to_bytes(t); return; }
     if (c.is(K_BYTES) && c.as<BytesObj>()->mut) { auto& s = c.as<BytesObj>()->s; int64_t n = (int64_t)s.size(), i = index_of(k); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "bytearray index out of range"); int64_t x = index_of(v); if (x < 0 || x > 255) raise(E_ValueError, "byte must be in range(0, 256)"); s[i] = (char)x; return; }
     raise(E_TypeError, "'" + tname(c) + "' object does not support item assignment");
 }
@@ -324,7 +328,10 @@ std::string to_str(const V& v) {
     if (v.is(K_STR)) return S(v);
     if (v.is(K_INST)) {
         V r; if (user_dunder(v, "__str__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__str__ returned non-string (type " + tname(r) + ")"); return S(uw(r)); }
-        auto o = v.as<InstObj>(); if (o->c()->is_exc) { auto& a = T(o->payload); if (a.empty()) return ""; if (a.size() == 5 && o->c()->subof(E_UnicodeError.as<ClassObj>())) return uni_err_str(o->cls, a); if (a.size() == 1) return o->c()->subof(E_KeyError.as<ClassObj>()) ? repr(a[0]) : to_str(a[0]); if (a.size() == 2 && o->c()->subof(E_OSError.as<ClassObj>())) return "[Errno " + to_str(a[0]) + "] " + to_str(a[1]); return repr(o->payload); }
+        auto o = v.as<InstObj>(); if (o->c()->is_exc) { auto& a = T(o->payload); if (a.empty()) return ""; if (a.size() == 5 && o->c()->subof(E_UnicodeError.as<ClassObj>())) return uni_err_str(o->cls, a); if (a.size() == 1) return o->c()->subof(E_KeyError.as<ClassObj>()) ? repr(a[0]) : to_str(a[0]); if (a.size() == 2 && o->c()->subof(E_OSError.as<ClassObj>())) {
+            static int fn = intern("filename"), f2 = intern("filename2"); V *f = o->attrs.get(fn), *g = o->attrs.get(f2); std::string s = "[Errno " + to_str(a[0]) + "] " + to_str(a[1]);
+            if (f && !f->none()) { s += ": " + repr(*f); if (g && !g->none()) s += " -> " + repr(*g); } return s;
+        } return repr(o->payload); }
         static int rid = intern("__repr__"); if (o->payload.set() && !class_lookup(v, rid)) return to_str(o->payload);
     }
     return repr(v);
@@ -388,7 +395,7 @@ std::string format(const V& v0, const std::string& spec) {
     int64_t l = al == '<' ? 0 : al == '>' ? pad : pad / 2; std::string o; for (int64_t i = 0; i < l; ++i) put_u8(o, fill); o += body; for (int64_t i = l; i < pad; ++i) put_u8(o, fill); return o;
 }
 V fstr(std::initializer_list<V> parts) { std::string s; for (auto& p : parts) s += S(p); return str(std::move(s)); }
-static V pct_format(const std::string& f, const V& args) {
+static V pct_format(const std::string& f, const V& args, bool by) {
     std::string o; size_t ai = 0; auto next = [&]() -> V { if (args.is(K_TUPLE)) { if (ai >= T(args).size()) raise(E_TypeError, "not enough arguments for format string"); return T(args)[ai++]; } if (ai++) raise(E_TypeError, "not enough arguments for format string"); return args; };
     bool mapped = false;
     for (size_t i = 0; i < f.size(); ++i) {
@@ -412,8 +419,29 @@ static V pct_format(const std::string& f, const V& args) {
         int64_t pad = w - u8len(b); if (pad > 0) { if (left) b += std::string(pad, ' '); else if (zero) b.insert(b[0] == '-' || b[0] == '+' ? 1 : 0, pad, '0'); else b.insert(0, pad, ' '); }
         o += b;
     }
-    if (args.is(K_TUPLE) && !mapped && ai < T(args).size()) raise(E_TypeError, "not all arguments converted during string formatting");
+    if (args.is(K_TUPLE) && !mapped && ai < T(args).size()) raise(E_TypeError, by ? "not all arguments converted during bytes formatting" : "not all arguments converted during string formatting");
     return str(o);
+}
+// bytes % args: formatted as text where every character is one byte
+static std::string latin(const std::string& s) { std::string o; for (unsigned char c : s) put_u8(o, c); return o; }
+static V pct_bytes(const V& f, const V& args) {
+    const std::string& t = f.as<BytesObj>()->s; std::string conv; bool mapped = false;       // conversion letters, one per argument
+    for (size_t i = 0; i < t.size(); ++i) if (t[i] == '%') { ++i; if (i < t.size() && t[i] == '(') { mapped = true; i = t.find(')', i); if (i == std::string::npos) break; ++i; } while (i < t.size() && std::strchr("-+ #0123456789.*", t[i])) { if (t[i] == '*') conv += '*'; ++i; } if (i < t.size() && t[i] != '%') conv += t[i]; }
+    auto arg = [&](const V& v, char c) -> V {
+        if (c == 'c' && uw(v).is(K_BYTES)) { if (len(v) != 1) raise(E_TypeError, "%c requires an integer in range(256) or a single byte"); return str(latin(uw(v).as<BytesObj>()->s)); }
+        if (c == 'a' || c == 'r') { static int id = intern("ascii"); (void)id; return callv(bi("ascii"), v); }
+        if (c != 's' && c != 'b') return v;
+        if (uw(v).is(K_BYTES)) return str(latin(uw(v).as<BytesObj>()->s));
+        V r; if (user_dunder(v, "__bytes__", r)) return str(latin(uw(r).as<BytesObj>()->s));
+        raise(E_TypeError, "%b requires a bytes-like object, or an object that implements __bytes__, not '" + tname(v) + "'");
+    };
+    V given = args;
+    if (mapped && args.is(K_DICT)) { given = dict(); size_t k = 0; for (auto& e : args.as<DictObj>()->es) if (e.k.set()) { given.as<DictObj>()->put(e.k.is(K_BYTES) ? str(latin(e.k.as<BytesObj>()->s)) : e.k, uw(e.v).is(K_BYTES) ? arg(e.v, 's') : e.v); ++k; } }
+    else if (args.is(K_TUPLE)) { std::vector<V> v = T(args); for (size_t i = 0; i < v.size() && i < conv.size(); ++i) v[i] = arg(v[i], conv[i]); given = tuple(v); }
+    else if (!conv.empty()) given = tuple({arg(args, conv[0])});
+    std::string text = latin(t); if (!mapped) for (size_t i = 0; i < text.size(); ++i) if (text[i] == '%') { ++i; while (i < text.size() && std::strchr("-+ #0123456789.*", text[i])) ++i; if (i < text.size() && (text[i] == 'b' || text[i] == 'a' || text[i] == 'r')) text[i] = 's'; }
+    std::string out; for (uint32_t c : cps(S(pct_format(text, given, true)))) out += (char)c;
+    return bytes_like(f, out);
 }
 static std::string str_format(const std::string& f, const Args& a, int& ai) {      // a[0] is the template
     std::string o;

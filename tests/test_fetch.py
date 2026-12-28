@@ -1,0 +1,125 @@
+"""Tests of --fetch against a local folder of packages, without network: python tests/test_fetch.py"""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def wheel(folder, name, version, files, needs=()):
+    info = f"{name}-{version}.dist-info"
+    meta = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n" + "".join(f"Requires-Dist: {n}\n" for n in needs)
+    with zipfile.ZipFile(folder / f"{name}-{version}-py3-none-any.whl", "w") as z:
+        for path, text in files.items():
+            z.writestr(path, text)
+        z.writestr(f"{info}/METADATA", meta)
+        z.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        z.writestr(f"{info}/RECORD", "")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        (self.dir / "wheels").mkdir()
+        (self.dir / "app").mkdir()
+        w = self.dir / "wheels"
+        for v in ("1.0", "2.0"):
+            wheel(w, "vipertest_shout", v, {"vipertest_shout/__init__.py":
+                  f"from vipertest_dep import up\nversion = '{v}'\ndef shout(s): return up(s) + '!'\n"}, ["vipertest_dep"])
+        wheel(w, "vipertest_dep", "1.0", {"vipertest_dep.py": "def up(s): return s.upper()\n"})
+        wheel(w, "pyusb", "9.0", {"usb/__init__.py": "name = 'fake usb'\n"})
+
+    def viper(self, code, *options, requirements=None):
+        app = self.dir / "app" / "main.py"
+        app.write_text(code, encoding="utf-8")
+        if requirements is not None:
+            (app.parent / "requirements.txt").write_text(requirements, encoding="utf-8")
+        env = dict(os.environ, PIP_NO_INDEX="1", PIP_FIND_LINKS=str(self.dir / "wheels"), PIP_CONFIG_FILE=os.devnull,
+                   VIPER_FETCH_DIR=str(self.dir / "fetched"))
+        return subprocess.run([sys.executable, ROOT / "viper.py", app, *options, "--run"], capture_output=True, text=True, env=env)
+
+
+class Fetch(Base):
+    def test_downloads_the_package_and_what_it_needs(self):
+        r = self.viper("import vipertest_shout as v\nprint(v.shout('hi'), v.version)\n", "--fetch")
+        self.assertEqual((r.stdout, r.returncode), ("HI! 2.0\n", 0), r.stderr)
+        self.assertIn("vipertest_shout 2.0", r.stderr)
+        self.assertIn("vipertest_dep 1.0", r.stderr)
+
+    def test_does_not_download_unless_asked(self):
+        r = self.viper("import vipertest_shout\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--fetch", r.stderr)
+        self.assertFalse((self.dir / "fetched").exists())
+
+    def test_requirements_choose_the_version(self):
+        r = self.viper("import vipertest_shout\nprint(vipertest_shout.version)\n", "--fetch",
+                       requirements="# comment\nother>=3\nVipertest-Shout == 1.0  # pinned\n")
+        self.assertEqual(r.stdout, "1.0\n", r.stderr)
+
+    def test_package_with_another_name_and_several_packages(self):
+        r = self.viper("import vipertest_dep, usb\nprint(usb.name, vipertest_dep.up('x'))\n", "--fetch")
+        self.assertEqual(r.stdout, "fake usb X\n", r.stderr)
+
+    def test_unknown_package(self):
+        r = self.viper("import vipertest_nothing\n", "--fetch")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("vipertest_nothing", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_guarded_import_is_not_downloaded(self):
+        r = self.viper("try:\n    import vipertest_shout\nexcept ImportError:\n    print('without')\n", "--fetch")
+        self.assertEqual(r.stdout, "without\n", r.stderr)
+
+
+class Gaps(Base):
+    """Packages that import something Viper cannot provide."""
+    def package(self, **files):
+        wheel(self.dir / "wheels", "vipertest_gap", "1.0", {f"vipertest_gap/{k}.py": v for k, v in files.items()})
+
+    def test_module_that_cannot_be_translated_matters_only_if_used(self):
+        self.package(__init__="import _winapi, _lzma\nkept = _winapi.CloseHandle\nfrom _winapi import CreateProcess\n"
+                              "def ok(): return 'fine'\ndef bad(): return _lzma.LZMACompressor()\ndef worse(): return CreateProcess()\n")
+        r = self.viper("import vipertest_gap as g\nprint(g.ok())\nfor f in (g.bad, g.worse):\n    try: f()\n"
+                       "    except ImportError as e: print(e)\n", "--fetch")
+        self.assertEqual(r.stdout, "fine\n'_lzma.LZMACompressor' is needed here, but Viper cannot translate that module\n"
+                                   "'_winapi.CreateProcess' is needed here, but Viper cannot translate that module\n", r.stderr)
+        self.assertIn("_lzma", r.stderr)
+
+    def test_module_not_installed_is_an_import_error(self):
+        self.package(__init__="try:\n    from . import extra\nexcept ImportError as e:\n    extra = str(e)\n",
+                     extra="import vipertest_not_installed\nclass A(vipertest_not_installed.B): pass\n")
+        r = self.viper("import vipertest_gap\nprint(vipertest_gap.extra)\n", "--fetch")
+        self.assertEqual(r.stdout, "No module named 'vipertest_not_installed'\n", r.stderr)
+
+    def test_six_moves(self):
+        self.package(__init__="from six.moves import urllib, range, StringIO, reduce as r\nfrom six.moves.urllib.parse import quote\n"
+                              "def f(): return r(lambda a, b: a + b, range(4)), quote('a b'), StringIO('x').read(), urllib.parse.unquote('%41')\n")
+        r = self.viper("import vipertest_gap\nprint(vipertest_gap.f())\n", "--fetch")
+        self.assertEqual(r.stdout, "(6, 'a%20b', 'x', 'A')\n", r.stderr)
+
+    def test_data_file(self):
+        self.package(__init__="import pkgutil\ntext = pkgutil.get_data('vipertest_gap', 'list.txt').decode()\n", words="'w'\n")
+        with zipfile.ZipFile(self.dir / "wheels" / "vipertest_gap-1.0-py3-none-any.whl", "a") as z:
+            z.writestr("vipertest_gap/list.txt", "uno due")
+        r = self.viper("import vipertest_gap\nprint(vipertest_gap.text)\n", "--fetch")
+        self.assertEqual(r.stdout, "uno due\n", r.stderr)
+
+    def test_data_files_of_the_standard_library_are_left_out(self):
+        sys.path.insert(0, str(ROOT))
+        import compiler
+        app = self.dir / "app" / "main.py"
+        app.write_text("import subprocess, importlib.machinery\n", encoding="utf-8")
+        c = compiler.Compiler(app)
+        c.compile()
+        self.assertEqual(c.resources, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

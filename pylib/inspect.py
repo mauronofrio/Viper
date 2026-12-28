@@ -1,0 +1,472 @@
+# The parts of inspect that do not need source code, bytecode or stack frames. Annotations of functions are not kept.
+import _viper
+import enum
+import sys
+import types
+from functools import partial as _partial
+from types import MethodType as _Method, ModuleType as _Module, FunctionType as _Function
+
+
+class _empty: pass
+
+
+class _void: pass
+
+
+class ClassFoundException(Exception): pass
+
+
+class EndOfBlock(Exception): pass
+
+
+def isclass(object): return isinstance(object, type)
+def ismodule(object): return isinstance(object, _Module)
+def isfunction(object): return isinstance(object, _Function)
+def ismethod(object): return isinstance(object, _Method) and isinstance(object.__func__, _Function)
+def isbuiltin(object): return isroutine(object) and not isfunction(object) and not ismethod(object)
+def isroutine(object): return isinstance(object, (_Function, types.BuiltinFunctionType, _Method))
+def ismethoddescriptor(object): return False
+def isgenerator(object): return isinstance(object, types.GeneratorType)
+def iscoroutine(object): return False
+def isawaitable(object): return hasattr(type(object), "__await__")
+def isasyncgen(object): return False
+def iscoroutinefunction(obj): return False
+def isasyncgenfunction(obj): return False
+def markcoroutinefunction(func): return func
+def istraceback(object): return False
+def isframe(object): return False
+def iscode(object): return False
+
+
+def isdatadescriptor(object):
+    return not isclass(object) and not isroutine(object) and (isinstance(object, property) or hasattr(type(object), "__set__") or hasattr(type(object), "__delete__"))
+
+
+def isgeneratorfunction(obj):
+    while isinstance(obj, _partial):
+        obj = obj.func
+    if ismethod(obj):
+        obj = obj.__func__
+    return isfunction(obj) and _viper.func_info(obj)[6]
+
+
+def isabstract(object): return isclass(object) and bool(_abstract(object))
+
+
+def _abstract(cls):
+    names = {}
+    for c in reversed(cls.__mro__):
+        for k, v in c.__dict__.items():
+            f = v.fget if isinstance(v, property) else getattr(v, "__func__", v)
+            names[k] = getattr(f, "__isabstractmethod__", False)
+    return [k for k, v in names.items() if v]
+
+
+def getmembers(object, predicate=None):
+    out = []
+    for name in dir(object):
+        try:
+            v = getattr(object, name)
+        except AttributeError:
+            continue
+        if predicate is None or predicate(v):
+            out.append((name, v))
+    out.sort(key=lambda p: p[0])
+    return out
+
+
+def getmro(cls): return cls.__mro__
+
+
+def unwrap(func, *, stop=None):
+    seen = [func]
+    while hasattr(func, "__wrapped__") and not isclass(func) and (stop is None or not stop(func)):
+        func = func.__wrapped__
+        if any(func is s for s in seen):
+            raise ValueError("wrapper loop when unwrapping {!r}".format(seen[0]))
+        seen.append(func)
+    return func
+
+
+def cleandoc(doc):
+    lines = doc.expandtabs().split("\n")
+    margin = min([len(x) - len(x.lstrip(" ")) for x in lines[1:] if x.strip(" ")], default=0)
+    lines = [lines[0].lstrip(" ")] + [x[margin:] for x in lines[1:]]
+    while lines and not lines[-1]:
+        lines.pop()
+    while lines and not lines[0]:
+        lines.pop(0)
+    return "\n".join(lines)
+
+
+def getdoc(object):
+    doc = getattr(object, "__doc__", None)
+    if doc is None and isclass(object):
+        for c in object.__mro__[1:]:
+            if c is not _object and getattr(c, "__doc__", None) is not None:
+                doc = c.__doc__
+                break
+    elif doc is None and ismethod(object):
+        name = object.__func__.__name__
+        for c in type(object.__self__).__mro__:
+            m = c.__dict__.get(name)
+            if getattr(m, "__doc__", None) is not None:
+                doc = m.__doc__
+                break
+    return cleandoc(doc) if isinstance(doc, str) else None
+
+
+_object = object
+
+
+def getmodule(object, _filename=None):
+    if ismodule(object):
+        return object
+    return sys.modules.get(getattr(object, "__module__", None))
+
+
+def getattr_static(obj, attr, default=_void):
+    places = [obj.__dict__] if hasattr(obj, "__dict__") and not isclass(obj) else []
+    for c in (obj if isclass(obj) else type(obj)).__mro__:
+        places.append(c.__dict__)
+    for d in places:
+        if attr in d:
+            return d[attr]
+    if default is not _void:
+        return default
+    raise AttributeError(attr)
+
+
+def get_annotations(obj, *, globals=None, locals=None, eval_str=False):
+    return dict(getattr(obj, "__annotations__", None) or {})
+
+
+def currentframe(): return None
+def stack(context=1): return []
+def trace(context=1): return []
+def getfile(object): raise TypeError("source files are not available in a program compiled by Viper")
+def getsourcefile(object): return None
+def getsource(object): raise OSError("could not get source code")
+def getsourcelines(object): raise OSError("could not get source code")
+def getcomments(object): return None
+def getmodulename(path): return None
+
+
+class _ParameterKind(enum.IntEnum):
+    POSITIONAL_ONLY = 0
+    POSITIONAL_OR_KEYWORD = 1
+    VAR_POSITIONAL = 2
+    KEYWORD_ONLY = 3
+    VAR_KEYWORD = 4
+
+    def __str__(self): return self.name
+
+    @property
+    def description(self):
+        return ("positional-only", "positional or keyword", "variadic positional", "keyword-only", "variadic keyword")[self.value]
+
+
+_PO, _PK, _VP, _KO, _VK = _ParameterKind
+
+
+def formatannotation(annotation, base_module=None):
+    if isinstance(annotation, type):
+        return annotation.__qualname__ if annotation.__module__ in ("builtins", base_module) else annotation.__module__ + "." + annotation.__qualname__
+    return repr(annotation)
+
+
+class Parameter:
+    POSITIONAL_ONLY, POSITIONAL_OR_KEYWORD, VAR_POSITIONAL, KEYWORD_ONLY, VAR_KEYWORD = _PO, _PK, _VP, _KO, _VK
+    empty = _empty
+
+    def __init__(self, name, kind, *, default=_empty, annotation=_empty):
+        self._kind = _ParameterKind(kind)
+        if default is not _empty and self._kind in (_VP, _VK):
+            raise ValueError(f"{self._kind.description} parameters cannot have default values")
+        if not isinstance(name, str):
+            raise TypeError(f"name must be a str, not a {type(name).__name__}")
+        if not name.isidentifier():
+            raise ValueError(f"{name!r} is not a valid parameter name")
+        self._name, self._default, self._annotation = name, default, annotation
+
+    @property
+    def name(self): return self._name
+    @property
+    def kind(self): return self._kind
+    @property
+    def default(self): return self._default
+    @property
+    def annotation(self): return self._annotation
+
+    def replace(self, *, name=_void, kind=_void, annotation=_void, default=_void):
+        return type(self)(self._name if name is _void else name, self._kind if kind is _void else kind,
+                          default=self._default if default is _void else default,
+                          annotation=self._annotation if annotation is _void else annotation)
+
+    __replace__ = replace
+
+    def __str__(self):
+        s = self._name
+        if self._annotation is not _empty:
+            s += ": " + formatannotation(self._annotation)
+        if self._default is not _empty:
+            s += (" = " if self._annotation is not _empty else "=") + repr(self._default)
+        return "*" + s if self._kind == _VP else "**" + s if self._kind == _VK else s
+
+    def __repr__(self): return f'<{self.__class__.__name__} "{self}">'
+
+    def _key(self): return self._name, self._kind, self._default, self._annotation
+    def __hash__(self): return hash((self._name, self._kind))
+
+    def __eq__(self, other):
+        return self._key() == other._key() if isinstance(other, Parameter) else NotImplemented
+
+
+class BoundArguments:
+    def __init__(self, signature, arguments):
+        self.arguments, self._signature = arguments, signature
+
+    @property
+    def signature(self): return self._signature
+
+    @property
+    def args(self):
+        out = []
+        for name, p in self._signature.parameters.items():
+            if p.kind in (_VK, _KO) or name not in self.arguments:
+                break
+            if p.kind == _VP:
+                out.extend(self.arguments[name])
+            else:
+                out.append(self.arguments[name])
+        return tuple(out)
+
+    @property
+    def kwargs(self):
+        out, started = {}, False
+        for name, p in self._signature.parameters.items():
+            if not started and (p.kind in (_VK, _KO) or name not in self.arguments):
+                started = True
+            if started and name in self.arguments:
+                if p.kind == _VK:
+                    out.update(self.arguments[name])
+                else:
+                    out[name] = self.arguments[name]
+        return out
+
+    def apply_defaults(self):
+        new = {}
+        for name, p in self._signature.parameters.items():
+            if name in self.arguments:
+                new[name] = self.arguments[name]
+            elif p.default is not _empty:
+                new[name] = p.default
+            elif p.kind == _VP:
+                new[name] = ()
+            elif p.kind == _VK:
+                new[name] = {}
+        self.arguments = new
+
+    def __eq__(self, other):
+        return self is other or isinstance(other, BoundArguments) and self.signature == other.signature and self.arguments == other.arguments
+
+    def __repr__(self):
+        return "<{} ({})>".format(self.__class__.__name__, ", ".join(f"{k}={v!r}" for k, v in self.arguments.items()))
+
+
+class Signature:
+    empty = _empty
+
+    def __init__(self, parameters=None, *, return_annotation=_empty, __validate_parameters__=True):
+        params, top, default = {}, _PO, False
+        for p in parameters or ():
+            if __validate_parameters__:
+                if p.kind < top:
+                    raise ValueError(f"wrong parameter order: {top.description} parameter before {p.kind.description} parameter")
+                top = p.kind
+                if p.kind in (_PO, _PK):
+                    if p.default is not _empty:
+                        default = True
+                    elif default:
+                        raise ValueError("non-default argument follows default argument")
+                if p.name in params:
+                    raise ValueError(f"duplicate parameter name: {p.name!r}")
+            params[p.name] = p
+        self._parameters, self._return_annotation = params, return_annotation
+
+    @classmethod
+    def from_callable(cls, obj, *, follow_wrapped=True, globals=None, locals=None, eval_str=False):
+        return _signature(obj, follow_wrapped, cls)
+
+    @property
+    def parameters(self): return self._parameters
+    @property
+    def return_annotation(self): return self._return_annotation
+
+    def replace(self, *, parameters=_void, return_annotation=_void):
+        return type(self)(self._parameters.values() if parameters is _void else parameters,
+                          return_annotation=self._return_annotation if return_annotation is _void else return_annotation)
+
+    __replace__ = replace
+
+    def __eq__(self, other):
+        return list(self._parameters.values()) == list(other._parameters.values()) and self._return_annotation == other._return_annotation \
+            if isinstance(other, Signature) else NotImplemented
+
+    def __hash__(self): return hash(tuple(self._parameters))
+
+    def _bind(self, args, kwargs, partial=False):
+        out, i, kwargs, extra = {}, 0, dict(kwargs), None
+        params = list(self._parameters.values())
+        for p in params:
+            if p.kind == _VP:
+                if i < len(args):
+                    out[p.name] = tuple(args[i:])
+                i = len(args)
+            elif p.kind == _VK:
+                extra = p
+            elif p.kind != _KO and i < len(args):
+                if p.name in kwargs and p.kind != _PO:
+                    raise TypeError(f"multiple values for argument {p.name!r}")
+                out[p.name] = args[i]
+                i += 1
+            elif p.kind == _PO:
+                if p.name in kwargs and not any(q.kind == _VK for q in params) and p.default is _empty:
+                    raise TypeError(f"{p.name!r} parameter is positional only, but was passed as a keyword")
+                if p.default is _empty and not partial:
+                    raise TypeError(f"missing a required argument: {p.name!r}")
+            elif p.name in kwargs:
+                out[p.name] = kwargs.pop(p.name)
+            elif p.default is _empty and not partial:
+                raise TypeError(f"missing a required argument: {p.name!r}")
+            if p.kind == _KO and i < len(args):
+                raise TypeError("too many positional arguments")
+        if i < len(args):
+            raise TypeError("too many positional arguments")
+        if kwargs:
+            if extra is None:
+                raise TypeError(f"got an unexpected keyword argument {next(iter(kwargs))!r}")
+            out[extra.name] = kwargs
+        return BoundArguments(self, out)
+
+    def bind(self, /, *args, **kwargs): return self._bind(args, kwargs)
+    def bind_partial(self, /, *args, **kwargs): return self._bind(args, kwargs, True)
+
+    def format(self, *, max_width=None):
+        out, po, ko = [], False, True
+        for p in self._parameters.values():
+            if p.kind == _PO:
+                po = True
+            elif po:
+                out.append("/")
+                po = False
+            if p.kind == _VP:
+                ko = False
+            elif p.kind == _KO and ko:
+                out.append("*")
+                ko = False
+            out.append(str(p))
+        if po:
+            out.append("/")
+        s = "(" + ", ".join(out) + ")"
+        if max_width is not None and len(s) > max_width:
+            s = "(\n    " + ",\n    ".join(out) + "\n)"
+        return s if self._return_annotation is _empty else s + " -> " + formatannotation(self._return_annotation)
+
+    def __str__(self): return self.format()
+    def __repr__(self): return f"<{self.__class__.__name__} {self}>"
+
+
+def _of_function(f, cls):
+    names, npos, nposonly, nkw, var, kw, gen, defaults, kwdefaults = _viper.func_info(f)
+    first = npos - len(defaults)
+    ps = [Parameter(names[i], _PO if i < nposonly else _PK, default=defaults[i - first] if i >= first else _empty) for i in range(npos)]
+    rest = names[npos + nkw:]
+    if var:
+        ps.append(Parameter(rest[0], _VP))
+    ps += [Parameter(n, _KO, default=kwdefaults.get(n, _empty)) for n in names[npos:npos + nkw]]
+    if kw:
+        ps.append(Parameter(rest[-1], _VK))
+    return cls(ps, __validate_parameters__=False)
+
+
+def _without_first(sig, obj):
+    ps = list(sig.parameters.values())
+    if not ps or ps[0].kind in (_KO, _VK):
+        raise ValueError("invalid method signature")
+    return sig if ps[0].kind == _VP else sig.replace(parameters=ps[1:])
+
+
+def _signature(obj, follow=True, cls=Signature):
+    if not callable(obj):
+        raise TypeError(f"{obj!r} is not a callable object")
+    if isinstance(obj, _Method):
+        return _without_first(_signature(obj.__func__, follow, cls), obj)
+    if follow:
+        obj = unwrap(obj, stop=lambda f: hasattr(f, "__signature__"))
+        if isinstance(obj, _Method):
+            return _signature(obj, follow, cls)
+    own = getattr(obj, "__signature__", None)
+    if own is not None:
+        return own
+    if isinstance(obj, _partial):
+        sig = _signature(obj.func, follow, cls)
+        given = sig.bind_partial(*obj.args, **obj.keywords).arguments
+        ps, named = [], False
+        for i, p in enumerate(sig.parameters.values()):
+            if p.name in obj.keywords and p.kind in (_PK, _KO):
+                named = True
+                p = p.replace(kind=_KO, default=obj.keywords[p.name])
+            elif p.name in given and p.kind in (_PO, _PK):
+                continue
+            elif named and p.kind == _PK:
+                p = p.replace(kind=_KO)
+            elif named and p.kind == _VP:
+                continue
+            ps.append(p)
+        ps.sort(key=lambda p: p.kind)
+        return cls(ps, __validate_parameters__=False)
+    if isfunction(obj):
+        return _of_function(obj, cls)
+    if isclass(obj):
+        for c in obj.__mro__:
+            for name in ("__new__", "__init__"):
+                f = c.__dict__.get(name)
+                f = getattr(f, "__func__", f)
+                if isfunction(f):
+                    return _without_first(_signature(f, follow, cls), obj)
+        if obj.__init__ is _object.__init__:
+            return cls()
+        raise ValueError(f"no signature found for builtin type {obj!r}")
+    call = getattr(type(obj), "__call__", None)
+    if isfunction(call):
+        return _without_first(_signature(call, follow, cls), obj)
+    raise ValueError(f"no signature found for builtin {obj!r}")
+
+
+def signature(obj, *, follow_wrapped=True, globals=None, locals=None, eval_str=False):
+    return _signature(obj, follow_wrapped)
+
+
+from collections import namedtuple as _nt
+FullArgSpec = _nt("FullArgSpec", "args, varargs, varkw, defaults, kwonlyargs, kwonlydefaults, annotations")
+
+
+def getfullargspec(func):
+    if isinstance(func, _Method):
+        func = func.__func__
+    args, var, kw, defaults, ko, kod = [], None, None, [], [], {}
+    for p in _signature(func, False).parameters.values():
+        if p.kind in (_PO, _PK):
+            args.append(p.name)
+            if p.default is not _empty:
+                defaults.append(p.default)
+        elif p.kind == _VP:
+            var = p.name
+        elif p.kind == _VK:
+            kw = p.name
+        else:
+            ko.append(p.name)
+            if p.default is not _empty:
+                kod[p.name] = p.default
+    return FullArgSpec(args, var, kw, tuple(defaults) or None, ko, kod or None, {})

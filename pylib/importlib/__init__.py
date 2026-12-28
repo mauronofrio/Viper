@@ -21,7 +21,7 @@ def import_module(name, package=None):
             m.IncrementalDecoder, m.IncrementalEncoder = info.incrementaldecoder, info.incrementalencoder
             m.getregentry = lambda: info
     if m is None:
-        raise ModuleNotFoundError(f"No module named {name!r}")
+        raise ModuleNotFoundError(f"No module named {name!r}", name=name)
     return m
 
 
