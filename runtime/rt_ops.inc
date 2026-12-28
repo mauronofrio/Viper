@@ -10,6 +10,8 @@ static Big bbit(Op op, const Big& a, const Big& b) {
     auto x = tc(a), y = tc(b); for (size_t i = 0; i < n; ++i) x[i] = op == AND ? x[i] & y[i] : op == OR ? x[i] | y[i] : x[i] ^ y[i];
     Big r; r.neg = x.back() >> 31; if (r.neg) { uint64_t c = 1; for (auto& w : x) { c += (uint32_t)~w; w = (uint32_t)c; c >>= 32; } } r.d = x; trim(r); return r;
 }
+static V cplx_op(Op op, const V& a, const V& b); static std::string cplx_repr(const V& v); static double cplx_abs(const V& v); static V cplx_neg(const V& v); static bool cplx_eq(const V& a, const V& b);      // rt_complex.inc
+static std::string cplx_text(const V& v, char ty, int prec, bool alt, char sep, char sign);
 static double pyfmod(double a, double b) { double r = std::fmod(a, b); if (r != 0) { if ((r < 0) != (b < 0)) r += b; } else r = std::copysign(0.0, b); return r; }
 static V num_op(Op op, const V& a, const V& b) {
     if (a.t == FLOAT || b.t == FLOAT) {
@@ -19,7 +21,7 @@ static V num_op(Op op, const V& a, const V& b) {
             case DIV: if (y == 0) raise(E_ZeroDivisionError, "float division by zero"); return V::Flt(x / y);
             case MOD: if (y == 0) raise(E_ZeroDivisionError, "float modulo"); return V::Flt(pyfmod(x, y));
             case FDIV: { if (y == 0) raise(E_ZeroDivisionError, "float floor division by zero"); double m = std::fmod(x, y), d = (x - m) / y; if (m != 0 && (m < 0) != (y < 0)) d -= 1; if (d != 0) { double f = std::floor(d); if (d - f > 0.5) f += 1; return V::Flt(f); } return V::Flt(std::copysign(0.0, x / y)); }
-            case POW: if (x == 0 && y < 0) raise(E_ZeroDivisionError, "0.0 cannot be raised to a negative power"); if (x < 0 && y != std::floor(y) && std::isfinite(y)) raise(E_ValueError, "complex numbers are not supported by Viper"); { double r = cm::pow(x, y); if (std::isinf(r) && std::isfinite(x) && std::isfinite(y)) raise(E_OverflowError, "(34, 'Numerical result out of range')"); return V::Flt(r); }
+            case POW: if (x == 0 && y < 0) raise(E_ZeroDivisionError, "0.0 cannot be raised to a negative power"); if (x < 0 && y != std::floor(y) && std::isfinite(y)) return cplx_op(POW, complex_(x, 0), V::Flt(y)); { double r = cm::pow(x, y); if (std::isinf(r) && std::isfinite(x) && std::isfinite(y)) raise(E_OverflowError, "(34, 'Numerical result out of range')"); return V::Flt(r); }
             default: return V();
         }
     }
@@ -64,6 +66,7 @@ static bool is_seqk(const V& v) { Kind k = v.kind(); return k == K_STR || k == K
 static V pct_bytes(const V& f, const V& args);
 static V builtin_op(Op op, const V& a, const V& b) {
     if (is_num(a) && is_num(b)) return num_op(op, a, b);
+    if (a.is(K_CPLX) || b.is(K_CPLX)) { V r = cplx_op(op, a, b); if (r.set()) return r; }
     if (op == ADD && a.kind() == b.kind()) {
         if (a.is(K_STR)) { std::string r; r.reserve(S(a).size() + S(b).size()); r += S(a); r += S(b); return str(std::move(r)); }
         if (a.is(K_LIST)) { std::vector<V> r; r.reserve(L(a).size() + L(b).size()); r = L(a); r.insert(r.end(), L(b).begin(), L(b).end()); return list(std::move(r)); }
@@ -136,8 +139,8 @@ void iop(Op op, V& a, const V& b) {
     }
     V r = try_binop(op, a, b); if (!r.set()) bad_op(op, a, b, true); a = r;
 }
-V neg(const V& a) { if (a.t == INT && a.i != INT64_MIN) return V::Int(-a.i); if (a.t == FLOAT) return V::Flt(-a.f); if (is_int(a)) return from_big(bneg(to_big(a))); V r; if (user_dunder(a, "__neg__", r)) return r; if (&uw(a) != &a) return neg(uw(a)); raise(E_TypeError, "bad operand type for unary -: '" + tname(a) + "'"); }
-V pos(const V& a) { if (a.t == BOOL) return V::Int(a.b); if (is_num(a)) return a; V r; if (user_dunder(a, "__pos__", r)) return r; if (&uw(a) != &a) return pos(uw(a)); raise(E_TypeError, "bad operand type for unary +: '" + tname(a) + "'"); }
+V neg(const V& a) { if (a.is(K_CPLX)) return cplx_neg(a); if (a.t == INT && a.i != INT64_MIN) return V::Int(-a.i); if (a.t == FLOAT) return V::Flt(-a.f); if (is_int(a)) return from_big(bneg(to_big(a))); V r; if (user_dunder(a, "__neg__", r)) return r; if (&uw(a) != &a) return neg(uw(a)); raise(E_TypeError, "bad operand type for unary -: '" + tname(a) + "'"); }
+V pos(const V& a) { if (a.is(K_CPLX)) return a; if (a.t == BOOL) return V::Int(a.b); if (is_num(a)) return a; V r; if (user_dunder(a, "__pos__", r)) return r; if (&uw(a) != &a) return pos(uw(a)); raise(E_TypeError, "bad operand type for unary +: '" + tname(a) + "'"); }
 V invert(const V& a) { if (a.t == INT || a.t == BOOL) return V::Int(~small(a)); if (is_int(a)) return from_big(badd(bneg(to_big(a)), big_i(-1))); V r; if (user_dunder(a, "__invert__", r)) return r; if (&uw(a) != &a) return invert(uw(a)); raise(E_TypeError, "bad operand type for unary ~: '" + tname(a) + "'"); }
 
 static bool cmp_ok(Cmp op, int c) { switch (op) { case LT: return c < 0; case LE: return c <= 0; case EQ: return c == 0; case NE: return c != 0; case GT: return c > 0; default: return c >= 0; } }
@@ -153,6 +156,7 @@ static bool subset(const SetObj* a, const SetObj* b) { if (a->used > b->used) re
 static V builtin_cmp(Cmp op, const V& a, const V& b) {
     if (is_num(a) && is_num(b)) { bool nan; int c = num_cmp(a, b, nan); if (nan) return V::Bool(op == NE); return V::Bool(cmp_ok(op, c)); }
     Kind ka = a.kind(), kb = b.kind();
+    if ((ka == K_CPLX || kb == K_CPLX) && (op == EQ || op == NE) && (ka == kb || is_num(a) || is_num(b))) return V::Bool(cplx_eq(a, b) == (op == EQ));
     if (ka == kb) switch (ka) {
         case K_STR: { int c = S(a).compare(S(b)); return V::Bool(cmp_ok(op, c)); }
         case K_BYTES: return V::Bool(cmp_ok(op, a.as<BytesObj>()->s.compare(b.as<BytesObj>()->s)));
@@ -191,7 +195,7 @@ V compare(Cmp op, const V& a, const V& b) {
 bool truth_slow(const V& v) {
     if (v.t == FLOAT) return v.f != 0;
     switch (v.kind()) {
-        case K_STR: return !S(v).empty(); case K_BYTES: return !v.as<BytesObj>()->s.empty(); case K_LIST: return !L(v).empty(); case K_TUPLE: return !T(v).empty();
+        case K_CPLX: return !cplx_eq(v, V::Int(0)); case K_STR: return !S(v).empty(); case K_BYTES: return !v.as<BytesObj>()->s.empty(); case K_LIST: return !L(v).empty(); case K_TUPLE: return !T(v).empty();
         case K_DICT: return v.as<DictObj>()->live != 0; case K_SET: return v.as<SetObj>()->used != 0; case K_RANGE: return v.as<RangeObj>()->n != 0; case K_VIEW: return len(v) != 0;
         case K_MEM: return mem_len(v) != 0;
         case K_INST: { V r; if (user_dunder(v, "__bool__", r)) return truth(r); if (user_dunder(v, "__len__", r)) return truth(r); const V& p = uw(v); return &p == &v ? true : truth(p); }
@@ -301,7 +305,7 @@ std::string repr(const V& v) {
     switch (v.t) { case NONE: return "None"; case BOOL: return v.b ? "True" : "False"; case INT: return std::to_string(v.i); case FLOAT: return float_repr(v.f); case UNDEF: return "<undef>"; default: break; }
     ReprGuard g(v.o); Kind k = v.kind();
     switch (k) {
-        case K_STR: return str_repr(S(v)); case K_BIG: return int_str(v);
+        case K_STR: return str_repr(S(v)); case K_BIG: return int_str(v); case K_CPLX: return cplx_repr(v);
         case K_BYTES: return v.as<BytesObj>()->mut ? "bytearray(" + bytes_repr(v.as<BytesObj>()->s) + ")" : bytes_repr(v.as<BytesObj>()->s);
         case K_LIST: return g.again ? "[...]" : "[" + join_repr(L(v)) + "]"; case K_TUPLE: return g.again ? "(...)" : "(" + join_repr(T(v)) + (T(v).size() == 1 ? ",)" : ")");
         case K_DICT: { if (g.again) return "{...}"; std::string s = "{"; bool first = true; for (auto& e : v.as<DictObj>()->es) if (e.k.set()) { if (!first) s += ", "; first = false; s += repr(e.k) + ": " + repr(e.v); } return s + "}"; }
@@ -358,6 +362,7 @@ std::string format(const V& v0, const std::string& spec) {
     if (p < u.size() && u[p] == '.') { ++p; prec = 0; if (p >= u.size() || u[p] < '0' || u[p] > '9') raise(E_ValueError, "Format specifier missing precision"); while (p < u.size() && u[p] >= '0' && u[p] <= '9') prec = prec * 10 + (int)(u[p++] - '0'); }
     if (p < u.size()) ty = (char)u[p++];
     if (p < u.size()) raise(E_ValueError, "Invalid format specifier '" + spec + "' for object of type '" + tname(v0) + "'");
+    if (v.is(K_CPLX)) { if (zero) raise(E_ValueError, "Zero padding is not allowed in complex format specifier"); if (al == '=') raise(E_ValueError, "'=' alignment flag is not allowed in complex format specifier"); }
     if (zero && !al) { al = is_num(v) ? '=' : '<'; fill = '0'; }
     auto unk = [&]() { raise(E_ValueError, std::string("Unknown format code '") + ty + "' for object of type '" + tname(v0) + "'"); };
     std::string sg, body, pre;
@@ -386,6 +391,7 @@ std::string format(const V& v0, const std::string& spec) {
             std::string pad; for (int64_t i = tot; i < width; ++i) put_u8(pad, fill); return sg + pre + pad + body;
         }
         body = sg + pre + body;
+    } else if (v.is(K_CPLX)) { body = cplx_text(v, ty, prec, alt, sep, sign); if (!al) al = '>';
     } else {
         if (!v.is(K_STR)) raise(E_TypeError, "unsupported format string passed to " + tname(v0) + ".__format__");
         if (ty && ty != 's') unk();
@@ -413,6 +419,7 @@ static V pct_format(const std::string& f, const V& args, bool by) {
         if (c == 's' || c == 'r') { b = c == 's' ? to_str(v) : repr(v); if (pr >= 0) b = b.substr(0, u8off(b, pr)); zero = false; }
         else if (c == 'c') b = v.is(K_STR) ? S(v) : S(chr_v((uint32_t)index_of(v)));
         else {
+            if (!is_num(uw(v)) && std::strchr("eEfFgG", c)) raise(E_TypeError, "must be real number, not " + tname(v));
             if (!is_num(uw(v))) raise(E_TypeError, std::string("%") + c + " format: a real number is required, not " + tname(v));
             std::string sp2 = plus ? "+" : sp ? " " : ""; if (alt) sp2 += "#";
             if (c == 'd' || c == 'i' || c == 'u') b = format(v.t == FLOAT ? int_from_double(v.f) : v, sp2 + "d"); else if (std::strchr("xXo", c)) b = format(v, sp2 + c); else b = format(v, sp2 + (pr >= 0 ? "." + std::to_string(pr) : "") + c);

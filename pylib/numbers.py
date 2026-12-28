@@ -8,6 +8,9 @@ class Number(metaclass=ABCMeta):
 class Complex(Number): pass
 
 
+Complex.register(complex)
+
+
 class Real(Complex):
     @property
     def real(self): return +self

@@ -18,7 +18,7 @@ enum Tag : uint8_t { UNDEF, NONE, BOOL, INT, FLOAT, OBJ };
 enum Kind : uint8_t {
     K_NONOBJ, K_STR, K_BIG, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_SLICE,
     K_FUNC, K_NATIVE, K_BOUND, K_CLASS, K_INST, K_ITER, K_MODULE, K_PROP, K_STATICM,
-    K_CLASSM, K_SUPER, K_NOTIMPL, K_ELLIPSIS, K_FILE, K_VIEW, K_MEM, K_COUNT
+    K_CLASSM, K_SUPER, K_NOTIMPL, K_ELLIPSIS, K_FILE, K_VIEW, K_MEM, K_CPLX, K_COUNT
 };
 
 extern int64_t class_ver;                          // grows whenever a class is created or changed
@@ -451,6 +451,7 @@ void add_resource(const char* name, std::string data);     // package data files
 V native_module(const char* name);                 // UNDEF if unknown
 void add_module(const V& m);                        // in sys.modules
 void python_version(int major, int minor, int micro);   // version whose standard library was translated
+V complex_(double re, double im);
 V module_dict(const V& m);                         // globals()
 V module_name(const V& m, int id);
 V ns_dict(const AttrMap& ns);                      // locals() in a class body

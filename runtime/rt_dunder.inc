@@ -3,6 +3,7 @@
 static void slot_args(const Args& a, int n) { if (a.n - 1 != n) raise(E_TypeError, "expected " + std::to_string(n) + " argument" + (n == 1 ? "" : "s") + ", got " + std::to_string(a.n - 1)); }
 static bool int_like(const V& v) { return v.t == INT || v.t == BOOL || v.is(K_BIG); }
 static bool operand_ok(const V& x, const V& y) {         // otherwise the method returns NotImplemented
+    if (x.is(K_CPLX)) return y.is(K_CPLX) || is_num(y);
     if (int_like(x)) return int_like(y); if (x.t == FLOAT) return y.t == FLOAT || int_like(y);
     if (x.is(K_VIEW)) return y.is(K_VIEW) || y.is(K_SET); return x.kind() == y.kind();
 }
@@ -13,7 +14,7 @@ template <Op op, bool rev> static V slot_op(const Args& a) {
 }
 static V slot_pow(const Args& a) { if (a.n == 3) { static V p = bi("pow"); return callv(p, uw(a[0]), uw(a[1]), uw(a[2])); } return slot_op<POW, false>(a); }
 template <int c> static V slot_cmp(const Args& a) {
-    slot_args(a, 1); const V &x = uw(a[0]), &y = uw(a[1]); if (!operand_ok(x, y) || (c > 1 && (x.is(K_DICT) || x.is(K_RANGE)))) return NotImplemented;
+    slot_args(a, 1); const V &x = uw(a[0]), &y = uw(a[1]); if (!operand_ok(x, y) || (c > 1 && (x.is(K_DICT) || x.is(K_RANGE) || x.is(K_CPLX)))) return NotImplemented;
     return V::Bool(c == 0 ? eq(x, y) : c == 1 ? !eq(x, y) : c == 2 ? lt(x, y) : c == 3 ? le(x, y) : c == 4 ? lt(y, x) : le(y, x));
 }
 static std::unordered_map<std::string, std::vector<int>>& builtin_names() {
@@ -23,7 +24,7 @@ static bool defines(const char* type, int id) { auto& v = builtin_names()[type];
 static bool has_builtin_name(ClassObj* c, int id) { for (auto k : c->mro) if (k->builtin && k != C_object && defines(k->name.c_str(), id)) return true; return false; }
 static void init_dunders() {
     auto all = [](std::initializer_list<Kind> ks, const char* n, NF f) { for (Kind k : ks) reg(k, n, f); };
-    const std::initializer_list<Kind> NUM = {K_NONOBJ, K_BIG}, VAL = {K_NONOBJ, K_BIG, K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_VIEW, K_SLICE}, BOX = {K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_VIEW};
+    const std::initializer_list<Kind> NUM = {K_NONOBJ, K_BIG, K_CPLX}, VAL = {K_NONOBJ, K_BIG, K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_VIEW, K_SLICE, K_CPLX}, BOX = {K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_VIEW};
     all(BOX, "__len__", FN { slot_args(a, 0); return V::Int(len(uw(a[0]))); }); all(BOX, "__iter__", FN { slot_args(a, 0); return iter(uw(a[0])); }); all({K_ITER, K_FILE}, "__iter__", FN { return iter(uw(a[0])); });
     all(BOX, "__contains__", FN { slot_args(a, 1); return V::Bool(contains(uw(a[0]), a[1])); }); all({K_STR, K_BYTES, K_LIST, K_TUPLE, K_RANGE}, "__getitem__", FN { slot_args(a, 1); return getitem(uw(a[0]), a[1]); });
     reg(K_DICT, "__getitem__", FN { slot_args(a, 1); const V& d = uw(a[0]); if (a[0].is(K_INST) && !contains(d, a[1])) { static int id = intern("__missing__"); if (const V* f = class_lookup(a[0], id)) return call_unbound(*f, a[0], a[1]); } return getitem(d, a[1]); });
@@ -43,7 +44,8 @@ static void init_dunders() {
     all(NUM, "__round__", FN { static V r = bi("round"); return a.n > 1 ? callv(r, uw(a[0]), a[1]) : callv(r, uw(a[0])); });
     all(NUM, "__divmod__", FN { slot_args(a, 1); static V r = bi("divmod"); return operand_ok(uw(a[0]), uw(a[1])) ? callv(r, uw(a[0]), uw(a[1])) : NotImplemented; }); all(NUM, "__rdivmod__", FN { slot_args(a, 1); static V r = bi("divmod"); return operand_ok(uw(a[0]), uw(a[1])) ? callv(r, uw(a[1]), uw(a[0])) : NotImplemented; });
     all({K_FUNC, K_NATIVE, K_BOUND}, "__call__", FN { return call(a[0], Args{a.a + 1, a.n - 1, a.kw}); });
-    static const std::pair<Kind, const char*> T[] = {{K_STR, "str"}, {K_BYTES, "bytearray"}, {K_LIST, "list"}, {K_TUPLE, "tuple"}, {K_DICT, "dict"}, {K_SET, "set"}, {K_RANGE, "range"}, {K_VIEW, "dict_items"}, {K_SLICE, "slice"}};
+    reg(K_CPLX, "conjugate", FN { slot_args(a, 0); auto c = uw(a[0]).as<ComplexObj>(); return complex_(c->re, -c->im); }); reg(K_CPLX, "__complex__", FN { slot_args(a, 0); return uw(a[0]); });
+    static const std::pair<Kind, const char*> T[] = {{K_STR, "str"}, {K_BYTES, "bytearray"}, {K_LIST, "list"}, {K_TUPLE, "tuple"}, {K_DICT, "dict"}, {K_SET, "set"}, {K_RANGE, "range"}, {K_VIEW, "dict_items"}, {K_SLICE, "slice"}, {K_CPLX, "complex"}};
     static const std::pair<Kind, const char*> HASHED[] = {{K_BYTES, "bytes"}, {K_SET, "frozenset"}};
     for (auto& p : T) for (int id = 0; id < (int)mtab[p.first].size(); ++id) {      // no more than the type really has
         const std::string& n = name_str(id); if (!mtab[p.first][id] || n.compare(0, 2, "__") != 0) continue; bool ok = defines(p.second, id) || defines("object", id); for (auto& h : HASHED) if (h.first == p.first) ok = ok || defines(h.second, id); if (!ok) mtab[p.first][id] = nullptr;

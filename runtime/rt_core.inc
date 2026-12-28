@@ -298,6 +298,7 @@ static int64_t hash_double(double d) {
     e = e >= 0 ? e % 61 : 60 - ((-1 - e) % 61); x = ((x << e) & HM) | x >> (61 - e);
     int64_t r = (int64_t)x * sg; return r == -1 ? -2 : r;
 }
+static int64_t cplx_hash(const V& v);
 int64_t hash(const V& v) {
     switch (v.t) {
         case INT: { uint64_t u = v.i < 0 ? 0 - (uint64_t)v.i : (uint64_t)v.i; int64_t r = (int64_t)(u % HM); if (v.i < 0) r = -r; return r == -1 ? -2 : r; }
@@ -308,7 +309,7 @@ int64_t hash(const V& v) {
     }
     switch (v.kind()) {
         case K_STR: { auto s = v.as<StrObj>(); if (!s->hashed) { s->h = (int64_t)std::hash<std::string>()(s->s); if (s->h == -1) s->h = -2; s->hashed = true; } return s->h; }
-        case K_MEM: return hash(mem_snap(v));
+        case K_MEM: return hash(mem_snap(v)); case K_CPLX: return cplx_hash(v);
         case K_BYTES: if (v.as<BytesObj>()->mut) break; return (int64_t)std::hash<std::string>()(v.as<BytesObj>()->s);
         case K_BIG: { Big b = to_big(v); uint64_t r = 0; for (size_t i = b.d.size(); i--;) r = (uint64_t)(((__uint128_t)r << 32 | b.d[i]) % HM); int64_t x = b.neg ? -(int64_t)r : (int64_t)r; return x == -1 ? -2 : x; }
         case K_TUPLE: {

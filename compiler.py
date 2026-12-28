@@ -843,6 +843,9 @@ class Compiler:
                         self.prefixes.add(n.value)
                     if n.value.startswith("_") and len(n.value) > 3 and n.value[1] != "_":      # getattr(h, protocol + "_open")
                         self.suffixes.add(n.value)
+                elif " " in n.value and not self.is_stdlib(mod) and all(x.isidentifier() for x in n.value.split()):
+                    for x in n.value.split():           # "sin cos tan".split()
+                        self.mention(x)
                 elif "%s" in n.value and n.value.split("%s")[0].isidentifier() and n.value.split("%s")[0].endswith("_"):
                     self.prefixes.add(n.value.split("%s")[0])
             if isinstance(n, (ast.Import, ast.ImportFrom)):
@@ -1002,6 +1005,8 @@ class Compiler:
             code = f"V::Int({v}ll)" if abs(v) < 2 ** 63 else f"bigint(\"{v}\")"
         elif isinstance(v, float):
             code = "V::Flt(INFINITY)" if v == float("inf") else f"V::Flt({v!r})"
+        elif isinstance(v, complex):
+            code = f"complex_({v.real!r}, {'INFINITY' if v.imag == float('inf') else repr(v.imag)})"
         elif isinstance(v, str):
             code = f"str(std::string({cstr(v)}, {len(v.encode('utf-8', 'surrogatepass'))}))"
         elif isinstance(v, bytes):

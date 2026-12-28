@@ -5,6 +5,7 @@ VP_EXC(X)
 V NotImplemented, EllipsisV;
 int cur_line = 0; int64_t rec_depth = 0, rec_limit = 1000;
 static std::unordered_map<std::string, V>& builtins() { static auto* m = new std::unordered_map<std::string, V>(); return *m; }
+static ClassObj* C_complex;
 static ClassObj *C_object, *C_type, *C_int, *C_float, *C_bool, *C_str, *C_bytes, *C_bytearray, *C_list, *C_tuple, *C_dict, *C_set, *C_frozenset, *C_range, *C_slice, *C_none, *C_func, *C_native, *C_method, *C_prop, *C_static, *C_classm, *C_super, *C_module, *C_iter, *C_gen, *C_coro, *C_file, *C_notimpl, *C_ellipsis, *C_mem, *C_view[3];
 int64_t class_ver = 0;
 static V cur_exc;                                  // the exception being handled here
@@ -20,7 +21,7 @@ static ClassObj* class_of(const V& v) {
         case K_STR: return C_str; case K_BIG: return C_int; case K_BYTES: return v.as<BytesObj>()->mut ? C_bytearray : C_bytes; case K_LIST: return C_list; case K_TUPLE: return C_tuple; case K_DICT: return C_dict;
         case K_SET: return v.as<SetObj>()->frozen ? C_frozenset : C_set; case K_RANGE: return C_range; case K_SLICE: return C_slice; case K_FUNC: return C_func; case K_NATIVE: return C_native; case K_BOUND: return C_method;
         case K_CLASS: return v.as<ClassObj>()->meta.set() ? v.as<ClassObj>()->meta.as<ClassObj>() : C_type; case K_INST: return v.as<InstObj>()->c(); case K_ITER: { const char* n = v.as<IterObj>()->tname; return !std::strcmp(n, "generator") ? C_gen : !std::strcmp(n, "coroutine") ? C_coro : C_iter; }
-        case K_MODULE: return C_module; case K_PROP: return C_prop; case K_STATICM: return C_static; case K_CLASSM: return C_classm; case K_SUPER: return C_super; case K_NOTIMPL: return C_notimpl; case K_ELLIPSIS: return C_ellipsis; case K_FILE: return C_file; case K_MEM: return C_mem; case K_VIEW: return C_view[v.as<ViewObj>()->what];
+        case K_CPLX: return C_complex; case K_MODULE: return C_module; case K_PROP: return C_prop; case K_STATICM: return C_static; case K_CLASSM: return C_classm; case K_SUPER: return C_super; case K_NOTIMPL: return C_notimpl; case K_ELLIPSIS: return C_ellipsis; case K_FILE: return C_file; case K_MEM: return C_mem; case K_VIEW: return C_view[v.as<ViewObj>()->what];
         default: return C_object;
     }
 }
@@ -161,7 +162,7 @@ static V obj_new(ClassObj* c, const Args& a) {                       // object._
     }
     InstObj* o = c->is_exc ? new ExcObj : new InstObj; V r(o); o->cls = V(c);
     if (c->is_exc) exc_args(o, a);
-    else if (c->native_scalar || c->native == K_STR || c->native == K_TUPLE || c->native == K_BYTES) { for (auto k : c->mro) if (k->builtin && k->ctor && k != C_object) { o->payload = k->ctor(a); break; } }
+    else if (c->native_scalar || c->native == K_CPLX || c->native == K_STR || c->native == K_TUPLE || c->native == K_BYTES) { for (auto k : c->mro) if (k->builtin && k->ctor && k != C_object) { o->payload = k->ctor(a); break; } }
     else if (c->native == K_LIST) o->payload = list({}); else if (c->native == K_DICT) o->payload = dict(); else if (c->native == K_SET) { for (auto k : c->mro) if (k == C_frozenset) { o->payload = C_frozenset->ctor(a); return r; } o->payload = set_(); }
     return r;
 }
@@ -295,7 +296,7 @@ static const V* module_getattr(const V& o, int id) {     // the module's own __g
     auto m = o.as<ModuleObj>(); auto it = m->ext.find(ga); return it != m->ext.end() && it->second->set() ? it->second : nullptr;
 }
 static bool gen_attr(const V& o, int id, V& out); static bool is_coro(const V& v);
-static V code_of(const FuncInfo* fi); static V& modules();
+static bool cplx_attr(const V& o, int id, V& out); static V code_of(const FuncInfo* fi); static V& modules();
 bool try_getattr(const V& o, int id, V& out) {
     static int cl = intern("__class__"), dc = intern("__dict__"), nm = intern("__name__"), qn = intern("__qualname__"), doc = intern("__doc__"), ga = intern("__getattr__"), ar = intern("args"), sf = intern("__self__"), fu = intern("__func__"), wr = intern("__wrapped__"), mod = intern("__module__"), tb = intern("__traceback__"), val = intern("value");
     switch (o.kind()) {
@@ -318,6 +319,7 @@ bool try_getattr(const V& o, int id, V& out) {
                 if (c->subof(E_ImportError.as<ClassObj>())) { for (int x : none_im) if (id == x) { out = V::Nil(); return true; } if (id == ms) { out = a.size() == 1 ? a[0] : V::Nil(); return true; } }
             }
             else if (i->payload.set() && kind_method(i->payload, id)) { static int gi = intern("__getitem__"); out = V(new BoundObj(id == gi ? o : i->payload, V(new NativeObj(name_str(id).c_str(), native_method(i->payload, id))))); return true; }
+            if (i->payload.set() && (is_num(i->payload) || i->payload.is(K_CPLX))) { static int part[] = {intern("real"), intern("imag"), intern("numerator"), intern("denominator")}; for (int k : part) if (id == k && try_getattr(i->payload, id, out)) return true; }
             if (const V* g = c->lookup(ga)) { out = call_unbound(*g, o, name_val(id)); return true; }
             if (id == doc) { out = V::Nil(); return true; } if (id == mod) { out = c->module.set() ? c->module : str("__main__"); return true; }
             static int hide[] = {intern("__call__"), intern("mro"), intern("__subclasses__"), intern("__instancecheck__"), intern("__subclasscheck__"), intern("with_traceback"), intern("add_note")};
@@ -341,6 +343,7 @@ bool try_getattr(const V& o, int id, V& out) {
         case K_FUNC: { auto f = o.as<FuncObj>(); if (V* p = f->attrs.get(id)) { out = *p; return true; } if (id == nm || id == qn) { out = str(id == nm ? f->fi->name : f->fi->qual); return true; } if (id == doc) { out = V::Nil(); return true; } if (id == dc) { out = f->attrs.live(); return true; } if (id == mod) { out = str(f->fi->module); return true; } static int an = intern("__annotations__"), gl = intern("__globals__"), kd = intern("__kwdefaults__"), tp = intern("__type_params__"), co = intern("__code__"); if (id == an) { V d = dict(); f->attrs.put(id, d); out = d; return true; } if (id == tp) { out = tuple({}); return true; } if (id == gl) { V* m = modules().as<DictObj>()->get(str(f->fi->module)); if (!m) return false; out = module_dict(*m); return true; } if (id == kd) { V d = dict(); for (size_t i = 0; i < f->kwdefs.size(); ++i) if (f->kwdefs[i].set()) d.as<DictObj>()->put(name_val(f->fi->names[f->fi->npos + i]), f->kwdefs[i]); out = len(d) ? d : V::Nil(); return true; } if (id == co) { out = code_of(f->fi); f->attrs.put(id, out); return true; } static int df = intern("__defaults__"); if (id == df) { out = f->defs.empty() ? V::Nil() : tuple(f->defs); return true; } break; }
         case K_BOUND: { auto b = o.as<BoundObj>(); if (id == sf) { out = b->self; return true; } if (id == fu) { out = b->fn; return true; } return try_getattr(b->fn, id, out); }
         case K_MEM: if (mem_attr(o, id, out)) return true; break;
+        case K_CPLX: if (cplx_attr(o, id, out)) return true; break;
         case K_NATIVE: if (id == nm || id == qn) { out = str(o.as<NativeObj>()->name); return true; } if (id == mod) { out = V::Nil(); return true; } break;
         case K_PROP: { static int st = intern("setter"), gt = intern("getter"), dl = intern("deleter"), fg = intern("fget"), fs = intern("fset"), fd = intern("fdel"); if (id == fg || id == fs || id == fd) { auto p = o.as<PropObj>(); out = id == fg ? p->get : id == fs ? p->set : p->del; if (!out.set()) out = V::Nil(); return true; } (void)st; (void)gt; (void)dl; break; }
         case K_STATICM: case K_CLASSM: if (id == fu || id == wr) { out = o.as<WrapObj>()->fn; return true; } break;

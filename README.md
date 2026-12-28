@@ -70,16 +70,17 @@ OpenSSL is linked into the executable on Windows: rebuild your programs to get i
 `import numpy` uses Viper's own version: a C++ engine linked into the executable, so nothing of Python or numpy has to be shipped.
 
 - **Covered**: integer, float, bool, string and object arrays, indexing and broadcasting, ufuncs, reductions, statistics, sorting and sets, `linalg`, `random` (the same seed gives the same numbers), printing, `loadtxt`/`savetxt`, `.npy` files.
-- **Missing**: complex numbers, dates, structured types, `fft`, `ma`, `polynomial`, `.npz`. Asking for them is an error, never a wrong result.
+- **Missing**: complex arrays, dates, structured types, `fft`, `ma`, `polynomial`, `.npz`. Asking for them is an error, never a wrong result.
 - **Different**: arrays are always stored in C order, `order="F"` is accepted and ignored; eigenvectors and singular vectors can have the opposite sign; packages that use numpy from C (`pandas`, `scipy`) do not work.
 
 ## Limits
 
-- Rejected: `except*`, complex numbers, `eval`, `exec`, `globals()`, `locals()`.
+- Rejected: `eval`, `exec`, `compile`.
 - `pickle` handles built-in types only. Signal handlers written in Python are not supported.
 - Library functions that nothing names are left out: reaching one dynamically raises `NotImplementedError`.
-- `inspect` knows signatures, but not annotations of functions, source code or stack frames.
-- Tracebacks show only the line of the error. Reference cycles are never freed.
+- Annotations are evaluated only if the program reads them (`get_type_hints`, `inspect.signature`, `__annotations__`...).
+- `inspect` does not know source code or running stack frames. Tracebacks list every call, without the source lines.
+- Reference cycles are never freed.
 - Text files default to UTF-8 on every system.
 
 ## Development

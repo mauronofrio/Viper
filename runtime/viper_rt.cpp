@@ -55,7 +55,7 @@ static void* ucrt(const char* n) { static HMODULE h = LoadLibraryA("ucrtbase.dll
 #define CM1(f) static double f(double x) { return std::f(x); }
 #define CM2(f) static double f(double x, double y) { return std::f(x, y); }
 #endif
-CM2(pow) CM1(sin) CM1(cos) CM1(tan) CM1(asin) CM1(acos) CM1(atan) CM1(sinh) CM1(cosh) CM1(tanh) CM1(asinh) CM1(acosh) CM1(atanh) CM1(exp) CM1(exp2) CM1(expm1) CM1(log) CM1(log1p) CM1(log2) CM1(log10) CM1(erf) CM1(erfc) CM1(cbrt) CM2(atan2)
+CM2(hypot) CM2(pow) CM1(sin) CM1(cos) CM1(tan) CM1(asin) CM1(acos) CM1(atan) CM1(sinh) CM1(cosh) CM1(tanh) CM1(asinh) CM1(acosh) CM1(atanh) CM1(exp) CM1(exp2) CM1(expm1) CM1(log) CM1(log1p) CM1(log2) CM1(log10) CM1(erf) CM1(erfc) CM1(cbrt) CM2(atan2)
 }
 // Functions CPython implements itself; same algorithms, so results agree to the last bit.
 namespace cm {
@@ -119,6 +119,7 @@ static std::string pathstr(const std::filesystem::path& p) { auto u = p.u8string
 #include "rt_core.inc"
 #include "rt_ops.inc"
 #include "rt_obj.inc"
+#include "rt_complex.inc"
 #include "rt_re.inc"
 #include "rt_thread.inc"
 #include "rt_lib.inc"
