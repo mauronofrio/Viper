@@ -21,6 +21,7 @@ def _check(r):
     return r
 
 
+def NeedCurrentDirectoryForExePath(exe_name): return "\\" in exe_name or not any(k.upper() == "NODEFAULTCURRENTDIRECTORYINEXEPATH" for k in os.environ)
 def CloseHandle(handle): _check(_proc.close_handle(int(handle)))
 def GetCurrentProcess(): return -1
 def GetFileType(handle): return _proc.file_type(int(handle))

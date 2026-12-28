@@ -1,4 +1,5 @@
 import _hash
+import _viper
 
 __all__ = ("md5", "sha1", "sha224", "sha256", "sha384", "sha512", "blake2b", "blake2s", "sha3_224", "sha3_256", "sha3_384", "sha3_512",
            "shake_128", "shake_256", "new", "algorithms_guaranteed", "algorithms_available", "file_digest", "pbkdf2_hmac", "scrypt")
@@ -17,6 +18,10 @@ def _check(data):
         except TypeError:
             raise TypeError("object supporting the buffer API required") from None
     return data
+
+
+class UnsupportedDigestmodError(ValueError):
+    __module__ = "_hashlib"
 
 
 class HASH:
@@ -38,14 +43,20 @@ class HASHXOF(HASH):
     def digest(self, length, /):
         if length < 0:
             raise ValueError("value must be positive")
+        if length >= 1 << 29:
+            raise ValueError("length is too large")
         return _hash.digest(self._h, length)
 
     def hexdigest(self, length, /): return self.digest(length).hex()
 
 
 def new(name, data=b"", *, usedforsecurity=True, **kwargs):
+    if not isinstance(name, str):
+        raise TypeError(f"name must be a string, not {type(name).__name__}")
     if name in ("blake2b", "blake2s"):
         return (blake2b if name == "blake2b" else blake2s)(data, **kwargs)
+    if kwargs:
+        raise TypeError(f"openssl_{name}() got an unexpected keyword argument '{next(iter(kwargs))}'")
     n = name if name in _SIZES else name.lower().replace("-", "_") if name.lower().startswith(("sha3", "shake")) else name.lower().replace("-", "")
     sizes = _SIZES.get(n)
     if sizes is None:
@@ -83,7 +94,7 @@ class _Blake2(HASH):
         size = cls.MAX_DIGEST_SIZE if digest_size is None else digest_size
         if not 0 < size <= cls.MAX_DIGEST_SIZE:
             raise ValueError(f"digest_size must be between 1 and {cls.MAX_DIGEST_SIZE} bytes")
-        key, salt, person = bytes(key), bytes(salt), bytes(person)
+        key, salt, person = _viper.buffer(key), _viper.buffer(salt), _viper.buffer(person)
         if len(salt) > cls.SALT_SIZE:
             raise ValueError(f"maximum salt length is {cls.SALT_SIZE} bytes")
         if len(person) > cls.PERSON_SIZE:
@@ -129,13 +140,18 @@ class blake2s(_Blake2):
 def pbkdf2_hmac(hash_name, password, salt, iterations, dklen=None):
     if iterations < 1:
         raise ValueError("iteration value must be great than 0.")
-    size = new(hash_name)
+    password, salt = _viper.buffer(password), _viper.buffer(salt)
+    try:
+        size = new(hash_name)
+    except ValueError as e:
+        raise UnsupportedDigestmodError(*e.args) from None
     if dklen is not None and dklen < 1:
         raise ValueError("key length must be greater than 0.")
-    return _hash.pbkdf2(size.name, bytes(password), bytes(salt), iterations, size.digest_size if dklen is None else dklen)
+    return _hash.pbkdf2(size.name, password, salt, iterations, size.digest_size if dklen is None else dklen)
 
 
 def scrypt(password, *, salt, n, r, p, maxmem=0, dklen=64):
+    password, salt = _viper.buffer(password), _viper.buffer(salt)
     if n < 2 or n & (n - 1):
         raise ValueError("n must be a power of 2.")
     if maxmem < 0:
@@ -144,7 +160,7 @@ def scrypt(password, *, salt, n, r, p, maxmem=0, dklen=64):
         raise ValueError("Invalid parameter combination for n, r, p, maxmem.")
     if dklen < 1:
         raise ValueError(f"dklen must be greater than 0 and smaller than {2 ** 31 - 1}")
-    return _hash.scrypt(bytes(password), bytes(salt), n, r, p, dklen)
+    return _hash.scrypt(password, salt, n, r, p, dklen)
 
 
 def file_digest(fileobj, digest, /, *, _bufsize=2 ** 18):

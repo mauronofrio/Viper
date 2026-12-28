@@ -1,3 +1,4 @@
+import _viper
 import _zlib
 
 DEFLATED, MAX_WBITS, DEF_MEM_LEVEL, DEF_BUF_SIZE = 8, 15, 8, 16384
@@ -25,9 +26,7 @@ def _open(h):
 
 
 def _bytes(d):
-    if isinstance(d, str):
-        raise TypeError("a bytes-like object is required, not 'str'")
-    return bytes(d)
+    return _viper.buffer(d)
 
 
 def crc32(data, value=0, /): return _zlib.crc32(_bytes(data), value & 0xFFFFFFFF)
@@ -111,9 +110,9 @@ class _ZlibDecompressor:
         if self.eof:
             raise EOFError("End of stream already reached")
         if max_length == 0:
-            self._in += bytes(data)
+            self._in += _bytes(data)
             return b""
-        code, msg, out, rest = _zlib.run(self._h, self._in + bytes(data), Z_SYNC_FLUSH, max(max_length, 0))
+        code, msg, out, rest = _zlib.run(self._h, self._in + _bytes(data), Z_SYNC_FLUSH, max(max_length, 0))
         if code not in (_OK, _BUF, _END):
             _fail(code, msg, "decompressing data")
         self.eof = code == _END
@@ -125,8 +124,8 @@ class _ZlibDecompressor:
 
 
 def compressobj(level=-1, method=DEFLATED, wbits=MAX_WBITS, memLevel=DEF_MEM_LEVEL, strategy=Z_DEFAULT_STRATEGY, zdict=None):
-    return _Compress(_open(_zlib.deflater(level, method, wbits, memLevel, strategy, None if zdict is None else bytes(zdict))))
+    return _Compress(_open(_zlib.deflater(level, method, wbits, memLevel, strategy, None if zdict is None else _bytes(zdict))))
 
 
 def decompressobj(wbits=MAX_WBITS, zdict=b""):
-    return _Decompress(_open(_zlib.inflater(wbits, bytes(zdict) or None)))
+    return _Decompress(_open(_zlib.inflater(wbits, _bytes(zdict) or None)))

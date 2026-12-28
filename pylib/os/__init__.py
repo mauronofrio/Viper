@@ -94,6 +94,8 @@ class _Environ(MutableMapping):
             raise TypeError("str expected, not " + type(v).__name__)
         if not k or "=" in k:
             raise ValueError("illegal environment variable name")
+        if "\0" in k or "\0" in v:
+            raise ValueError("embedded null character")
         self._data[k] = v
 
     def __delitem__(self, k):
@@ -174,22 +176,33 @@ def rmdir(path, *, dir_fd=None):
 
 
 def mkdir(path, mode=0o777, *, dir_fd=None):
-    _os.mkdir(fspath(path))
+    _os.mkdir(fspath(path), mode)
 
 
 def makedirs(name, mode=0o777, exist_ok=False):
-    _os.makedirs(fspath(name), exist_ok=exist_ok)
+    head, tail = path.split(name)
+    if not tail:
+        head, tail = path.split(head)
+    if head and tail and not path.exists(head):
+        try:
+            makedirs(head, exist_ok=exist_ok)
+        except FileExistsError:             # another program was faster
+            pass
+        if tail == curdir:                  # xxx/newdir/. exists if xxx/newdir exists
+            return
+    try:
+        mkdir(name, mode)
+    except OSError:                         # EEXIST is not the only answer for a folder that exists
+        if not exist_ok or not path.isdir(name):
+            raise
 
 
 def rename(src, dst, **kw):
-    src, dst = fspath(src), fspath(dst)
-    if name == "nt" and path.exists(dst):
-        raise FileExistsError(17, "Cannot create a file when that file already exists", src)
-    _os.rename(src, dst)
+    _os.rename(fspath(src), fspath(dst), False)
 
 
 def replace(src, dst, **kw):
-    _os.rename(fspath(src), fspath(dst))
+    _os.rename(fspath(src), fspath(dst), True)
 
 
 def chmod(path, mode, **kw):
@@ -452,7 +465,7 @@ class DirEntry:
         return path.isfile(self.path) and (follow_symlinks or not self.is_symlink())
 
     def is_symlink(self): return path.islink(self.path)
-    def is_junction(self): return False
+    def is_junction(self): return path.isjunction(self.path)
     def stat(self, *, follow_symlinks=True): return stat(self.path, follow_symlinks=follow_symlinks)
     def inode(self): return self.stat().st_ino
     def __fspath__(self): return self.path

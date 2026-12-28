@@ -185,19 +185,19 @@ def zip_longest(*iterables, fillvalue=None):
 
 def tee(iterable, n=2):
     it = iter(iterable)
-    queues = [[] for _ in range(n)]
+    link = [None, None]                 # [value, next link]: shared, freed as the slowest one goes on
 
-    def gen(q):
+    def gen(link):
         while True:
-            if not q:
+            if link[1] is None:
                 try:
                     x = next(it)
                 except StopIteration:
                     return
-                for o in queues:
-                    o.append(x)
-            yield q.pop(0)
-    return tuple(gen(q) for q in queues)
+                link[0], link[1] = x, [None, None]
+            x, link = link
+            yield x
+    return tuple([gen(link) for _ in range(n)])
 
 
 def product(*iterables, repeat=1):

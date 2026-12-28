@@ -63,7 +63,8 @@ def jobs():
     return int(os.environ.get("VIPER_JOBS") or max(1, (os.cpu_count() or 2) * 3 // 4))
 
 
-LINK = ["-static", "-Wl,--stack,536870912"] if sys.platform == "win32" else ["-pthread"]
+# --wrap: sizes the C++ library refuses become a MemoryError (see rt_lib.inc)
+LINK = (["-static", "-Wl,--stack,536870912"] if sys.platform == "win32" else ["-pthread"]) + ["-Wl,--wrap=_ZSt20__throw_length_errorPKc"]
 
 
 def ext_libs(names):

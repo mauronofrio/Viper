@@ -16,7 +16,7 @@ struct UwRegs { uint64_t r[16]; uint64_t rip; alignas(16) M128A x[10]; };       
 struct UwStep { uint8_t op, reg; uint32_t at; };                                // 0 push, 1 allocate, 2 frame pointer, 3 save, 4 save xmm
 // One return address. A frame whose shape is not plain is left to RtlVirtualUnwind.
 struct UwPc { uint64_t pc, base; RUNTIME_FUNCTION* fn; void* lsda; UwStep* steps; int nsteps; bool plain;
-              const std::type_info* type; bool catches; uint64_t pad, sel; };   // the last four: known result for this exception type
+              const std::type_info* type; bool catches; uint64_t pad, sel; uint64_t hpad, hsel; int64_t hoff; };   // the last four: known result for this exception type
 std::atomic<UwPc*> uw_table[1 << 14];
 
 UwPc* uw_make(uint64_t pc) {
@@ -98,7 +98,7 @@ static_assert(offsetof(UwRegs, rip) == 0x80 && offsetof(UwRegs, x) == 0x90);
 void uw_result(UwPc* e, const std::type_info* t, _Unwind_Exception* x) {
     if (t && e->type == t) return; _Unwind_Context c; bool catches = uw_ask(e, _UA_SEARCH_PHASE, x, c) == _URC_HANDLER_FOUND; uint64_t pad = 0, sel = 0;
     if (!catches && uw_ask(e, _UA_CLEANUP_PHASE, x, c) == _URC_INSTALL_CONTEXT) { pad = c.ip; sel = c.reg[1]; }
-    e->type = nullptr; e->catches = catches; e->pad = pad; e->sel = sel; e->type = t;
+    e->type = nullptr; e->hpad = 0; e->catches = catches; e->pad = pad; e->sel = sel; e->type = t;
 }
 // Runs the cleanups up to the frame of the handler, one at a time: each ends in _Unwind_Resume.
 [[noreturn]] void uw_go(UwRegs& g, _Unwind_Exception* x) {
@@ -132,7 +132,10 @@ __attribute__((noinline)) _Unwind_Reason_Code _Unwind_RaiseException(_Unwind_Exc
         if (e->lsda) {
             uw_result(e, t, x);
             if (e->catches) {
+                auto hd = (UwHeader*)((char*)x - offsetof(UwHeader, x)); char* obj = (x->exception_class & 255) ? (char*)hd->type : (char*)(x + 1);
+                if (t && e->hpad) { hd->p = obj + e->hoff; x->private_[1] = h.r[4]; x->private_[2] = e->hpad; x->private_[3] = e->hsel; uw_go(g, x); }
                 _Unwind_Context c; uw_ask(e, _UA_SEARCH_PHASE, x, c); if (uw_ask(e, _UA_CLEANUP_PHASE | _UA_HANDLER_FRAME, x, c) != _URC_INSTALL_CONTEXT) std::abort();
+                if (t && !t->__is_pointer_p()) { e->hsel = c.reg[1]; e->hoff = (char*)hd->p - obj; e->hpad = c.ip; }
                 x->private_[1] = h.r[4]; x->private_[2] = c.ip; x->private_[3] = c.reg[1]; uw_go(g, x);
             }
         }

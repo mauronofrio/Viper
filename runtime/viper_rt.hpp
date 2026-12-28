@@ -34,6 +34,7 @@ struct Obj {
     int64_t rc = 0; uint32_t gc = 0;               // gc: place in gc_tab, 0 if not tracked
     Kind kind; uint8_t state = 0;
     explicit Obj(Kind k) : kind(k) {}
+    Obj(const Obj&) = delete; Obj& operator=(const Obj&) = delete;      // a copy would share the place in gc_tab
     virtual ~Obj() { if (gc) gc_untrack(this); }
     virtual void gc_visit(const Visitor&) {}
     virtual void gc_clear() {}
@@ -137,7 +138,12 @@ struct SetObj : Obj {                              // same probing as CPython: s
     void merge(const SetObj& o);
     void clear() { std::vector<E> old(8); old.swap(tab); used = fill = finger = 0; }
 };
-struct RangeObj : Obj { int64_t a, b, s, n; RangeObj(int64_t a, int64_t b, int64_t s); };
+struct RangeObj : Obj {                            // numbers beyond 64 bits are in A, B, C (step) and N (length); n is then -1 if N does not fit
+    int64_t a = 0, b = 0, s = 1, n = 0; V A, B, C, N;
+    RangeObj(int64_t a, int64_t b, int64_t s); RangeObj(const V& a, const V& b, const V& s);
+    bool big() const { return N.set(); }
+};
+int64_t range_len(int64_t a, int64_t b, int64_t s);     // -1: too long
 struct SliceObj : Obj { V a, b, s; SliceObj() : Obj(K_SLICE) {} };
 struct CellBox { int64_t rc = 0; V v; uint32_t gc = 0; int32_t held = 0; };     // gc, held: used by the collector while it runs
 struct Cell {
@@ -213,7 +219,7 @@ struct ClassObj : Obj {
 struct TbEntry { int line, fn; };                  // one call in a traceback; fn: see add_functions
 struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); g(attrs); g(payload); } inline void gc_clear() override; virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
 void InstObj::gc_clear() { attrs.drop(); if (cls.set() && c()->is_exc) { V old = std::move(payload); payload = V(new TupleObj); } }
-struct IterObj : Obj { const char* tname = "iterator"; IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; };
+struct IterObj : Obj { const char* tname = "iterator"; uint8_t role = 0; /* 1 generator, 2 coroutine_wrapper, 3 coroutine */ IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; };
 struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false; ModuleObj() : Obj(K_MODULE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(attrs); g(vars); } void gc_clear() override { attrs.drop(); V x = std::move(vars); vars = V(); } };
 struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) { gc_track(this); } void gc_visit(const Visitor& g) override { g(get); g(set); g(del); g(doc); g(name); } };
 struct WrapObj : Obj { V fn; WrapObj(Kind k, const V& f) : Obj(k), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(fn); } };
@@ -259,7 +265,7 @@ int add_functions(std::initializer_list<const char*> names);   // index of the f
 #define X(n, p) extern V E_##n;
 VP_EXC(X)
 #undef X
-[[noreturn]] void raise(const V& cls, const std::string& msg);
+[[noreturn]] void raise(const V& cls, const std::string& msg); [[noreturn]] void raise(const V& cls);
 [[noreturn]] void no_module(const char* name);      // failed import
 [[noreturn]] void raise_key(const V& key);
 [[noreturn]] void raise_stmt(const V& exc);
@@ -279,6 +285,8 @@ struct ExcBase { V exc; ExcBase* up; };
 struct ExcScope { V prev; explicit ExcScope(const V& e); ~ExcScope(); };
 [[noreturn]] void unbound(const char* n, bool local);
 inline const V& ck(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound(n, true); return v; }
+[[noreturn]] void unbound_free(const char* n);
+inline const V& ckf(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound_free(n); return v; }
 inline const V& ckg(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound(n, false); return v; }
 
 extern int64_t rec_depth, rec_limit;
@@ -321,7 +329,8 @@ V slice(const V& a, const V& b, const V& s);
 void set_closure(const V& f, std::initializer_list<V> names, std::initializer_list<Cell> cells);
 V mkfunc(const FuncInfo* fi, Body b, std::vector<V> defs = {}, std::vector<V> kwdefs = {});
 V mkfunc(const FuncInfo* fi, FnCode c, std::initializer_list<Cell> cells, std::vector<V> defs, std::vector<V> kwdefs);
-V bi(const char* name);                            // builtin by name
+V bi(const char* name, V* at = nullptr);           // at: a variable that follows the builtin when the program replaces it
+                           // builtin by name
 extern V NotImplemented, EllipsisV;
 
 // ---------- protocol ----------
@@ -449,11 +458,11 @@ struct ForIter {
     explicit ForIter(const V& v) { start(v); }
     ForIter(const V& range, std::initializer_list<V> a) {      // for ... in range(...), without building the range
         const V* p = a.begin(); bool ints = true; for (auto& x : a) ints &= x.t == INT;
-        if (ints && !(a.size() == 3 && !p[2].i)) { RangeObj r(a.size() > 1 ? p[0].i : 0, a.size() > 1 ? p[1].i : p[0].i, a.size() > 2 ? p[2].i : 1); mode = 0; cur = r.a; step = r.s; left = r.n; }
-        else start(call(range, Args{p, (int)a.size(), nullptr}));
+        mode = 0; if (ints && !(a.size() == 3 && !p[2].i)) { cur = a.size() > 1 ? p[0].i : 0; step = a.size() > 2 ? p[2].i : 1; left = range_len(cur, a.size() > 1 ? p[1].i : p[0].i, step); if (left >= 0) return; cur = 0; }
+        start(call(range, Args{p, (int)a.size(), nullptr}));
     }
     void start(const V& v) {
-        if (v.is(K_RANGE)) { auto r = v.as<RangeObj>(); mode = 0; cur = r->a; step = r->s; left = r->n; }
+        if (v.is(K_RANGE) && !v.as<RangeObj>()->big()) { auto r = v.as<RangeObj>(); mode = 0; cur = r->a; step = r->s; left = r->n; }
         else if (v.is(K_LIST)) { mode = 1; src = v; }
         else if (v.is(K_TUPLE)) { mode = 2; src = v; }
         else if (v.is(K_STR)) { mode = 4; src = v; }
@@ -461,7 +470,7 @@ struct ForIter {
     }
     bool next(V& out) {
         if (mode == 0) { if (left <= 0) return false; --left; if (out.t == INT) out.i = cur; else out = V::Int(cur); cur = (int64_t)((uint64_t)cur + (uint64_t)step); return true; }
-        if (mode == 1) { auto& v = src.as<ListObj>()->v; if (cur >= (int64_t)v.size()) return false; out = v[cur++]; return true; }
+        if (mode == 1) { auto& v = src.as<ListObj>()->v; if (cur >= (int64_t)v.size()) { cur = INT64_MAX; return false; } out = v[cur++]; return true; }
         if (mode == 2) { auto& v = src.as<TupleObj>()->v; if (cur >= (int64_t)v.size()) return false; out = v[cur++]; return true; }
         return mode == 3 ? iter_next(src, out) : str_next(src, cur, out);
     }
@@ -479,6 +488,16 @@ template <class... A> V callv(const V& f, const A&... a) {
 template <class... A> V callm(const V& o, int id, const A&... a) {
     const V arr[] = {o, a...}; return call_method(arr, 1 + (int)sizeof...(A), id, nullptr);
 }
+// A method looked up before its arguments are evaluated.
+struct Meth { V f; V (*nf)(const Args&) = nullptr; char self = 0; };      // self: 0 f is bound, 1 it wants the object first, 2 the value inside it
+Meth method_of(const V& o, int id);
+Meth exit_of(const V& cm);                         // __exit__ of a context manager
+V call_meth(const Meth& m, const V* a, int n, const KW* kw);   // a[0] is the object
+template <class... A> V callmm(const Meth& m, const V& o, const A&... a) { const V arr[] = {o, a...}; return call_meth(m, arr, 1 + (int)sizeof...(A), nullptr); }
+struct Forget { V& v; ~Forget() { V old; std::swap(old, v); } };
+struct ForgetAttr { AttrMap& m; int id; ~ForgetAttr() { m.erase(id); } };
+void iop_at(Op op, V& at, V& old, const V& b);     // at op= b, where old was read before b was evaluated
+[[noreturn]] inline V raise_expr(const V& t, const char* msg) { raise(t, msg); }
 struct CallBuf {
     std::vector<V> a; KW k;
     void add(const V& v) { a.push_back(v); }
@@ -486,6 +505,7 @@ struct CallBuf {
     void kw(int id, const V& v);
     void dstar(const V& v);
     V go(const V& f) { return call(f, Args{a.data(), (int)a.size(), &k}); }
+    V gom(const Meth& m) { return call_meth(m, a.data(), (int)a.size(), &k); }
     V gom(int id) { return call_method(a.data(), (int)a.size(), id, &k); }   // a[0] is self
 };
 
@@ -511,7 +531,8 @@ V ns_dict(const AttrMap& ns);                      // locals() in a class body
 V names_of(const V& d);                            // dir() without arguments
 V new_module(const char* name, std::vector<std::pair<const char*, V*>> vars);
 bool match_class(const V& subj, const V& cls);
-V match_args(const V& cls);
+V match_args(const V& cls, int n);
+bool match_arg(const V& subj, const V& names, int i, V& out);
 bool is_seq(const V& v); bool is_map(const V& v);
 bool map_get(const V& m, const V& k, V& out);
 V map_rest(const V& m, std::initializer_list<V> keys);
@@ -553,7 +574,7 @@ bool gen_step(const V& it, const V& sent, V& exc, V& out, V& result);  // for `y
 V await_iter(const V& v);                          // the iterator that `await v` runs
 V agen_value(const V& v);                          // marks what an async generator yields itself
 V async_iter(const V& v); V async_next(const V& it);   // `async for`
-V async_enter(const V& cm); V async_exit(const V& cm, const V& t, const V& v);   // `async with`
+V async_enter(const V& cm); V async_exit(const V& cm, const V& t, const V& v, const V& tb);   // `async with`
 
 void rt_init(int argc, char** argv);
 int run_main(int argc, char** argv, void (*body)());

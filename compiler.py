@@ -22,7 +22,7 @@ import tables
 
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
-NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_re", "_viper", "builtins"}
+NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builtins"}
 EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_bz2rt", "_lzmart"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 LIBRARIES = {"_bz2": "bzlib.h", "_lzma": "lzma.h"}      # modules that need a C library which may not be there
@@ -41,6 +41,18 @@ COMPS = (ast.ListComp, ast.SetComp, ast.DictComp)
 
 def cjk_names():
     return {n for c in tables.CJK for n in tables.names_of(c)} - {"936", "949", "950", "932"}
+
+
+def plain_generator(f):
+    """Whether nothing in the generator can notice that it is closed: no try, with or yield from."""
+    todo = list(f.body) if isinstance(f.body, list) else [f.body]
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.AsyncFor, ast.YieldFrom, ast.Await)):
+            return False
+        if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            todo += ast.iter_child_nodes(n)
+    return True
 
 
 class CompileError(Exception):
@@ -116,8 +128,14 @@ class Analyzer(ast.NodeVisitor):
         self.s = mod.scope = Scope("module", mod.tree, None, comp.uid())
         for n in ("__name__", "__file__", "__doc__", "__package__", "__path__"):
             self.s.bind(n)
+        mod.spelled = {}
         for st in mod.tree.body:
             self.visit(st)
+        if any(name in ("globals", "exec", "vars", "setattr") for _, name in mod.uses) and not comp.external_module(mod):
+            for x in ast.walk(mod.tree):
+                if isinstance(x, ast.Constant) and isinstance(x.value, str):
+                    mod.spelled.update(dict.fromkeys(w for w in re.findall(r"\w+", x.value) if w in BUILTINS))
+            comp.attr_stores.update(mod.spelled)
         for scope, name in mod.uses:
             self.capture(scope, name)
 
@@ -138,24 +156,12 @@ class Analyzer(ast.NodeVisitor):
     def capture(self, scope, name):
         d = resolve(scope, name)
         if d is None or (d.kind == "class" and name != "__class__"):
-            if d is not None:
-                self.capture_from(d.parent, name)
             return
         o = scope.owner
         while o is not d.owner:
             o.free[(d, name)] = None
             d.cells.add(name)
             o = o.parent.owner
-
-    def capture_from(self, scope, name):
-        if scope is not None and scope.kind != "module":
-            d = resolve(scope, name, skip_class=True)
-            if d is not None:
-                o = scope.owner
-                while o is not d.owner:
-                    o.free[(d, name)] = None
-                    d.cells.add(name)
-                    o = o.parent.owner
 
     def enter(self, kind, node):
         s = Scope(kind, node, self.s, self.c.uid())
@@ -459,6 +465,7 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
                     ("from _collections import _tuplegetter", "from _collections import _tuplegetter, _nt_new")],
     "socket": [("__all__.extend(os._get_exports_list(_socket))", ""), ("__all__", "_names"),
                *((f'if hasattr(_socket.socket, "{x}"):', "if sys.version_info < (3, 0):") for x in ("sendmsg", "recvmsg"))],
+    "ntpath": [(re.compile(r"    from nt import _path_isdir as isdir\n.*?(?=except ImportError)", re.S), "    from nt import _path_isjunction as isjunction\n")],
     "http.client": [("globals().update(http.HTTPStatus.__members__)",
                      "; ".join(f"{x} = http.HTTPStatus.{x}" for x in http.HTTPStatus.__members__))],
     "six": [('''    exec_("""def raise_from(value, from_value):
@@ -1418,7 +1425,7 @@ class Compiler:
         if isinstance(v, int):
             code = f"V::Int({v}ll)" if abs(v) < 2 ** 63 else f"bigint(\"{v}\")"
         elif isinstance(v, float):
-            code = "V::Flt(INFINITY)" if v == float("inf") else f"V::Flt({v!r})"
+            code = f"V::Flt({'-' if v < 0 else ''}INFINITY)" if abs(v) == float("inf") else f"V::Flt({v!r})"
         elif isinstance(v, complex):
             code = f"complex_({v.real!r}, {'INFINITY' if v.imag == float('inf') else repr(v.imag)})"
         elif isinstance(v, str):
@@ -1539,6 +1546,8 @@ class Compiler:
             if name in GROUPS:
                 return self.tmp(f"getattr({self.modref(GROUPS[name])}, {self.nid(name)})")
             if name in BUILTINS:
+                if name in self.mod.spelled:          # globals()["len"] = ... may hide it
+                    return self.tmp(f"module_name({self.imp(self.mod)}(), {self.nid(name)})")
                 self.builtins_used.add(name)
                 return f"b_{name}"
             if not skip and not self.external_module(self.mod):
@@ -1553,12 +1562,12 @@ class Compiler:
             self.emit(f"V {t};")
             self.emit(f"if (V* p = ns_{d.uid}.get({self.nid(name)})) {t} = *p;")
             with self.block("else"):
-                self.emit(f"{t} = {self.load_name(name, d.parent, True)};")
+                self.emit(f"{t} = {self.load_name(name, self.mod.scope, True)};")
             return t
         v = self.var(d, name)
         if (d, name) in self.f.sure or d.kind == "comp":
             return v
-        return f"ck({v}, {cstr(name)})" if d.owner is self.f.scope else f"ckg({v}, {cstr(name)})"
+        return f"ck({v}, {cstr(name)})" if d.owner is self.f.scope else f"ckf({v}, {cstr(name)})"
 
     def store_name(self, name, val):
         d = resolve(self.scope, name)
@@ -1588,6 +1597,9 @@ class Compiler:
             a = self.expr(n)
             if isinstance(n, ast.Name):
                 rest = nodes[i + 1:]
+                if a.startswith("ck") and not all(isinstance(r, ast.Constant) for r in rest):
+                    self.emit(f"(void){a};")            # an unbound name is an error before the rest is evaluated
+                    a = a[a.index("(") + 1:a.rindex(", ")]
                 d = resolve(self.scope, self.mg(n.id))
                 local = d is not None and d.kind != "class" and self.mg(n.id) not in d.cells
                 if local:
@@ -1598,6 +1610,11 @@ class Compiler:
                     a = self.tmp(a)
             out.append(a)
         return out
+
+    @staticmethod
+    def simple(n):
+        """Whether evaluating n runs no other code."""
+        return isinstance(n, (ast.Name, ast.Constant))
 
     def expr(self, n):
         m = getattr(self, "x_" + type(n).__name__, None)
@@ -1658,23 +1675,36 @@ class Compiler:
             if type(n.ops[0]) in CMP:
                 return self.tmp(f"compare({CMP[type(n.ops[0])][0]}, {a}, {b})")
             return self.tmp(f"V::Bool({self.cmp1(n.ops[0], a, b)})")
-        return self.tmp(f"V::Bool({self.chain(n)})")
+        return self.chain(n, True)
 
-    def chain(self, n):
-        r = self.tmp("false", "bool")
+    def chain(self, n, value=False):
+        """A C++ bool, or with `value` the object: the first false comparison, or the last one."""
+        r = f"t{self.uid()}"
+        self.emit(f"V {r};" if value else f"bool {r} = false;")
         with self.block():
             a = self.tmp(self.expr(n.left))
             opened = 0
             for i, (op, c) in enumerate(zip(n.ops, n.comparators)):
                 b = self.expr(c)
+                if not i:
+                    sure = set(self.f.sure)         # the operands after the second may not be evaluated
                 if i + 1 < len(n.ops):
                     b = self.tmp(b)
+                if value:
+                    x = f"compare({CMP[type(op)][0]}, {a}, {b})" if type(op) in CMP else f"V::Bool({self.cmp1(op, a, b)})"
+                    self.emit(f"{r} = {x};")
+                    if i + 1 < len(n.ops):
+                        self.emit(f"if (truth({r})) {{")
+                        self.f.ind += 1
+                        opened += 1
+                elif i + 1 < len(n.ops):
                     self.emit(f"if ({self.cmp1(op, a, b)}) {{")
                     self.f.ind += 1
                     opened += 1
                 else:
                     self.emit(f"{r} = {self.cmp1(op, a, b)};")
                 a = b
+            self.f.sure = sure
             for _ in range(opened):
                 self.f.ind -= 1
                 self.emit("}")
@@ -1772,7 +1802,7 @@ class Compiler:
         self.emit(f"std::string {s};")
         for p in n.values:
             if isinstance(p, ast.Constant):
-                self.emit(f"{s} += std::string({cstr(p.value)}, {len(p.value.encode())});")
+                self.emit(f"{s} += std::string({cstr(p.value)}, {len(p.value.encode('utf-8', 'surrogatepass'))});")
             else:
                 self.emit(f"{s} += {self.fmt(p)};")
         return self.tmp(f"str(std::move({s}))")
@@ -1881,26 +1911,42 @@ class Compiler:
                     s = s.parent
                     if s is None:
                         self.err(self.mod, n, "super(): no arguments")
+                if not s.params:
+                    return self.tmp('raise_expr(E_RuntimeError, "super(): no arguments")')
                 return self.tmp(f"super_({self.load_name('__class__')}, {self.load_name(s.params[0])})")
             if is_bi and not args and not n.keywords and name in ("globals", "locals", "vars", "dir"):
                 d = f"module_dict({self.imp(self.mod)}())" if name == "globals" else self.local_names()
                 return self.tmp(f"names_of({d})" if name == "dir" else d)
             if is_bi and name in ("eval", "exec") and self.mod.name != "_pyexec":
                 return self.evaluate(name, args, n.keywords)
-            if is_bi and plain:
+            if is_bi and plain and name not in self.attr_stores and name not in self.mod.spelled:
                 if name == "len" and len(args) == 1:
                     return self.tmp(f"V::Int(len({self.expr(args[0])}))")
                 if name == "isinstance" and len(args) == 2:
                     a, b = self.operands(args)
                     return self.tmp(f"V::Bool(isinstance({a}, {b}))")
             t = self.mod.direct.get(name) if d is None else None
-            if t and plain and name not in self.attr_stores and len(args) == len(t.args.args):
+            if t and plain and len(args) == len(t.args.args):
+                g = self.gvar(name)
+                if not all(map(self.simple, args)):
+                    self.emit(f"(void)ckg({g}, {cstr(name)});")
                 a = self.operands(args)
                 call = f"f{self.mod.scopes[t].uid}_{cname(name)}({', '.join(a)})"
-                return self.tmp(f"(ckg({self.gvar(name)}, {cstr(name)}), {call})")
+                return self.tmp(f"__builtin_expect({g}.t == OBJ && {g}.o == d_{cname(name)}, 1) ? {call} : callv({', '.join([f'ckg({g}, {cstr(name)})'] + a)})")
         if isinstance(fn, ast.Attribute):
             if fn.attr in ("eval", "exec") and isinstance(fn.value, ast.Name) and fn.value.id == "builtins":
                 return self.evaluate(fn.attr, args, n.keywords)
+            if not all(map(self.simple, args)) or not all(self.simple(k.value) for k in n.keywords):
+                o = self.expr(fn.value)                 # the method is looked up before its arguments are evaluated
+                if not (isinstance(fn.value, ast.Name) and o[0] == "v"):
+                    o = self.tmp(o)
+                m = self.tmp(f"method_of({o}, {self.nid(self.mg(fn.attr))})", "Meth")
+                if plain:
+                    if any(isinstance(x, ast.NamedExpr) for a in args for x in ast.walk(a)):
+                        o = self.tmp(o)
+                    return self.tmp(f"callmm({', '.join([m, o] + self.operands(args))})")
+                b = self.callbuf(args, n.keywords, o)
+                return self.tmp(f"{b}.gom({m})")
             if plain:
                 a = self.operands([fn.value] + args)
                 return self.tmp(f"callm({a[0]}, {self.nid(self.mg(fn.attr))}{''.join(', ' + x for x in a[1:])})")
@@ -1948,7 +1994,9 @@ class Compiler:
         with self.block():
             self.declare(s)
             self.scope = s
+            sure = set(self.f.sure)
             self.comp_loops(n.generators, 0, first, lambda: add(t))
+            self.f.sure = sure
             self.scope = old
         return t
 
@@ -1994,7 +2042,7 @@ class Compiler:
             self.comp_loops(n.generators, 0, "p_iter", lambda: self.emit(f"co_yield {self.own_value(self.expr(n.elt))};"))
         self.function(s, "genexpr", ["p_iter"], body)
         free = [self.cell_ref(d, x) for d, x in s.free]
-        return self.tmp(f"mkgen(f{s.uid}_genexpr({self.cell_array(free)}, &{first}), \"genexpr\", {s.kind_of_gen}, fn_ + {self.last_fn})")
+        return self.tmp(f"mkgen(f{s.uid}_genexpr({self.cell_array(free)}, &{first}), \"genexpr\", {s.kind_of_gen | (8 if s.kind_of_gen == 1 else 0)}, fn_ + {self.last_fn})")
 
     def cell_array(self, cells):
         if not cells:
@@ -2114,7 +2162,8 @@ class Compiler:
         call = f"f{s.uid}_{cname(cpp)}({', '.join(inside + [f'a[{i}]' for i in range(len(params))])})"
         code = f"return {call};"
         if s.is_gen:
-            code = f"return mkgen(f{s.uid}_{cname(cpp)}(c, a), {cstr(name)}, {s.kind_of_gen}, {fn});"
+            kind = s.kind_of_gen | (8 if s.kind_of_gen == 1 and plain_generator(n) else 0)
+            code = f"return mkgen(f{s.uid}_{cname(cpp)}(c, a), {cstr(name)}, {kind}, {fn});"
         f = self.tmp(f"mkfunc(&{info}, [](const Cell* c, const V* a) -> V {{ {code} }}, {{{', '.join(cells)}}}, "
                         f"{{{', '.join(defs)}}}, {{{', '.join(kwd)}}})")
         if s.free and not self.mentioned.isdisjoint(("__closure__", "co_freevars")):
@@ -2145,18 +2194,15 @@ class Compiler:
             self.emit(f"setattr({f}, {self.nid('__type_params__')}, {self.expr(n.type_param_names)});")
         for d in reversed(decs):
             f = self.tmp(f"callv({d}, {f})")
+        if self.scope.kind == "module" and self.mod.direct.get(n.name) is n:
+            self.emit(f"d_{cname(n.name)} = {f}.o;")
         self.store_name(self.mg(n.name), f)
 
     def s_ClassDef(self, n):
         s = self.mod.scopes[n]
         decs = [self.tmp(self.expr(d)) for d in n.decorator_list]
         bases = self.tmp(self.seq(n.bases), "std::vector<V>")
-        kw = f"kw{self.uid()}"
-        self.emit(f"KW {kw};")
-        for k in n.keywords:
-            if k.arg is None:
-                self.err(self.mod, n, "** in class arguments is not supported")
-            self.emit(f"{kw}.v.emplace_back({self.nid(k.arg)}, {self.expr(k.value)});")
+        kw = self.callbuf([], n.keywords) + ".k"
         ns = f"ns_{s.uid}"
         self.emit(f"AttrMap {ns};")
         if n.bases or n.keywords:
@@ -2278,8 +2324,15 @@ class Compiler:
                 self.store_name(name, tv)
             else:
                 if cur != lv:
-                    self.emit(f"{cur};")
-                apply(lv, self.expr(n.value))
+                    self.emit(f"(void){cur};")
+                d = resolve(self.scope, name)
+                hidden = d is not None and name not in d.cells        # only this function can change it
+                if self.simple(n.value) or (hidden and not any(isinstance(x, ast.NamedExpr) for x in ast.walk(n.value))):
+                    apply(lv, self.expr(n.value))
+                else:
+                    old = self.tmp(lv)
+                    v = self.tmp(self.expr(n.value))
+                    self.emit(f"iop_at({OPS[op]}, {lv}, {old}, {v});")
         elif isinstance(t, ast.Attribute):
             o, i = self.tmp(self.expr(t.value)), self.nid(self.mg(t.attr))
             tv = self.tmp(f"getattr({o}, {i}, {self.site()})")
@@ -2378,7 +2431,7 @@ class Compiler:
         """Arguments of ForIter for a call of the builtin range()."""
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "range" and 1 <= len(n.args) <= 3 \
                 and not n.keywords and not any(isinstance(a, ast.Starred) for a in n.args) \
-                and resolve(self.scope, "range") is None and "range" not in self.mod.scope.bound:
+                and resolve(self.scope, "range") is None and "range" not in self.mod.scope.bound | self.mod.spelled.keys() and "range" not in self.attr_stores:
             f = self.expr(n.func)
             return f"{f}, {{{', '.join(self.operands(n.args))}}}"
         return None
@@ -2473,18 +2526,21 @@ class Compiler:
                             sure = set(self.f.sure)
                             if h.name:
                                 self.store_name(self.mg(h.name), m)
+                                self.forget(self.mg(h.name))
                             self.stmts(h.body)
                             self.f.sure = sure
                         self.emit(f"catch (PyExc& e) {{ ex_{x} = caught(e, {self.f.fn}); }}")
-                        lv = h.name and self.lvalue(self.mg(h.name))
-                        if lv:
-                            self.emit(f"{lv} = V();")
                         self.emit(f"if (ex_{x}.set()) callm({star}, {self.nid('_raised_')}, ex_{x}, V::Bool(bare_raise(ex_{x})));")
             left = self.tmp(f"callm({star}, {self.nid('_finish_')})")
             self.emit(f"if (!{left}.none()) throw PyExc({left}, ln_{k});")
         if n.orelse:
             with self.block("else"):
                 self.nested(n.orelse)
+
+    def forget(self, name):
+        """`except ... as name`: the name goes away however the block is left."""
+        lv, k = self.lvalue(name), self.uid()
+        self.emit(f"Forget fg_{k}{{{lv}}};" if lv else f"ForgetAttr fg_{k}{{ns_{self.scope.uid}, {self.nid(name)}}};")
 
     def handlers(self, n):
         if isinstance(n, getattr(ast, "TryStar", ())):
@@ -2509,11 +2565,8 @@ class Compiler:
                     sure = set(self.f.sure)
                     if h.name:
                         self.store_name(self.mg(h.name), f"ex_{k}")
+                        self.forget(self.mg(h.name))
                     self.stmts(h.body)
-                    if h.name:
-                        lv = self.lvalue(self.mg(h.name))
-                        if lv:
-                            self.emit(f"{lv} = V();")
                     self.f.sure = sure
                 self.f.ind -= 1
                 self.emit("}")
@@ -2528,11 +2581,14 @@ class Compiler:
     def s_With(self, n, i=0, is_async=False):
         item = n.items[i]
         cm = self.tmp(self.expr(item.context_expr))
-        en = self.awaited(f"async_enter({cm})") if is_async else self.tmp(f"callm({cm}, {self.nid('__enter__')})")
-        ex = self.nid("__exit__")
+        if is_async:
+            en = self.awaited(f"async_enter({cm})")
+        else:
+            xm = self.tmp(f"exit_of({cm})", "Meth")
+            en = self.tmp(f"callm({cm}, {self.nid('__enter__')})")
 
         def leave(t, v):
-            return self.awaited(f"async_exit({cm}, {t}, {v})") if is_async else f"callm({cm}, {ex}, {t}, {v}, Nil_)"
+            return self.awaited(f"async_exit({cm}, {t}, {v}, {'Nil_' if v == 'Nil_' else f'traceback_of({v})'})") if is_async else f"callmm({xm}, {cm}, {t}, {v}, {'Nil_' if v == 'Nil_' else f'traceback_of({v})'})"
 
         def body():
             sure = set(self.f.sure)
@@ -2634,14 +2690,24 @@ class Compiler:
             with self.block(f"if (!{done})"):
                 sure = set(self.f.sure)
                 ok = self.tmp("true", "bool")
+                self.captures, at = {}, len(self.f.lines)        # names are bound only once the whole pattern matches
                 self.pattern(c.pattern, subj, ok)
-                if c.guard:
+                if self.captures:
+                    self.f.lines.insert(at, "    " * self.f.ind + f"V {', '.join(self.captures.values())};")
+                if c.guard or self.captures:
                     with self.block(f"if ({ok})"):
-                        self.emit(f"{ok} = {self.cond(c.guard)};")
+                        for name, x in self.captures.items():
+                            self.store_name(name, x)
+                        if c.guard:
+                            self.emit(f"{ok} = {self.cond(c.guard)};")
                 with self.block(f"if ({ok})"):
                     self.emit(f"{done} = true;")
                     self.stmts(c.body)
                 self.f.sure = sure
+
+    def captured(self, name, v, ok):
+        x = self.captures.setdefault(self.mg(name), f"t{self.uid()}")
+        self.emit(f"if ({ok}) {x} = {v};")
 
     def test(self, ok, code):
         self.emit(f"if ({ok}) {ok} = {code};")
@@ -2657,9 +2723,7 @@ class Compiler:
             if p.pattern:
                 self.pattern(p.pattern, v, ok)
             if p.name:
-                with self.block(f"if ({ok})"):
-                    self.store_name(self.mg(p.name), v)
-                self.f.sure.discard((resolve(self.scope, self.mg(p.name)), self.mg(p.name)))
+                self.captured(p.name, v, ok)
         elif isinstance(p, ast.MatchOr):
             r = self.tmp("false", "bool")
             for q in p.patterns:
@@ -2677,9 +2741,7 @@ class Compiler:
                 for i, q in enumerate(p.patterns):
                     if isinstance(q, ast.MatchStar):
                         if q.name:
-                            with self.block(f"if ({ok})"):
-                                self.store_name(self.mg(q.name), f"{u}[{i}]")
-                            self.f.sure.discard((resolve(self.scope, self.mg(q.name)), self.mg(q.name)))
+                            self.captured(q.name, f"{u}[{i}]", ok)
                     else:
                         self.pattern(q, f"{u}[{i}]", ok)
         elif isinstance(p, ast.MatchMapping):
@@ -2692,24 +2754,18 @@ class Compiler:
                     self.test(ok, f"map_get({v}, {k}, {x})")
                     self.pattern(q, x, ok)
                 if p.rest:
-                    with self.block(f"if ({ok})"):
-                        self.store_name(self.mg(p.rest), f"map_rest({v}, {{{', '.join(keys)}}})")
-                    self.f.sure.discard((resolve(self.scope, self.mg(p.rest)), self.mg(p.rest)))
+                    self.captured(p.rest, f"map_rest({v}, {{{', '.join(keys)}}})", ok)
         elif isinstance(p, ast.MatchClass):
             with self.block(f"if ({ok})"):
                 c = self.tmp(self.expr(p.cls))
                 self.emit(f"{ok} = match_class({v}, {c});")
-                builtin = isinstance(p.cls, ast.Name) and p.cls.id in (
-                    "bool", "bytearray", "bytes", "dict", "float", "frozenset", "int", "list", "set", "str", "tuple")
-                if p.patterns and builtin:
-                    self.pattern(p.patterns[0], v, ok)
-                elif p.patterns:
-                    a = self.tmp(f"match_args({c})")
-                    self.emit(f"if ({ok} && len({a}) < {len(p.patterns)}) raise(E_TypeError, \"too many positional sub-patterns\");")
+                if p.patterns:
+                    a = f"t{self.uid()}"
+                    self.emit(f"V {a}; if ({ok}) {a} = match_args({c}, {len(p.patterns)});")
                     for i, q in enumerate(p.patterns):
                         x = f"t{self.uid()}"
                         self.emit(f"V {x};")
-                        self.test(ok, f"try_getattr({v}, intern(to_str(getitem({a}, V::Int({i})))), {x})")
+                        self.test(ok, f"match_arg({v}, {a}, {i}, {x})")
                         self.pattern(q, x, ok)
                 for name, q in zip(p.kwd_attrs, p.kwd_patterns):
                     x = f"t{self.uid()}"
@@ -2748,7 +2804,7 @@ class Compiler:
                 if isinstance(st, ast.FunctionDef) and st.name in m.scope.bound and not st.decorator_list and (c is None or st.name in c):
                     self.emit(f"c_function({self.gvar(st.name)});")
         for name in m.scope.bound:
-            self.protos.append(f"static V {self.gvar(name)};")
+            self.protos.append(f"static V {self.gvar(name)};" + (f" static const void* d_{cname(name)};" if name in m.direct else ""))
         pairs = ", ".join(f"{{{cstr(x)}, &{self.gvar(x)}}}" for x in m.scope.bound)
         body = "\n".join(self.infos + [""] + self.bodies + ["static void run() {", *self.f.lines, "}"])
         me = self.imp(m)
@@ -2762,7 +2818,7 @@ class Compiler:
         out += [f"static V {v};" for v in self.consts.values()]
         out += [f"static V b_{b};" for b in sorted(self.builtins_used)]
         out += self.protos + [body, "static void init() {", *self.const_lines]
-        out += [f"    b_{b} = bi(\"{b}\");" for b in sorted(self.builtins_used)]
+        out += [f"    b_{b} = bi(\"{b}\", &b_{b});" for b in sorted(self.builtins_used)]
         out += ["}", "static const V& imp() {", "    static V m;", "    if (!m.set()) {",
                 f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m, file_, {str(m.path.is_relative_to(PYLIB) and self.written_in_c(m.name) is None).lower()});", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im;") + " run();" + ("" if m is self.main or "." not in m.name else " bind_submodule(m);"), "    }", "    return m;", "}", "}",
                 f"const vp::V& vpu::{me}() {{ return m_{me[4:]}::imp(); }}", ""]

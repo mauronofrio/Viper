@@ -104,13 +104,13 @@ V module_dict(const V& m) {
     auto o = new InstObj; V r(o); o->cls = V(C_modict); o->attrs.put(ID_mod, m); return mo->vars = r;     // always the same one
 }
 V module_name(const V& m, int id) {                // a global the compiler has never seen assigned
-    if (V* p = m.as<ModuleObj>()->attrs.get(id)) return *p; unbound(name_str(id).c_str(), false);
+    if (V* p = m.as<ModuleObj>()->attrs.get(id)) return *p; if (V b; builtin_now(id, b)) return b; unbound(name_str(id).c_str(), false);
 }
 static bool mod_find(const V& d, const V& k, V& out) {
     if (!uw(k).is(K_STR)) return false; auto mo = mod_of(d).as<ModuleObj>(); int id = id_of(k); auto it = mo->ext.find(id); static int nm = intern("__name__");
     if (it != mo->ext.end() && it->second->set()) { out = *it->second; return true; } if (V* p = mo->attrs.get(id)) { out = *p; return true; } if (id == nm) { out = str(mo->name); return true; } return false;
 }
-static bool mod_erase(const V& m, const V& k) { auto mo = m.as<ModuleObj>(); int id = id_of(k); auto it = mo->ext.find(id); if (it != mo->ext.end() && it->second->set()) { *it->second = V(); return true; } return mo->attrs.erase(id); }
+static bool mod_erase(const V& m, const V& k) { auto mo = m.as<ModuleObj>(); int id = id_of(k); if (mo->name == "builtins") builtin_changed(id, V()); auto it = mo->ext.find(id); if (it != mo->ext.end() && it->second->set()) { *it->second = V(); return true; } return mo->attrs.erase(id); }
 static void init_modict() {
     static V O(C_object); C_modict = mkcls("dict", {O}, K_NONOBJ, FN { raise(E_TypeError, "cannot create a module's dictionary"); return V(); }); ++class_ver;
     auto d = [](const char* n, NF f) { auto x = new NativeObj(n, f); x->meth = true; C_modict->attrs.put(intern(n), V(x)); };

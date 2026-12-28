@@ -23,13 +23,14 @@ static int64_t os_read(int fd, char* b, size_t n) {
         return r;
     }
 }
-struct FileCore;
+struct FileCore; static thread_local char this_thread;
 static std::unordered_set<FileCore*>& open_files() { static auto s = new std::unordered_set<FileCore*>; return *s; }
 struct FileCore {
     int fd; FILE* fp = nullptr;                       // fp: stdout and stderr, written through the C library
     bool own = true, rd = false, wr = false, app = false, created = false, closed = false; int can_seek = -1; V name; size_t size = 8192;
     std::string rb, wb; size_t rp = 0;                // bytes read ahead (from rp), bytes not written yet: never both
     const std::string* mem = nullptr; size_t mp = 0;  // an embedded file, instead of a descriptor
+    const char* turn = nullptr;                       // the thread that is reading or writing: the global lock is given away meanwhile
     explicit FileCore(int f) : fd(f) { open_files().insert(this); }
     FileCore(const FileCore&) = delete;
     ~FileCore() { open_files().erase(this); try { close(); } catch (PyExc&) {} }
@@ -90,6 +91,11 @@ struct FileCore {
         struct End { FileCore* c; ~End() { if (c->own && !c->fp && !c->mem) { int f = c->fd; Unlocked u; ::close(f); } } } end{this};
         if (fp) std::fflush(fp); else flush();
     }
+};
+struct Turn {
+    FileCore* c; bool mine;
+    explicit Turn(FileCore* k) : c(k), mine(k->turn != &this_thread) { if (!mine) return; while (c->turn) { Unlocked u; std::this_thread::sleep_for(std::chrono::milliseconds(1)); } c->turn = &this_thread; }
+    ~Turn() { if (mine) c->turn = nullptr; }
 };
 static void flush_files() { for (auto c : std::vector<FileCore*>(open_files().begin(), open_files().end())) if (!c->closed) try { c->flush(); } catch (PyExc&) {} }
 
@@ -204,7 +210,7 @@ struct FileObj : Obj {
     }
     V mk(std::string s) { return level == L_TEXT ? str(std::move(s)) : bytes(std::move(s)); }
 };
-static bool file_next(const V& f, V& o) { auto F = f.as<FileObj>(); F->chk(false); F->iterating = true; std::string s; if (!F->line(s)) { F->iterating = false; return false; } o = F->mk(std::move(s)); return true; }
+static bool file_next(const V& f, V& o) { auto F = f.as<FileObj>(); auto own = F->c; Turn turn(own.get()); F->chk(false); F->iterating = true; std::string s; if (!F->line(s)) { F->iterating = false; return false; } o = F->mk(std::move(s)); return true; }
 static ClassObj* file_class(const V& f) { auto F = f.as<FileObj>(); return F->level == L_TEXT ? C_file : F->level == L_RAW ? C_raw : F->c->rd && F->c->wr ? C_random : F->c->rd ? C_reader : C_writer; }
 static V py_stdout, py_stderr, py_stdin;
 
@@ -290,44 +296,46 @@ static V file_over(const V& below, int level) {         // a new upper layer on 
 }
 static void init_files() {
     #define FO auto f = a[0].as<FileObj>()
+    #define FT FO; auto own_ = f->c; Turn turn(own_.get())
     auto size = [](const Args& a, int i) -> int64_t { if (a.n <= i || a[i].none()) return -1; if (!is_int(a[i])) raise(E_TypeError, "argument should be integer or None, not '" + tname(a[i]) + "'"); return index_of(a[i]); }; static auto size_ = size;
     reg(K_FILE, "write", FN {
-        FO; a.need(2, 2, "write"); if (f->level != L_TEXT) { V b = uw(a[1]); if (b.is(K_STR) || is_num(b) || b.none()) raise(E_TypeError, "a bytes-like object is required, not '" + tname(a[1]) + "'"); f->chk(true); std::string d = b.is(K_BYTES) ? std::string() : to_bytes(b); auto& s = b.is(K_BYTES) ? b.as<BytesObj>()->s : d; if (f->level == L_RAW && !f->c->fp) f->c->drain(s.data(), s.size()); else f->c->put(s.data(), s.size()); return V::Int((int64_t)s.size()); }
+        FT; a.need(2, 2, "write"); if (f->level != L_TEXT) { V b = uw(a[1]); if (b.is(K_STR) || is_num(b) || b.none()) raise(E_TypeError, "a bytes-like object is required, not '" + tname(a[1]) + "'"); f->chk(true); std::string d = b.is(K_BYTES) ? std::string() : to_bytes(b); auto& s = b.is(K_BYTES) ? b.as<BytesObj>()->s : d; if (f->level == L_RAW && !f->c->fp) f->c->drain(s.data(), s.size()); else f->c->put(s.data(), s.size()); return V::Int((int64_t)s.size()); }
         if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "write() argument must be str, not " + tname(a[1])); f->chk(true); f->write(S(uw(a[1]))); return V::Int(len(a[1])); });
     reg(K_FILE, "writelines", FN { FO; a.need(2, 2, "writelines"); f->live("write"); static int w = intern("write"); ForIter it(a[1]); V x; while (it.next(x)) callm(a[0], w, x); return V::Nil(); });
     reg(K_FILE, "read", FN {
-        FO; int64_t n = size_(a, 1); f->chk(false); if (f->level == L_TEXT) return str(n < 0 ? f->rest() : f->chars((size_t)n)); if (f->level == L_BUF) { if (n < -1) raise(E_ValueError, "read length must be non-negative or -1"); return bytes(f->c->read(n < 0 ? std::string::npos : (size_t)n)); }
+        FT; int64_t n = size_(a, 1); f->chk(false); if (f->level == L_TEXT) return str(n < 0 ? f->rest() : f->chars((size_t)n)); if (f->level == L_BUF) { if (n < -1) raise(E_ValueError, "read length must be non-negative or -1"); return bytes(f->c->read(n < 0 ? std::string::npos : (size_t)n)); }
         if (n < 0) return bytes(f->c->read(std::string::npos)); std::string s((size_t)n, 0); int64_t r = n ? f->c->get(&s[0], (size_t)n) : 0; if (r < 0) return V::Nil(); s.resize((size_t)r); return bytes(std::move(s)); });
-    reg(K_FILE, "readall", FN { FO; f->chk(false); return bytes(f->c->read(std::string::npos)); });
-    reg(K_FILE, "read1", FN { FO; int64_t n = size_(a, 1); f->chk(false); if (n < 0) n = (int64_t)f->c->size; if (n && !f->c->ahead()) f->c->more(0); return bytes(f->c->take((size_t)n)); });
-    reg(K_FILE, "peek", FN { FO; f->live("peek"); if (!f->c->rd) no_op("peek"); if (!f->c->ahead()) f->c->more(0); return bytes(f->c->rb.substr(f->c->rp)); });
+    reg(K_FILE, "readall", FN { FT; f->chk(false); return bytes(f->c->read(std::string::npos)); });
+    reg(K_FILE, "read1", FN { FT; int64_t n = size_(a, 1); f->chk(false); if (n < 0) n = (int64_t)f->c->size; if (n && !f->c->ahead()) f->c->more(0); return bytes(f->c->take((size_t)n)); });
+    reg(K_FILE, "peek", FN { FT; f->live("peek"); if (!f->c->rd) no_op("peek"); if (!f->c->ahead()) f->c->more(0); return bytes(f->c->rb.substr(f->c->rp)); });
     auto into = [](const Args& a, bool once) -> V {
-        FO; a.need(2, 2, "readinto"); f->chk(false); static int nb = intern("nbytes"); V to = a[1], k; bool mem = to.is(K_MEM); size_t n = (size_t)(mem && try_getattr(to, nb, k) ? index_of(k) : len(to)); auto& c = *f->c; std::string s;
+        FT; a.need(2, 2, "readinto"); f->chk(false); static int nb = intern("nbytes"); V to = a[1], k; bool mem = to.is(K_MEM); size_t n = (size_t)(mem && try_getattr(to, nb, k) ? index_of(k) : len(to)); auto& c = *f->c; std::string s;
         if (f->level == L_RAW) { s.resize(n); int64_t r = n ? c.get(&s[0], n) : 0; if (r < 0) return V::Nil(); s.resize((size_t)r); } else if (once) { if (n && !c.ahead()) c.more(n); s = c.take(n); } else s = c.read(n);
         if (uw(to).is(K_BYTES) && uw(to).as<BytesObj>()->mut) std::memcpy(&uw(to).as<BytesObj>()->s[0], s.data(), s.size());
         else { V m = mem ? to : callv(V(C_mem), to); static int cast = intern("cast"); if (len(m) != (int64_t)n) m = callm(m, cast, str("B")); setitem(m, slice(V::Int(0), V::Int((int64_t)s.size()), V::Nil()), bytes(s)); }
         return V::Int((int64_t)s.size()); }; static auto into_ = into;
     reg(K_FILE, "readinto", FN { return into_(a, false); }); reg(K_FILE, "readinto1", FN { return into_(a, true); });
-    reg(K_FILE, "readline", FN { FO; int64_t n = size_(a, 1); if (f->level == L_BUF && f->closed()) raise(E_ValueError, "readline of closed file"); f->chk(false); std::string s; f->line(s, n); return f->mk(std::move(s)); });
-    reg(K_FILE, "readlines", FN { FO; int64_t n = size_(a, 1), k = 0; f->chk(false); std::vector<V> v; std::string s; while (f->line(s)) { k += f->level == L_TEXT ? u8len(s) : (int64_t)s.size(); v.push_back(f->mk(std::move(s))); if (n > 0 && k >= n) { f->iterating = f->level == L_TEXT; break; } } return list(std::move(v)); });
-    reg(K_FILE, "close", FN { FO; if (!f->gone) f->c->close(); return V::Nil(); }); reg(K_FILE, "flush", FN { FO; f->live("flush"); f->c->flush(); return V::Nil(); });
+    reg(K_FILE, "readline", FN { FT; int64_t n = size_(a, 1); if (f->level == L_BUF && f->closed()) raise(E_ValueError, "readline of closed file"); f->chk(false); std::string s; f->line(s, n); return f->mk(std::move(s)); });
+    reg(K_FILE, "readlines", FN { FT; int64_t n = size_(a, 1), k = 0; f->chk(false); std::vector<V> v; std::string s; while (f->line(s)) { k += f->level == L_TEXT ? u8len(s) : (int64_t)s.size(); v.push_back(f->mk(std::move(s))); if (n > 0 && k >= n) { f->iterating = f->level == L_TEXT; break; } } return list(std::move(v)); });
+    reg(K_FILE, "close", FN { FT; if (!f->gone) f->c->close(); return V::Nil(); }); reg(K_FILE, "flush", FN { FT; f->live("flush"); f->c->flush(); return V::Nil(); });
     reg(K_FILE, "fileno", FN { FO; if (f->gone) f->chk(true); if (f->closed()) raise(E_ValueError, "I/O operation on closed file"); if (f->c->mem) no_op("fileno"); return V::Int(f->c->fd); });
     reg(K_FILE, "isatty", FN { FO; if (f->gone) f->chk(true); if (f->closed()) raise(E_ValueError, "I/O operation on closed file"); return V::Bool(f->c->fd >= 0 && isatty(f->c->fd) != 0); });
     #define ASK(n, x) reg(K_FILE, n, FN { FO; if (f->gone) f->chk(true); if (f->closed()) raise(E_ValueError, "I/O operation on closed file"); return V::Bool(x); })
     ASK("readable", f->c->rd); ASK("writable", f->c->wr); ASK("seekable", f->c->seekable());
     reg(K_FILE, "seek", FN {
-        FO; a.need(2, 3, "seek"); int64_t p = index_of(a[1]), w = a.n > 2 ? index_of(a[2]) : 0; f->live("seek"); if (w < 0 || w > 2) raise(E_ValueError, f->level == L_TEXT ? "invalid whence (" + std::to_string(w) + ", should be 0, 1 or 2)" : "whence value " + std::to_string(w) + " unsupported"); if (f->level != L_TEXT) return V::Int(f->c->seek(p, (int)w));
+        FT; a.need(2, 3, "seek"); int64_t p = index_of(a[1]), w = a.n > 2 ? index_of(a[2]) : 0; f->live("seek"); if (w < 0 || w > 2) raise(E_ValueError, f->level == L_TEXT ? "invalid whence (" + std::to_string(w) + ", should be 0, 1 or 2)" : "whence value " + std::to_string(w) + " unsupported"); if (f->level != L_TEXT) return V::Int(f->c->seek(p, (int)w));
         if (!f->c->seekable()) no_op("underlying stream is not seekable"); if (w && p) no_op(w == 1 ? "can't do nonzero cur-relative seeks" : "can't do nonzero end-relative seeks"); if (p < 0) raise(E_ValueError, "negative seek position " + std::to_string(p));
         if (w == 1) { p = f->tell(); w = 0; } f->forget(); p = f->c->seek(p, (int)w); std::string k = enc_canon(f->enc); f->sig = k == "utf-8-sig" && !p; f->mark = !p && (f->sig || k == "utf-16" || k == "utf-32"); return V::Int(p); });
-    reg(K_FILE, "tell", FN { FO; f->live("tell"); if (f->level == L_TEXT) { if (!f->c->seekable()) no_op("underlying stream is not seekable"); if (f->iterating) raise(E_OSError, "telling position disabled by next() call"); } return V::Int(f->tell()); });
-    reg(K_FILE, "truncate", FN { FO; f->live("truncate"); if (!f->c->wr) no_op(f->level == L_RAW ? "File not open for writing" : "truncate"); int64_t n = a.n > 1 && !a[1].none() ? index_of(a[1]) : f->c->tell(); f->c->truncate(n); return V::Int(n); });
-    reg(K_FILE, "detach", FN { FO; f->live("detach"); f->c->flush(); V b = file_layer(a[0]); f->forget(); f->gone = true; f->child = V(); return b; });
+    reg(K_FILE, "tell", FN { FT; f->live("tell"); if (f->level == L_TEXT) { if (!f->c->seekable()) no_op("underlying stream is not seekable"); if (f->iterating) raise(E_OSError, "telling position disabled by next() call"); } return V::Int(f->tell()); });
+    reg(K_FILE, "truncate", FN { FT; f->live("truncate"); if (!f->c->wr) no_op(f->level == L_RAW ? "File not open for writing" : "truncate"); int64_t n = a.n > 1 && !a[1].none() ? index_of(a[1]) : f->c->tell(); f->c->truncate(n); return V::Int(n); });
+    reg(K_FILE, "detach", FN { FT; f->live("detach"); f->c->flush(); V b = file_layer(a[0]); f->forget(); f->gone = true; f->child = V(); return b; });
     reg(K_FILE, "reconfigure", FN {
         FO; f->live("reconfigure"); V e = a.kwget("encoding"), r = a.kwget("errors"), n = a.kwget("newline"), l = a.kwget("line_buffering"), w = a.kwget("write_through"); bool es = e.set() && !e.none(), rs = r.set() && !r.none();
         if ((es || rs || n.set()) && (!f->chunk.empty() || !f->tail.empty())) no_op("It is not possible to set the encoding or newline of stream after the first read"); f->c->flush();
         if (es) { f->set_encoding(S(uw(e)) == "locale" ? "utf-8" : S(uw(e))); if (!rs) f->errs = "strict"; } if (rs) f->errs = S(uw(r)); if (n.set()) f->set_newline(n); if (l.set() && !l.none()) f->line_buf = truth(l); if (w.set() && !w.none()) f->through = truth(w); return V::Nil(); });
     reg(K_FILE, "__enter__", FN { FO; f->live("I/O operation"); return a[0]; }); reg(K_FILE, "__exit__", FN { FO; if (!f->gone) f->c->close(); return V::Nil(); }); reg(K_FILE, "__next__", FN { V o; if (!file_next(a[0], o)) throw_exc(mkexc(E_StopIteration, {})); return o; });
     #undef FO
+    #undef FT
     #undef ASK
     auto std_file = [](int fd, FILE* p, const char* n, bool w) { auto c = std::make_shared<FileCore>(fd); c->own = false; c->fp = p; c->rd = !w; c->wr = w; c->name = str(n); auto o = new FileObj(c, L_TEXT); V r(o); o->mode = str(w ? "w" : "r"); o->set_newline(V::Nil()); if (fd == 2) { o->errs = "backslashreplace"; o->line_buf = true; } else o->line_buf = isatty(fd); return r; };
     py_stdout = std_file(1, stdout, "<stdout>", true); py_stderr = std_file(2, stderr, "<stderr>", true); py_stdin = std_file(0, nullptr, "<stdin>", false);

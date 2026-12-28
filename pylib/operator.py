@@ -1,4 +1,5 @@
 import _viper
+from builtins import abs as _abs
 def add(a, b): return a + b
 def sub(a, b): return a - b
 def mul(a, b): return a * b
@@ -26,7 +27,11 @@ def is_(a, b): return a is b
 def is_not(a, b): return a is not b
 def contains(a, b): return b in a
 def getitem(a, b): return a[b]
-def concat(a, b): return a + b
+def concat(a, b):
+    if not hasattr(type(a), "__getitem__"):
+        raise TypeError(f"'{type(a).__name__}' object can't be concatenated")
+    return a + b
+
 
 
 def setitem(a, b, c):
@@ -38,7 +43,7 @@ def delitem(a, b):
 
 
 def index(a):
-    return a.__index__()
+    return _viper.index(a)
 
 
 class itemgetter:
@@ -49,10 +54,15 @@ class itemgetter:
         return o[self._items[0]] if self._one else tuple([o[k] for k in self._items])
 
     def __repr__(self): return f"operator.itemgetter({', '.join(map(repr, self._items))})"
+    def __reduce__(self): return type(self), self._items
 
 
 class attrgetter:
     def __init__(self, attr, *attrs):
+        for a in (attr, *attrs):
+            if not isinstance(a, str):
+                raise TypeError("attribute name must be a string")
+        self._names = (attr, *attrs)
         self._attrs, self._one = [a.split(".") for a in (attr,) + attrs], not attrs
 
     def _get(self, o, path):
@@ -63,6 +73,9 @@ class attrgetter:
     def __call__(self, o):
         return self._get(o, self._attrs[0]) if self._one else tuple([self._get(o, p) for p in self._attrs])
 
+    def __repr__(self): return f"operator.attrgetter({', '.join(map(repr, self._names))})"
+    def __reduce__(self): return type(self), self._names
+
 
 class methodcaller:
     def __init__(self, name, /, *args, **kw):
@@ -71,12 +84,39 @@ class methodcaller:
     def __call__(self, o):
         return getattr(o, self._name)(*self._args, **self._kw)
 
+    def __repr__(self): return f"operator.methodcaller({', '.join([repr(self._name), *map(repr, self._args), *[f'{k}={v!r}' for k, v in self._kw.items()]])})"
+
+    def __reduce__(self):
+        if not self._kw:
+            return type(self), (self._name, *self._args)
+        from functools import partial
+        return partial(type(self), self._name, **self._kw), self._args
+
 
 def matmul(a, b): return a @ b
 def inv(a): return ~a
-def abs(a): return a if a >= 0 else -a if isinstance(a, (int, float)) else a.__abs__()
+def abs(a): return _abs(a)
 def countOf(a, b): return sum([1 for x in a if x is b or x == b])
-def length_hint(o, default=0): return len(o) if hasattr(o, "__len__") else default
+
+def length_hint(o, default=0):
+    if not isinstance(default, int):
+        raise TypeError(f"'{type(default).__name__}' object cannot be interpreted as an integer")
+    if hasattr(type(o), "__len__"):
+        return len(o)
+    at = _viper.iter_state(o)
+    if at and not isinstance(at[0], str):
+        return max(len(at[0]) - at[1], 0) if at[1] >= 0 else 0
+    hint = getattr(type(o), "__length_hint__", None)
+    r = NotImplemented if hint is None else hint(o)
+    if r is NotImplemented:
+        return default
+    if not isinstance(r, int):
+        raise TypeError(f"__length_hint__ must be an integer, not {type(r).__name__}")
+    if r < 0:
+        raise ValueError("__length_hint__() should return >= 0")
+    return r
+
+
 def call(obj, /, *args, **kwargs): return obj(*args, **kwargs)
 
 
@@ -102,8 +142,17 @@ def irshift(a, b): a >>= b; return a
 def imatmul(a, b): a @= b; return a
 
 
-iconcat = iadd
+def iconcat(a, b):
+    if not hasattr(type(a), "__getitem__"):
+        raise TypeError(f"'{type(a).__name__}' object can't be concatenated")
+    a += b
+    return a
+
 
 # These are C functions in CPython: stored on a class they do not become methods.
 for _f in (add, sub, mul, truediv, floordiv, mod, pow, neg, pos, lt, le, eq, ne, gt, ge, and_, or_, xor, lshift, rshift, invert, not_, truth, is_, is_not, contains, getitem, concat, setitem, delitem, index, matmul, inv, abs, countOf, length_hint, call, indexOf, iadd, isub, imul, itruediv, ifloordiv, imod, ipow, iand, ior, ixor, ilshift, irshift, imatmul):
     _viper.nobind(_f)
+
+for _f in ("add", "sub", "mul", "truediv", "floordiv", "mod", "pow", "neg", "pos", "lt", "le", "eq", "ne", "gt", "ge", "and_", "or_", "xor", "lshift", "rshift", "invert", "not_", "contains", "getitem", "concat", "setitem", "delitem", "index", "matmul", "inv", "abs", "call",
+           "iadd", "isub", "imul", "itruediv", "ifloordiv", "imod", "ipow", "iand", "ior", "ixor", "ilshift", "irshift", "imatmul", "iconcat"):
+    globals()[f"__{_f.rstrip('_')}__"] = globals()[_f]

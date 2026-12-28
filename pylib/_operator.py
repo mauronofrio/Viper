@@ -1,3 +1,4 @@
+import _viper
 from operator import *
 
 
@@ -9,7 +10,7 @@ def _compare_digest(a, b, /):
         a, b = a.encode(), b.encode()
     elif isinstance(a, str) or isinstance(b, str):
         raise TypeError("unsupported operand types(s) or combination of types: '%s' and '%s'" % (type(a).__name__, type(b).__name__))
-    a, b = bytes(a), bytes(b)
+    a, b = _viper.buffer(a), _viper.buffer(b)
     r = len(a) ^ len(b)
     for x, y in zip(a, b):
         r |= x ^ y

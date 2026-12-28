@@ -30,6 +30,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <sddl.h>
+#include <winioctl.h>
 #include <tlhelp32.h>
 #include <fcntl.h>
 #include <io.h>
@@ -109,14 +111,16 @@ static const V& uw(const V& v);                    // builtin payload of a subcl
 static bool is_same(const V& a, const V& b);
 static bool has_class(const V& v);
 static const V* class_lookup(const V& v, int id);
-static bool user_dunder(const V& v, const char* n, V& out);
+static bool user_dunder_id(const V& v, int id, V& out);
+#define user_dunder(v, n, out) ([&]() -> bool { static int id_ = intern(n); return user_dunder_id(v, id_, out); }())
 static V bind_attr(const V& f, const V& self);
 template <class... A> static V call_unbound(const V& f0, const V& self, const A&... a);
 static V pct_format(const std::string& f, const V& args, bool by = false);
 static const V& mem_snap(const V& v); static int64_t mem_len(const V& v); static V mem_get(const V& c, const V& k); static void mem_set(const V& c, const V& k, const V& v); static bool mem_attr(const V& o, int id, V& out);
 static std::string uni_err_str(const V& cls, const std::vector<V>& a);
 static bool num_neg(const V& v) { return v.t == INT ? v.i < 0 : v.t == FLOAT ? v.f < 0 : v.is(K_BIG) && v.as<BigObj>()->neg; }
-static std::filesystem::path upath(const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())); }
+static const std::string& no_nul(const std::string& s) { if (s.find('\0') != std::string::npos) raise(E_ValueError, "embedded null character"); return s; }
+static std::filesystem::path upath(const std::string& s) { no_nul(s); return std::filesystem::path(std::u8string(s.begin(), s.end())); }
 static std::string pathstr(const std::filesystem::path& p) { auto u = p.u8string(); return std::string(u.begin(), u.end()); }
 #include "rt_core.inc"
 #include "rt_ops.inc"
@@ -130,3 +134,4 @@ static std::string pathstr(const std::filesystem::path& p) { auto u = p.u8string
 #include "rt_lib.inc"
 #include "rt_generic.inc"
 }  // namespace vp
+extern "C" [[noreturn]] void __wrap__ZSt20__throw_length_errorPKc(const char*) { vp::raise(vp::E_MemoryError); }      // in place of std::length_error, see LINK in build.py

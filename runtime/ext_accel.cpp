@@ -142,6 +142,20 @@ V mod_accel() {
     def(m, "json_string", FN { Reader r{unwrapped(a[0]).as<StrObj>()->s, truth(a[2]), V::Nil(), V::Nil(), V::Nil(), V::Nil(), V::Nil(), a[3]}; size_t i = offset(r.s, integer(a[1])); std::string t = r.text(i); return tuple({str(t), V::Int(r.index(i))}); });
     def(m, "json_quote", FN { const V& s = unwrapped(a[0]); if (!s.is(K_STR)) raise(E_TypeError, "first argument must be a string, not " + to_str(getattr(type_of(a[0]), intern("__name__")))); std::string o; quote(o, s.as<StrObj>()->s, truth(a[1])); return str(o); });
     def(m, "json_write", FN { Writer w{a[1], a[2], a[3], data(a[4]), data(a[5]), truth(a[6]), truth(a[7]), truth(a[8]), (int)integer(a[9]), a[10]}; w.value(a[0]); return str(w.o); });
+    def(m, "b64_encode", FN {
+        std::string s = data(a[0]), o; o.reserve(s.size() / 3 * 4 + 5); const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; auto p = (const unsigned char*)s.data(); size_t n = s.size(), i = 0;
+        for (; i + 2 < n; i += 3) { uint32_t w = p[i] << 16 | p[i + 1] << 8 | p[i + 2]; char t[4] = {T[w >> 18], T[w >> 12 & 63], T[w >> 6 & 63], T[w & 63]}; o.append(t, 4); }
+        if (n - i == 1) { uint32_t w = p[i] << 4; o += T[w >> 6]; o += T[w & 63]; o += "=="; } else if (n - i == 2) { uint32_t w = (p[i] << 8 | p[i + 1]) << 2; o += T[w >> 12]; o += T[w >> 6 & 63]; o += T[w & 63]; o += '='; }
+        return bytes(std::move(o)); });
+    def(m, "b64_decode", FN {                      // clean input only: None sends anything odd to the Python version
+        const std::string s = data(a[0]); static signed char R[256]; static bool ready = false; if (!ready) { std::memset(R, -1, 256); const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; for (int i = 0; i < 64; ++i) R[(unsigned char)T[i]] = (signed char)i; ready = true; }
+        size_t n = s.size(), pad = 0; if (n % 4) return V::Nil(); while (pad < 2 && n && s[n - 1] == '=') { --n; ++pad; } std::string o; o.reserve(n / 4 * 3 + 3); uint32_t w = 0;
+        for (size_t i = 0; i < n; ++i) { int v = R[(unsigned char)s[i]]; if (v < 0) return V::Nil(); w = w << 6 | (uint32_t)v; if (i % 4 == 3) { char t[3] = {(char)(w >> 16), (char)(w >> 8), (char)w}; o.append(t, 3); w = 0; } }
+        if (pad == 1) { o += (char)(w >> 10); o += (char)(w >> 2); } else if (pad == 2) o += (char)(w >> 4); return bytes(std::move(o)); });
+    def(m, "unhex", FN { const std::string s = data(a[0]); std::string o(s.size() / 2, 0); auto v = [](char c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; }; for (size_t i = 0; i < o.size(); ++i) { int h = v(s[2 * i]), l = v(s[2 * i + 1]); if (h < 0 || l < 0) return V::Nil(); o[i] = (char)(h << 4 | l); } return bytes(std::move(o)); });
+    def(m, "crc32", FN { static uint32_t T[8][256]; if (!T[0][1]) { for (uint32_t i = 0; i < 256; ++i) { uint32_t c = i; for (int k = 0; k < 8; ++k) c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0); T[0][i] = c; } for (int j = 1; j < 8; ++j) for (int i = 0; i < 256; ++i) T[j][i] = T[j - 1][i] >> 8 ^ T[0][T[j - 1][i] & 255]; }
+        const std::string s = data(a[0]); uint32_t c = ~(uint32_t)integer(a[1]); size_t i = 0, n = s.size(); for (; i + 8 <= n; i += 8) { uint32_t x, y; std::memcpy(&x, &s[i], 4); std::memcpy(&y, &s[i + 4], 4); x ^= c; c = T[7][x & 255] ^ T[6][x >> 8 & 255] ^ T[5][x >> 16 & 255] ^ T[4][x >> 24] ^ T[3][y & 255] ^ T[2][y >> 8 & 255] ^ T[1][y >> 16 & 255] ^ T[0][y >> 24]; }
+        for (; i < n; ++i) c = T[0][(c ^ (unsigned char)s[i]) & 255] ^ c >> 8; return V::Int((int64_t)(uint32_t)~c); });
     def(m, "struct_format", FN { auto f = new Format; V r(f); f->big = truth(a[0]); f->total = integer(a[2]); for (auto& x : to_vec(a[1])) { auto t = to_vec(x); f->f.push_back({data(t[0])[0], integer(t[1]), integer(t[2])}); } return r; });
     def(m, "struct_unpack", FN {                   // (format, data, offset)
         auto& f = fmt_of(a[0]); const V& b = unwrapped(a[1]); std::string copy; const std::string* s; if (b.is(K_BYTES)) s = &b.as<BytesObj>()->s; else { copy = data(a[1]); s = &copy; }

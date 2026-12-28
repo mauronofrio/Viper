@@ -1,3 +1,7 @@
+import _accel
+import _viper
+
+
 class Error(ValueError):
     pass
 
@@ -10,42 +14,46 @@ _B64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 _REV = {c: i for i, c in enumerate(_B64)}
 
 
-def b2a_base64(data, *, newline=True):
-    data = bytes(data)
-    out = bytearray()
-    for i in range(0, len(data) - 2, 3):
-        n = data[i] << 16 | data[i + 1] << 8 | data[i + 2]
-        out.append(_B64[n >> 18])
-        out.append(_B64[n >> 12 & 63])
-        out.append(_B64[n >> 6 & 63])
-        out.append(_B64[n & 63])
-    r = len(data) % 3
-    if r == 1:
-        n = data[-1] << 4
-        out += bytes([_B64[n >> 6], _B64[n & 63], 61, 61])
-    elif r == 2:
-        n = (data[-2] << 8 | data[-1]) << 2
-        out += bytes([_B64[n >> 12], _B64[n >> 6 & 63], _B64[n & 63], 61])
-    if newline:
-        out.append(10)
-    return bytes(out)
-
-
-def a2b_base64(s, *, strict_mode=False):
+def _ascii(s):
     if isinstance(s, str):
-        s = s.encode("ascii")
-    out, acc, bits, n, pad = bytearray(), 0, 0, 0, 0
-    for c in s:
+        if not s.isascii():
+            raise ValueError("string argument should contain only ASCII characters")
+        return s.encode("ascii")
+    return _viper.buffer(s, "argument should be bytes, buffer or ASCII string, not '%s'")
+
+
+def b2a_base64(data, /, *, newline=True):
+    out = _accel.b64_encode(_viper.buffer(data))
+    return out + b"\n" if newline else out
+
+
+def a2b_base64(s, /, *, strict_mode=False):
+    s = _ascii(s)
+    r = None if strict_mode else _accel.b64_decode(s)
+    if r is not None:
+        return r
+    if strict_mode and s[:1] == b"=":
+        raise Error("Leading padding not allowed")
+    out, acc, bits, n, pad, started = bytearray(), 0, 0, 0, 0, False
+    for i, c in enumerate(s):
         if c == 61:
-            pad += 1
-            if n % 4 >= 2 and n % 4 + pad >= 4:
-                break
+            started = True
+            if strict_mode and n % 4 == 0:
+                raise Error("Excess padding not allowed")
+            if n % 4 >= 2:
+                pad += 1
+                if n % 4 + pad >= 4:
+                    if strict_mode and i + 1 < len(s):
+                        raise Error("Excess data after padding")
+                    return bytes(out)
             continue
         v = _REV.get(c)
         if v is None:
             if strict_mode:
                 raise Error("Only base64 data is allowed")
             continue
+        if strict_mode and started:
+            raise Error("Discontinuous padding not allowed")
         pad = 0
         n += 1
         acc = (acc << 6 | v) & 0xFFFFFF
@@ -55,37 +63,91 @@ def a2b_base64(s, *, strict_mode=False):
             out.append(acc >> bits & 255)
     if n % 4 == 1:
         raise Error(f"Invalid base64-encoded string: number of data characters ({n}) cannot be 1 more than a multiple of 4")
-    if n % 4 and n % 4 + pad < 4:
+    if n % 4:
         raise Error("Incorrect padding")
     return bytes(out)
 
 
 def hexlify(data, sep=None, bytes_per_sep=1):
-    return bytes(data).hex().encode()
+    data = _viper.buffer(data)
+    return (data.hex() if sep is None else data.hex(sep, bytes_per_sep)).encode()
 
 
-def unhexlify(s):
-    if isinstance(s, str):
-        s = s.encode("ascii")
+def unhexlify(s, /):
+    s = _ascii(s)
     if len(s) % 2:
         raise Error("Odd-length string")
-    try:
-        return bytes([int(s[i:i + 2].decode(), 16) for i in range(0, len(s), 2)])
-    except ValueError:
-        raise Error("Non-hexadecimal digit found") from None
+    r = _accel.unhex(s)
+    if r is None:
+        raise Error("Non-hexadecimal digit found")
+    return r
 
 
 b2a_hex, a2b_hex = hexlify, unhexlify
-_T = []
 
 
-def crc32(data, crc=0):
-    if not _T:
-        for i in range(256):
-            for _ in range(8):
-                i = i >> 1 ^ (0xEDB88320 if i & 1 else 0)
-            _T.append(i)
-    crc ^= 0xFFFFFFFF
-    for b in data:
-        crc = _T[(crc ^ b) & 255] ^ crc >> 8
-    return crc ^ 0xFFFFFFFF
+def crc32(data, crc=0, /): return _accel.crc32(_viper.buffer(data), crc & 0xFFFFFFFF)
+
+
+def crc_hqx(data, crc, /):
+    crc &= 0xFFFF
+    for b in _viper.buffer(data):
+        crc ^= b << 8
+        for _ in range(8):
+            crc = (crc << 1 ^ (0x1021 if crc & 0x8000 else 0)) & 0xFFFF
+    return crc
+
+
+def b2a_qp(data, quotetabs=False, istext=True, header=False):
+    data, out, line, i = _viper.buffer(data), bytearray(), 0, 0
+    n, nl = len(data), data.find(b"\n")
+    end = b"\r\n" if nl > 0 and data[nl - 1] == 13 else b"\n"
+    while i < n:
+        c, after = data[i], data[i + 1] if i + 1 < n else -1
+        if (c > 126 or c == 61 or (header and c == 95) or (c == 46 and line == 0 and after in (-1, 10, 13, 0)) or (not istext and c in (10, 13))
+                or (c in (9, 32) and after == -1) or (c < 33 and c not in (10, 13) and (quotetabs or c not in (9, 32)))):
+            if line + 3 >= 76:
+                out += b"=" + end
+                line = 0
+            out += b"=%02X" % c
+            line += 3
+            i += 1
+        elif istext and (c == 10 or (c == 13 and after == 10)):
+            line = 0
+            if out and out[-1] in (9, 32):
+                out[-1:] = b"=%02X" % out[-1]
+            out += end
+            i += 2 if c == 13 else 1
+        else:
+            if after not in (-1, 10) and line + 1 >= 76:
+                out += b"=" + end
+                line = 0
+            line += 1
+            out.append(95 if header and c == 32 else c)
+            i += 1
+    return bytes(out)
+
+
+def a2b_qp(data, header=False):
+    data, out, i = _ascii(data), bytearray(), 0
+    n = len(data)
+    while i < n:
+        c = data[i]
+        i += 1
+        if c != 61:
+            out.append(32 if header and c == 95 else c)
+            continue
+        if i >= n:
+            break
+        c = data[i]
+        if c in (10, 13):                          # soft end of line
+            i = data.find(b"\n", i) + 1 or n
+        elif c == 61:
+            out.append(61)
+            i += 1
+        elif (pair := data[i:i + 2]).isalnum() and len(pair) == 2 and (byte := _accel.unhex(pair)) is not None:
+            out += byte
+            i += 2
+        else:
+            out.append(61)
+    return bytes(out)
