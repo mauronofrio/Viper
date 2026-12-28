@@ -25,7 +25,7 @@ static V addr_out(Addr& a) {
     return V::Nil();
 }
 // A lookup failure is returned as the integer code: socket.gaierror lives in pylib.
-static int lookup(const std::string& host, bool nohost, const std::string& serv, bool noserv, addrinfo h, addrinfo** r) { return getaddrinfo(nohost ? nullptr : host.c_str(), noserv ? nullptr : serv.c_str(), &h, r); }
+static int lookup(const std::string& host, bool nohost, const std::string& serv, bool noserv, addrinfo h, addrinfo** r) { Unlocked u; return getaddrinfo(nohost ? nullptr : host.c_str(), noserv ? nullptr : serv.c_str(), &h, r); }
 static bool addr_in(int fam, const V& v, Addr& a, int& err) {
     auto t = to_vec(v); if (t.size() < 2) raise(E_TypeError, "address must be a pair (host, port)"); int64_t port = integer(t[1]); if (port < 0 || port > 65535) raise(E_OverflowError, "port must be 0-65535.");
     std::string host = data(t[0]); if (host.find('\0') != std::string::npos) raise(E_ValueError, "host name must not contain null character");
@@ -40,7 +40,7 @@ static bool addr_in(int fam, const V& v, Addr& a, int& err) {
 // Run op, waiting as long as the timeout allows. With a timeout the descriptor is non-blocking.
 template <class F> static auto retry(sock_t s, bool write, const V& timeout, F op) {
     Deadline d(timeout); bool wait = !timeout.none() && number(timeout) > 0;
-    for (;;) { if (wait) net_wait(s, write, d); auto r = op(); if (r != (decltype(r))-1) return r; int e = sock_err(); if (SOCK_INTR(e) || (wait && SOCK_AGAIN(e))) continue; os_error(e); }
+    for (;;) { if (wait) net_wait(s, write, d); decltype(op()) r; { Unlocked u; r = op(); } if (r != (decltype(r))-1) return r; int e = sock_err(); if (SOCK_INTR(e) || (wait && SOCK_AGAIN(e))) continue; os_error(e); }
 }
 #define FN [](const Args& a) -> V
 V mod_net() {
@@ -59,14 +59,14 @@ V mod_net() {
     def(m, "setblocking", FN { set_nonblock(fd_of(a[0]), !truth(a[1])); return V::Nil(); });
     def(m, "connect", FN {                                              // (fd, family, address, timeout) -> 0, or a lookup error code
         sock_t s = fd_of(a[0]); Addr x; int ge; if (!addr_in((int)integer(a[1]), a[2], x, ge)) return V::Int(ge);
-        Deadline d(a[3]); if (!::connect(s, x.p(), x.n)) return V::Int(0); int e = sock_err();
+        Deadline d(a[3]); int ok; { Unlocked u; ok = ::connect(s, x.p(), x.n); } if (!ok) return V::Int(0); int e = sock_err();
         if (!SOCK_PROGRESS(e) || a[3].none() || number(a[3]) <= 0) os_error(e);
         for (;;) {                                                      // POLLERR alone can hide on Windows: ask select() too
             pollfd p{}; p.fd = s; p.events = POLLOUT; int left = d.ms(), r;
 #ifdef _WIN32
-            fd_set wr, ex; FD_ZERO(&wr); FD_ZERO(&ex); FD_SET(s, &wr); FD_SET(s, &ex); timeval tv{left / 1000, left % 1000 * 1000}; r = select(0, nullptr, &wr, &ex, &tv);
+            fd_set wr, ex; FD_ZERO(&wr); FD_ZERO(&ex); FD_SET(s, &wr); FD_SET(s, &ex); timeval tv{left / 1000, left % 1000 * 1000}; { Unlocked u; r = select(0, nullptr, &wr, &ex, &tv); }
 #else
-            r = poll(&p, 1, left);
+            { Unlocked u; r = poll(&p, 1, left); }
 #endif
             if (r == 0) raise(E_TimeoutError, "timed out"); if (r < 0) { e = sock_err(); if (SOCK_INTR(e)) continue; os_error(e); } break;
         }
@@ -78,7 +78,7 @@ V mod_net() {
     def(m, "recvfrom", FN { sock_t s = fd_of(a[0]); std::string b((size_t)std::min<int64_t>(std::max<int64_t>(integer(a[1]), 0), 1 << 24), '\0'); int f = (int)integer(a[2]); Addr x; auto r = retry(s, false, a[3], [&] { x.n = sizeof x.s; return ::recvfrom(s, b.data(), (int)b.size(), f, x.p(), &x.n); }); b.resize(r); return tuple({bytes(b), addr_out(x)}); });
     def(m, "send", FN { sock_t s = fd_of(a[0]); std::string b = data(a[1]); int f = (int)integer(a[2]) | MSG_NOSIGNAL; return V::Int((int64_t)retry(s, true, a[3], [&] { return ::send(s, b.data(), (int)std::min<size_t>(b.size(), 1 << 30), f); })); });
     def(m, "sendall", FN { sock_t s = fd_of(a[0]); std::string b = data(a[1]); int f = (int)integer(a[2]) | MSG_NOSIGNAL; Deadline d(a[3]); size_t at = 0;
-        while (at < b.size()) { if (!a[3].none() && number(a[3]) > 0) net_wait(s, true, d); auto r = ::send(s, b.data() + at, (int)std::min<size_t>(b.size() - at, 1 << 30), f); if (r < 0) { int e = sock_err(); if (SOCK_INTR(e) || (SOCK_AGAIN(e) && !a[3].none() && number(a[3]) > 0)) continue; os_error(e); } at += r; } return V::Nil(); });
+        while (at < b.size()) { if (!a[3].none() && number(a[3]) > 0) net_wait(s, true, d); int r; { Unlocked u; r = (int)::send(s, b.data() + at, (int)std::min<size_t>(b.size() - at, 1 << 30), f); } if (r < 0) { int e = sock_err(); if (SOCK_INTR(e) || (SOCK_AGAIN(e) && !a[3].none() && number(a[3]) > 0)) continue; os_error(e); } at += r; } return V::Nil(); });
     def(m, "sendto", FN { sock_t s = fd_of(a[0]); std::string b = data(a[2]); int f = (int)integer(a[3]) | MSG_NOSIGNAL; Addr x; int ge; if (!addr_in((int)integer(a[1]), a[4], x, ge)) return V::Int(-1000000 - std::abs(ge)); return V::Int((int64_t)retry(s, true, a[5], [&] { return ::sendto(s, b.data(), (int)b.size(), f, x.p(), x.n); })); });
     def(m, "shutdown", FN { if (::shutdown(fd_of(a[0]), (int)integer(a[1]))) os_error(sock_err()); return V::Nil(); });
     def(m, "setsockopt", FN { int r; if (a[3].t == INT || a[3].t == BOOL) { int v = (int)integer(a[3]); r = setsockopt(fd_of(a[0]), (int)integer(a[1]), (int)integer(a[2]), (const char*)&v, sizeof v); } else { std::string v = data(a[3]); r = setsockopt(fd_of(a[0]), (int)integer(a[1]), (int)integer(a[2]), v.data(), (slen_t)v.size()); } if (r) os_error(sock_err()); return V::Nil(); });
@@ -91,7 +91,7 @@ V mod_net() {
         std::vector<V> o; for (auto p = r; p; p = p->ai_next) { Addr x; std::memcpy(&x.s, p->ai_addr, std::min<size_t>(p->ai_addrlen, sizeof x.s)); o.push_back(tuple({V::Int(p->ai_family), V::Int(p->ai_socktype), V::Int(p->ai_protocol), str(p->ai_canonname ? p->ai_canonname : ""), addr_out(x)})); }
         freeaddrinfo(r); return list(o); });
     def(m, "gai_strerror", FN { return str(gai_strerrorA((int)integer(a[0]))); });
-    def(m, "getnameinfo", FN { Addr x; int ge; if (!addr_in(AF_UNSPEC, a[0], x, ge)) return V::Int(ge); char h[1025], s[32]; if (int e = getnameinfo(x.p(), x.n, h, sizeof h, s, sizeof s, (int)integer(a[1]))) return V::Int(e); return tuple({str(h), str(s)}); });
+    def(m, "getnameinfo", FN { Addr x; int ge; if (!addr_in(AF_UNSPEC, a[0], x, ge)) return V::Int(ge); char h[1025], s[32]; int fl = (int)integer(a[1]), e; { Unlocked u; e = getnameinfo(x.p(), x.n, h, sizeof h, s, sizeof s, fl); } if (e) return V::Int(e); return tuple({str(h), str(s)}); });
     def(m, "gethostname", FN { char b[1025] = {0}; if (gethostname(b, 1024)) os_error(sock_err()); return str(b); });
     def(m, "pton", FN { char b[16]; int f = (int)integer(a[0]); if (inet_pton(f, data(a[1]).c_str(), b) != 1) return V::Nil(); return bytes(std::string(b, f == AF_INET ? 4 : 16)); });
     def(m, "ntop", FN { char b[64]; int f = (int)integer(a[0]); std::string d = data(a[1]); if (d.size() != (f == AF_INET ? 4u : 16u)) raise(E_ValueError, "invalid length of packed IP address string"); inet_ntop(f, d.data(), b, sizeof b); return str(b); });
@@ -99,9 +99,9 @@ V mod_net() {
         std::vector<pollfd> p; for (auto& e : to_vec(a[0])) { auto t = to_vec(e); pollfd x{}; x.fd = fd_of(t[0]); x.events = (truth(t[1]) ? POLLIN : 0) | (truth(t[2]) ? POLLOUT : 0); p.push_back(x); }
         Deadline d(a[1]);
 #ifdef _WIN32
-        if (p.empty()) { if (!d.forever) Sleep(d.ms()); return list({}); }
+        if (p.empty()) { if (!d.forever) { int t = d.ms(); Unlocked u; Sleep(t); } return list({}); }
 #endif
-        int r; while ((r = poll(p.data(), (unsigned long)p.size(), d.ms())) < 0) { int e = sock_err(); if (!SOCK_INTR(e)) os_error(e); }
+        int r; for (;;) { { int t = d.ms(); Unlocked u; r = poll(p.data(), (unsigned long)p.size(), t); } if (r >= 0) break; int e = sock_err(); if (!SOCK_INTR(e)) os_error(e); }
         std::vector<V> o; for (auto& x : p) if (x.revents) { bool bad = x.revents & (POLLERR | POLLHUP | POLLNVAL); o.push_back(tuple({V::Int((int64_t)x.fd), V::Bool((x.events & POLLIN) && (bad || (x.revents & POLLIN))), V::Bool((x.events & POLLOUT) && (bad || (x.revents & POLLOUT)))})); } return list(o); });
 #define C(n) def(m, #n, V::Int((int64_t)n));
     C(AF_UNSPEC) C(AF_INET) C(AF_INET6) C(SOCK_STREAM) C(SOCK_DGRAM) C(SOCK_RAW) C(IPPROTO_TCP) C(IPPROTO_UDP) C(IPPROTO_IP) C(IPPROTO_IPV6) C(IPPROTO_ICMP) C(TCP_NODELAY) C(SOL_SOCKET) C(SO_REUSEADDR) C(SO_KEEPALIVE) C(SO_BROADCAST) C(SO_ERROR) C(SO_RCVBUF) C(SO_SNDBUF) C(SO_LINGER) C(SO_TYPE)

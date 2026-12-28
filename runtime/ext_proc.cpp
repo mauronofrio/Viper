@@ -49,12 +49,12 @@ static V create(const Args& a) {     // executable, command line, inherit, flags
 #endif
 V mod_proc() {
     V m = new_module("_proc", {});
-    def(m, "read", FN { int64_t n = integer(a[1]); std::string s((size_t)std::min<int64_t>(n, 1 << 20), 0); int k = (int)_read((int)integer(a[0]), &s[0], (unsigned)s.size()); if (k < 0) os_error(errno); s.resize(k); return bytes(s); });
-    def(m, "write", FN { std::string s = data(a[1]); int k = (int)_write((int)integer(a[0]), s.data(), (unsigned)std::min<size_t>(s.size(), 1 << 20)); if (k < 0) os_error(errno); return V::Int(k); });
+    def(m, "read", FN { int64_t n = integer(a[1]); std::string s((size_t)std::min<int64_t>(n, 1 << 20), 0); int fd = (int)integer(a[0]), k; { Unlocked u; k = (int)_read(fd, &s[0], (unsigned)s.size()); } if (k < 0) os_error(errno); s.resize(k); return bytes(s); });
+    def(m, "write", FN { std::string s = data(a[1]); int fd = (int)integer(a[0]), k; { Unlocked u; k = (int)_write(fd, s.data(), (unsigned)std::min<size_t>(s.size(), 1 << 20)); } if (k < 0) os_error(errno); return V::Int(k); });
     def(m, "close", FN { if (_close((int)integer(a[0]))) os_error(errno); return V::Nil(); });
     def(m, "drain", FN { auto d = std::make_shared<Drain>(); std::thread(drain, d, (int)integer(a[0])).detach(); return handle<DrainRef>(new std::shared_ptr<Drain>(d), [](DrainRef p) { delete p; }); });
-    def(m, "drained", FN { auto d = *get<DrainRef>(a[0]); Deadline t(a[1]); std::unique_lock<std::mutex> l(d->m); if (t.forever) d->cv.wait(l, [&] { return d->done; }); else d->cv.wait_until(l, t.t, [&] { return d->done; }); return V::Bool(d->done); });
-    def(m, "take", FN { auto d = *get<DrainRef>(a[0]); std::unique_lock<std::mutex> l(d->m); d->cv.wait(l, [&] { return d->done; }); size_t n = (size_t)integer(a[1]); std::string s = d->s.substr(0, n); d->s.erase(0, n); return bytes(s); });
+    def(m, "drained", FN { auto d = *get<DrainRef>(a[0]); Deadline t(a[1]); bool r; { Unlocked u; std::unique_lock<std::mutex> l(d->m); if (t.forever) d->cv.wait(l, [&] { return d->done; }); else d->cv.wait_until(l, t.t, [&] { return d->done; }); r = d->done; } return V::Bool(r); });
+    def(m, "take", FN { auto d = *get<DrainRef>(a[0]); size_t n = (size_t)integer(a[1]); std::string s; { Unlocked u; std::unique_lock<std::mutex> l(d->m); d->cv.wait(l, [&] { return d->done; }); s = d->s.substr(0, n); d->s.erase(0, n); } return bytes(s); });
 #ifdef _WIN32
     def(m, "create", create);
     def(m, "pipe", FN { HANDLE r, w; if (!CreatePipe(&r, &w, nullptr, 0)) return failure(); return tuple({vh(r), vh(w)}); });
@@ -62,7 +62,7 @@ V mod_proc() {
     def(m, "duplicate", FN { HANDLE r; if (!DuplicateHandle(hv(a[0]), hv(a[1]), hv(a[2]), &r, (DWORD)integer(a[3]), truth(a[4]), (DWORD)integer(a[5]))) return failure(); return vh(r); });
     def(m, "std_handle", FN { HANDLE h = GetStdHandle((DWORD)integer(a[0])); return h ? vh(h) : V::Nil(); });
     def(m, "file_type", FN { return V::Int((int64_t)GetFileType(hv(a[0]))); });
-    def(m, "wait", FN { return V::Int((int64_t)WaitForSingleObject(hv(a[0]), (DWORD)integer(a[1]))); });
+    def(m, "wait", FN { HANDLE h = hv(a[0]); DWORD t = (DWORD)integer(a[1]), r; { Unlocked u; r = WaitForSingleObject(h, t); } return V::Int((int64_t)r); });
     def(m, "exit_code", FN { DWORD c; if (!GetExitCodeProcess(hv(a[0]), &c)) return failure(); return V::Int((int64_t)c); });
     def(m, "terminate", FN { return TerminateProcess(hv(a[0]), (UINT)integer(a[1])) ? V::Nil() : failure(); });
     def(m, "open_osfhandle", FN { int fd = _open_osfhandle((intptr_t)integer(a[0]), (int)integer(a[1]) | _O_BINARY); if (fd < 0) os_error(errno); return V::Int(fd); });
@@ -70,7 +70,7 @@ V mod_proc() {
     def(m, "setmode", FN { int r = _setmode((int)integer(a[0]), (int)integer(a[1])); if (r < 0) os_error(errno); return V::Int(r); });
     def(m, "locking", FN { if (_locking((int)integer(a[0]), (int)integer(a[1]), (long)integer(a[2]))) os_error(errno); return V::Nil(); });
     def(m, "kbhit", FN { return V::Bool(_kbhit()); });
-    def(m, "getch", FN { std::fflush(stdout); int c = truth(a[0]) ? _getwche() : _getwch(); return V::Int(c); });
+    def(m, "getch", FN { std::fflush(stdout); bool e = truth(a[0]); int c; { Unlocked u; c = e ? _getwche() : _getwch(); } return V::Int(c); });
     def(m, "putch", FN { std::wstring w = wide(a[0]); for (wchar_t c : w) _putwch(c); return V::Nil(); });
 #endif
     return m;

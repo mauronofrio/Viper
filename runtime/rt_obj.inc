@@ -217,7 +217,7 @@ V call_method(const V* a, int n, int id, const KW* kw) {
     const V& o = a[0];
     switch (o.kind()) {
         case K_INST: {
-            auto i = o.as<InstObj>(); const V* c = i->c()->lookup(id);
+            auto i = o.as<InstObj>(); if (i->c()->own_get) break; const V* c = i->c()->lookup(id);
             if (c && binds(*c) && !((i->attrs.v.size() || i->attrs.d.set()) && i->attrs.get(id))) { V f = *c; return call(f, Args{a, n, kw}); }
             if (!c && i->payload.set() && !i->c()->is_exc && !i->attrs.get(id)) { NF m = kind_method(i->payload, id) ? native_method(i->payload, id) : nullptr; if (m) { static int gi = intern("__getitem__"); std::vector<V> b(a, a + n); if (id != gi) b[0] = i->payload; return m(Args{b.data(), n, kw}); } }
             break;
@@ -255,11 +255,21 @@ static bool class_attr(ClassObj* c, const V& self, int id, V& out) {
     if (NF f = object_method(id)) { V n = class_native(C_object, id, f); out = (id == mroi || id == sub || id == cli) && c != C_type ? V(new BoundObj(self, n)) : n; return true; }
     return false;
 }
+static bool plain_get = false;                     // the next lookup is object.__getattribute__ itself
+static V own_getattr(const V& o, int id) { static int gt = intern("__getattribute__"); V f = *o.as<InstObj>()->c()->lookup(gt); 
+    try { return call_unbound(f, o, name_val(id)); }
+    catch (PyExc& e) { static int ga = intern("__getattr__"); const V* g = exc_match(e.v, E_AttributeError) ? o.as<InstObj>()->c()->lookup(ga) : nullptr; if (!g) throw; f = *g; }
+    return call_unbound(f, o, name_val(id));
+}
+static const V* module_getattr(const V& o, int id) {     // the module's own __getattr__ (PEP 562)
+    static int ga = intern("__getattr__"); if (name_str(id).rfind("__", 0) == 0) return nullptr;
+    auto m = o.as<ModuleObj>(); auto it = m->ext.find(ga); return it != m->ext.end() && it->second->set() ? it->second : nullptr;
+}
 bool try_getattr(const V& o, int id, V& out) {
     static int cl = intern("__class__"), dc = intern("__dict__"), nm = intern("__name__"), qn = intern("__qualname__"), doc = intern("__doc__"), ga = intern("__getattr__"), ar = intern("args"), sf = intern("__self__"), fu = intern("__func__"), wr = intern("__wrapped__"), mod = intern("__module__"), tb = intern("__traceback__"), val = intern("value");
     switch (o.kind()) {
         case K_INST: {
-            auto i = o.as<InstObj>(); auto c = i->c(); const V* p = c->lookup(id);
+            auto i = o.as<InstObj>(); auto c = i->c(); if (c->own_get && !std::exchange(plain_get, false)) { try { out = own_getattr(o, id); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; return false; } } const V* p = c->lookup(id);
             static int dset = intern("__set__");
             if (p && (p->is(K_PROP) || (p->is(K_INST) && class_lookup(*p, dset)))) { V f = *p; out = bind_attr(f, o); return true; }
             if (V* x = i->attrs.get(id)) { out = *x; return true; }
@@ -305,6 +315,7 @@ bool try_getattr(const V& o, int id, V& out) {
         case K_RANGE: case K_SLICE: { static int a = intern("start"), b = intern("stop"), s = intern("step"); if (id == a || id == b || id == s) { if (o.is(K_RANGE)) { auto r = o.as<RangeObj>(); out = V::Int(id == a ? r->a : id == b ? r->b : r->s); } else { auto r = o.as<SliceObj>(); out = id == a ? r->a : id == b ? r->b : r->s; } return true; } break; }
         default: if (is_num(o)) { static int re = intern("real"), im = intern("imag"), nu = intern("numerator"), de = intern("denominator"); if (id == re || (id == nu && o.t != FLOAT)) { out = pos(o); return true; } if (id == im) { out = V::Int(0); return true; } if (id == de && o.t != FLOAT) { out = V::Int(1); return true; } } break;
     }
+    if (o.is(K_MODULE)) if (const V* f = module_getattr(o, id)) try { out = callv(*f, str(name_str(id))); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; return false; }
     if (id == cl) { out = type_of(o); return true; }
     if (id == doc) { out = V::Nil(); return true; }
     if (NF m = native_method(o, id)) { out = V(new BoundObj(o, V(new NativeObj(name_str(id).c_str(), m)))); return true; }
@@ -312,10 +323,11 @@ bool try_getattr(const V& o, int id, V& out) {
 }
 [[noreturn]] static void not_translated(const V& m, const std::string& what) { raise(E_ImportError, "'" + m.as<ModuleObj>()->name + what + "' is needed here, but Viper cannot translate that module"); }
 V getattr(const V& o, int id) {
-    if (o.is(K_INST)) { auto i = o.as<InstObj>(); const V* p = i->c()->lookup(id); if (!p || !(p->is(K_PROP) || p->is(K_INST))) if (V* x = i->attrs.get(id)) return *x; }
+    if (o.is(K_INST)) { auto i = o.as<InstObj>(); if (i->c()->own_get && !plain_get) return own_getattr(o, id); const V* p = i->c()->lookup(id); if (!p || !(p->is(K_PROP) || p->is(K_INST))) if (V* x = i->attrs.get(id)) { plain_get = false; return *x; } }
     V r; if (try_getattr(o, id, r)) return r;
     if (o.is(K_CLASS)) raise(E_AttributeError, "type object '" + o.as<ClassObj>()->name + "' has no attribute '" + name_str(id) + "'");
     if (o.is(K_MODULE) && o.as<ModuleObj>()->absent && name_str(id).rfind("__", 0) != 0) return absent((o.as<ModuleObj>()->name + "." + name_str(id)).c_str());   // stops when called
+    if (o.is(K_MODULE)) if (const V* f = module_getattr(o, id)) return callv(*f, str(name_str(id)));      // raises its own message
     if (o.is(K_MODULE)) raise(E_AttributeError, "module '" + o.as<ModuleObj>()->name + "' has no attribute '" + name_str(id) + "'");
     raise(E_AttributeError, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
 }
@@ -391,6 +403,7 @@ V make_class(const char* name, const std::vector<V>& bases0, AttrMap& ns, const 
     else r = type_new(name, bases, ns, meta);
     if (cell) **cell = r;
     if (!r.is(K_CLASS)) return r;
+    static int gt = intern("__getattribute__"); for (auto k : r.as<ClassObj>()->mro) if (k->attrs.get(gt)) r.as<ClassObj>()->own_get = true;
     if (meta.is(K_CLASS)) if (const V* in = meta.as<ClassObj>()->lookup(iid)) { std::vector<V> a{r, str(name), tuple(bases), attrs_dict(ns)}; V f = *in; call(f, Args{a.data(), 4, &kw}); }
     auto c = r.as<ClassObj>(); auto items = c->attrs.v;
     for (auto& e : items) if (e.second.is(K_INST)) if (const V* f = class_lookup(e.second, sn)) call_unbound(*f, e.second, r, name_val(e.first));

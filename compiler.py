@@ -20,7 +20,7 @@ import tables
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_hash", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc"}      # native modules linked only when used
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} | {"__import__"}
 GROUPS = {"ExceptionGroup", "BaseExceptionGroup"}      # builtins written in pylib/_exceptiongroup.py
@@ -438,6 +438,8 @@ if sys.platform == "win32":
     "click._compat": [("from ._winconsole import _get_windows_console_stream", "_get_windows_console_stream = lambda f, encoding, errors: None")],
     # It loads a second copy of html.parser to change it; here the program shares one, changed.
     "markdown.htmlparser": [("htmlparser = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(htmlparser)", "import html.parser as htmlparser")],
+    "concurrent.futures": [("def __getattr__(name):", "from concurrent.futures.thread import ThreadPoolExecutor\n\n\ndef __getattr__(name):")],
+    "threading": [("def main_thread():", "import _viper\n_viper.at_shutdown(_shutdown)\n\n\ndef main_thread():")],
     "logging": [("_srcfile = os.path.normcase(addLevelName.__code__.co_filename)", "_srcfile = None")],
 }
 
@@ -1612,9 +1614,15 @@ class Compiler:
             with self.block(f"if (!{flag})"):
                 self.nested(n.orelse)
 
+    def tick(self):
+        """In a program with threads, every loop lets the others run now and then."""
+        if "_thread" in self.modules:
+            self.emit("tick();")
+
     def s_While(self, n):
         def run():
             with self.block("for (;;)"):
+                self.tick()
                 c = self.cond(n.test)
                 if c != "true":
                     self.emit(f"if (!({c})) break;")
@@ -1641,6 +1649,7 @@ class Compiler:
                 x = f"x{self.uid()}"
                 self.emit(f"V {x};")
             with self.block(f"while ({it}.next({x}))"):
+                self.tick()
                 sure = set(self.f.sure)
                 if lv is None:
                     self.assign(n.target, x)
@@ -1940,7 +1949,7 @@ class Compiler:
         out += self.protos + [body, "static void init() {", *self.const_lines]
         out += [f"    b_{b} = bi(\"{b}\");" for b in sorted(self.builtins_used)]
         out += ["}", "static const V& imp() {", "    static V m;", "    if (!m.set()) {",
-                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m);", "        Frame fr; run();", "    }", "    return m;", "}", "}",
+                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m);", "        Frame fr;" + ("" if m is self.main else " Importing im;") + " run();", "    }", "    return m;", "}", "}",
                 f"const vp::V& vpu::{me}() {{ return m_{me[4:]}::imp(); }}", ""]
         return Unit(m.name, "\n".join(out), self.external_module(m) and not self.full_opt)
 

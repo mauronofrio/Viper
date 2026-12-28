@@ -1,5 +1,6 @@
 // Viper runtime: Python object model for generated C++20 code.
 #pragma once
+#include <atomic>
 #include <coroutine>
 #include <cstdint>
 #include <cmath>
@@ -163,7 +164,7 @@ struct ClassObj : Obj {
     struct Fast { int id = -1; const V* p = nullptr; } fast[64];   // direct-mapped front of `cache`
     Kind native = K_NONOBJ;                        // builtin payload type for instances
     bool native_scalar = false;                    // payload is int/float
-    bool is_exc = false; bool builtin = false;
+    bool is_exc = false; bool builtin = false; bool own_get = false;     // own_get: defines __getattribute__
     NF ctor = nullptr; V meta; V module;
     size_t nattr = 0;                              // attributes of the largest instance so far
     static std::vector<ClassObj*>& all() { static auto* v = new std::vector<ClassObj*>(); return *v; }   // for __subclasses__
@@ -234,6 +235,19 @@ struct Frame {
     Frame() : saved(cur_line) { if (__builtin_expect(++rec_depth > rec_limit, 0)) { --rec_depth; too_deep(); } }
     ~Frame() { --rec_depth; cur_line = saved; }
 };
+
+// ---------- threads ----------
+// One thread at a time runs Python code, the holder of the global lock. It gives the lock away around calls that
+// block (Unlocked) and, when others wait, between iterations of compiled loops (tick).
+extern std::atomic<bool> lock_wanted;
+void lock_yield();
+inline void tick() { if (__builtin_expect(lock_wanted.load(std::memory_order_relaxed), 0)) lock_yield(); }
+struct Unlocked {                                  // no V may be created, copied or destroyed while one is alive
+    bool on; int line; int64_t depth; ExcScope* top; V exc;
+    Unlocked(); ~Unlocked();                       // keeps errno and GetLastError()
+};
+struct Importing { Importing(); ~Importing(); };   // no switch in tick(): others would see half a module
+void start_thread(const V& f);                     // calls f() on a new thread
 
 // ---------- constructors ----------
 V str(std::string s);

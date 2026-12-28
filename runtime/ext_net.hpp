@@ -35,7 +35,7 @@ inline int sock_err() { return errno; }
 namespace vp::ext {
 inline void net_wait(sock_t s, bool write, const Deadline& d) {      // until ready, else TimeoutError
     for (;;) {
-        pollfd p{}; p.fd = s; p.events = write ? POLLOUT : POLLIN; int r = poll(&p, 1, d.ms());
+        pollfd p{}; p.fd = s; p.events = write ? POLLOUT : POLLIN; int r, t = d.ms(); { Unlocked u; r = poll(&p, 1, t); }
         if (r > 0) return; if (r == 0) raise(E_TimeoutError, "timed out"); int e = sock_err(); if (!SOCK_INTR(e)) os_error(e);
     }
 }

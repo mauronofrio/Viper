@@ -17,6 +17,8 @@
 #include <sys/stat.h>
 #include <map>
 #include <memory>
+#include <condition_variable>
+#include <mutex>
 #include <random>
 #include <thread>
 #ifdef _WIN32
@@ -113,5 +115,6 @@ static std::string pathstr(const std::filesystem::path& p) { auto u = p.u8string
 #include "rt_ops.inc"
 #include "rt_obj.inc"
 #include "rt_re.inc"
+#include "rt_thread.inc"
 #include "rt_lib.inc"
 }  // namespace vp

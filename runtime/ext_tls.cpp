@@ -1,4 +1,6 @@
 // _tls: OpenSSL client and server connections over a socket descriptor. pylib/ssl.py builds the classes.
+#include <map>
+#include <mutex>
 #include "ext_net.hpp"
 #ifdef _WIN32
 #include <wincrypt.h>          // before OpenSSL, which removes the macros of the same name (X509_NAME)
@@ -35,10 +37,13 @@ static V cert_out(X509* x) {
     return d;
 }
 // Drive an SSL call to completion within the timeout. Returns the positive result, or sets `fail`.
+// OpenSSL allows one call at a time on a connection: the others wait here.
+struct Use { std::mutex m; int n = 0; }; static std::map<SSL*, Use> uses;
+struct Using { SSL* s; Use& u; explicit Using(SSL* x) : s(x), u(uses[x]) { ++u.n; } ~Using() { if (!--u.n) uses.erase(s); } };
 template <class F> static int drive(SSL* s, const V& timeout, V& fail, F op) {
-    Deadline d(timeout); bool nb = !timeout.none() && number(timeout) == 0; sock_t fd = (sock_t)SSL_get_fd(s);
+    Deadline d(timeout); bool nb = !timeout.none() && number(timeout) == 0; sock_t fd = (sock_t)SSL_get_fd(s); Using use(s);
     for (;;) {
-        ERR_clear_error(); int r = op(); if (r > 0) return r; int se = sock_err(), e = SSL_get_error(s, r);
+        int r, se, e; { Unlocked u; std::lock_guard<std::mutex> l(use.u.m); ERR_clear_error(); r = op(); se = sock_err(); e = r > 0 ? 0 : SSL_get_error(s, r); } if (r > 0) return r;
         if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) { if (nb) { fail = failure(e == SSL_ERROR_WANT_READ ? "want_read" : "want_write"); return -1; } net_wait(fd, e == SSL_ERROR_WANT_WRITE, d); continue; }
         if (e == SSL_ERROR_ZERO_RETURN) { fail = failure("zero"); return -1; }
         if (e == SSL_ERROR_SYSCALL) { if (!ERR_peek_error()) { if (r == 0 || !se) { fail = failure("eof"); return -1; } os_error(se); } fail = failure("syscall"); return -1; }
