@@ -1387,7 +1387,7 @@ class Compiler:
             self.comp_loops(n.generators, 0, "p_iter", lambda: self.emit(f"co_yield {self.own_value(self.expr(n.elt))};"))
         self.function(s, "genexpr", ["p_iter"], body)
         free = [self.cell_ref(d, x) for d, x in s.free]
-        return self.tmp(f"mkgen(f{s.uid}_genexpr({self.cell_array(free)}, &{first}), \"genexpr\", {s.kind_of_gen})")
+        return self.tmp(f"mkgen(f{s.uid}_genexpr({self.cell_array(free)}, &{first}), \"genexpr\", {s.kind_of_gen}, fn_ + {self.last_fn})")
 
     def cell_array(self, cells):
         if not cells:
@@ -1422,10 +1422,16 @@ class Compiler:
             else:
                 self.emit(f"V {v};")
 
+    def fn_id(self, name):
+        """The number of a function in tracebacks, as a C++ expression."""
+        self.functions.append(name)
+        return f"fn_ + {len(self.functions) - 1}"
+
     def function(self, s, name, params, body):
         """Emit the C++ function for scope s."""
         old, old_scope = self.f, self.scope
         self.f, self.scope = Fn(s), s
+        self.f.fn = self.fn_id({"lambda": "<lambda>", "genexpr": "<genexpr>"}.get(name, name))
         cells = [self.cell_ref(d, x) for d, x in s.free]
         if s.is_gen:
             for i, c in enumerate(cells):
@@ -1434,8 +1440,11 @@ class Compiler:
                 self.emit(f"V {p} = a_[{i}];")
             self.emit("co_await std::suspend_always{};")
         else:
-            self.emit("Frame fr;")
+            self.emit(f"Frame fr({self.f.fn});")
         self.declare(s)
+        if name == "lambda":
+            self.f.line = s.node.lineno
+            self.emit(f"cur_line = file_ | {s.node.lineno};")
         body()
         self.emit(f"{self.ret_kw()} V::Nil();")
         if s.is_gen:
@@ -1445,6 +1454,7 @@ class Compiler:
             head = f"static V f{s.uid}_{cname(name)}({ps})"
         self.protos.append(head + ";")
         self.bodies.append(head + " {\n" + "\n".join(self.f.lines) + "\n}\n")
+        self.last_fn = int(self.f.fn.split()[-1])
         self.f, self.scope = old, old_scope
 
     def make_function(self, n, name, body):
@@ -1454,6 +1464,7 @@ class Compiler:
         params = [("p_" if p in s.cells else "v_") + cname(p) for p in s.params]
         cpp = "lambda" if name == "<lambda>" else name
         self.function(s, cpp, params, body)
+        fn = f"fn_ + {self.last_fn}"
         pos = a.posonlyargs + a.args
         names = [self.mg(p.arg) for p in pos + a.kwonlyargs]
         info = f"fi_{s.uid}"
@@ -1468,7 +1479,7 @@ class Compiler:
         code = f"return {call};"
         if s.is_gen:
             arr = f"const Cell cs[] = {{{', '.join(cells)}}}; " if cells else ""
-            code = f"{arr}return mkgen(f{s.uid}_{cname(cpp)}({'cs' if cells else 'nullptr'}, a), {cstr(name)}, {s.kind_of_gen});"
+            code = f"{arr}return mkgen(f{s.uid}_{cname(cpp)}({'cs' if cells else 'nullptr'}, a), {cstr(name)}, {s.kind_of_gen}, {fn});"
         return self.tmp(f"mkfunc(&{info}, [{', '.join(dict.fromkeys(cells))}](const V* a) -> V {{ {code} }}, "
                         f"{{{', '.join(defs)}}}, {{{', '.join(kwd)}}})")
 
@@ -1759,7 +1770,7 @@ class Compiler:
         self.f.ctx.append(ctx)
         with self.block("try"):
             body()
-        self.emit(f"catch (PyExc& e) {{ ex_{k} = e.v; ln_{k} = e.line; }}")
+        self.emit(f"catch (PyExc& e) {{ ex_{k} = caught(e, {self.f.fn}); ln_{k} = e.line; }}")
         self.f.ctx.pop()
         self.emit(f"fin_{k}:;" if ctx[2] else ";")
         with self.block():
@@ -1788,7 +1799,7 @@ class Compiler:
         self.emit(f"V ex_{k}; int ln_{k} = 0;")
         with self.block("try"):
             self.nested(n.body)
-        self.emit(f"catch (PyExc& e) {{ ex_{k} = e.v; ln_{k} = e.line; }}")
+        self.emit(f"catch (PyExc& e) {{ ex_{k} = caught(e, {self.f.fn}); ln_{k} = e.line; }}")
         with self.block(f"if (ex_{k}.set())"):
             self.emit(f"ExcScope sc_{k}(ex_{k});")
             star = self.tmp(f"callv(getattr({self.modref('_exceptiongroup')}, {self.nid('_Star')}), ex_{k})")
@@ -1806,7 +1817,7 @@ class Compiler:
                                 self.store_name(self.mg(h.name), m)
                             self.stmts(h.body)
                             self.f.sure = sure
-                        self.emit(f"catch (PyExc& e) {{ ex_{x} = e.v; }}")
+                        self.emit(f"catch (PyExc& e) {{ ex_{x} = caught(e, {self.f.fn}); }}")
                         lv = h.name and self.lvalue(self.mg(h.name))
                         if lv:
                             self.emit(f"{lv} = V();")
@@ -1828,7 +1839,7 @@ class Compiler:
         self.emit(f"V ex_{k}; int ln_{k} = 0;")
         with self.block("try"):
             self.nested(n.body)
-        self.emit(f"catch (PyExc& e) {{ ex_{k} = e.v; ln_{k} = e.line; }}")
+        self.emit(f"catch (PyExc& e) {{ ex_{k} = caught(e, {self.f.fn}); ln_{k} = e.line; }}")
         with self.block(f"if (ex_{k}.set())"):
             self.emit(f"ExcScope sc_{k}(ex_{k}); bool hd_{k} = false;")
             for h in n.handlers:
@@ -2055,6 +2066,8 @@ class Compiler:
                     and not (st.args.posonlyargs or st.args.kwonlyargs or st.args.vararg or st.args.kwarg)
                     and not m.scopes[st].is_gen}
         self.f, self.scope = Fn(m.scope), m.scope
+        self.functions = []
+        self.f.fn = self.fn_id("<module>")
         self.emit(f"{self.gvar('__name__')} = {self.const(self.modname(m))};")
         self.emit(f"{self.gvar('__package__')} = {self.const(None if m is self.main else m.package)};")
         self.emit(f"{self.gvar('__file__')} = {self.const(m.path.name)};")
@@ -2070,13 +2083,14 @@ class Compiler:
                "using namespace vp; using namespace vpu;",
                "static const V Nil_ = V::Nil(), True_ = V::Bool(true), False_ = V::Bool(false), Undef_;",
                f"static const int file_ = add_file({cstr(m.path.name)}) << 20;"]
+        out.append(f"static const int fn_ = add_functions({{{', '.join(map(cstr, self.functions))}}});")
         out += [f"static const int {v} = intern({cstr(k)});" for k, v in self.name_ids.items()]
         out += [f"static V {v};" for v in self.consts.values()]
         out += [f"static V b_{b};" for b in sorted(self.builtins_used)]
         out += self.protos + [body, "static void init() {", *self.const_lines]
         out += [f"    b_{b} = bi(\"{b}\");" for b in sorted(self.builtins_used)]
         out += ["}", "static const V& imp() {", "    static V m;", "    if (!m.set()) {",
-                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m);", "        Frame fr;" + ("" if m is self.main else " Importing im;") + " run();", "    }", "    return m;", "}", "}",
+                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m);", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im;") + " run();", "    }", "    return m;", "}", "}",
                 f"const vp::V& vpu::{me}() {{ return m_{me[4:]}::imp(); }}", ""]
         return Unit(m.name, "\n".join(out), self.external_module(m) and not self.full_opt)
 

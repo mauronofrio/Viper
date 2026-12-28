@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <map>
 #include <memory>
+#include <optional>
 #include <condition_variable>
 #include <mutex>
 #include <random>

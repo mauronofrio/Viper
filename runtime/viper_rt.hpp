@@ -176,7 +176,8 @@ struct ClassObj : Obj {
     void fill_core();
     bool subof(const ClassObj* c) const { for (auto m : mro) if (m == c) return true; return false; }
 };
-struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) {} ClassObj* c() const { return cls.as<ClassObj>(); } };
+struct TbEntry { int line, fn; };                  // one call in a traceback; fn: see add_functions
+struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) {} virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
 struct IterObj : Obj { const char* tname = "iterator"; IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; };
 struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; AttrMap attrs; bool absent = false; ModuleObj() : Obj(K_MODULE) {} };
 struct PropObj : Obj { V get, set, del; PropObj() : Obj(K_PROP) {} };
@@ -186,7 +187,14 @@ struct ViewObj : Obj { V d; int what; ViewObj(const V& x, int w) : Obj(K_VIEW), 
 
 // ---------- exceptions ----------
 extern int cur_line;                               // module index << 20 | line
-struct PyExc { V v; int line; explicit PyExc(const V& x) : v(x), line(cur_line) {} PyExc(const V& x, int l) : v(x), line(l) {} };
+// Tracebacks: while an exception travels, every Frame it leaves adds its line, and the catching function its own.
+extern bool tb_on;
+void tb_start(const V& e, bool again);             // again: thrown on by the function that had caught it
+void tb_add(int fn);
+struct PyExc { V v; int line; explicit PyExc(const V& x) : v(x), line(cur_line) { tb_start(x, false); } PyExc(const V& x, int l) : v(x), line(l) { tb_start(x, true); } };
+const V& caught(const PyExc& e, int fn);           // the exception, now that function fn has caught it
+V traceback_of(const V& e);                        // e.__traceback__
+int add_functions(std::initializer_list<const char*> names);   // index of the first one
 #define VP_EXC(X) \
     X(BaseException, "") X(Exception, BaseException) X(SystemExit, BaseException) \
     X(KeyboardInterrupt, BaseException) X(GeneratorExit, BaseException) \
@@ -234,9 +242,9 @@ inline const V& ckg(const V& v, const char* n) { if (__builtin_expect(v.t == UND
 extern int64_t rec_depth, rec_limit;
 [[noreturn]] void too_deep();
 struct Frame {
-    int saved;
-    Frame() : saved(cur_line) { if (__builtin_expect(++rec_depth > rec_limit, 0)) { --rec_depth; too_deep(); } }
-    ~Frame() { --rec_depth; cur_line = saved; }
+    int saved, fn;
+    explicit Frame(int f = 0) : saved(cur_line), fn(f) { if (__builtin_expect(++rec_depth > rec_limit, 0)) { --rec_depth; too_deep(); } }
+    ~Frame() { --rec_depth; if (__builtin_expect(tb_on, 0)) tb_add(fn); cur_line = saved; }
 };
 
 // ---------- threads ----------
@@ -481,7 +489,7 @@ struct GenCo {
     };
     std::coroutine_handle<promise_type> h;
 };
-V mkgen(GenCo g, const char* name, int kind = 1);   // kind: as FuncInfo::gen
+V mkgen(GenCo g, const char* name, int kind = 1, int fn = 0);   // kind: as FuncInfo::gen
 bool gen_step(const V& it, const V& sent, V& exc, V& out, V& result);  // for `yield from`; exc: thrown into the generator
 V await_iter(const V& v);                          // the iterator that `await v` runs
 V agen_value(const V& v);                          // marks what an async generator yields itself

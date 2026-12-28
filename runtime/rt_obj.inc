@@ -61,7 +61,8 @@ static V bind_attr(const V& f, const V& self) {
 }
 
 // ---------- exceptions ----------
-static V mkexc(const V& cls, std::vector<V> args) { auto o = new InstObj; V r(o); o->cls = cls; o->payload = tuple(std::move(args)); return r; }
+struct ExcObj : InstObj { std::vector<TbEntry> tb; std::vector<TbEntry>* trace() override { return &tb; } };
+static V mkexc(const V& cls, std::vector<V> args) { auto o = new ExcObj; V r(o); o->cls = cls; o->payload = tuple(std::move(args)); return r; }
 static bool is_exc_inst(const V& v) { return v.is(K_INST) && v.as<InstObj>()->c()->is_exc; }
 static int ID_ctx, ID_cause;
 [[noreturn]] static void throw_exc(const V& e) { auto o = e.as<InstObj>(); const V& h = handled(); if (h.t == OBJ && h.o != e.o && !o->attrs.get(ID_ctx)) o->attrs.put(ID_ctx, h); throw PyExc(e); }
@@ -76,15 +77,28 @@ void raise_stmt(const V& e) {
 }
 void raise_from(const V& e0, const V& cause) { V e = e0.is(K_CLASS) ? callv(e0) : e0; if (!is_exc_inst(e)) raise(E_TypeError, "exceptions must derive from BaseException"); e.as<InstObj>()->attrs.put(ID_cause, cause.is(K_CLASS) ? callv(cause) : cause); throw_exc(e); }
 bool bare_raise(const V& e) { return bare_exc.t == OBJ && bare_exc.o == e.o; }
-void reraise() { V h = handled(); bare_exc = h; if (h.t != OBJ) raise(E_RuntimeError, "No active exception to reraise"); throw PyExc(h); }
+void reraise() { V h = handled(); bare_exc = h; if (h.t != OBJ) raise(E_RuntimeError, "No active exception to reraise"); throw PyExc(h, cur_line); }
 bool exc_match(const V& e, const V& s) {
     if (s.is(K_TUPLE)) { for (auto& x : T(s)) if (exc_match(e, x)) return true; return false; }
     if (!s.is(K_CLASS) || !s.as<ClassObj>()->is_exc) raise(E_TypeError, "catching classes that do not inherit from BaseException is not allowed");
-    return e.as<InstObj>()->c()->subof(s.as<ClassObj>());
+    bool r = e.as<InstObj>()->c()->subof(s.as<ClassObj>()); if (r) tb_on = false; return r;
 }
 void unbound(const char* n, bool local) { if (local) raise(E_UnboundLocalError, std::string("cannot access local variable '") + n + "' where it is not associated with a value"); raise(E_NameError, std::string("name '") + n + "' is not defined"); }
 void too_deep() { raise(E_RecursionError, "maximum recursion depth exceeded"); }
 
+// ---------- tracebacks ----------
+bool tb_on = false; static bool tb_skip = false; static std::vector<TbEntry> tb_now;     // from the innermost call outwards
+static std::vector<const char*>& function_names() { static std::vector<const char*> n{""}; return n; }
+int add_functions(std::initializer_list<const char*> names) { auto& n = function_names(); int k = (int)n.size(); n.insert(n.end(), names); return k; }
+static std::vector<TbEntry>* trace_of(const V& e) { return e.is(K_INST) ? e.as<InstObj>()->trace() : nullptr; }
+void tb_start(const V& e, bool again) {
+    static int id = intern("__traceback__"); auto t = trace_of(e); tb_now.clear();
+    if (t) { auto& at = e.as<InstObj>()->attrs; if (V* p = at.get(id)) { if (p->none()) t->clear(); at.erase(id); } tb_now.swap(*t); }
+    tb_on = true; tb_skip = again && !tb_now.empty();
+}
+void tb_add(int fn) { if (tb_skip) tb_skip = false; else if (fn && tb_now.size() < 100000) tb_now.push_back({cur_line, fn}); }
+const V& caught(const PyExc& e, int fn) { if (tb_on) { tb_add(fn); tb_on = false; if (auto t = trace_of(e.v)) t->swap(tb_now); } return e.v; }
+struct TbSaved { bool on, skip; std::vector<TbEntry> t; TbSaved() : on(tb_on), skip(tb_skip), t(std::move(tb_now)) { tb_on = false; tb_now.clear(); } ~TbSaved() { tb_on = on; tb_skip = skip; tb_now = std::move(t); } };   // around code that runs while an exception travels
 // ---------- calls ----------
 V Args::kwget(const char* name) const { if (!kw) return V(); int id = intern(name); for (auto& p : kw->v) if (p.first == id) return p.second; return V(); }
 V Args::opt(int i, const char* name) const { return i < n ? a[i] : kwget(name); }
@@ -145,7 +159,7 @@ static V obj_new(ClassObj* c, const Args& a) {                       // object._
         for (auto k : c->mro) for (auto& e : k->attrs.v) { if (std::find(seen.begin(), seen.end(), e.first) != seen.end()) continue; seen.push_back(e.first); V f = e.second; if (f.is(K_PROP)) f = f.as<PropObj>()->get; else if (f.is(K_STATICM) || f.is(K_CLASSM)) f = f.as<WrapObj>()->fn; if (f.is(K_FUNC) && f.as<FuncObj>()->attrs.get(abs)) m.push_back(name_str(e.first)); }
         if (!m.empty()) { std::sort(m.begin(), m.end()); std::string s; for (auto& x : m) s += (s.empty() ? "'" : ", '") + x + "'"; raise(E_TypeError, "Can't instantiate abstract class " + c->name + " without an implementation for abstract method" + (m.size() > 1 ? "s " : " ") + s); }
     }
-    auto o = new InstObj; V r(o); o->cls = V(c);
+    InstObj* o = c->is_exc ? new ExcObj : new InstObj; V r(o); o->cls = V(c);
     if (c->is_exc) exc_args(o, a);
     else if (c->native_scalar || c->native == K_STR || c->native == K_TUPLE || c->native == K_BYTES) { for (auto k : c->mro) if (k->builtin && k->ctor && k != C_object) { o->payload = k->ctor(a); break; } }
     else if (c->native == K_LIST) o->payload = list({}); else if (c->native == K_DICT) o->payload = dict(); else if (c->native == K_SET) { for (auto k : c->mro) if (k == C_frozenset) { o->payload = C_frozenset->ctor(a); return r; } o->payload = set_(); }
@@ -284,7 +298,7 @@ bool try_getattr(const V& o, int id, V& out) {
             if (id == cl) { out = i->cls; return true; }
             if (id == dc) { out = i->attrs.live(); return true; }
             if (c->is_exc && c->subof(E_UnicodeError.as<ClassObj>()) && T(i->payload).size() == 5) { static const int U[] = {intern("encoding"), intern("object"), intern("start"), intern("end"), intern("reason")}; for (int k = 0; k < 5; ++k) if (id == U[k]) { out = T(i->payload)[k]; return true; } }
-            if (c->is_exc) { if (id == ar) { out = i->payload; return true; } if (id == ID_cause || id == ID_ctx || id == tb) { out = V::Nil(); return true; } static int sup = intern("__suppress_context__"); if (id == sup) { out = V::Bool(i->attrs.get(ID_cause)); return true; } auto& a = T(i->payload); if (id == val && c->subof(E_StopIteration.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } static int code = intern("code"); if (id == code && c->subof(E_SystemExit.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } if (c->subof(E_OSError.as<ClassObj>()) && a.size() == 2) { static int en = intern("errno"), se = intern("strerror"); if (id == en) { out = a[0]; return true; } if (id == se) { out = a[1]; return true; } }
+            if (c->is_exc) { if (id == ar) { out = i->payload; return true; } if (id == tb) { out = traceback_of(o); return true; } if (id == ID_cause || id == ID_ctx) { out = V::Nil(); return true; } static int sup = intern("__suppress_context__"); if (id == sup) { out = V::Bool(i->attrs.get(ID_cause)); return true; } auto& a = T(i->payload); if (id == val && c->subof(E_StopIteration.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } static int code = intern("code"); if (id == code && c->subof(E_SystemExit.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } if (c->subof(E_OSError.as<ClassObj>()) && a.size() == 2) { static int en = intern("errno"), se = intern("strerror"); if (id == en) { out = a[0]; return true; } if (id == se) { out = a[1]; return true; } }
                 static int none_os[] = {intern("errno"), intern("strerror"), intern("filename"), intern("filename2")}, none_im[] = {intern("name"), intern("path")}, ms = intern("msg");
 #ifdef _WIN32
                 static int we = intern("winerror"); if (id == we && c->subof(E_OSError.as<ClassObj>())) { out = V::Nil(); return true; }
@@ -448,7 +462,7 @@ static void clear_weak(Obj* o) {
 void destroy(Obj* o) {
     if (o->kind == K_INST) {
         auto i = static_cast<InstObj*>(o); const V* f = i->cls.set() ? i->c()->core().del : nullptr;
-        if (f) { o->rc = 1; { V self(o); V g = *f; try { call_unbound(g, self); } catch (PyExc&) {} } if (--o->rc > 0) return; }
+        if (f) { o->rc = 1; { V self(o); V g = *f; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); try { call_unbound(g, self); } catch (PyExc&) { tb_on = false; } } if (--o->rc > 0) return; }
     }
     o->rc = 1 << 30; if (weak_n) clear_weak(o); delete o;
 }
@@ -511,11 +525,11 @@ std::vector<V> unpack_star(const V& v, int b, int a) {
 // ---------- generators ----------
 void throw_in(const V& e) { throw PyExc(e.is(K_CLASS) ? callv(e) : e); }
 struct GenObj : IterObj {
-    GenCo g; int kind; bool started = false, done = false, running = false, awaitable, awaited = false; V result = V::Nil(), exc; const char* name;
-    GenObj(GenCo c, const char* n, int k) : g(c), kind(k), awaitable(k == 2), name(n) { tname = k == 2 ? "coroutine" : "generator"; g.h.promise().sent = V::Nil(); }
+    GenCo g; int kind, fn; bool started = false, done = false, running = false, awaitable, awaited = false; V result = V::Nil(), exc; const char* name;
+    GenObj(GenCo c, const char* n, int k, int f) : g(c), kind(k), fn(f), awaitable(k == 2), name(n) { tname = k == 2 ? "coroutine" : "generator"; g.h.promise().sent = V::Nil(); }
     ~GenObj() override {
         if (kind == 2 && !started && !done) std::fprintf(stderr, "RuntimeWarning: coroutine '%s' was never awaited\n", name);
-        if (started && !done) { ++rc; try { close(); } catch (PyExc&) {} } g.h.destroy();
+        if (started && !done) { ++rc; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); try { close(); } catch (PyExc&) { tb_on = false; } } g.h.destroy();
     }
     const char* what() const { return kind == 2 ? "coroutine" : kind == 3 ? "async generator" : "generator"; }
     bool resume(V& out) {
@@ -524,7 +538,7 @@ struct GenObj : IterObj {
         if (done) { result = V::Nil(); if (kind == 2) { p.thrown = V(); raise(E_RuntimeError, "cannot reuse already awaited coroutine"); } if (p.thrown.set()) { V e = std::move(p.thrown); p.thrown = V(); throw_in(e); } return false; }
         if (!started && p.thrown.set()) { done = true; V e = std::move(p.thrown); p.thrown = V(); throw_in(e); }
         started = running = true;
-        { ExcBase b{std::move(cur_exc), exc_base}; exc_base = &b; cur_exc = std::move(exc); exc = V(); { Frame fr; g.h.resume(); } exc = std::move(cur_exc); cur_exc = std::move(b.exc); exc_base = b.up; }
+        { ExcBase b{std::move(cur_exc), exc_base}; exc_base = &b; cur_exc = std::move(exc); exc = V(); { Frame fr(fn); g.h.resume(); } exc = std::move(cur_exc); cur_exc = std::move(b.exc); exc_base = b.up; }
         running = false;
         if (g.h.done()) {
             done = true; exc = V();
@@ -544,7 +558,7 @@ struct GenObj : IterObj {
     void close() { if (done) return; if (!started) { done = true; return; } g.h.promise().thrown = callv(E_GeneratorExit); V o; bool y = false; try { y = resume(o); } catch (PyExc& e) { if (exc_match(e.v, E_GeneratorExit) || exc_match(e.v, E_StopIteration)) return; throw; } if (y) raise(E_RuntimeError, std::string(what()) + " ignored GeneratorExit"); }
 };
 static V agen_class;                               // async_generator of pylib/_asyncgen.py
-V mkgen(GenCo g, const char* n, int kind) { V r(new GenObj(g, n, kind)); return kind == 3 ? callv(agen_class, r, str(n)) : r; }
+V mkgen(GenCo g, const char* n, int kind, int fn) { V r(new GenObj(g, n, kind, fn)); return kind == 3 ? callv(agen_class, r, str(n)) : r; }
 static GenObj* as_gen(const V& v) { return v.is(K_ITER) ? dynamic_cast<GenObj*>(v.as<IterObj>()) : nullptr; }
 template <class F> static bool step_result(F f, V& out, V& res) {
     static int v = intern("value"); try { out = f(); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_StopIteration)) throw; res = getattr(e.v, v); return false; }

@@ -106,7 +106,7 @@ struct Writer {
     std::string flt(const V& x) { double d = x.f; if (std::isfinite(d)) return repr(x); if (!nan) raise(E_ValueError, "Out of range float values are not JSON compliant: " + repr(x)); return std::isnan(d) ? "NaN" : d > 0 ? "Infinity" : "-Infinity"; }
     struct Enter { Writer& w; bool on; Enter(Writer& x, const V& v) : w(x), on(!x.markers.none()) { if (on) { for (Obj* p : w.open) if (p == v.o) raise(E_ValueError, "Circular reference detected"); w.open.push_back(v.o); } if (w.open.size() > 5000 || ++w.deep > 5000) raise(E_RecursionError, "maximum recursion depth exceeded while encoding a JSON object"); } ~Enter() { if (on) w.open.pop_back(); --w.deep; } }; int deep = 0, level = 0;
     void value(const V& v0) {
-        const V& v = plain(v0);
+        const V& v = unwrapped(v0);
         switch (v.t) { case NONE: o += "null"; return; case BOOL: o += v.b ? "true" : "false"; return; case INT: o += std::to_string(v.i); return; case FLOAT: o += flt(v); return; default: break; }
         switch (v.kind()) {
             case K_STR: text(v); return; case K_BIG: o += repr(v); return;
@@ -114,7 +114,7 @@ struct Writer {
             case K_DICT: {
                 Enter e(*this, v0); if (!len(v0)) { o += "{}"; return; } o += '{'; ++level; bool first = true;
                 auto item = [&](const V& k0, const V& x) {
-                    const V& k = plain(k0); std::string t; bool isstr = false;
+                    const V& k = unwrapped(k0); std::string t; bool isstr = false;
                     if (k.is(K_STR)) isstr = true; else if (k.t == FLOAT) t = flt(k); else if (k.t == BOOL) t = k.b ? "true" : "false"; else if (k.none()) t = "null"; else if (k.t == INT || k.is(K_BIG)) t = repr(k);
                     else if (skip) return; else raise(E_TypeError, "keys must be str, int, float, bool or None, not " + to_str(getattr(type_of(k0), intern("__name__"))));
                     if (!first) o += isep; first = false; line(level); if (isstr) text(k); else text(str(t)); o += ksep; value(x);
@@ -136,15 +136,15 @@ Format& fmt_of(const V& v) { return *static_cast<Format*>(v.o); }
 V mod_accel() {
     V m = new_module("_accel", {});
     def(m, "json_scan", FN {                       // (text, index, strict, object_hook, pairs_hook, parse_float, parse_int, parse_constant, fail) -> (value, end), or the index where no value is
-        Reader r{plain(a[0]).as<StrObj>()->s, truth(a[2]), a[3], a[4], a[5], a[6], a[7], a[8]}; bool ascii = (int64_t)r.s.size() == len(a[0]); int64_t idx = integer(a[1]);
+        Reader r{unwrapped(a[0]).as<StrObj>()->s, truth(a[2]), a[3], a[4], a[5], a[6], a[7], a[8]}; bool ascii = (int64_t)r.s.size() == len(a[0]); int64_t idx = integer(a[1]);
         if (idx < 0) raise(E_ValueError, "idx cannot be negative"); size_t i = ascii ? (size_t)idx : offset(r.s, idx);
         try { V v = r.value(i); return tuple({v, V::Int(ascii ? (int64_t)i : r.index(i))}); } catch (Stop& e) { return V::Int(ascii ? (int64_t)e.at : r.index(e.at)); } });
-    def(m, "json_string", FN { Reader r{plain(a[0]).as<StrObj>()->s, truth(a[2]), V::Nil(), V::Nil(), V::Nil(), V::Nil(), V::Nil(), a[3]}; size_t i = offset(r.s, integer(a[1])); std::string t = r.text(i); return tuple({str(t), V::Int(r.index(i))}); });
-    def(m, "json_quote", FN { const V& s = plain(a[0]); if (!s.is(K_STR)) raise(E_TypeError, "first argument must be a string, not " + to_str(getattr(type_of(a[0]), intern("__name__")))); std::string o; quote(o, s.as<StrObj>()->s, truth(a[1])); return str(o); });
+    def(m, "json_string", FN { Reader r{unwrapped(a[0]).as<StrObj>()->s, truth(a[2]), V::Nil(), V::Nil(), V::Nil(), V::Nil(), V::Nil(), a[3]}; size_t i = offset(r.s, integer(a[1])); std::string t = r.text(i); return tuple({str(t), V::Int(r.index(i))}); });
+    def(m, "json_quote", FN { const V& s = unwrapped(a[0]); if (!s.is(K_STR)) raise(E_TypeError, "first argument must be a string, not " + to_str(getattr(type_of(a[0]), intern("__name__")))); std::string o; quote(o, s.as<StrObj>()->s, truth(a[1])); return str(o); });
     def(m, "json_write", FN { Writer w{a[1], a[2], a[3], data(a[4]), data(a[5]), truth(a[6]), truth(a[7]), truth(a[8]), (int)integer(a[9]), a[10]}; w.value(a[0]); return str(w.o); });
     def(m, "struct_format", FN { auto f = new Format; V r(f); f->big = truth(a[0]); f->total = integer(a[2]); for (auto& x : to_vec(a[1])) { auto t = to_vec(x); f->f.push_back({data(t[0])[0], integer(t[1]), integer(t[2])}); } return r; });
     def(m, "struct_unpack", FN {                   // (format, data, offset)
-        auto& f = fmt_of(a[0]); const V& b = plain(a[1]); std::string copy; const std::string* s; if (b.is(K_BYTES)) s = &b.as<BytesObj>()->s; else { copy = data(a[1]); s = &copy; }
+        auto& f = fmt_of(a[0]); const V& b = unwrapped(a[1]); std::string copy; const std::string* s; if (b.is(K_BYTES)) s = &b.as<BytesObj>()->s; else { copy = data(a[1]); s = &copy; }
         int64_t at = integer(a[2]); std::vector<V> o; o.reserve(f.f.size()); if (at < 0 || at + f.total > (int64_t)s->size()) raise(E_ValueError, "buffer too small"); auto p = (const unsigned char*)s->data() + at;
         for (auto& x : f.f) {
             auto q = p + x.off; if (x.c == 's' || x.c == 'c') { o.push_back(bytes(std::string((const char*)q, x.size))); continue; }

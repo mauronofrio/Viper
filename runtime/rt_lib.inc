@@ -373,7 +373,7 @@ static NF object_method(int id) {
         d("__eq__", FN { return is_same(a[0], a[1]) ? V::Bool(true) : NotImplemented; }); d("__ne__", FN { return is_same(a[0], a[1]) ? V::Bool(false) : NotImplemented; }); d("__hash__", FN { return V::Int((int64_t)((uintptr_t)a[0].o >> 4)); });
         d("__repr__", FN { if (a[0].is(K_INST)) { auto i = a[0].as<InstObj>(); if (i->c()->is_exc) return str(i->c()->name + "(" + join_repr(T(i->payload)) + ")"); if (i->payload.set()) return str(repr(i->payload)); return str("<" + (i->c()->module.set() ? to_str(i->c()->module) : std::string("__main__")) + "." + i->c()->name + " object at " + addr(a[0]) + ">"); } return str(repr(a[0])); });
         d("__str__", FN { if (a[0].is(K_INST) && a[0].as<InstObj>()->c()->is_exc) { auto& v = T(a[0].as<InstObj>()->payload); return str(v.empty() ? "" : v.size() == 1 ? to_str(v[0]) : repr(a[0].as<InstObj>()->payload)); } return str(repr(a[0])); }); d("__format__", FN { return str(format(str(to_str(a[0])), S(a[1]))); });
-        d("__call__", FN { if (a[0].is(K_CLASS)) return instantiate(a[0].as<ClassObj>(), Args{a.a + 1, a.n - 1, a.kw}); raise(E_TypeError, "object is not callable"); }); d("with_traceback", FN { return a[0]; }); d("add_note", FN { static int nid = intern("__notes__"); if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "note must be a str, not '" + tname(a[1]) + "'"); auto& at = a[0].as<InstObj>()->attrs; V* l = at.get(nid); if (!l) { at.put(nid, list({a[1]})); } else L(*l).push_back(a[1]); return V::Nil(); });
+        d("__call__", FN { if (a[0].is(K_CLASS)) return instantiate(a[0].as<ClassObj>(), Args{a.a + 1, a.n - 1, a.kw}); raise(E_TypeError, "object is not callable"); }); d("with_traceback", FN { static int id = intern("__traceback__"); a[0].as<InstObj>()->attrs.put(id, a[1]); return a[0]; }); d("add_note", FN { static int nid = intern("__notes__"); if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "note must be a str, not '" + tname(a[1]) + "'"); auto& at = a[0].as<InstObj>()->attrs; V* l = at.get(nid); if (!l) { at.put(nid, list({a[1]})); } else L(*l).push_back(a[1]); return V::Nil(); });
         d("mro", FN { std::vector<V> v; for (auto k : a[0].as<ClassObj>()->mro) v.push_back(V(k)); return list(v); }); d("__subclasses__", FN { std::vector<V> v; for (auto k : ClassObj::all()) for (auto& b : k->bases) if (b.o == a[0].o) { v.push_back(V(k)); break; } return list(v); });
     }
     auto it = m->find(id); return it == m->end() ? nullptr : it->second;
@@ -381,7 +381,7 @@ static NF object_method(int id) {
 
 // ---------- native modules ----------
 static std::string exe_path();
-static std::string exc_text(const V& v);
+static std::string exc_text(const V& v); static void print_error(const V& e, std::vector<Obj*>& seen);
 static V agen_hooks[2] = {V::Nil(), V::Nil()};     // sys.set_asyncgen_hooks
 static V env_dict;                                // os.environ
 static void sync_env();                           // gives the changes of os.environ to child processes
@@ -431,7 +431,7 @@ static V mod_sys() {
     { V h = new_module("hash_info", {}); mset(h, "modulus", V::Int(((int64_t)1 << 61) - 1)); mset(h, "inf", V::Int(314159)); mset(h, "nan", V::Int(0)); mset(h, "imag", V::Int(1000003)); mset(h, "width", V::Int(64)); mset(m, "hash_info", h);
       V f = new_module("float_info", {}); mset(f, "max", V::Flt(DBL_MAX)); mset(f, "min", V::Flt(DBL_MIN)); mset(f, "epsilon", V::Flt(DBL_EPSILON)); mset(f, "dig", V::Int(15)); mset(f, "mant_dig", V::Int(53)); mset(f, "max_exp", V::Int(1024)); mset(f, "min_exp", V::Int(-1021)); mset(f, "radix", V::Int(2)); mset(m, "float_info", f);
       V g = new_module("flags", {}); for (auto n : {"bytes_warning", "debug", "dev_mode", "ignore_environment", "interactive", "optimize", "utf8_mode", "verbose", "warn_default_encoding", "inspect", "no_user_site", "no_site", "isolated", "safe_path", "quiet", "dont_write_bytecode", "hash_randomization"}) mset(g, n, V::Int(0)); mset(m, "flags", g);
-      V i = new_module("implementation", {}); mset(i, "name", str("viper")); mset(i, "cache_tag", V::Nil()); mset(m, "implementation", i); mset(m, "warnoptions", list({})); mfn(m, "excepthook", FN { std::fflush(stdout); std::fprintf(stderr, "Traceback (most recent call last):\n%s\n", exc_text(a[1]).c_str()); return V::Nil(); }); { V h = getattr(m, intern("excepthook")); mset(m, "__excepthook__", h); } mset(m, "executable", str(exe_path())); mset(m, "_xoptions", dict()); mset(m, "maxunicode", V::Int(0x10ffff)); mset(m, "prefix", str("")); mset(m, "stdlib_module_names", tuple({}));
+      V i = new_module("implementation", {}); mset(i, "name", str("viper")); mset(i, "cache_tag", V::Nil()); mset(m, "implementation", i); mset(m, "warnoptions", list({})); mfn(m, "excepthook", FN { std::fflush(stdout); std::vector<Obj*> seen; print_error(a[1], seen); return V::Nil(); }); { V h = getattr(m, intern("excepthook")); mset(m, "__excepthook__", h); } mset(m, "executable", str(exe_path())); mset(m, "_xoptions", dict()); mset(m, "maxunicode", V::Int(0x10ffff)); mset(m, "prefix", str("")); mset(m, "stdlib_module_names", tuple({}));
       NF u = FN { return str("utf-8"); }; mfn(m, "getfilesystemencoding", u); mfn(m, "getdefaultencoding", u); mfn(m, "getfilesystemencodeerrors", FN { return str("strict"); }); mfn(m, "audit", FN { return V::Nil(); }); mfn(m, "is_finalizing", FN { return V::Bool(false); }); } mset(m, "argv", py_argv); mset(m, "maxsize", V::Int(INT64_MAX)); mset(m, "stdout", py_stdout); mset(m, "stderr", py_stderr); mset(m, "stdin", py_stdin); mset(m, "version", str(std::to_string(py_ver[0]) + "." + std::to_string(py_ver[1]) + "." + std::to_string(py_ver[2]) + " (Viper) [C++]")); mset(m, "version_info", record("version_info", {{"major", V::Int(py_ver[0])}, {"minor", V::Int(py_ver[1])}, {"micro", V::Int(py_ver[2])}, {"releaselevel", str("final")}, {"serial", V::Int(0)}}));
 #ifdef _WIN32
     mfn(m, "getwindowsversion", FN {
@@ -458,7 +458,7 @@ static V mod_sys() {
     { V t = new_module("sys.int_info", {}); mset(t, "bits_per_digit", V::Int(30)); mset(t, "sizeof_digit", V::Int(4)); mset(t, "default_max_str_digits", V::Int(4300)); mset(t, "str_digits_check_threshold", V::Int(640)); mset(m, "int_info", t); }
     { NF none = FN { return V::Nil(); }; mfn(m, "gettrace", none); mfn(m, "getprofile", none); mfn(m, "settrace", none); mfn(m, "setprofile", none); } mfn(m, "getrefcount", FN { return V::Int(a[0].t == OBJ ? a[0].o->rc : 1); });
     mset(m, "exit", bi("exit")); mfn(m, "setrecursionlimit", FN { rec_limit = std::min<int64_t>(index_of(a[0]), 200000); return V::Nil(); }); mfn(m, "getrecursionlimit", FN { return V::Int(rec_limit); }); mfn(m, "getsizeof", FN { return V::Int(16 + (a[0].t == OBJ ? 48 : 0)); }); mfn(m, "intern", FN { return a[0]; });
-    mfn(m, "exc_info", FN { V h = handled(); if (h.t != OBJ) return tuple({V::Nil(), V::Nil(), V::Nil()}); return tuple({type_of(h), h, V::Nil()}); }); mfn(m, "exception", FN { V h = handled(); return h.t == OBJ ? h : V::Nil(); });
+    mfn(m, "exc_info", FN { V h = handled(); if (h.t != OBJ) return tuple({V::Nil(), V::Nil(), V::Nil()}); return tuple({type_of(h), h, traceback_of(h)}); }); mfn(m, "exception", FN { V h = handled(); return h.t == OBJ ? h : V::Nil(); });
     mfn(m, "get_asyncgen_hooks", FN { return tuple({agen_hooks[0], agen_hooks[1]}); }); mfn(m, "set_asyncgen_hooks", FN { V f = a.opt(0, "firstiter"), z = a.opt(1, "finalizer"); if (f.set()) agen_hooks[0] = f; if (z.set()) agen_hooks[1] = z; return V::Nil(); }); return m;
 }
 static int64_t civil(int64_t y, int m, int d) { y -= m <= 2; int64_t e = (y >= 0 ? y : y - 399) / 400; int64_t yoe = y - e * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1; return e * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468; }
@@ -688,7 +688,7 @@ static std::unordered_map<std::string, V (*)()>& natives() { static std::unorder
 void add_native(const char* n, V (*make)()) { natives()[n] = make; }
 void add_compiled(const char* n, const V& (*get)()) { compiled()[n] = get; }
 namespace ext {
-const V& plain(const V& v) { return uw(v); }
+const V& unwrapped(const V& v) { return uw(v); }
 std::string data(const V& v) { const V& x = uw(v); return x.is(K_STR) ? S(x) : x.is(K_BYTES) ? x.as<BytesObj>()->s : (raise(E_TypeError, "a bytes-like object is required, not '" + tname(v) + "'"), ""); }
 int64_t integer(const V& v) { return index_of(v); }
 double number(const V& v) { return num(v); }
@@ -744,17 +744,44 @@ void rt_init(int argc, char** argv) {
 #endif
     py_argv = list(av);
 }
+static const char* file_name(int line) { auto& f = file_names(); return line >> 20 < (int)f.size() ? f[line >> 20] : "?"; }
+V traceback_of(const V& e) {                       // objects with tb_frame, tb_lineno and tb_next
+    static V TB, FR, CO; if (!TB.set()) { V O(C_object); TB = V(mkcls("traceback", {O}, K_NONOBJ, nullptr)); FR = V(mkcls("frame", {O}, K_NONOBJ, nullptr)); CO = V(mkcls("code", {O}, K_NONOBJ, nullptr)); }
+    auto t = trace_of(e); V next = V::Nil(); if (!t) return next;
+    auto obj = [](const V& c, std::initializer_list<std::pair<const char*, V>> at) { auto o = new InstObj; V r(o); o->cls = c; for (auto& a : at) o->attrs.put(intern(a.first), a.second); return r; };
+    for (auto& x : *t) {
+        V code = obj(CO, {{"co_filename", str(file_name(x.line))}, {"co_name", str(function_names()[x.fn])}, {"co_qualname", str(function_names()[x.fn])}, {"co_firstlineno", V::Int(0)}, {"co_flags", V::Int(0)}});
+        V frame = obj(FR, {{"f_code", code}, {"f_lineno", V::Int(x.line & 0xFFFFF)}, {"f_globals", dict()}, {"f_locals", dict()}, {"f_builtins", dict()}, {"f_back", V::Nil()}, {"f_lasti", V::Int(-1)}});
+        next = obj(TB, {{"tb_frame", frame}, {"tb_lineno", V::Int(x.line & 0xFFFFF)}, {"tb_lasti", V::Int(-1)}, {"tb_next", next}});
+    }
+    return next;
+}
+static void print_error(const V& e, std::vector<Obj*>& seen) {      // as the interpreter does, but without the source lines
+    static int sup = intern("__suppress_context__"), ex = intern("exceptions"); auto o = e.as<InstObj>(); seen.push_back(o); auto fresh = [&](const V* p) { return p && p->is(K_INST) && std::find(seen.begin(), seen.end(), p->o) == seen.end(); };
+    const V *cause = o->attrs.get(ID_cause), *ctx = o->attrs.get(ID_ctx), *hide = o->attrs.get(sup);
+    if (fresh(cause)) { print_error(V(*cause), seen); std::fprintf(stderr, "\nThe above exception was the direct cause of the following exception:\n\n"); }
+    else if (!(hide ? truth(*hide) : cause != nullptr) && fresh(ctx)) { print_error(V(*ctx), seen); std::fprintf(stderr, "\nDuring handling of the above exception, another exception occurred:\n\n"); }
+    auto t = trace_of(e);
+    if (t && !t->empty()) {
+        std::fprintf(stderr, "Traceback (most recent call last):\n"); int same = 0; auto rep = [&] { if (same > 3) std::fprintf(stderr, "  [Previous line repeated %d more time%s]\n", same - 3, same == 4 ? "" : "s"); };
+        for (size_t i = t->size(); i--;) { auto& x = (*t)[i]; bool eq = i + 1 < t->size() && (*t)[i + 1].line == x.line && (*t)[i + 1].fn == x.fn; if (!eq) { rep(); same = 0; } if (++same <= 3) std::fprintf(stderr, "  File \"%s\", line %d, in %s\n", file_name(x.line), x.line & 0xFFFFF, function_names()[x.fn]); }
+        rep();
+    }
+    std::fprintf(stderr, "%s\n", exc_text(e).c_str());
+    static int nt = intern("__notes__"); if (const V* n = o->attrs.get(nt)) if (n->is(K_LIST)) for (auto& x : to_vec(*n)) std::fprintf(stderr, "%s\n", to_str(x).c_str());
+    V sub; static int sp = intern("split"); if (class_lookup(e, sp) && try_getattr(e, ex, sub) && sub.is(K_TUPLE)) { int k = 0; for (auto& x : to_vec(sub)) if (is_exc_inst(x)) { std::fprintf(stderr, "---------------- %d ----------------\n", ++k); print_error(x, seen); } }
+}
 static std::string exc_text(const V& v) { std::string n = v.as<InstObj>()->c()->name, s; try { s = to_str(v); } catch (PyExc&) { s = "<exception str() failed>"; } return s.empty() ? n : n + ": " + s; }
 static int body_guard(void (*body)(), const std::vector<const char*>& files) {
     int rc = 0; V v; int line = 0;
-    auto show = [&](const V& x, int l) { int f = l >> 20; std::fprintf(stderr, "Traceback (most recent call last):\n  File \"%s\", line %d\n%s\n", f < (int)files.size() ? files[f] : "?", l & 0xFFFFF, exc_text(x).c_str()); };
+    auto show = [&](const V& x, int) { std::vector<Obj*> seen; print_error(x, seen); }; (void)files;
     auto exits = [&](const V& x) { if (!exc_match(x, E_SystemExit)) return false; auto& a = T(x.as<InstObj>()->payload); if (a.empty() || a[0].none()) rc = 0; else if (is_int(a[0])) rc = (int)index_of(a[0]); else { std::fprintf(stderr, "%s\n", to_str(a[0]).c_str()); rc = 1; } return true; };
-    try { body(); } catch (PyExc& e) { v = e.v; line = e.line; }
+    try { body(); } catch (PyExc& e) { v = caught(e, 0); line = e.line; }
     if (v.set()) {
         std::fflush(stdout); rec_depth = 0; cur_exc = V();
         if (!exits(v)) {
             rc = 1; V sys = native_module("sys"), hook = getattr(sys, intern("excepthook"));
-            if (hook.is(K_NATIVE)) show(v, line); else try { callv(hook, type_of(v), v, V::Nil()); } catch (PyExc& e) { V w = e.v; int l = e.line; std::fflush(stdout); if (!exits(w)) { std::fprintf(stderr, "Error in sys.excepthook:\n"); show(w, l); std::fprintf(stderr, "\nOriginal exception was:\n"); show(v, line); } }
+            if (hook.is(K_NATIVE)) show(v, line); else try { callv(hook, type_of(v), v, traceback_of(v)); } catch (PyExc& e) { V w = caught(e, 0); int l = e.line; std::fflush(stdout); if (!exits(w)) { std::fprintf(stderr, "Error in sys.excepthook:\n"); show(w, l); std::fprintf(stderr, "\nOriginal exception was:\n"); show(v, line); } }
         }
     }
     std::fflush(stdout); std::fflush(stderr); return rc;
