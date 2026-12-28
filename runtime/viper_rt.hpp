@@ -148,7 +148,7 @@ struct AttrMap {                                   // small, insertion ordered
 };
 struct FuncInfo {
     const char* name; const int* names;            // positional params, then keyword-only
-    int npos; int nposonly; int nkw; bool vararg; bool kwarg; bool gen;
+    int npos; int nposonly; int nkw; bool vararg; bool kwarg; int gen;    // gen: 1 generator, 2 coroutine, 3 async generator
 };
 typedef std::function<V(const V*)> Body;
 struct FuncObj : Obj {
@@ -223,6 +223,7 @@ VP_EXC(X)
 [[noreturn]] void raise_from(const V& exc, const V& cause);
 [[noreturn]] void reraise();                       // bare `raise`
 bool exc_match(const V& exc, const V& spec);
+struct ExcBase { V exc; ExcBase* up; };
 struct ExcScope { V prev; explicit ExcScope(const V& e); ~ExcScope(); };
 [[noreturn]] void unbound(const char* n, bool local);
 inline const V& ck(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound(n, true); return v; }
@@ -243,7 +244,7 @@ extern std::atomic<bool> lock_wanted;
 void lock_yield();
 inline void tick() { if (__builtin_expect(lock_wanted.load(std::memory_order_relaxed), 0)) lock_yield(); }
 struct Unlocked {                                  // no V may be created, copied or destroyed while one is alive
-    bool on; int line; int64_t depth; ExcScope* top; V exc;
+    bool on; int line; int64_t depth; ExcBase* top; V exc;
     Unlocked(); ~Unlocked();                       // keeps errno and GetLastError()
 };
 struct Importing { Importing(); ~Importing(); };   // no switch in tick(): others would see half a module
@@ -380,6 +381,7 @@ void delattr(const V& o, int id);
 V iter(const V& v);
 bool iter_next(const V& it, V& out);
 std::vector<V> to_vec(const V& v);
+std::vector<V> star_vec(const V& v);               // for [*v]
 V call(const V& f, const Args& a);
 bool str_next(const V& s, int64_t& byte, V& out);   // next character
 struct ForIter {
@@ -447,6 +449,8 @@ V map_rest(const V& m, std::initializer_list<V> keys);
 void merge_dict(const V& d, const V& src);
 
 // ---------- generators ----------
+struct Inner { const V& v; V* exc; };              // a value on its way out of an inner iterator
+[[noreturn]] void throw_in(const V& e);            // e: exception instance or class
 struct GenCo {
     struct promise_type {
         V cur, sent, thrown, ret; std::exception_ptr ex;
@@ -462,16 +466,25 @@ struct GenCo {
             bool await_ready() noexcept { return false; }
             void await_suspend(std::coroutine_handle<>) noexcept {}
             V await_resume() {
-                if (p->thrown.set()) { V e = std::move(p->thrown); p->thrown = V(); throw PyExc(e); }
+                if (p->thrown.set()) { V e = std::move(p->thrown); p->thrown = V(); throw_in(e); }
                 V s = p->sent; p->sent = V::Nil(); return s;
             }
         };
         Y yield_value(const V& v) { cur = v; return Y{this}; }
+        struct D : Y {                             // inside `yield from` and `await` the inner iterator gets the exception
+            V* exc;
+            V await_resume() { if (this->p->thrown.set()) { *exc = std::move(this->p->thrown); this->p->thrown = V(); return V::Nil(); } return Y::await_resume(); }
+        };
+        D yield_value(const Inner& x) { cur = x.v; return D{{this}, x.exc}; }
     };
     std::coroutine_handle<promise_type> h;
 };
-V mkgen(GenCo g, const char* name);
-bool gen_step(const V& it, const V& sent, V& out, V& result);  // for `yield from`
+V mkgen(GenCo g, const char* name, int kind = 1);   // kind: as FuncInfo::gen
+bool gen_step(const V& it, const V& sent, V& exc, V& out, V& result);  // for `yield from`; exc: thrown into the generator
+V await_iter(const V& v);                          // the iterator that `await v` runs
+V agen_value(const V& v);                          // marks what an async generator yields itself
+V async_iter(const V& v); V async_next(const V& it);   // `async for`
+V async_enter(const V& cm); V async_exit(const V& cm, const V& t, const V& v);   // `async with`
 
 void rt_init(int argc, char** argv);
 int run_main(int argc, char** argv, void (*body)());

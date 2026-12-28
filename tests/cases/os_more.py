@@ -1,0 +1,15 @@
+import os, errno, signal, subprocess, sys, time
+print(os.strerror(errno.ENOENT), os.getppid() > 0, os.EX_OK, os.getcwdb() == os.fsencode(os.getcwd()), isinstance(os.environ, os.MutableMapping))
+os.environ["VZ"] = "1"; os.unsetenv("VZ"); os.renames("nofile", "x") if os.path.exists("nofile") else None
+os.makedirs("ra/rb"); open("ra/rb/f", "w").close(); os.renames("ra/rb/f", "rc/rd/g"); print(os.path.exists("ra"), os.path.exists("rc/rd/g"))
+fd = os.open("rc/rd/g", os.O_RDWR); d = os.dup2(fd, 40); print(d); os.write(40, b"xy"); os.close(40); os.close(fd); print(os.path.getsize("rc/rd/g"))
+try: os.closerange(500, 505)
+except OSError: print("no")
+r, w = os.pipe(); print(os.get_inheritable(r)); os.set_inheritable(r, True); print(os.get_inheritable(r)); os.close(r); os.close(w)
+if sys.argv[1:] == ["sleep"]: time.sleep(30)
+me = [sys.executable] + ([__file__] if "python" in sys.executable.lower() else [])
+p = subprocess.Popen(["cmd", "/c", "pause"] if os.name == "nt" else ["sleep", "30"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL); os.kill(p.pid, signal.SIGTERM); print(p.wait())
+try: os.kill(2 ** 22 + 1, signal.SIGTERM)
+except OSError as e: print("no process")
+old = os.umask(0o22); print(isinstance(old, int)); os.umask(old); print(isinstance(os.getlogin(), str), os.waitstatus_to_exitcode(256) if os.name != "nt" else os.waitstatus_to_exitcode(256))
+print(isinstance(time.thread_time(), float), time.monotonic_ns() > 0, time.thread_time_ns() >= 0)

@@ -27,12 +27,18 @@ def isbuiltin(object): return isroutine(object) and not isfunction(object) and n
 def isroutine(object): return isinstance(object, (_Function, types.BuiltinFunctionType, _Method))
 def ismethoddescriptor(object): return False
 def isgenerator(object): return isinstance(object, types.GeneratorType)
-def iscoroutine(object): return False
-def isawaitable(object): return hasattr(type(object), "__await__")
-def isasyncgen(object): return False
-def iscoroutinefunction(obj): return False
-def isasyncgenfunction(obj): return False
-def markcoroutinefunction(func): return func
+def iscoroutine(object): return isinstance(object, types.CoroutineType)
+def isawaitable(object): return iscoroutine(object) or _viper.is_awaitable(object) or hasattr(type(object), "__await__")
+def isasyncgen(object): return isinstance(object, types.AsyncGeneratorType)
+def iscoroutinefunction(obj): return _kind(obj) == 2 or getattr(getattr(obj, "__func__", obj), "_is_coroutine_mark", False) is True
+def isasyncgenfunction(obj): return _kind(obj) == 3
+
+
+def markcoroutinefunction(func):
+    getattr(func, "__func__", func)._is_coroutine_mark = True
+    return func
+
+
 def istraceback(object): return False
 def isframe(object): return False
 def iscode(object): return False
@@ -42,12 +48,16 @@ def isdatadescriptor(object):
     return not isclass(object) and not isroutine(object) and (isinstance(object, property) or hasattr(type(object), "__set__") or hasattr(type(object), "__delete__"))
 
 
-def isgeneratorfunction(obj):
+def _kind(obj):
+    """0 plain function or something else, 1 generator, 2 coroutine, 3 asynchronous generator."""
     while isinstance(obj, _partial):
         obj = obj.func
     if ismethod(obj):
         obj = obj.__func__
-    return isfunction(obj) and _viper.func_info(obj)[6]
+    return _viper.func_info(obj)[6] if isfunction(obj) else 0
+
+
+def isgeneratorfunction(obj): return _kind(obj) == 1
 
 
 def isabstract(object): return isclass(object) and bool(_abstract(object))

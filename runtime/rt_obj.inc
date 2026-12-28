@@ -5,9 +5,11 @@ VP_EXC(X)
 V NotImplemented, EllipsisV;
 int cur_line = 0; int64_t rec_depth = 0, rec_limit = 1000;
 static std::unordered_map<std::string, V>& builtins() { static auto* m = new std::unordered_map<std::string, V>(); return *m; }
-static ClassObj *C_object, *C_type, *C_int, *C_float, *C_bool, *C_str, *C_bytes, *C_bytearray, *C_list, *C_tuple, *C_dict, *C_set, *C_frozenset, *C_range, *C_slice, *C_none, *C_func, *C_native, *C_method, *C_prop, *C_static, *C_classm, *C_super, *C_module, *C_iter, *C_gen, *C_file, *C_notimpl, *C_ellipsis, *C_mem, *C_view[3];
+static ClassObj *C_object, *C_type, *C_int, *C_float, *C_bool, *C_str, *C_bytes, *C_bytearray, *C_list, *C_tuple, *C_dict, *C_set, *C_frozenset, *C_range, *C_slice, *C_none, *C_func, *C_native, *C_method, *C_prop, *C_static, *C_classm, *C_super, *C_module, *C_iter, *C_gen, *C_coro, *C_file, *C_notimpl, *C_ellipsis, *C_mem, *C_view[3];
 int64_t class_ver = 0;
-static ExcScope* exc_top = nullptr; static V cur_exc;
+static V cur_exc;                                  // the exception being handled here
+static ExcBase* exc_base = nullptr;                // and by the callers of the running generators
+static const V& handled() { if (cur_exc.t == OBJ) return cur_exc; for (auto b = exc_base; b; b = b->up) if (b->exc.t == OBJ) return b->exc; return cur_exc; }
 ExcScope::ExcScope(const V& e) : prev(cur_exc) { cur_exc = e; }
 ExcScope::~ExcScope() { cur_exc = prev; }
 
@@ -16,7 +18,7 @@ static ClassObj* class_of(const V& v) {
     switch (v.kind()) {
         case K_STR: return C_str; case K_BIG: return C_int; case K_BYTES: return v.as<BytesObj>()->mut ? C_bytearray : C_bytes; case K_LIST: return C_list; case K_TUPLE: return C_tuple; case K_DICT: return C_dict;
         case K_SET: return v.as<SetObj>()->frozen ? C_frozenset : C_set; case K_RANGE: return C_range; case K_SLICE: return C_slice; case K_FUNC: return C_func; case K_NATIVE: return C_native; case K_BOUND: return C_method;
-        case K_CLASS: return v.as<ClassObj>()->meta.set() ? v.as<ClassObj>()->meta.as<ClassObj>() : C_type; case K_INST: return v.as<InstObj>()->c(); case K_ITER: return std::strcmp(v.as<IterObj>()->tname, "generator") ? C_iter : C_gen;
+        case K_CLASS: return v.as<ClassObj>()->meta.set() ? v.as<ClassObj>()->meta.as<ClassObj>() : C_type; case K_INST: return v.as<InstObj>()->c(); case K_ITER: { const char* n = v.as<IterObj>()->tname; return !std::strcmp(n, "generator") ? C_gen : !std::strcmp(n, "coroutine") ? C_coro : C_iter; }
         case K_MODULE: return C_module; case K_PROP: return C_prop; case K_STATICM: return C_static; case K_CLASSM: return C_classm; case K_SUPER: return C_super; case K_NOTIMPL: return C_notimpl; case K_ELLIPSIS: return C_ellipsis; case K_FILE: return C_file; case K_MEM: return C_mem; case K_VIEW: return C_view[v.as<ViewObj>()->what];
         default: return C_object;
     }
@@ -61,7 +63,7 @@ static V bind_attr(const V& f, const V& self) {
 static V mkexc(const V& cls, std::vector<V> args) { auto o = new InstObj; V r(o); o->cls = cls; o->payload = tuple(std::move(args)); return r; }
 static bool is_exc_inst(const V& v) { return v.is(K_INST) && v.as<InstObj>()->c()->is_exc; }
 static int ID_ctx, ID_cause;
-[[noreturn]] static void throw_exc(const V& e) { auto o = e.as<InstObj>(); if (cur_exc.set() && !cur_exc.none() && cur_exc.o != e.o && !o->attrs.get(ID_ctx)) o->attrs.put(ID_ctx, cur_exc); throw PyExc(e); }
+[[noreturn]] static void throw_exc(const V& e) { auto o = e.as<InstObj>(); const V& h = handled(); if (h.t == OBJ && h.o != e.o && !o->attrs.get(ID_ctx)) o->attrs.put(ID_ctx, h); throw PyExc(e); }
 void raise(const V& cls, const std::string& msg) { throw_exc(mkexc(cls, {str(msg)})); }
 void raise_key(const V& k) { throw_exc(mkexc(E_KeyError, {k})); }
 void raise_stmt(const V& e) {
@@ -70,7 +72,7 @@ void raise_stmt(const V& e) {
     throw_exc(e);
 }
 void raise_from(const V& e0, const V& cause) { V e = e0.is(K_CLASS) ? callv(e0) : e0; if (!is_exc_inst(e)) raise(E_TypeError, "exceptions must derive from BaseException"); e.as<InstObj>()->attrs.put(ID_cause, cause.is(K_CLASS) ? callv(cause) : cause); throw_exc(e); }
-void reraise() { if (!cur_exc.set() || cur_exc.none()) raise(E_RuntimeError, "No active exception to reraise"); throw PyExc(cur_exc); }
+void reraise() { V h = handled(); if (h.t != OBJ) raise(E_RuntimeError, "No active exception to reraise"); throw PyExc(h); }
 bool exc_match(const V& e, const V& s) {
     if (s.is(K_TUPLE)) { for (auto& x : T(s)) if (exc_match(e, x)) return true; return false; }
     if (!s.is(K_CLASS) || !s.as<ClassObj>()->is_exc) raise(E_TypeError, "catching classes that do not inherit from BaseException is not allowed");
@@ -250,7 +252,7 @@ static bool class_attr(ClassObj* c, const V& self, int id, V& out) {
     if (id == md) { out = c->builtin ? str("builtins") : c->module.set() ? c->module : str("__main__"); return true; }
     if (id == cl) { out = type_of(self); return true; }
     if (id == doc) { out = V::Nil(); return true; }
-    Kind k = c->native; bool nm_ = !k && (c->subof(C_int) || c->subof(C_float)); if (c == C_gen || c == C_iter) k = K_ITER; auto& t = mtab[k]; if ((k || nm_) && id < (int)t.size() && t[id] && (!nm_ || num_has(c->subof(C_float), id))) { out = class_native(c, id, t[id]); return true; }
+    Kind k = c->native; bool nm_ = !k && (c->subof(C_int) || c->subof(C_float)); if (c == C_gen || c == C_iter || c == C_coro) k = K_ITER; auto& t = mtab[k]; if ((k || nm_) && id < (int)t.size() && t[id] && (!nm_ || num_has(c->subof(C_float), id))) { out = class_native(c, id, t[id]); return true; }
     static int mroi = intern("mro"), sub = intern("__subclasses__"), cli = intern("__call__");
     if (NF f = object_method(id)) { V n = class_native(C_object, id, f); out = (id == mroi || id == sub || id == cli) && c != C_type ? V(new BoundObj(self, n)) : n; return true; }
     return false;
@@ -265,6 +267,7 @@ static const V* module_getattr(const V& o, int id) {     // the module's own __g
     static int ga = intern("__getattr__"); if (name_str(id).rfind("__", 0) == 0) return nullptr;
     auto m = o.as<ModuleObj>(); auto it = m->ext.find(ga); return it != m->ext.end() && it->second->set() ? it->second : nullptr;
 }
+static bool gen_attr(const V& o, int id, V& out); static bool is_coro(const V& v);
 bool try_getattr(const V& o, int id, V& out) {
     static int cl = intern("__class__"), dc = intern("__dict__"), nm = intern("__name__"), qn = intern("__qualname__"), doc = intern("__doc__"), ga = intern("__getattr__"), ar = intern("args"), sf = intern("__self__"), fu = intern("__func__"), wr = intern("__wrapped__"), mod = intern("__module__"), tb = intern("__traceback__"), val = intern("value");
     switch (o.kind()) {
@@ -313,6 +316,7 @@ bool try_getattr(const V& o, int id, V& out) {
         case K_PROP: { static int st = intern("setter"), gt = intern("getter"), dl = intern("deleter"), fg = intern("fget"), fs = intern("fset"), fd = intern("fdel"); if (id == fg || id == fs || id == fd) { auto p = o.as<PropObj>(); out = id == fg ? p->get : id == fs ? p->set : p->del; if (!out.set()) out = V::Nil(); return true; } (void)st; (void)gt; (void)dl; break; }
         case K_STATICM: case K_CLASSM: if (id == fu || id == wr) { out = o.as<WrapObj>()->fn; return true; } break;
         case K_RANGE: case K_SLICE: { static int a = intern("start"), b = intern("stop"), s = intern("step"); if (id == a || id == b || id == s) { if (o.is(K_RANGE)) { auto r = o.as<RangeObj>(); out = V::Int(id == a ? r->a : id == b ? r->b : r->s); } else { auto r = o.as<SliceObj>(); out = id == a ? r->a : id == b ? r->b : r->s; } return true; } break; }
+        case K_ITER: if (gen_attr(o, id, out)) return true; if (is_coro(o)) { static int it = intern("__iter__"), nx = intern("__next__"); if (id == it || id == nx) return false; } break;
         default: if (is_num(o)) { static int re = intern("real"), im = intern("imag"), nu = intern("numerator"), de = intern("denominator"); if (id == re || (id == nu && o.t != FLOAT)) { out = pos(o); return true; } if (id == im) { out = V::Int(0); return true; } if (id == de && o.t != FLOAT) { out = V::Int(1); return true; } } break;
     }
     if (o.is(K_MODULE)) if (const V* f = module_getattr(o, id)) try { out = callv(*f, str(name_str(id))); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; return false; }
@@ -446,6 +450,7 @@ void destroy(Obj* o) {
 }
 
 // ---------- iteration ----------
+static bool is_coro(const V& v) { return v.is(K_ITER) && !std::strcmp(v.as<IterObj>()->tname, "coroutine"); }
 template <class F> struct FnIter : IterObj { F f; explicit FnIter(F g, const char* n) : f(std::move(g)) { tname = n; } bool next(V& o) override { return f(o); } };
 template <class F> static V mkiter(F f, const char* n = "iterator") { return V(new FnIter<F>(std::move(f), n)); }
 static V dict_iter(const V& d, int what) {
@@ -462,7 +467,7 @@ V iter(const V& v) {
         case K_RANGE: { int64_t i = 0; return mkiter([v, i](V& o) mutable { auto r = v.as<RangeObj>(); if (i >= r->n) return false; o = V::Int(r->a + i++ * r->s); return true; }, "range_iterator"); }
         case K_DICT: return dict_iter(v, 0); case K_VIEW: return dict_iter(v.as<ViewObj>()->d, v.as<ViewObj>()->what);
         case K_SET: { size_t i = 0; int64_t n = v.as<SetObj>()->used; return mkiter([v, i, n](V& o) mutable { auto s = v.as<SetObj>(); if (s->used != n) raise(E_RuntimeError, "Set changed size during iteration"); while (i < s->tab.size() && !s->tab[i].k.set()) ++i; if (i >= s->tab.size()) return false; o = s->tab[i++].k; return true; }, "set_iterator"); }
-        case K_ITER: return v; case K_FILE: return v; case K_MEM: return iter(mem_snap(v));
+        case K_ITER: if (is_coro(v)) break; return v; case K_FILE: return v; case K_MEM: return iter(mem_snap(v));
         case K_INST: case K_CLASS: {
             static int nid = intern("__next__"), gid = intern("__getitem__"); V r; if (user_dunder(v, "__iter__", r)) { if (r.is(K_ITER) || r.is(K_FILE) || class_lookup(r, nid)) return r; raise(E_TypeError, "iter() returned non-iterator of type '" + tname(r) + "'"); }
             const V& p = uw(v); if (&p != &v) return iter(p);
@@ -484,6 +489,9 @@ std::vector<V> to_vec(const V& v) {
     if (v.is(K_LIST)) return L(v); if (v.is(K_TUPLE)) return T(v);
     std::vector<V> r; ForIter it(v); V x; while (it.next(x)) r.push_back(x); return r;
 }
+std::vector<V> star_vec(const V& v) {
+    try { iter(v); } catch (PyExc& e) { if (exc_match(e.v, E_TypeError)) raise(E_TypeError, "Value after * must be an iterable, not " + tname(v)); throw; } return to_vec(v);
+}
 std::vector<V> unpack(const V& v, int n) {
     if (v.is(K_INST) || v.t != OBJ || v.is(K_CLASS)) { try { iter(v); } catch (PyExc& e) { if (exc_match(e.v, E_TypeError)) raise(E_TypeError, "cannot unpack non-iterable " + tname(v) + " object"); throw; } }
     std::vector<V> r; ForIter it(v); V x; while ((int)r.size() <= n && it.next(x)) r.push_back(x);
@@ -497,36 +505,90 @@ std::vector<V> unpack_star(const V& v, int b, int a) {
 }
 
 // ---------- generators ----------
+void throw_in(const V& e) { throw PyExc(e.is(K_CLASS) ? callv(e) : e); }
 struct GenObj : IterObj {
-    GenCo g; bool started = false, done = false, running = false; V result = V::Nil(); const char* name;
-    GenObj(GenCo c, const char* n) : g(c), name(n) { tname = "generator"; g.h.promise().sent = V::Nil(); }
-    ~GenObj() override { if (started && !done) { ++rc; try { close(); } catch (PyExc&) {} } g.h.destroy(); }
+    GenCo g; int kind; bool started = false, done = false, running = false, awaitable, awaited = false; V result = V::Nil(), exc; const char* name;
+    GenObj(GenCo c, const char* n, int k) : g(c), kind(k), awaitable(k == 2), name(n) { tname = k == 2 ? "coroutine" : "generator"; g.h.promise().sent = V::Nil(); }
+    ~GenObj() override {
+        if (kind == 2 && !started && !done) std::fprintf(stderr, "RuntimeWarning: coroutine '%s' was never awaited\n", name);
+        if (started && !done) { ++rc; try { close(); } catch (PyExc&) {} } g.h.destroy();
+    }
+    const char* what() const { return kind == 2 ? "coroutine" : kind == 3 ? "async generator" : "generator"; }
     bool resume(V& out) {
-        if (running) raise(E_ValueError, "generator already executing");
-        if (done) { result = V::Nil(); auto& t = g.h.promise().thrown; if (t.set()) { V e = t; t = V(); throw PyExc(e); } return false; }
+        if (running) raise(E_ValueError, std::string(kind == 2 ? "coroutine" : "generator") + " already executing");
         auto& p = g.h.promise();
-        if (!started && p.thrown.set()) { done = true; V e = p.thrown; p.thrown = V(); throw PyExc(e); }
-        started = running = true; V saved = cur_exc; { Frame fr; g.h.resume(); } cur_exc = saved; running = false;
+        if (done) { result = V::Nil(); if (kind == 2) { p.thrown = V(); raise(E_RuntimeError, "cannot reuse already awaited coroutine"); } if (p.thrown.set()) { V e = std::move(p.thrown); p.thrown = V(); throw_in(e); } return false; }
+        if (!started && p.thrown.set()) { done = true; V e = std::move(p.thrown); p.thrown = V(); throw_in(e); }
+        started = running = true;
+        { ExcBase b{std::move(cur_exc), exc_base}; exc_base = &b; cur_exc = std::move(exc); exc = V(); { Frame fr; g.h.resume(); } exc = std::move(cur_exc); cur_exc = std::move(b.exc); exc_base = b.up; }
+        running = false;
         if (g.h.done()) {
-            done = true;
-            if (p.ex) { auto ex = p.ex; p.ex = nullptr; try { std::rethrow_exception(ex); } catch (PyExc& e) { if (exc_match(e.v, E_StopIteration)) raise(E_RuntimeError, "generator raised StopIteration"); throw; } }
+            done = true; exc = V();
+            if (p.ex) {
+                auto ex = p.ex; p.ex = nullptr;
+                try { std::rethrow_exception(ex); }
+                catch (PyExc& e) { for (const V* t : {&E_StopIteration, kind == 3 ? &E_StopAsyncIteration : &E_StopIteration}) if (exc_match(e.v, *t)) raise_from(mkexc(E_RuntimeError, {str(std::string(what()) + " raised " + t->as<ClassObj>()->name)}), e.v); throw; }
+            }
             result = p.ret; return false;
         }
-        out = p.cur; return true;
+        out = p.cur; p.cur = V(); return true;
     }
     bool next(V& out) override { g.h.promise().sent = V::Nil(); return resume(out); }
-    V send(const V& v) { if (!started && !v.none()) raise(E_TypeError, "can't send non-None value to a just-started generator"); g.h.promise().sent = v; V o; if (!resume(o)) stop(); return o; }
-    V throw_(const V& e) { g.h.promise().thrown = e.is(K_CLASS) ? callv(e) : e; V o; if (!resume(o)) stop(); return o; }
+    V send(const V& v) { if (!started && !done && !v.none()) raise(E_TypeError, std::string("can't send non-None value to a just-started ") + what()); g.h.promise().sent = v; V o; if (!resume(o)) stop(); return o; }
+    V throw_(const V& e) { g.h.promise().thrown = e; V o; if (!resume(o)) stop(); return o; }
     [[noreturn]] void stop() { throw PyExc(mkexc(E_StopIteration, result.none() || !result.set() ? std::vector<V>{} : std::vector<V>{result})); }
-    void close() { if (done) return; if (!started) { done = true; return; } g.h.promise().thrown = callv(E_GeneratorExit); V o; bool y = false; try { y = resume(o); } catch (PyExc& e) { if (exc_match(e.v, E_GeneratorExit) || exc_match(e.v, E_StopIteration)) return; throw; } if (y) raise(E_RuntimeError, "generator ignored GeneratorExit"); }
+    void close() { if (done) return; if (!started) { done = true; return; } g.h.promise().thrown = callv(E_GeneratorExit); V o; bool y = false; try { y = resume(o); } catch (PyExc& e) { if (exc_match(e.v, E_GeneratorExit) || exc_match(e.v, E_StopIteration)) return; throw; } if (y) raise(E_RuntimeError, std::string(what()) + " ignored GeneratorExit"); }
 };
-V mkgen(GenCo g, const char* n) { return V(new GenObj(g, n)); }
+static V agen_class;                               // async_generator of pylib/_asyncgen.py
+V mkgen(GenCo g, const char* n, int kind) { V r(new GenObj(g, n, kind)); return kind == 3 ? callv(agen_class, r, str(n)) : r; }
 static GenObj* as_gen(const V& v) { return v.is(K_ITER) ? dynamic_cast<GenObj*>(v.as<IterObj>()) : nullptr; }
-bool gen_step(const V& it, const V& sent, V& out, V& res) {
-    if (auto g = as_gen(it)) { g->g.h.promise().sent = sent; if (g->resume(out)) return true; res = g->result; return false; }
-    res = V::Nil(); if (!sent.none()) { static int sid = intern("send"); try { out = callm(it, sid, sent); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_StopIteration)) throw; static int v = intern("value"); res = getattr(e.v, v); return false; } }
+template <class F> static bool step_result(F f, V& out, V& res) {
+    static int v = intern("value"); try { out = f(); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_StopIteration)) throw; res = getattr(e.v, v); return false; }
+}
+bool gen_step(const V& it, const V& sent, V& exc, V& out, V& res) {
+    auto g = as_gen(it);
+    if (exc.set()) {
+        V e = std::move(exc), m; exc = V(); static int cid = intern("close"), tid = intern("throw");
+        if (e.is(K_CLASS) ? e.as<ClassObj>()->subof(E_GeneratorExit.as<ClassObj>()) : exc_match(e, E_GeneratorExit)) { if (g) g->close(); else if (!it.is(K_ITER) && try_getattr(it, cid, m)) callv(m); throw_in(e); }
+        if (g) { g->g.h.promise().thrown = e; if (g->resume(out)) return true; res = g->result; return false; }
+        if (it.is(K_ITER) || !try_getattr(it, tid, m)) throw_in(e);
+        return step_result([&] { return callv(m, e); }, out, res);
+    }
+    if (g) { g->g.h.promise().sent = sent; if (g->resume(out)) return true; res = g->result; return false; }
+    res = V::Nil(); static int sid = intern("send"), nid = intern("__next__");
+    if (!sent.none()) return step_result([&] { return callm(it, sid, sent); }, out, res);
     if (it.is(K_ITER) || it.is(K_FILE)) return iter_next(it, out);
-    static int nid = intern("__next__"), v = intern("value"); try { out = callm(it, nid); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_StopIteration)) throw; res = getattr(e.v, v); return false; }
+    return step_result([&] { return callm(it, nid); }, out, res);
+}
+V await_iter(const V& v) {
+    if (auto g = as_gen(v)) if (g->awaitable) { if (g->kind == 2) { if (g->awaited && !g->done) raise(E_RuntimeError, "coroutine is being awaited already"); g->awaited = true; } return v; }
+    static int aw = intern("__await__"), nx = intern("__next__"); const V* f = v.is(K_INST) ? class_lookup(v, aw) : nullptr;
+    if (!f) raise(E_TypeError, "object " + tname(v) + " can't be used in 'await' expression");
+    V r = call_unbound(*f, v); if (is_coro(r)) raise(E_TypeError, "__await__() returned a coroutine");
+    if (!r.is(K_ITER) && !class_lookup(r, nx)) raise(E_TypeError, "__await__() returned non-iterator of type '" + tname(r) + "'"); return r;
+}
+struct AgenValue : Obj { V v; explicit AgenValue(const V& x) : Obj(K_ELLIPSIS), v(x) {} };
+V agen_value(const V& v) { return V(new AgenValue(v)); }
+static AgenValue* as_agen_value(const V& v) { return v.is(K_ELLIPSIS) ? dynamic_cast<AgenValue*>(v.o) : nullptr; }
+V async_iter(const V& v) {
+    static int ai = intern("__aiter__"), an = intern("__anext__"); const V* f = v.is(K_INST) ? class_lookup(v, ai) : nullptr;
+    if (!f) raise(E_TypeError, "'async for' requires an object with __aiter__ method, got " + tname(v)); V r = call_unbound(*f, v);
+    if (!r.is(K_INST) || !class_lookup(r, an)) raise(E_TypeError, "'async for' received an object from __aiter__ that does not implement __anext__: " + tname(r)); return r;
+}
+V async_next(const V& it) { static int an = intern("__anext__"); return callm(it, an); }
+static const V& async_cm(const V& cm, int id) {
+    const V* f = cm.is(K_INST) ? class_lookup(cm, id) : nullptr; static int en = intern("__aenter__");
+    if (!f) raise(E_TypeError, "'" + tname(cm) + "' object does not support the asynchronous context manager protocol" + (id == en ? "" : " (missed __aexit__ method)")); return *f;
+}
+V async_enter(const V& cm) { static int en = intern("__aenter__"), ex = intern("__aexit__"); V f = async_cm(cm, en); async_cm(cm, ex); return call_unbound(f, cm); }
+V async_exit(const V& cm, const V& t, const V& v) { static int ex = intern("__aexit__"); V f = async_cm(cm, ex); return call_unbound(f, cm, t, v, V::Nil()); }
+static bool gen_attr(const V& o, int id, V& out) {
+    static int nm = intern("__name__"), qn = intern("__qualname__"), aw = intern("__await__"); static const int run[] = {intern("gi_running"), intern("cr_running")}, frame[] = {intern("gi_frame"), intern("cr_frame")}, inner[] = {intern("gi_yieldfrom"), intern("cr_await")};
+    auto g = as_gen(o); if (!g) return false; int k = g->kind == 2;
+    if (id == nm || id == qn) { out = str(g->name); return true; }
+    if (id == run[k]) { out = V::Bool(g->running); return true; } if (id == frame[k]) { out = g->done ? V::Nil() : str("frame"); return true; } if (id == inner[k]) { out = V::Nil(); return true; }
+    if (id == aw && g->awaitable) { V self = o; out = V(new BoundObj(o, V(new NativeObj("__await__", [](const Args& a) -> V { return a[0]; })))); return true; }
+    return false;
 }
 // ---------- pattern matching helpers ----------
 bool is_seq(const V& v) { Kind k = uw(v).kind(); return k == K_LIST || k == K_TUPLE || k == K_RANGE; }

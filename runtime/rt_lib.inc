@@ -100,6 +100,14 @@ static V powmod(const V& b0, const V& e0, const V& m0) { Big b = to_big(b0), e =
     Big x = big_i(1); bdivmod(b, m, q, b); for (size_t i = 0, n = bbits(e); i < n; ++i) { if (e.d[i / 32] >> (i % 32) & 1) { bdivmod(bmul(x, b), m, q, r); x = r; } bdivmod(bmul(b, b), m, q, r); b = r; } bdivmod(x, m, q, r); return from_big(r); }
 static V prefixed(const V& v, int base, const char* p) { V i = is_int(v) ? pos(v) : V::Int(index_of(v)); std::string s = int_str(i, base); return str(s[0] == '-' ? "-" + std::string(p) + s.substr(1) : p + s); }
 #include "rt_codec.inc"
+#ifdef _WIN32
+[[noreturn]] static void win_err() {                // OSError for GetLastError()
+    DWORD e = GetLastError(); wchar_t* p = nullptr; DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, e, 0, (LPWSTR)&p, 0, nullptr);
+    std::wstring w(p ? p : L"Windows Error", p ? n : 13); if (p) LocalFree(p); while (!w.empty() && (w.back() <= L' ' || w.back() == L'.')) w.pop_back();
+    int c = e == ERROR_ACCESS_DENIED ? EACCES : e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_NO_ASSOCIATION ? ENOENT : EINVAL; throw_exc(callv(E_OSError, V::Int(c), str(pathstr(std::filesystem::path(w))), V::Nil(), V::Int((int64_t)e)));
+}
+static DWORD parent_pid() { DWORD r = 0, me = GetCurrentProcessId(); HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); PROCESSENTRY32 e; e.dwSize = sizeof e; for (int ok = Process32First(h, &e); ok; ok = Process32Next(h, &e)) if (e.th32ProcessID == me) { r = e.th32ParentProcessID; break; } CloseHandle(h); return r; }
+#endif
 [[noreturn]] static void fd_err() { int e = errno; throw_exc(callv(E_OSError, V::Int(e), str(std::strerror(e)))); }
 static V py_open(const Args& a) {
     bool by_fd = a[0].t == INT; std::string p = to_str(a[0]), m = "r"; V mv = a.opt(1, "mode"); if (mv.set()) m = S(mv); bool bin = m.find('b') != std::string::npos; std::string cm; for (char c : m) if (c != 'b' && c != 't') cm += c;
@@ -141,7 +149,7 @@ static void init_builtins() {
     builtins()["complex"] = V(mkcls("complex", {O}, K_NONOBJ, FN { raise(E_NotImplementedError, "complex numbers are not supported by Viper"); return V(); }));   // only usable in isinstance()
     C_mem = mkcls("memoryview", {O}, K_MEM, mem_new); builtins()["memoryview"] = V(C_mem);
     C_super = mkcls("super", {O}, K_SUPER, FN { a.need(2, 2, "super"); return super_(a[0], a[1]); });
-    C_none = mkcls("NoneType", {O}); C_func = mkcls("function", {O}); C_native = mkcls("builtin_function_or_method", {O}); C_method = mkcls("method", {O}); C_module = mkcls("module", {O}, K_MODULE, FN { a.need(1, 2, "module"); auto m = new ModuleObj; V r(m); m->name = S(a[0]); m->attrs.put(intern("__name__"), a[0]); V d = a.opt(1, "doc"); m->attrs.put(intern("__doc__"), d.set() ? d : V::Nil()); return r; }); C_iter = mkcls("iterator", {O}); C_gen = mkcls("generator", {O}); C_file = mkcls("TextIOWrapper", {O}); C_notimpl = mkcls("NotImplementedType", {O}); C_ellipsis = mkcls("ellipsis", {O});
+    C_none = mkcls("NoneType", {O}); C_func = mkcls("function", {O}); C_native = mkcls("builtin_function_or_method", {O}); C_method = mkcls("method", {O}); C_module = mkcls("module", {O}, K_MODULE, FN { a.need(1, 2, "module"); auto m = new ModuleObj; V r(m); m->name = S(a[0]); m->attrs.put(intern("__name__"), a[0]); V d = a.opt(1, "doc"); m->attrs.put(intern("__doc__"), d.set() ? d : V::Nil()); return r; }); C_iter = mkcls("iterator", {O}); C_gen = mkcls("generator", {O}); C_coro = mkcls("coroutine", {O}); C_file = mkcls("TextIOWrapper", {O}); C_notimpl = mkcls("NotImplementedType", {O}); C_ellipsis = mkcls("ellipsis", {O});
     C_view[0] = mkcls("dict_keys", {O}); C_view[1] = mkcls("dict_values", {O}); C_view[2] = mkcls("dict_items", {O});
     for (auto c : {C_object, C_type, C_int, C_float, C_bool, C_str, C_bytes, C_bytearray, C_list, C_tuple, C_dict, C_set, C_frozenset, C_range, C_slice, C_prop, C_static, C_classm, C_super}) builtins()[c->name] = V(c);
 #define X(n, p) { auto c = mkcls(#n, {builtins().count(#p) ? builtins()[#p] : O}); c->is_exc = true; E_##n = V(c); builtins()[#n] = E_##n; }
@@ -178,7 +186,8 @@ static void init_builtins() {
     def("hasattr", FN { a.need(2, 2, "hasattr"); V r; try { return V::Bool(try_getattr(a[0], id_of(a[1]), r)); } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; return V::Bool(false); } });
     def("setattr", FN { a.need(3, 3, "setattr"); setattr(a[0], id_of(a[1]), a[2]); return V::Nil(); }); def("delattr", FN { a.need(2, 2, "delattr"); delattr(a[0], id_of(a[1])); return V::Nil(); });
     def("iter", FN { a.need(1, 2, "iter"); if (a.n == 2) { V f = a[0], s = a[1]; return mkiter([f, s](V& o) { V x = callv(f); if (eq(x, s)) return false; o = x; return true; }, "callable_iterator"); } return iter(a[0]); });
-    def("next", FN { a.need(1, 2, "next"); V o; if (a[0].is(K_INST) && a.n == 1) { static int id = intern("__next__"); if (class_lookup(a[0], id)) return callm(a[0], id); } if (!a[0].is(K_ITER) && !a[0].is(K_FILE) && !a[0].is(K_INST)) raise(E_TypeError, "'" + tname(a[0]) + "' object is not an iterator"); if (iter_next(a[0], o)) return o; if (a.n > 1) return a[1]; if (auto g = as_gen(a[0])) g->stop(); throw_exc(mkexc(E_StopIteration, {})); });
+    def("aiter", FN { a.need(1, 1, "aiter"); static int ai = intern("__aiter__"), an = intern("__anext__"); if (!a[0].is(K_INST) || !class_lookup(a[0], ai)) raise(E_TypeError, "'" + tname(a[0]) + "' object is not an async iterable"); V r = callm(a[0], ai); if (!r.is(K_INST) || !class_lookup(r, an)) raise(E_TypeError, "aiter() returned not an async iterator of type '" + tname(r) + "'"); return r; });
+    def("next", FN { a.need(1, 2, "next"); if (is_coro(a[0])) raise(E_TypeError, "'coroutine' object is not an iterator"); V o; if (a[0].is(K_INST) && a.n == 1) { static int id = intern("__next__"); if (class_lookup(a[0], id)) return callm(a[0], id); } if (!a[0].is(K_ITER) && !a[0].is(K_FILE) && !a[0].is(K_INST)) raise(E_TypeError, "'" + tname(a[0]) + "' object is not an iterator"); if (iter_next(a[0], o)) return o; if (a.n > 1) return a[1]; if (auto g = as_gen(a[0])) g->stop(); throw_exc(mkexc(E_StopIteration, {})); });
     def("vars", FN { a.need(1, 1, "vars"); static int id = intern("__dict__"); return getattr(a[0], id); });
     def("__import__", dunder_import);
     def("dir", FN { a.need(0, 1, "dir"); if (!a.n) return list({}); /* names of the current scope are not tracked */ std::vector<std::string> n; auto addm = [&](AttrMap& m) { if (m.d.set()) for (auto& e : m.d.as<DictObj>()->es) if (e.k.is(K_STR)) n.push_back(S(e.k)); for (auto& e : m.v) n.push_back(name_str(e.first)); }; if (a[0].is(K_INST)) addm(a[0].as<InstObj>()->attrs); if (a[0].is(K_MODULE)) { addm(a[0].as<ModuleObj>()->attrs); for (auto& e : a[0].as<ModuleObj>()->ext) if (e.second->set()) n.push_back(name_str(e.first)); } else { ClassObj* c = a[0].is(K_CLASS) ? a[0].as<ClassObj>() : class_of(a[0]); for (auto k : c->mro) addm(k->attrs); } std::sort(n.begin(), n.end()); n.erase(std::unique(n.begin(), n.end()), n.end()); std::vector<V> r; for (auto& s : n) r.push_back(str(s)); return list(r); });
@@ -373,6 +382,7 @@ static NF object_method(int id) {
 // ---------- native modules ----------
 static std::string exe_path();
 static std::string exc_text(const V& v);
+static V agen_hooks[2] = {V::Nil(), V::Nil()};     // sys.set_asyncgen_hooks
 static V env_dict;                                // os.environ
 static void sync_env();                           // gives the changes of os.environ to child processes
 static V py_argv;
@@ -448,7 +458,8 @@ static V mod_sys() {
     { V t = new_module("sys.int_info", {}); mset(t, "bits_per_digit", V::Int(30)); mset(t, "sizeof_digit", V::Int(4)); mset(t, "default_max_str_digits", V::Int(4300)); mset(t, "str_digits_check_threshold", V::Int(640)); mset(m, "int_info", t); }
     { NF none = FN { return V::Nil(); }; mfn(m, "gettrace", none); mfn(m, "getprofile", none); mfn(m, "settrace", none); mfn(m, "setprofile", none); } mfn(m, "getrefcount", FN { return V::Int(a[0].t == OBJ ? a[0].o->rc : 1); });
     mset(m, "exit", bi("exit")); mfn(m, "setrecursionlimit", FN { rec_limit = std::min<int64_t>(index_of(a[0]), 200000); return V::Nil(); }); mfn(m, "getrecursionlimit", FN { return V::Int(rec_limit); }); mfn(m, "getsizeof", FN { return V::Int(16 + (a[0].t == OBJ ? 48 : 0)); }); mfn(m, "intern", FN { return a[0]; });
-    mfn(m, "exc_info", FN { if (!cur_exc.set() || cur_exc.none()) return tuple({V::Nil(), V::Nil(), V::Nil()}); return tuple({type_of(cur_exc), cur_exc, V::Nil()}); }); return m;
+    mfn(m, "exc_info", FN { V h = handled(); if (h.t != OBJ) return tuple({V::Nil(), V::Nil(), V::Nil()}); return tuple({type_of(h), h, V::Nil()}); }); mfn(m, "exception", FN { V h = handled(); return h.t == OBJ ? h : V::Nil(); });
+    mfn(m, "get_asyncgen_hooks", FN { return tuple({agen_hooks[0], agen_hooks[1]}); }); mfn(m, "set_asyncgen_hooks", FN { V f = a.opt(0, "firstiter"), z = a.opt(1, "finalizer"); if (f.set()) agen_hooks[0] = f; if (z.set()) agen_hooks[1] = z; return V::Nil(); }); return m;
 }
 static int64_t civil(int64_t y, int m, int d) { y -= m <= 2; int64_t e = (y >= 0 ? y : y - 399) / 400; int64_t yoe = y - e * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1; return e * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468; }
 static int64_t utc_off(const std::tm& t, std::time_t s) { return civil(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday) * 86400 + t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec - (int64_t)s; }
@@ -474,13 +485,15 @@ static V mod_viper() {                                                 // hooks 
     mfn(m, "func_info", FN {                                             // for inspect
         if (!a[0].is(K_FUNC)) raise(E_TypeError, "not a Python function"); auto f = a[0].as<FuncObj>(); auto fi = f->fi; int n = fi->npos + fi->nkw + fi->vararg + fi->kwarg;
         std::vector<V> names; for (int i = 0; i < n; ++i) names.push_back(name_val(fi->names[i])); V kd = dict(); for (size_t i = 0; i < f->kwdefs.size(); ++i) if (f->kwdefs[i].set()) kd.as<DictObj>()->put(names[fi->npos + i], f->kwdefs[i]);
-        return tuple({tuple(names), V::Int(fi->npos), V::Int(fi->nposonly), V::Int(fi->nkw), V::Bool(fi->vararg), V::Bool(fi->kwarg), V::Bool(fi->gen), tuple(f->defs), kd}); });
+        return tuple({tuple(names), V::Int(fi->npos), V::Int(fi->nposonly), V::Int(fi->nkw), V::Bool(fi->vararg), V::Bool(fi->kwarg), V::Int(fi->gen), tuple(f->defs), kd}); });
     mfn(m, "import_module", FN { V r = find_module(S(a[0])); return r.set() ? r : V::Nil(); });
     mfn(m, "resource", FN { auto i = resources().find(S(a[0])); return i == resources().end() ? V::Nil() : bytes(i->second); });
     mfn(m, "add_codec", FN { hooks()[S(a[0])] = Hook{a[2], a[3], S(a[1])}; return V::Nil(); });
     mfn(m, "enc_name", FN { std::string n = enc_canon(S(a[0])); return n.empty() ? V::Nil() : str(n); });
     mfn(m, "nobind", FN { if (a[0].is(K_FUNC)) a[0].as<FuncObj>()->nobind = true; return V::Nil(); });
     mfn(m, "weak_get", FN { auto w = static_cast<WeakObj*>(a[0].o); return w->target ? V(w->target) : V::Nil(); });
+    mfn(m, "set_asyncgen", FN { agen_class = a[0]; return V::Nil(); }); mfn(m, "is_agen_value", FN { return V::Bool(as_agen_value(a[0])); }); mfn(m, "agen_value", FN { return as_agen_value(a[0])->v; });
+    mfn(m, "mark_awaitable", FN { if (auto g = as_gen(a[0])) g->awaitable = true; return a[0]; }); mfn(m, "is_awaitable", FN { auto g = as_gen(a[0]); return V::Bool(g && g->awaitable); });
     mfn(m, "at_shutdown", FN { shutdown_fn = a[0]; return V::Nil(); }); mfn(m, "atexit", FN { atexit_fns.push_back(a[0]); return V::Nil(); });
     mfn(m, "float_bits", FN {
         double d = num(a[0]); int n = (int)index_of(a[1]); if (n == 8) { uint64_t u; std::memcpy(&u, &d, 8); return u >> 63 ? binop(ADD, V::Int((int64_t)(u & INT64_MAX)), binop(LSH, V::Int(1), V::Int(63))) : V::Int((int64_t)u); }
@@ -540,6 +553,12 @@ static V mod_hash() {
 static V mod_time() {
     V m = new_module("_time", {}); mfn(m, "time", FN { return V::Flt(std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count()); }); mfn(m, "time_ns", FN { return V::Int(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count()); });
     NF pc = FN { return V::Flt(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()); }; mfn(m, "perf_counter", pc); mfn(m, "monotonic", pc); mfn(m, "process_time", FN { return V::Flt((double)std::clock() / CLOCKS_PER_SEC); }); mfn(m, "perf_counter_ns", FN { return V::Int(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); });
+    mfn(m, "thread_time", FN {
+#ifdef _WIN32
+        FILETIME c, e, k, u; GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u); auto t = [](FILETIME f) { return ((uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime) * 1e-7; }; return V::Flt(t(k) + t(u)); });
+#else
+        timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return V::Flt(t.tv_sec + t.tv_nsec * 1e-9); });
+#endif
     mfn(m, "sleep", FN { std::fflush(stdout); double s = num(a[0]); if (s < 0) raise(E_ValueError, "sleep length must be non-negative"); { Unlocked u; std::this_thread::sleep_for(std::chrono::duration<double>(s)); } return V::Nil(); }); mfn(m, "strftime", FN { std::tm t = tm_of(a[1]); std::string f = S(a[0]); if (f.empty()) return str(""); std::vector<char> b(f.size() * 40 + 256); size_t n = std::strftime(b.data(), b.size(), f.c_str(), &t); return str(std::string(b.data(), n)); });
     mfn(m, "localtime", FN { std::time_t t = (std::time_t)std::floor(num(a[0])); std::tm* p = std::localtime(&t); if (!p) raise(E_OSError, "[Errno 22] Invalid argument"); return tm_tuple(*p, t); });
     mfn(m, "gmtime", FN { std::time_t t = (std::time_t)std::floor(num(a[0])); std::tm* p = std::gmtime(&t); if (!p) raise(E_OSError, "[Errno 22] Invalid argument"); return tm_tuple(*p, t); });
@@ -579,6 +598,20 @@ static V mod_os() {
     mfn(m, "listdir", FN { std::string p = a.n ? to_str(a[0]) : "."; std::error_code e; std::vector<V> r; fs::directory_iterator it(upath(p), e); if (e) fs_err(e, p); for (auto& x : it) r.push_back(str(pathstr(x.path().filename()))); return list(r); });
     NF rm = FN { std::error_code e; if (!fs::remove(upath(to_str(a[0])), e)) { if (!e) e = std::make_error_code(std::errc::no_such_file_or_directory); fs_err(e, to_str(a[0])); } return V::Nil(); }; mfn(m, "remove", rm); mfn(m, "unlink", rm); mfn(m, "rmdir", rm); mfn(m, "mkdir", FN { std::error_code e; if (!fs::create_directory(upath(to_str(a[0])), e)) { if (!e) e = std::make_error_code(std::errc::file_exists); fs_err(e, to_str(a[0])); } return V::Nil(); });
     mfn(m, "makedirs", FN { std::error_code e; V x = a.kwget("exist_ok"); if (!fs::create_directories(upath(to_str(a[0])), e) && !(x.set() && truth(x))) { if (!e) e = std::make_error_code(std::errc::file_exists); fs_err(e, to_str(a[0])); } return V::Nil(); }); mfn(m, "rename", FN { std::error_code e; fs::rename(upath(to_str(a[0])), upath(to_str(a[1])), e); if (e) fs_err(e, to_str(a[0])); return V::Nil(); }); mfn(m, "cpu_count", FN { return V::Int(std::thread::hardware_concurrency()); });
+    mfn(m, "strerror", FN { return str(std::strerror((int)index_of(a[0]))); }); mfn(m, "abort", FN { std::fflush(stdout); std::signal(SIGABRT, SIG_DFL); std::abort(); return V::Nil(); });
+    mfn(m, "umask", FN { return V::Int((int64_t)::umask((int)index_of(a[0]))); }); mfn(m, "fd_dup2", FN { int f = (int)index_of(a[0]), g = (int)index_of(a[1]); if (::dup2(f, g) < 0) fd_err(); return V::Int(g); });
+#ifdef _WIN32
+    mfn(m, "getppid", FN { return V::Int((int64_t)parent_pid()); }); mfn(m, "getlogin", FN { wchar_t b[257]; DWORD n = 257; if (!GetUserNameW(b, &n)) win_err(); return str(pathstr(std::filesystem::path(b))); });
+    mfn(m, "kill", FN { HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)index_of(a[0])); if (!h) win_err(); bool ok = TerminateProcess(h, (UINT)index_of(a[1])); DWORD e = GetLastError(); CloseHandle(h); if (!ok) { SetLastError(e); win_err(); } return V::Nil(); });
+    mfn(m, "get_inheritable", FN { DWORD f; HANDLE h = (HANDLE)_get_osfhandle((int)index_of(a[0])); if (h == INVALID_HANDLE_VALUE) fd_err(); if (!GetHandleInformation(h, &f)) win_err(); return V::Bool(f & HANDLE_FLAG_INHERIT); });
+    mfn(m, "set_inheritable", FN { HANDLE h = (HANDLE)_get_osfhandle((int)index_of(a[0])); if (h == INVALID_HANDLE_VALUE) fd_err(); if (!SetHandleInformation(h, HANDLE_FLAG_INHERIT, truth(a[1]) ? HANDLE_FLAG_INHERIT : 0)) win_err(); return V::Nil(); });
+    mfn(m, "startfile", FN { std::wstring p = upath(to_str(a[0])).wstring(), op = upath(to_str(a[1])).wstring(); typedef HINSTANCE(WINAPI * F)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, int); static F f = (F)(void*)GetProcAddress(LoadLibraryW(L"shell32.dll"), "ShellExecuteW"); if ((intptr_t)f(nullptr, op.empty() ? nullptr : op.c_str(), p.c_str(), nullptr, nullptr, SW_SHOWNORMAL) <= 32) win_err(); return V::Nil(); });
+#else
+    mfn(m, "getppid", FN { return V::Int((int64_t)::getppid()); }); mfn(m, "getlogin", FN { const char* n = ::getlogin(); if (!n) fd_err(); return str(n); });
+    mfn(m, "kill", FN { if (::kill((pid_t)index_of(a[0]), (int)index_of(a[1]))) fd_err(); return V::Nil(); });
+    mfn(m, "get_inheritable", FN { int f = fcntl((int)index_of(a[0]), F_GETFD); if (f < 0) fd_err(); return V::Bool(!(f & FD_CLOEXEC)); });
+    mfn(m, "set_inheritable", FN { if (fcntl((int)index_of(a[0]), F_SETFD, truth(a[1]) ? 0 : FD_CLOEXEC) < 0) fd_err(); return V::Nil(); });
+#endif
     // File descriptors
     mfn(m, "fd_open", FN {
         std::string p = to_str(a[0]); int fl = (int)index_of(a[1]), mode = (int)index_of(a[2]);

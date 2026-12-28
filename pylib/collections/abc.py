@@ -6,10 +6,18 @@ class _Sample:
     def method(self): pass
 
 
+async def _co(): pass
+
+
+_c = _co()
+_COROUTINE = type(_c)
+_c.close()
 _CALLABLE = (type(lambda: 0), type(len), type(_Sample().method), type)
 
 
 def _has(c, names):
+    if c is _COROUTINE:
+        return all(n in ("__await__", "send", "throw", "close", "__hash__") for n in names)
     for n in names:
         if n == "__call__":         # every class has it through its metaclass
             if not (issubclass(c, _CALLABLE) or any("__call__" in k.__dict__ for k in c.__mro__)):

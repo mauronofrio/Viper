@@ -23,9 +23,8 @@ NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_hash", "_re", "_vi
 EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} | {"__import__"}
-GROUPS = {"ExceptionGroup", "BaseExceptionGroup"}      # builtins written in pylib/_exceptiongroup.py
-UNSUPPORTED_BUILTINS = {"eval", "exec", "compile", "globals", "locals", "breakpoint",
-                        "aiter", "anext", "help"}
+GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen"}      # builtins written in pylib
+UNSUPPORTED_BUILTINS = {"eval", "exec", "compile", "globals", "locals", "breakpoint", "help"}
 OPS = {ast.Add: "ADD", ast.Sub: "SUB", ast.Mult: "MUL", ast.Div: "DIV", ast.FloorDiv: "FDIV", ast.Mod: "MOD",
        ast.Pow: "POW", ast.LShift: "LSH", ast.RShift: "RSH", ast.BitAnd: "AND", ast.BitOr: "OR",
        ast.BitXor: "XOR", ast.MatMult: "MATMUL"}
@@ -63,6 +62,7 @@ class Scope:
         self.params, self.deleted, self.cells = [], set(), set()
         self.free = {}              # (def scope, name) -> None, ordered
         self.is_gen = kind == "genexp"
+        self.kind_of_gen = 1        # as FuncInfo::gen: 1 generator, 2 coroutine, 3 async generator
         self.class_cell = False
 
     @property
@@ -101,7 +101,7 @@ class Analyzer(ast.NodeVisitor):
     def __init__(self, mod, comp):
         self.m, self.c, self.cls = mod, comp, None
         self.s = mod.scope = Scope("module", mod.tree, None, comp.uid())
-        for n in ("__name__", "__file__", "__doc__"):
+        for n in ("__name__", "__file__", "__doc__", "__package__"):
             self.s.bind(n)
         for st in mod.tree.body:
             self.visit(st)
@@ -172,6 +172,8 @@ class Analyzer(ast.NodeVisitor):
         self.func_args(n.args)
         self.store(self.mangle(n.name))
         s = self.enter("function", n)
+        if hasattr(n, "is_async"):
+            s.is_gen, s.kind_of_gen = True, 2
         self.prescan(n.body, s)
         self.params(n.args, s)
         for st in n.body:
@@ -189,9 +191,6 @@ class Analyzer(ast.NodeVisitor):
         self.params(n.args, s)
         self.visit(n.body)
         self.s = s.parent
-
-    def visit_AsyncFunctionDef(self, n):
-        self.c.err(self.m, n, "async/await is not supported yet")
 
     def visit_ClassDef(self, n):
         for e in n.decorator_list + n.bases + [k.value for k in n.keywords]:
@@ -211,7 +210,7 @@ class Analyzer(ast.NodeVisitor):
         s = self.enter("genexp" if isinstance(n, ast.GeneratorExp) else "comp", n)
         for i, g in enumerate(gens):
             if g.is_async:
-                self.c.err(self.m, n, "async comprehensions are not supported yet")
+                self.awaits(n)
             if i:
                 self.visit(g.iter)
             self.visit(g.target)
@@ -302,9 +301,23 @@ class Analyzer(ast.NodeVisitor):
 
     def visit_Yield(self, n):
         self.generic_visit(n)
-        self.s.owner.is_gen = True
+        s = self.s.owner
+        s.is_gen = True
+        if s.kind_of_gen == 2:
+            s.kind_of_gen = 3
+            self.c.asyncgen(self.m)
 
     visit_YieldFrom = visit_Yield
+
+    def awaits(self, n):
+        """`await` in a generator expression makes it asynchronous; elsewhere it needs `async def`."""
+        s = self.s.owner
+        if s.kind == "genexp":
+            if s.kind_of_gen == 1:
+                s.kind_of_gen = 3
+                self.c.asyncgen(self.m)
+        elif s.kind_of_gen == 1:
+            self.c.err(self.m, n, "'await' outside async function")
 
     def visit_If(self, n):
         if is_type_checking(n.test):
@@ -313,9 +326,11 @@ class Analyzer(ast.NodeVisitor):
         else:
             self.generic_visit(n)
 
-    def visit_AsyncFor(self, n): self.visit_AsyncFunctionDef(n)
-    def visit_AsyncWith(self, n): self.visit_AsyncFunctionDef(n)
-    def visit_Await(self, n): self.visit_AsyncFunctionDef(n)
+    def visit_Await(self, n):
+        self.awaits(n)
+        self.generic_visit(n)
+
+    visit_AsyncFor = visit_AsyncWith = visit_Await
 
 
 def is_type_checking(t):
@@ -438,14 +453,25 @@ if sys.platform == "win32":
     "click._compat": [("from ._winconsole import _get_windows_console_stream", "_get_windows_console_stream = lambda f, encoding, errors: None")],
     # It loads a second copy of html.parser to change it; here the program shares one, changed.
     "markdown.htmlparser": [("htmlparser = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(htmlparser)", "import html.parser as htmlparser")],
+    # Signal handlers in Python are not supported: Ctrl+C ends the program at once.
+    "asyncio.runners": [("signal.getsignal(signal.SIGINT) is signal.default_int_handler", "False")],
     "concurrent.futures": [("def __getattr__(name):", "from concurrent.futures.thread import ThreadPoolExecutor\n\n\ndef __getattr__(name):")],
     "threading": [("def main_thread():", "import _viper\n_viper.at_shutdown(_shutdown)\n\n\ndef main_thread():")],
     "logging": [("_srcfile = os.path.normcase(addLevelName.__code__.co_filename)", "_srcfile = None")],
 }
 
 
+class AsyncToDef(ast.NodeTransformer):
+    """`async def` becomes `def` with a mark, so that everything about functions holds for both."""
+    def visit_AsyncFunctionDef(self, n):
+        self.generic_visit(n)
+        new = ast.copy_location(ast.FunctionDef(**{x: getattr(n, x, None) for x in n._fields}), n)
+        new.is_async = True
+        return new
+
+
 class LibraryPrune(ast.NodeTransformer):
-    """Prepare library modules: drop code for other platforms and `__main__` blocks; stub async functions."""
+    """Prepare library modules: drop code for other platforms and `__main__` blocks."""
 
     def visit_If(self, n):
         self.generic_visit(n)
@@ -461,11 +487,6 @@ class LibraryPrune(ast.NodeTransformer):
             return n
         names = [t.id for s in n.body if isinstance(s, ast.Assign) for t in s.targets if isinstance(t, ast.Name)]
         return [n] + ast.parse("\n".join(f"{x} = {n.name}.{x}" for x in names)).body
-
-    def visit_AsyncFunctionDef(self, n):
-        body = ast.parse("raise NotImplementedError('async functions are not supported by Viper')").body
-        new = ast.FunctionDef(n.name, n.args, body, n.decorator_list, n.returns, type_params=[])
-        return ast.fix_missing_locations(ast.copy_location(new, n))
 
 
 class SixMoves(ast.NodeTransformer):
@@ -567,6 +588,7 @@ class Compiler:
                 src = src.replace(old, new) if isinstance(old, str) else old.sub(lambda m: new, src)
             src = REPLACED.get(name, src)
             mod = Module(name, path, src, is_pkg)
+            mod.tree = AsyncToDef().visit(mod.tree)
             if "six.moves" in src:
                 mod.tree = SixMoves().visit(mod.tree)
             if self.external_module(mod):
@@ -662,8 +684,8 @@ class Compiler:
         for n in nodes:
             if isinstance(n, ast.Name):
                 self.mention(n.id)
-                if n.id in GROUPS and mod.name != "_exceptiongroup":
-                    self.require("_exceptiongroup")
+                if n.id in GROUPS and mod.name != GROUPS[n.id]:
+                    self.require(GROUPS[n.id])
             elif isinstance(n, ast.Attribute):
                 self.mention(n.attr)
             elif isinstance(n, ast.Constant) and isinstance(n.value, str):
@@ -758,6 +780,12 @@ class Compiler:
         if top in ("_ctypes", "ctypes"):      # libraries try it and have an alternative
             return False
         return self.find(top) is not None or top in sys.stdlib_module_names or importlib.util.find_spec(top) is not None
+
+    def asyncgen(self, mod):
+        """Asynchronous generators need their class at run time."""
+        if mod.name != "_asyncgen" and "_asyncgen" not in self.preload:
+            self.preload.append("_asyncgen")
+            self.require("_asyncgen")
 
     def require(self, name):
         if name in NATIVE_MODULES and not any((b / f"{name}.py").is_file() for b in self.search):
@@ -915,7 +943,7 @@ class Compiler:
         d = resolve(scope, name, skip)
         if d is None:
             if name in self.mod.scope.bound:
-                if name in BUILTINS and name not in UNSUPPORTED_BUILTINS | GROUPS:
+                if name in BUILTINS and name not in UNSUPPORTED_BUILTINS | set(GROUPS):
                     self.builtins_used.add(name)      # the builtin is visible until the global is assigned
                     g = self.gvar(name)
                     return f"({g}.set() ? {g} : b_{name})"
@@ -929,7 +957,7 @@ class Compiler:
                     return f"unsupported({cstr(name)})"
                 raise CompileError(f"{self.mod.path}:{self.f.line}: builtin '{name}' is not supported")
             if name in GROUPS:
-                return self.tmp(f"getattr({self.modref('_exceptiongroup')}, {self.nid(name)})")
+                return self.tmp(f"getattr({self.modref(GROUPS[name])}, {self.nid(name)})")
             if name in BUILTINS:
                 self.builtins_used.add(name)
                 return f"b_{name}"
@@ -1125,7 +1153,7 @@ class Compiler:
             for e in elts:
                 if isinstance(e, ast.Starred):
                     x = f"x{self.uid()}"
-                    self.emit(f"{{ auto {x} = to_vec({self.expr(e.value)}); {v}.insert({v}.end(), {x}.begin(), {x}.end()); }}")
+                    self.emit(f"{{ auto {x} = star_vec({self.expr(e.value)}); {v}.insert({v}.end(), {x}.begin(), {x}.end()); }}")
                 else:
                     self.emit(f"{v}.push_back({self.expr(e)});")
             return v
@@ -1199,14 +1227,47 @@ class Compiler:
 
     def x_Yield(self, n):
         v = self.expr(n.value) if n.value else "Nil_"
-        return self.tmp(f"co_yield {v}")
+        return self.tmp(f"co_yield {self.own_value(v)}")
+
+    def own_value(self, v):
+        return f"agen_value({v})" if self.f.scope.kind_of_gen == 3 else v
 
     def x_YieldFrom(self, n):
-        it = self.tmp(f"iter({self.expr(n.value)})")
-        s, o, r = self.tmp("V::Nil()"), f"t{self.uid()}", f"t{self.uid()}"
-        self.emit(f"V {o}, {r};")
-        self.emit(f"while (gen_step({it}, {s}, {o}, {r})) {s} = co_yield {o};")
+        return self.delegate(f"iter({self.expr(n.value)})")
+
+    def x_Await(self, n):
+        return self.awaited(self.expr(n.value))
+
+    def awaited(self, v):
+        return self.delegate(f"await_iter({v})")
+
+    def delegate(self, it):
+        it = self.tmp(it)
+        s, o, r, e = self.tmp("V::Nil()"), f"t{self.uid()}", f"t{self.uid()}", f"e{self.uid()}"
+        self.emit(f"V {o}, {r}, {e};")
+        self.emit(f"while (gen_step({it}, {s}, {e}, {o}, {r})) {s} = co_yield Inner{{{o}, &{e}}};")
         return r
+
+    def async_loop(self, it, body):
+        """The loop of `async for`: body(x) emits the code for one item."""
+        x, end = f"x{self.uid()}", f"end{self.uid()}"
+        with self.block("for (;;)"):
+            self.emit(f"V {x}; bool {end} = false;")
+            with self.block("try"):
+                self.emit(f"{x} = {self.awaited(f'async_next({it})')};")
+            self.emit(f"catch (PyExc& e) {{ if (!exc_match(e.v, E_StopAsyncIteration)) throw; {end} = true; }}")
+            self.emit(f"if ({end}) break;")
+            body(x)
+
+    def s_AsyncFor(self, n):
+        it = self.tmp(f"async_iter({self.expr(n.iter)})")
+
+        def body(x):
+            sure = set(self.f.sure)
+            self.assign(n.target, x)
+            self.nested(n.body)
+            self.f.sure = sure
+        self.loop(n, lambda: self.async_loop(it, body))
 
     # calls
     def x_Call(self, n):
@@ -1263,10 +1324,14 @@ class Compiler:
         return b
 
     # comprehensions
+    def first_iter(self, n):
+        g = n.generators[0]
+        return f"async_iter({self.expr(g.iter)})" if g.is_async else self.expr(g.iter)
+
     def comp(self, n, init, add):
         s = self.mod.scopes[n]
         t = self.tmp(init)
-        first = self.tmp(self.expr(n.generators[0].iter))
+        first = self.tmp(self.first_iter(n))
         old = self.scope
         with self.block():
             self.declare(s)
@@ -1280,16 +1345,22 @@ class Compiler:
             body()
             return
         g = gens[i]
+
+        def one(x):
+            self.assign(g.target, x)
+            for c in g.ifs:
+                self.emit(f"if (!{self.cond(c)}) continue;")
+            self.comp_loops(gens, i + 1, None, body)
+        if g.is_async:
+            self.async_loop(it or self.tmp(f"async_iter({self.expr(g.iter)})"), one)
+            return
         it = it or self.tmp(self.expr(g.iter))
         f = f"it{self.uid()}"
         self.emit(f"ForIter {f}({it});")
         x = f"x{self.uid()}"
         self.emit(f"V {x};")
         with self.block(f"while ({f}.next({x}))"):
-            self.assign(g.target, x)
-            for c in g.ifs:
-                self.emit(f"if (!{self.cond(c)}) continue;")
-            self.comp_loops(gens, i + 1, None, body)
+            one(x)
 
     def x_ListComp(self, n):
         return self.comp(n, "list({})", lambda t: self.emit(f"{t}.as<ListObj>()->v.push_back({self.expr(n.elt)});"))
@@ -1304,14 +1375,14 @@ class Compiler:
         return self.comp(n, "dict()", add)
 
     def x_GeneratorExp(self, n):
-        first = self.tmp(f"iter({self.expr(n.generators[0].iter)})")
+        first = self.tmp(self.first_iter(n) if n.generators[0].is_async else f"iter({self.first_iter(n)})")
         s = self.mod.scopes[n]
 
         def body():
-            self.comp_loops(n.generators, 0, "p_iter", lambda: self.emit(f"co_yield {self.expr(n.elt)};"))
+            self.comp_loops(n.generators, 0, "p_iter", lambda: self.emit(f"co_yield {self.own_value(self.expr(n.elt))};"))
         self.function(s, "genexpr", ["p_iter"], body)
         free = [self.cell_ref(d, x) for d, x in s.free]
-        return self.tmp(f"mkgen(f{s.uid}_genexpr({self.cell_array(free)}, &{first}), \"genexpr\")")
+        return self.tmp(f"mkgen(f{s.uid}_genexpr({self.cell_array(free)}, &{first}), \"genexpr\", {s.kind_of_gen})")
 
     def cell_array(self, cells):
         if not cells:
@@ -1385,14 +1456,14 @@ class Compiler:
         # A plain array: GCC 15 miscompiles static std::vector members here
         self.infos.append(f"static const int fn_{s.uid}[] = {{{', '.join([self.nid(x) for x in names + [p.arg for p in (a.vararg, a.kwarg) if p]] + ['0'])}}};")
         self.infos.append(f"static const FuncInfo {info}{{{cstr(name)}, fn_{s.uid}, {len(pos)}, "
-                          f"{len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, {b(s.is_gen)}}};")
+                          f"{len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, {s.kind_of_gen if s.is_gen else 0}}};")
         cells = [self.cell_ref(d, x) for d, x in s.free]
         # s.params order: positional, keyword-only, *args, **kwargs = runtime slot order
         call = f"f{s.uid}_{cname(cpp)}({', '.join(cells + [f'a[{i}]' for i in range(len(params))])})"
         code = f"return {call};"
         if s.is_gen:
             arr = f"const Cell cs[] = {{{', '.join(cells)}}}; " if cells else ""
-            code = f"{arr}return mkgen(f{s.uid}_{cname(cpp)}({'cs' if cells else 'nullptr'}, a), {cstr(name)});"
+            code = f"{arr}return mkgen(f{s.uid}_{cname(cpp)}({'cs' if cells else 'nullptr'}, a), {cstr(name)}, {s.kind_of_gen});"
         return self.tmp(f"mkfunc(&{info}, [{', '.join(dict.fromkeys(cells))}](const V* a) -> V {{ {code} }}, "
                         f"{{{', '.join(defs)}}}, {{{', '.join(kwd)}}})")
 
@@ -1735,11 +1806,17 @@ class Compiler:
             with self.block("else"):
                 self.nested(n.orelse)
 
-    def s_With(self, n, i=0):
+    def s_AsyncWith(self, n):
+        self.s_With(n, 0, True)
+
+    def s_With(self, n, i=0, is_async=False):
         item = n.items[i]
         cm = self.tmp(self.expr(item.context_expr))
-        en = self.tmp(f"callm({cm}, {self.nid('__enter__')})")
+        en = self.awaited(f"async_enter({cm})") if is_async else self.tmp(f"callm({cm}, {self.nid('__enter__')})")
         ex = self.nid("__exit__")
+
+        def leave(t, v):
+            return self.awaited(f"async_exit({cm}, {t}, {v})") if is_async else f"callm({cm}, {ex}, {t}, {v}, Nil_)"
 
         def body():
             sure = set(self.f.sure)
@@ -1747,7 +1824,7 @@ class Compiler:
                 self.assign(item.optional_vars, en)
             if i + 1 < len(n.items):
                 with self.block():
-                    self.s_With(n, i + 1)
+                    self.s_With(n, i + 1, is_async)
             else:
                 self.stmts(n.body)
             self.f.sure = sure
@@ -1755,8 +1832,10 @@ class Compiler:
         def cleanup(k):
             with self.block(f"if (ex_{k}.set())"):
                 self.emit(f"ExcScope sc(ex_{k});")
-                self.emit(f"if (!truth(callm({cm}, {ex}, type_of(ex_{k}), ex_{k}, Nil_))) throw PyExc(ex_{k}, ln_{k});")
-            self.emit(f"else callm({cm}, {ex}, Nil_, Nil_, Nil_);")
+                self.emit(f"if (!truth({leave(f'type_of(ex_{k})', f'ex_{k}')})) throw PyExc(ex_{k}, ln_{k});")
+            with self.block("else"):
+                v = leave("Nil_", "Nil_")
+                self.emit(f"{v};" if not is_async else "")
         self.protected(body, cleanup)
 
     # ---- imports ----
@@ -1930,6 +2009,7 @@ class Compiler:
                     and not m.scopes[st].is_gen}
         self.f, self.scope = Fn(m.scope), m.scope
         self.emit(f"{self.gvar('__name__')} = {self.const(self.modname(m))};")
+        self.emit(f"{self.gvar('__package__')} = {self.const(None if m is self.main else m.package)};")
         self.emit(f"{self.gvar('__file__')} = {self.const(m.path.name)};")
         self.emit(f"{self.gvar('__doc__')} = {self.const(ast.get_docstring(m.tree))};")
         self.stmts(m.tree.body)

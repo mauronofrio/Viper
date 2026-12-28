@@ -1,0 +1,173 @@
+"""Asynchronous generators. The compiler loads this module when a program defines one or names anext().
+
+The generated code gives a plain generator that marks the values of the program's own `yield`,
+to tell them from what `await` passes to the event loop."""
+import sys
+
+import _viper
+
+
+class async_generator:
+    def __init__(self, g, name):
+        self._g, self.__name__, self.__qualname__ = g, name, name
+        self.ag_running = self._closed = self._hooked = False
+        self._finalizer = None
+
+    def _start(self):
+        if not self._hooked:
+            self._hooked = True
+            first, self._finalizer = sys.get_asyncgen_hooks()
+            if first is not None:
+                first(self)
+
+    def __aiter__(self): return self
+
+    def __anext__(self):
+        self._start()
+        return async_generator_asend(self, None)
+
+    def asend(self, value, /):
+        self._start()
+        return async_generator_asend(self, value)
+
+    def athrow(self, typ, val=None, tb=None, /):
+        self._start()
+        return async_generator_athrow(self, typ if val is None else val if isinstance(val, BaseException) else typ(val))
+
+    def aclose(self):
+        self._start()
+        return async_generator_athrow(self, None)
+
+    def __del__(self):
+        f, self._finalizer = self._finalizer, None
+        if f is not None and not self._closed and self._g.gi_running is False and self._g.gi_frame is not None:
+            f(self)
+
+    def __class_getitem__(cls, x): return cls
+    def __repr__(self): return f"<async_generator object {self.__name__} at 0x{id(self):016X}>"
+
+
+async_generator.__module__ = "builtins"
+
+
+class _Step:
+    """What asend() and the others return: awaiting it runs the generator up to its next own `yield`."""
+
+    def __init__(self, gen, value): self._gen, self._value, self._state = gen, value, 0      # 0 new, 1 running, 2 ended
+    def __await__(self): return self
+    def __iter__(self): return self
+    def __next__(self): return self.send(None)
+
+    def _end(self): self._state, self._gen.ag_running = 2, False
+
+    def _unwrap(self, step, arg):
+        gen = self._gen
+        try:
+            r = step(arg)
+        except StopIteration:
+            gen._closed = True
+            self._end()
+            raise StopAsyncIteration from None
+        except BaseException as e:
+            if isinstance(e, (StopAsyncIteration, GeneratorExit)):
+                gen._closed = True
+            self._end()
+            raise
+        if _viper.is_agen_value(r):
+            self._end()
+            raise StopIteration(_viper.agen_value(r))
+        return r
+
+    def close(self): self._state = 2
+
+
+class async_generator_asend(_Step):
+    def _begin(self):
+        if self._state == 2:
+            raise RuntimeError("cannot reuse already awaited __anext__()/asend()")
+        if self._state == 0:
+            if self._gen.ag_running:
+                self._state = 2
+                raise RuntimeError("anext(): asynchronous generator is already running")
+            self._state, self._gen.ag_running = 1, True
+            return True
+        return False
+
+    def send(self, arg, /):
+        if self._begin() and arg is None:
+            arg = self._value
+        if arg is not None and self._gen._g.gi_frame is None:
+            arg = None
+        return self._unwrap(self._gen._g.send, arg)
+
+    def throw(self, typ, val=None, tb=None, /):
+        self._begin()
+        return self._unwrap(self._gen._g.throw, typ if val is None else val)
+
+
+class async_generator_athrow(_Step):
+    def _begin(self):
+        """The first call throws the exception; False once that is done."""
+        gen = self._gen
+        name = "aclose()" if self._value is None else "athrow()"
+        if self._state == 2:
+            raise RuntimeError("cannot reuse already awaited aclose()/athrow()")
+        if self._state == 1:
+            return False
+        if gen.ag_running:
+            self._state = 2
+            raise RuntimeError(f"{name}: asynchronous generator is already running")
+        if gen._closed:
+            self._state = 2
+            raise StopIteration
+        self._state, gen.ag_running = 1, True
+        if self._value is None:
+            gen._closed = True
+        return True
+
+    def _run(self, step, arg):
+        if self._value is not None:
+            return self._unwrap(step, arg)
+        try:
+            r = step(arg)
+        except (StopIteration, StopAsyncIteration, GeneratorExit):
+            self._end()
+            raise StopIteration from None
+        except BaseException:
+            self._end()
+            raise
+        if _viper.is_agen_value(r):
+            self._end()
+            raise RuntimeError("async generator ignored GeneratorExit")
+        return r
+
+    def send(self, arg, /):
+        if self._begin():
+            if arg is not None:
+                self._end()
+                raise RuntimeError("can't send non-None value to a just-started coroutine")
+            return self._run(self._gen._g.throw, GeneratorExit() if self._value is None else self._value)
+        return self._run(self._gen._g.send, arg)
+
+    def throw(self, typ, val=None, tb=None, /):
+        self._begin()
+        return self._run(self._gen._g.throw, typ if val is None else val)
+
+
+_viper.set_asyncgen(async_generator)
+_none = object()
+
+
+def anext(it, default=_none, /):
+    f = getattr(type(it), "__anext__", None)
+    if f is None:
+        raise TypeError(f"'{type(it).__name__}' object is not an async iterator")
+    step = f(it)
+    return step if default is _none else _anext(step, default)
+
+
+async def _anext(step, default):
+    try:
+        return await step
+    except StopAsyncIteration:
+        return default

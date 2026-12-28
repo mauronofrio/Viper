@@ -1,5 +1,10 @@
-from _time import time, time_ns, monotonic, perf_counter, perf_counter_ns, process_time, sleep, timezone, altzone, daylight, tzname
+from _time import time, time_ns, monotonic, perf_counter, perf_counter_ns, process_time, thread_time, sleep, timezone, altzone, daylight, tzname
 import _time
+
+
+def monotonic_ns(): return int(monotonic() * 1_000_000_000)
+def process_time_ns(): return int(process_time() * 1_000_000_000)
+def thread_time_ns(): return int(thread_time() * 1_000_000_000)
 
 
 _STRUCT_TM_ITEMS = 11
@@ -67,3 +72,13 @@ def thread_time():
 
 def monotonic_ns():
     return perf_counter_ns()
+
+
+def get_clock_info(name, /):
+    from types import SimpleNamespace
+    clocks = {"monotonic": (True, False, 1e-07), "perf_counter": (True, False, 1e-07), "time": (False, True, 1e-07),
+              "process_time": (True, False, 1e-07), "thread_time": (True, False, 1e-07)}
+    if name not in clocks:
+        raise ValueError("unknown clock")
+    mono, adjust, res = clocks[name]
+    return SimpleNamespace(implementation=name, monotonic=mono, adjustable=adjust, resolution=res)

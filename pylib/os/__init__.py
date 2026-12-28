@@ -2,6 +2,7 @@ import sys
 import _viper
 from _os import name, sep, linesep, getcwd, chdir, cpu_count
 import _os
+from collections.abc import Mapping, MutableMapping
 
 curdir, pardir, extsep = ".", "..", "."
 altsep, pathsep, devnull, defpath = ("/", ";", "nul", ".;C:\\bin") if name == "nt" else (None, ":", "/dev/null", "/bin:/usr/bin")
@@ -84,7 +85,7 @@ def access(path, mode, **kw):
     return not (mode & W_OK) or bool(st.st_mode & 0o200)
 
 
-class _Environ:
+class _Environ(MutableMapping):
     """os.environ: names are case-insensitive on Windows. The native layer hands _data to child processes."""
 
     def __init__(self, data): self._data = data
@@ -220,10 +221,51 @@ def readlink(path, **kw):
     return _os.readlink(fspath(path))
 
 
+EX_OK = 0
+
+
+def strerror(code, /): return _os.strerror(code)
+def getppid(): return _os.getppid()
+def getlogin(): return _os.getlogin()
+def getcwdb(): return fsencode(getcwd())
+def umask(mask, /): return _os.umask(mask)
+def abort(): _os.abort()
+def kill(pid, sig, /): _os.kill(pid, sig)
+
+
+def unsetenv(key, /):
+    if key in environ:
+        del environ[key]
+
+
+def waitstatus_to_exitcode(status):
+    if name == "nt":
+        return status >> 8
+    return -(status & 127) if status & 127 else status >> 8 & 255
+
+
+def renames(old, new):
+    head, tail = path.split(new)
+    if head and tail and not path.exists(head):
+        makedirs(head)
+    rename(old, new)
+    head, tail = path.split(old)
+    if head and tail:
+        try:
+            removedirs(head)
+        except OSError:
+            pass
+
+
+if sys.platform == "win32":
+    def startfile(filepath, operation="", *_): _os.startfile(fspath(filepath), operation)
+
+
 def getpid():
     return _os.getpid()
 
 
+process_cpu_count = cpu_count
 _open = open
 
 
@@ -237,6 +279,19 @@ def write(fd, data, /): return _os.fd_write(fd, data)
 def close(fd): _os.fd_close(fd)
 def pipe(): return _os.fd_pipe()
 def dup(fd, /): return _os.fd_dup(fd)
+def dup2(fd, fd2, inheritable=True): return _os.fd_dup2(fd, fd2)
+def get_inheritable(fd, /): return _os.get_inheritable(fd)
+def set_inheritable(fd, inheritable, /): _os.set_inheritable(fd, inheritable)
+
+
+def closerange(low, high, /):
+    for fd in range(low, high):
+        try:
+            _os.fd_close(fd)
+        except OSError:
+            pass
+
+
 def isatty(fd, /): return _os.fd_isatty(fd)
 def lseek(fd, position, whence, /): return _os.fd_seek(fd, position, whence)
 def fsync(fd): _os.fd_sync(fd if type(fd) is int else fd.fileno())

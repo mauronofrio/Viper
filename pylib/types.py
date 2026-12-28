@@ -1,5 +1,7 @@
 import sys
 
+import _viper
+
 
 def _g():
     yield 1
@@ -10,6 +12,12 @@ class _C:
 
 
 FunctionType = LambdaType = type(_g)
+async def _co(): pass
+
+
+_c = _co()
+CoroutineType = type(_c)
+_c.close()
 GeneratorType = type(_g())
 MethodType = type(_C()._m)
 BuiltinFunctionType = BuiltinMethodType = type(len)
@@ -20,9 +28,12 @@ NotImplementedType = type(NotImplemented)
 EllipsisType = type(...)
 
 
+class _AsyncGen(type):
+    def __instancecheck__(cls, o): return type(o).__name__ == "async_generator"
+
+
 class CodeType: pass
-class CoroutineType: pass
-class AsyncGeneratorType: pass
+class AsyncGeneratorType(metaclass=_AsyncGen): pass
 class TracebackType: pass
 class FrameType: pass
 class GetSetDescriptorType: pass
@@ -72,5 +83,15 @@ def new_class(name, bases=(), kwds=None, exec_body=None):
     return type(name, tuple(bases), ns)
 
 
-def coroutine(f):
-    return f
+def coroutine(func):
+    """Make a generator function usable in `await`."""
+    if not callable(func):
+        raise TypeError("types.coroutine() expects a callable")
+    if isinstance(func, FunctionType) and _viper.func_info(func)[6] == 2:
+        return func
+
+    def wrapped(*args, **kwargs):
+        r = func(*args, **kwargs)
+        return _viper.mark_awaitable(r) if isinstance(r, GeneratorType) else r
+    wrapped.__name__, wrapped.__qualname__, wrapped.__wrapped__ = func.__name__, func.__qualname__, func
+    return wrapped

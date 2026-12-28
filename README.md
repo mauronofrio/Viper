@@ -54,6 +54,9 @@ package. Nothing is installed in your Python.
   `re`, `datetime`, `decimal`, `pathlib`, `argparse`, `logging`, `csv`, `dataclasses`, `typing`, `enum`,
   `collections`, `itertools`, `functools`, `random`, `hashlib`, `xml.etree` and many more.
 - `sqlite3` works through the SQLite library already in Windows 10 and later (`libsqlite3` on Linux); authorizers, tracing, blobs and window functions written in Python are missing.
+- `threading`, `queue`, `concurrent.futures` with threads: one thread at a time runs Python code, as in CPython, so threads
+  help programs that wait, not those that compute. `multiprocessing` does not work.
+- `asyncio`: tasks, streams, servers, UDP, child processes. On Windows every loop uses `select()`; named pipes are missing.
 - `subprocess` and `os.popen` work on Windows only, for now.
 - **Do not work**: `ctypes` and whatever else needs a C extension missing from `pylib/`;
   `attrs` and `jinja2`, which write Python code at run time. If a library imports an unsupported module, the program is built with
@@ -72,8 +75,8 @@ OpenSSL is linked into the executable on Windows: rebuild your programs to get i
 
 ## Limits
 
-- Rejected: `async`/`await`, `except*`, complex numbers, `eval`, `exec`, `globals()`, `locals()`.
-- `Thread.start()` raises; `pickle` handles built-in types only.
+- Rejected: `except*`, complex numbers, `eval`, `exec`, `globals()`, `locals()`.
+- `pickle` handles built-in types only. Signal handlers written in Python are not supported.
 - Library functions that nothing names are left out: reaching one dynamically raises `NotImplementedError`.
 - `inspect` knows signatures, but not annotations of functions, source code or stack frames.
 - Tracebacks show only the line of the error. Reference cycles are never freed.
