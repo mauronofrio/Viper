@@ -32,7 +32,15 @@ static ClassObj* class_of(const V& v) {
         default: return C_object;
     }
 }
-static std::string tname(const V& v) { if (v.is(K_ITER)) return v.as<IterObj>()->tname; if (v.is(K_DEQUE)) return "collections.deque"; auto c = class_of(v); if (!c->builtin && c->module.is(K_STR) && to_str(c->module) == "numpy") return "numpy." + c->name; return c->name; }
+// Types that CPython writes in C call themselves by module and name in error messages.
+static std::string c_name(ClassObj* c) {
+    static const std::unordered_set<std::string> known = {"datetime.datetime", "datetime.date", "datetime.time", "datetime.timedelta", "datetime.timezone", "decimal.Decimal", "decimal.Context", "collections.OrderedDict", "collections.defaultdict",
+        "functools.partial", "functools._lru_cache_wrapper", "functools.KeyWrapper", "re.Pattern", "re.Match", "_io.BytesIO", "_io.StringIO", "_io.TextIOWrapper", "_io.BufferedReader", "_io.BufferedWriter", "_io.FileIO", "array.array", "_struct.Struct", "itertools.count",
+        "itertools.chain", "itertools.cycle", "itertools.repeat", "_thread.lock", "_thread.RLock", "operator.itemgetter", "operator.attrgetter", "operator.methodcaller", "types.SimpleNamespace", "_contextvars.ContextVar", "_contextvars.Context", "_hashlib.HASH", "sqlite3.Connection", "sqlite3.Cursor", "sqlite3.Row", "zlib.Decompress", "zlib.Compress"};
+    if (!c->module.is(K_STR)) return c->name; std::string m = to_str(c->module); if (m == "numpy" && !c->builtin) return "numpy." + c->name;
+    std::string full = (m == "io" ? "_io" : m) + "." + c->name; return known.count(full) ? full : c->name;
+}
+static std::string tname(const V& v) { if (v.is(K_ITER)) return v.as<IterObj>()->tname; if (v.is(K_DEQUE)) return "collections.deque"; return c_name(class_of(v)); }
 V type_of(const V& v) { return V(class_of(v)); }
 static const V& uw_slow(const V& v) { if (v.is(K_MEM)) return mem_snap(v); if (v.is(K_INST)) { auto o = v.as<InstObj>(); if (o->payload.set() && !o->c()->is_exc) return o->payload; } return v; }
 SMALL const V& uw(const V& v) { return v.t == OBJ && (v.o->kind == K_INST || v.o->kind == K_MEM) ? uw_slow(v) : v; }
@@ -492,7 +500,7 @@ bool try_getattr(const V& o, int id, V& out) {
             return false;
         }
         case K_FUNC: { auto f = o.as<FuncObj>(); if (V* p = f->attrs.get(id)) { out = *p; return true; } static int gt = intern("__get__"); if (id == gt && f->nobind) return false; static int clo = intern("__closure__"); if (id == clo) { out = V::Nil(); return true; } if (id == nm || id == qn) { out = str(id == nm ? f->fi->name : f->fi->qual); return true; } if (id == doc) { out = V::Nil(); return true; } if (id == dc) { out = f->attrs.live(); return true; } if (id == mod) { out = str(f->fi->module); return true; } static int an = intern("__annotations__"), gl = intern("__globals__"), kd = intern("__kwdefaults__"), tp = intern("__type_params__"), co = intern("__code__"); if (id == an) { V d = dict(); f->attrs.put(id, d); out = d; return true; } if (id == tp) { out = tuple({}); return true; } if (id == gl) { V* m = modules().as<DictObj>()->get(str(f->fi->module)); if (!m) return false; out = module_dict(*m); return true; } if (id == kd) { V d = dict(); for (size_t i = 0; i < f->kwdefs.size(); ++i) if (f->kwdefs[i].set()) d.as<DictObj>()->put(name_val(f->fi->names[f->fi->npos + i]), f->kwdefs[i]); out = len(d) ? d : V::Nil(); return true; } if (id == co) { static int fv = intern("co_freevars"); V* names = f->attrs.get(fv); out = code_of(f->fi); out.as<InstObj>()->attrs.put(fv, names ? *names : tuple({})); f->attrs.put(id, out); return true; } static int df = intern("__defaults__"); if (id == df) { out = f->defs.empty() ? V::Nil() : tuple(f->defs); return true; } break; }
-        case K_BOUND: { auto b = o.as<BoundObj>(); if (id == sf) { out = b->self; return true; } if (id == fu) { out = b->fn; return true; } static int gt = intern("__get__"); if (id == gt && b->fn.is(K_NATIVE)) return false; return try_getattr(b->fn, id, out); }
+        case K_BOUND: { auto b = o.as<BoundObj>(); if (id == sf) { out = b->self; return true; } if (id == fu) { out = b->fn; return true; } static int gt = intern("__get__"); if (id == gt && b->fn.is(K_NATIVE)) return false; static int r1 = intern("__reduce_ex__"), r2 = intern("__reduce__"); if (id == r1 || id == r2) { out = V(new BoundObj(o, class_native(C_object, id, object_method(id)))); return true; } return try_getattr(b->fn, id, out); }
         case K_MEM: if (mem_attr(o, id, out)) return true; break;
         case K_FILE: { auto& at = file_attrs(o); if (id == dc) { out = at.live(); return true; } if (V* p = at.get(id)) { out = *p; return true; } if (file_attr(o, id, out)) return true; break; }
         case K_CPLX: if (cplx_attr(o, id, out)) return true; break;
@@ -528,7 +536,7 @@ V getattr(const V& o, int id) {
     if (o.is(K_MODULE) && o.as<ModuleObj>()->absent && name_str(id).rfind("__", 0) != 0) return absent((o.as<ModuleObj>()->name + "." + name_str(id)).c_str());   // stops when called
     if (o.is(K_MODULE)) if (const V* f = module_getattr(o, id)) return callv(*f, str(name_str(id)));      // raises its own message
     if (o.is(K_MODULE)) raise_attr(o, id, "module '" + o.as<ModuleObj>()->name + "' has no attribute '" + name_str(id) + "'");
-    raise_attr(o, id, std::string(o.is(K_FILE) ? "'_io." : "'") + tname(o) + "' object has no attribute '" + name_str(id) + "'");
+    raise_attr(o, id, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
 }
 static void find_own_get(ClassObj* c) { static int gt = intern("__getattribute__"); c->own_get = false; for (auto k : c->mro) if (!k->builtin && k->attrs.get(gt)) c->own_get = true; }
 static void class_changed(ClassObj* c, int id) {      // attribute `id` of c was set or deleted
@@ -744,7 +752,7 @@ template <class F> struct SrcIter : IterObj { V v; F f; SrcIter(const V& x, F g,
 template <class F> static V mkiter(const V& v, F f, const char* n = "iterator") { return V(new SrcIter<F>(v, std::move(f), n)); }
 static V dict_iter(const V& d, int what) {
     size_t i = 0; int64_t n = d.as<DictObj>()->live; static const char* N[] = {"dict_keyiterator", "dict_valueiterator", "dict_itemiterator"};
-    return mkiter(d, [i, n, what](const V& d, V& o) mutable { auto m = d.as<DictObj>(); if (m->live != n) raise(E_RuntimeError, "dictionary changed size during iteration"); while (i < m->es.size() && !m->es[i].k.set()) ++i; if (i >= m->es.size()) return false; auto& e = m->es[i++]; if (what == 0) o = e.k; else if (what == 1) o = e.v; else o = tuple({e.k, e.v}); return true; }, N[what]);
+    return mkiter(d, [i, n, what](const V& d, V& o) mutable { auto m = d.as<DictObj>(); if (m->live != n) raise(E_RuntimeError, "dictionary changed size during iteration"); if (i < m->head) i = m->head; while (i < m->es.size() && !m->es[i].k.set()) ++i; if (i >= m->es.size()) return false; auto& e = m->es[i++]; if (what == 0) o = e.k; else if (what == 1) o = e.v; else o = tuple({e.k, e.v}); return true; }, N[what]);
 }
 bool str_next(const V& v, int64_t& byte, V& out) { auto& s = v.as<StrObj>()->s; size_t p = (size_t)byte; if (p >= s.size()) return false; out = chr_v(get_u8(s, p)); byte = (int64_t)p; return true; }
 struct SeqIterBase : IterObj { V v; size_t i = 0; SeqIterBase(const V& x, const char* n) : v(x) { tname = n; gc_track(this); } void gc_visit(const Visitor& g) override { g(v); } };    // can be copied and pickled; i: a byte offset for str
@@ -767,7 +775,7 @@ V iter(const V& v) {
         case K_ITER: if (is_coro(v)) break; return v; case K_FILE: return v; case K_MEM: return iter(mem_snap(v));
         case K_INST: case K_CLASS: {
             static int nid = intern("__next__"), gid = intern("__getitem__"), iid = intern("__iter__"); if (const V* f = class_lookup(v, iid); f && f->none()) break; V r; if (user_dunder(v, "__iter__", r)) { if (r.is(K_ITER) || r.is(K_FILE) || class_lookup(r, nid)) return r; raise(E_TypeError, "iter() returned non-iterator of type '" + tname(r) + "'"); }
-            const V& p = uw(v); if (&p != &v) return iter(p);
+            const V& p = uw(v); if (&p != &v) return p.is(K_ITER) && class_lookup(v, nid) ? v : iter(p);
             if (class_lookup(v, gid)) { int64_t i = 0; return mkiter(v, [i](const V& v, V& o) mutable { try { o = getitem(v, V::Int(i++)); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_IndexError)) throw; return false; } }); }
             break;
         }

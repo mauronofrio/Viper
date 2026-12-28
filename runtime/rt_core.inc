@@ -469,11 +469,12 @@ int64_t DictObj::find(const V& k, int64_t h) const {
     return -1;
 }
 V* DictObj::get(const V& k) const { int64_t h = hash(k), i = find(k, h); return i < 0 ? nullptr : const_cast<V*>(&es[i].v); }
-void DictObj::rebuild() {
-    size_t w = 0; for (size_t r = 0; r < es.size(); ++r) if (es[r].k.set()) { if (w != r) es[w] = std::move(es[r]); ++w; }
-    es.resize(w); size_t n = 8; while (n * 2 < w * 4 + 4) n *= 2;
+void DictObj::rebuild(size_t gap) {
+    if (gap) { std::vector<E> to(gap); to.reserve(gap + (size_t)live + 1); for (auto& e : es) if (e.k.set()) to.push_back(std::move(e)); es.swap(to); }
+    else { size_t w = 0; for (size_t r = 0; r < es.size(); ++r) if (es[r].k.set()) { if (w != r) es[w] = std::move(es[r]); ++w; } es.resize(w); }
+    head = gap; size_t w = es.size() - gap, n = 8; while (n * 2 < w * 4 + 4) n *= 2;
     idx.assign(n, -1); fill = (int64_t)w;
-    for (size_t j = 0; j < w; ++j) { size_t i = slot(es[j].h, n - 1); while (idx[i] != -1) i = (i + 1) & (n - 1); idx[i] = (int32_t)j; }
+    for (size_t j = gap; j < es.size(); ++j) { size_t i = slot(es[j].h, n - 1); while (idx[i] != -1) i = (i + 1) & (n - 1); idx[i] = (int32_t)j; }
 }
 void DictObj::put(const V& k, const V& v) {
     int64_t h = hash(k), j = find(k, h);
@@ -485,13 +486,23 @@ void DictObj::put(const V& k, const V& v) {
 bool DictObj::erase(const V& k, V* old) {
     int64_t h = hash(k), j = find(k, h); if (j < 0) return false;
     V kk = es[j].k, vv = es[j].v; es[j].k = V(); es[j].v = V(); --live; if (old) *old = vv;
-    if (live == 0) { es.clear(); idx.clear(); }
-    else while (!es.back().k.set()) {                                 // drop dead entries at the end, so that popitem() stays fast
-        int32_t last = (int32_t)es.size() - 1; size_t m = idx.size() - 1, i = slot(es.back().h, m);
-        while (idx[i] != last) i = (i + 1) & m;
-        idx[i] = -2; es.pop_back();
+    if (live == 0) { es.clear(); idx.clear(); head = 0; }
+    else {                                                            // drop dead entries at the ends, so that popitem() stays fast
+        while (!es.back().k.set()) { unname(es.size() - 1); es.pop_back(); }
+        while (!es[head].k.set()) unname(head++);
     }
     return true;
+}
+void DictObj::unname(size_t j) { size_t m = idx.size() - 1, i = slot(es[j].h, m); while (idx[i] != (int32_t)j) i = (i + 1) & m; idx[i] = -2; }
+void DictObj::to_back(int64_t j) {
+    if ((size_t)j + 1 == es.size()) return; E e = es[j]; es[j].k = V(); es[j].v = V(); while (!es[head].k.set()) unname(head++);
+    if ((size_t)(fill + 1) * 3 > idx.size() * 2) rebuild();
+    size_t m = idx.size() - 1, i = slot(e.h, m); while (idx[i] != -1) i = (i + 1) & m; idx[i] = (int32_t)es.size(); ++fill; es.push_back(std::move(e));
+}
+void DictObj::to_front(int64_t j) {
+    if ((size_t)j == head) return; E e = es[j]; es[j].k = V(); es[j].v = V(); while (!es.back().k.set()) { unname(es.size() - 1); es.pop_back(); }
+    if (!head || (size_t)(fill + 1) * 3 > idx.size() * 2) rebuild((size_t)std::max<int64_t>(8, live));
+    size_t m = idx.size() - 1, i = slot(e.h, m); while (idx[i] != -1) i = (i + 1) & m; idx[i] = (int32_t)--head; ++fill; es[head] = std::move(e);
 }
 int64_t SetObj::find(const V& k, int64_t h) const {
     size_t m = tab.size() - 1, i = (size_t)h & m; uint64_t pt = (uint64_t)h;

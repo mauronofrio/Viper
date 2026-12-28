@@ -14,6 +14,8 @@ class ReferenceType:
 
     def __init__(self, o, callback=None, /): pass
 
+    def __reduce_ex__(self, protocol): raise TypeError(f"cannot pickle '{type(self).__module__}.{type(self).__name__}' object")
+
     def __call__(self): return _viper.weak_get(self._w)
 
     def __eq__(self, o):

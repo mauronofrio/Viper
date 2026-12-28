@@ -96,7 +96,7 @@ static V reduce_of(const V& v, int64_t proto) {              // object.__reduce_
     static int nm = intern("__name__"); V n, s;
     if (v.is(K_NATIVE) && try_getattr(v, nm, n)) return n;    // a global, found by name
     if (v.is(K_BOUND) && try_getattr(v, nm, n) && try_getattr(v, intern("__self__"), s)) return s.none() || s.is(K_MODULE) ? n : tuple({bi("getattr"), tuple({s, n})});
-    if (is_same(v, EllipsisV)) return str("Ellipsis"); if (v.is(K_ELLIPSIS)) raise(E_TypeError, "cannot pickle this internal object"); if (v.is(K_NOTIMPL)) return str("NotImplemented");
+    if (is_same(v, EllipsisV)) return str("Ellipsis"); if (v.is(K_ELLIPSIS)) raise(E_TypeError, "cannot pickle '" + tname(v) + "' object"); if (v.is(K_NOTIMPL)) return str("NotImplemented");
     if (uw(v).is(K_DEQUE)) return native_method(uw(v), intern("__reduce__"))(Args{&v, 1, nullptr});
     need_reducer(); return callv(reduce_fn, v, V::Int(proto), V::Bool(v.is(K_INST) || is_num(v) || v.is(K_STR) || v.is(K_BYTES) || v.is(K_TUPLE) || v.is(K_LIST) || v.is(K_DICT) || v.is(K_CPLX)));
 }
@@ -189,7 +189,8 @@ static V prefixed(const V& v, int base, const char* p) { V i = as_int(v); std::s
     int c = e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_CURRENT_DIRECTORY ? EACCES : e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS ? EEXIST : e == ERROR_DIR_NOT_EMPTY ? ENOTEMPTY : e == ERROR_DIRECTORY ? ENOTDIR : e == ERROR_NOT_SAME_DEVICE ? EXDEV : e == ERROR_INVALID_HANDLE ? EBADF : e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA ? EPIPE : e == ERROR_NOT_ENOUGH_MEMORY ? ENOMEM : e == ERROR_DISK_FULL ? ENOSPC : e == ERROR_BAD_NETPATH || e == ERROR_INVALID_DRIVE || e == ERROR_NO_MORE_FILES || e == ERROR_BAD_PATHNAME || e == ERROR_FILENAME_EXCED_RANGE ? ENOENT : e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_NO_ASSOCIATION ? ENOENT : EINVAL; throw_exc(callv(E_OSError, V::Int(c), str(pathstr(std::filesystem::path(w))), path.empty() ? V::Nil() : str(path), V::Int((int64_t)e)));
 }
 [[noreturn]] static void win_err2(const std::string& p, const std::string& q) { static int f2 = intern("filename2"); try { win_err(p); } catch (PyExc& e) { setattr(e.v, f2, str(q)); throw; } }
-namespace ext { std::string type_name(const V& v) { return tname(v); } [[noreturn]] void win_error(int code) { SetLastError((DWORD)code); win_err(); } }
+namespace ext { V iter_type(const char* full, NF make) { std::string s = full; size_t d = s.rfind('.'); auto c = mkcls(s.substr(d + 1).c_str(), {V(C_object)}, K_ITER, make); V r(c); c->module = str(s.substr(0, d)); iter_classes()[s] = c; return r; }
+std::string type_name(const V& v) { return tname(v); } [[noreturn]] void win_error(int code) { SetLastError((DWORD)code); win_err(); } }
 static DWORD parent_pid() { DWORD r = 0, me = GetCurrentProcessId(); HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); PROCESSENTRY32 e; e.dwSize = sizeof e; for (int ok = Process32First(h, &e); ok; ok = Process32Next(h, &e)) if (e.th32ProcessID == me) { r = e.th32ParentProcessID; break; } CloseHandle(h); return r; }
 #endif
 static V dunder_import(const Args& a);
@@ -686,7 +687,7 @@ static V lru_call(const Args& a) {                                    // _lru_ca
     V self = a[0], keep = *cache, key = a.n == 2 && (a[1].t == INT || a[1].is(K_STR)) ? a[1] : tuple(std::vector<V>(a.a + 1, a.a + a.n)), limit = *max; auto d = keep.as<DictObj>(); auto add = [&](int id) { V n = V::Int(1); if (V* x = at.get(id)) n = vp::add(*x, n); at.put(id, n); };
     if (V* p = d->get(key)) { V r = *p; add(HITS); if (!limit.none() && d->live > 1) { size_t i = d->es.size(); while (i && !d->es[i - 1].k.set()) --i; if (!i || !is_same(d->es[i - 1].k, key)) { V k = key; int64_t e = d->find(key, hash(key)); if (e >= 0) k = d->es[e].k; d->erase(key); d->put(k, r); } } return r; }       // the most recent one goes last
     add(MISSES); V f = *at.get(F), r = call(f, Args{a.a + 1, a.n - 1, nullptr});
-    if (!limit.none() && d->live >= limit.i && !d->get(key)) { size_t i = 0; while (i < d->es.size() && !d->es[i].k.set()) ++i; if (i < d->es.size()) { V k = d->es[i].k; d->erase(k); } }
+    if (!limit.none() && d->live >= limit.i && !d->get(key)) { V k = d->es[d->head].k; d->erase(k); }
     d->put(key, r); return r;
 }
 static V mod_viper() {                                                 // hooks for pylib
@@ -695,6 +696,10 @@ static V mod_viper() {                                                 // hooks 
     mfn(m, "abc_check", FN { if (!a[1].is(K_CLASS)) raise(E_TypeError, "issubclass() arg 1 must be a class"); return V::Bool(abc_check(a[0].as<ClassObj>(), a[1])); });
     mfn(m, "new_code", FN { static std::deque<std::string> keep; keep.push_back(to_str(a[0])); keep.push_back(to_str(a[1])); return code_object(keep[keep.size() - 2].c_str(), keep.back().c_str(), (int)index_of(a[2]), nullptr); });
     mfn(m, "is_module_dict", FN { return V::Bool(a[0].is(K_INST) && a[0].as<InstObj>()->c() == C_modict); });
+    mfn(m, "od_move", FN {                             // OrderedDict.move_to_end
+        auto d = uw(a[0]).as<DictObj>(); int64_t j = d->find(a[1], hash(a[1])); if (j < 0) { if (uw(a[1]).is(K_TUPLE)) throw_exc(mkexc(E_KeyError, T(uw(a[1])))); raise_key(a[1]); } if (truth(a[2])) d->to_back(j); else d->to_front(j); return V::Nil(); });
+    mfn(m, "od_popitem", FN {                          // of an OrderedDict that is not of a subclass
+        auto d = uw(a[0]).as<DictObj>(); if (!d->live) throw_exc(mkexc(E_KeyError, {str("dictionary is empty")})); auto& e = truth(a[1]) ? d->es.back() : d->es[d->head]; V k = e.k, r = tuple({e.k, e.v}); d->erase(k); return r; });
     mfn(m, "new_function", FN {                        // pylib/_pyexec.py: name, qualname, parameters, npos, nposonly, nkw, *args, **kwargs, kind, defaults, keyword defaults, what stands for no default, f(list)
         static std::deque<std::string> text; static std::deque<std::vector<int>> ids; static std::map<std::string, FuncInfo> made; std::string key; for (int i = 0; i < 9; ++i) key += repr(a[i]) + ";";
         auto it = made.find(key);

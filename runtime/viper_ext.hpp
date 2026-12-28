@@ -14,6 +14,7 @@ int64_t integer(const V& v);
 double number(const V& v);
 void def(const V& mod, const char* name, NF f);
 void def(const V& mod, const char* name, const V& v);
+V iter_type(const char* full, NF make);           // the class of the iterators that have this tname, "module.name"
 [[noreturn]] void win_error(int code);            // OSError for GetLastError() values
 [[noreturn]] void os_error(int code);              // OSError subclass for errno / WSAGetLastError() values
 // Opaque native handle held by pylib code; freed with its last reference.

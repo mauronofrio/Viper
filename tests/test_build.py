@@ -36,6 +36,35 @@ class Cache(unittest.TestCase):
                     os.environ["VIPER_CACHE"] = old
 
 
+class CacheContent(unittest.TestCase):
+    def test_a_new_version_of_a_library_is_noticed(self):
+        """Its header decides what the object file contains."""
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, VIPER_CACHE=d, CPLUS_INCLUDE_PATH=d):
+            source, header = Path(d) / "ext_x.cpp", Path(d) / "zlib.h"
+            source.write_text("#include <zlib.h>\nint x = ZLIB_VERNUM;\n")
+            made = set()
+            for version in ("1", "2", "1"):
+                header.write_text(f"#define ZLIB_VERNUM {version}\n")
+                build.library_headers.cache_clear()
+                made.add(build.cached_object(build.find_compiler(), source, []).name)
+            self.assertEqual(len(made), 2)
+
+    def test_damaged_objects_are_made_again(self):
+        """A power cut can leave a file with its length and no content, or only a part of it."""
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, VIPER_CACHE=d):
+            src, exe = Path(d) / "p.py", Path(d) / "p.exe"
+            src.write_text("print('fine')\n")
+            make = lambda: subprocess.run([sys.executable, ROOT / "viper.py", src, "-o", exe], capture_output=True, text=True)
+            self.assertEqual(make().returncode, 0)
+            for damage in (lambda b: bytes(len(b)), lambda b: b[:len(b) // 2], lambda b: b""):
+                for f in build.cache_dir().glob("*.o"):
+                    f.write_bytes(damage(f.read_bytes()))
+                exe.unlink()
+                r = make()
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(subprocess.run([exe], capture_output=True, text=True).stdout, "fine\n")
+
+
 class CacheSize(unittest.TestCase):
     def test_oldest_files_go_first_and_recent_ones_stay(self):
         with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, VIPER_CACHE=d, VIPER_CACHE_MB="2"):
@@ -248,7 +277,8 @@ class Standalone(unittest.TestCase):
         """-o x.cpp needs nothing of Viper, extensions included."""
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
-            (d / "a.py").write_text("import re, socket, ssl, sys, unicodedata, zlib\n"
+            (d / "a.py").write_text("import bz2, csv, ctypes, datetime, decimal, hashlib, io, itertools, json, lzma, mmap, numpy, pickle, sqlite3, subprocess, threading, winreg, xml.etree.ElementTree\n"
+                                    "import re, socket, ssl, sys, unicodedata, zlib\n"
                                     "print(re.sub('a+', '-', 'caat'), zlib.decompress(zlib.compress(b'x')), sys.argv[1:],\n"
                                     "      unicodedata.name('a'), ssl.create_default_context().check_hostname, 'è'.encode('cp1252'))\n",
                                     encoding="utf-8")

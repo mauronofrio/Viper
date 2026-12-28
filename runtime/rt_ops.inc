@@ -92,7 +92,7 @@ static V cut1(std::vector<V>& l, size_t i) { V old = std::move(l[i]); size_t n =
 static std::vector<V> cut(std::vector<V>& l, size_t a, size_t k) { std::vector<V> gone(std::make_move_iterator(l.begin() + a), std::make_move_iterator(l.begin() + a + k)); size_t n = l.size(); std::memmove((void*)(l.data() + a), (void*)(l.data() + a + k), (n - a - k) * sizeof(V)); for (size_t i = n - k; i < n; ++i) new ((void*)&l[i]) V(); l.resize(n - k); return gone; }
 static void put_in(std::vector<V>& l, size_t i, const V& x0) { V x = x0; l.emplace_back(); size_t n = l.size(); std::memmove((void*)(l.data() + i + 1), (void*)(l.data() + i), (n - 1 - i) * sizeof(V)); new ((void*)&l[i]) V(std::move(x)); }
 static V repeat(const V& s, int64_t n) {
-    if (n < 0) n = 0; int64_t whole; if (__builtin_mul_overflow(len(s), n, &whole) || whole > INT64_MAX / 32) raise(E_MemoryError);
+    if (n < 0) n = 0; int64_t whole; if (__builtin_mul_overflow(len(s), n, &whole) || whole > INT64_MAX / 32) raise(E_MemoryError); if (n == 1 && (s.is(K_STR) || s.is(K_TUPLE) || (s.is(K_BYTES) && !s.as<BytesObj>()->mut))) return s;
     if (s.is(K_STR) || s.is(K_BYTES)) { const std::string& x = s.is(K_STR) ? S(s) : s.as<BytesObj>()->s; std::string r; r.reserve(x.size() * n); for (int64_t i = 0; i < n; ++i) r += x; return s.is(K_STR) ? str(r) : bytes_like(s, r); }
     auto& v = s.is(K_LIST) ? L(s) : T(s); std::vector<V> r; r.reserve(v.size() * n); for (int64_t i = 0; i < n; ++i) r.insert(r.end(), v.begin(), v.end());
     return s.is(K_LIST) ? list(std::move(r)) : tuple(std::move(r));
@@ -393,7 +393,7 @@ std::string repr(const V& v) {
         case K_NATIVE: return std::string("<built-in function ") + v.as<NativeObj>()->name + ">";
         case K_BOUND: { auto b = v.as<BoundObj>(); if (b->fn.is(K_NATIVE)) return "<built-in method " + std::string(b->fn.as<NativeObj>()->name) + " of " + tname(b->self) + " object at " + addr(b->self) + ">"; static int id = intern("__qualname__"); V q; return "<bound method " + (try_getattr(b->fn, id, q) ? to_str(q) : std::string("?")) + " of " + repr(b->self) + ">"; }
         case K_SUPER: { auto s = v.as<SuperObj>(); std::string n = s->self.is(K_CLASS) ? s->self.as<ClassObj>()->name : tname(s->self); return "<super: <class '" + s->cls.as<ClassObj>()->name + "'>, " + (s->self.none() ? "NULL>" : "<" + n + " object>>"); }
-        case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); auto c = v.as<ClassObj>(); return "<class '" + (c->builtin && !c->module.set() ? "" : (c->module.set() ? to_str(c->module) : std::string("__main__")) + ".") + (c->qual.empty() ? c->name : c->qual) + "'>"; }
+        case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); auto c = v.as<ClassObj>(); return "<class '" + ((c->builtin && !c->module.set()) || (c->module.is(K_STR) && to_str(c->module) == "builtins") ? "" : (c->module.set() ? to_str(c->module) : std::string("__main__")) + ".") + (c->qual.empty() ? c->name : c->qual) + "'>"; }
         case K_NOTIMPL: return "NotImplemented"; case K_ELLIPSIS: return "Ellipsis"; case K_MODULE: { static int fi = intern("__file__"); V f; std::string s = "<module '" + v.as<ModuleObj>()->name + "'"; if (try_getattr(v, fi, f) && f.is(K_STR)) return s + " from " + repr(f) + ">"; const auto& n = v.as<ModuleObj>()->name; return s + (n == "sys" || n == "math" || n == "builtins" || n == "time" ? " (built-in)>" : ">"); }
         case K_VIEW: { static const char* N[] = {"dict_keys([", "dict_values([", "dict_items(["}; return N[v.as<ViewObj>()->what] + join_repr(to_vec(v)) + "])"; }
         case K_INST: {
@@ -403,7 +403,7 @@ std::string repr(const V& v) {
             if (p.is(K_DEQUE)) return deque_repr(p, c->name, g.again); if (p.set()) return p.is(K_SET) ? c->name + "(" + (p.as<SetObj>()->used ? repr(copy_set(p, false)) : "") + ")" : repr(p);
             return "<" + (c->module.set() ? to_str(c->module) : std::string("__main__")) + "." + (c->qual.empty() ? c->name : c->qual) + " object at " + addr(v) + ">";
         }
-        case K_ITER: { static int id = intern("__qualname__"); V q; if (v.o->kind == K_ITER && try_getattr(v, id, q) && q.is(K_STR)) return "<" + tname(v) + " object " + to_str(q) + " at " + addr(v) + ">"; return "<" + tname(v) + " object at " + addr(v) + ">"; }
+        case K_ITER: { if (std::string s = v.as<IterObj>()->show(); !s.empty()) return s; static int id = intern("__qualname__"); V q; if (v.o->kind == K_ITER && try_getattr(v, id, q) && q.is(K_STR)) return "<" + tname(v) + " object " + to_str(q) + " at " + addr(v) + ">"; return "<" + tname(v) + " object at " + addr(v) + ">"; }
         default: return "<" + tname(v) + " object at " + addr(v) + ">";
     }
 }

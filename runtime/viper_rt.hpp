@@ -117,7 +117,7 @@ struct ListObj : Obj { std::vector<V> v; ListObj() : Obj(K_LIST) { gc_track(this
 struct TupleObj : Obj { std::vector<V> v; TupleObj() : Obj(K_TUPLE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(v); } };
 struct DictObj : Obj {
     struct E { V k, v; int64_t h; };
-    std::vector<E> es; std::vector<int32_t> idx; int64_t live = 0, fill = 0;   // fill: slots of idx in use, dead ones (-2) included
+    std::vector<E> es; std::vector<int32_t> idx; int64_t live = 0, fill = 0; size_t head = 0;   // fill: slots of idx in use, dead ones (-2) included; head: entries at the beginning that are gone, and that no slot of idx names
     DictObj() : Obj(K_DICT) { gc_track(this); }
     void gc_visit(const Visitor& g) override { for (auto& e : es) { g(e.k); g(e.v); } }
     void gc_clear() override { clear(); fill = 0; }
@@ -125,8 +125,11 @@ struct DictObj : Obj {
     V* get(const V& k) const;
     void put(const V& k, const V& v);
     bool erase(const V& k, V* old = nullptr);
-    void rebuild();
-    void clear() { std::vector<E> old; old.swap(es); idx.clear(); live = 0; }
+    void rebuild(size_t gap = 0);                  // gap: free entries to leave at the beginning
+    void to_front(int64_t j);                      // moves an entry to one end
+    void to_back(int64_t j);
+    void unname(size_t j);                         // frees the slot of idx that leads to entry j
+    void clear() { std::vector<E> old; old.swap(es); idx.clear(); live = 0; head = 0; }
 };
 struct SetObj : Obj {                              // same probing as CPython: same order for ints
     struct E { V k; int64_t h = 0; };
@@ -227,7 +230,7 @@ struct ClassObj : Obj {
 struct TbEntry { int line, fn; };                  // one call in a traceback; fn: see add_functions
 struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); g(attrs); g(payload); } inline void gc_clear() override; virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
 void InstObj::gc_clear() { attrs.drop(); if (cls.set() && c()->is_exc) { V old = std::move(payload); payload = V(new TupleObj); } }
-struct IterObj : Obj { const char* tname = "iterator"; uint8_t role = 0; /* 1 generator, 2 coroutine_wrapper, 3 coroutine */ IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; };
+struct IterObj : Obj { const char* tname = "iterator"; uint8_t role = 0; /* 1 generator, 2 coroutine_wrapper, 3 coroutine */ IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; virtual std::string show() { return {}; } };      // show: repr(), if it is not the usual one
 struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false; ModuleObj() : Obj(K_MODULE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(attrs); g(vars); } void gc_clear() override { attrs.drop(); V x = std::move(vars); vars = V(); } };
 struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) { gc_track(this); } void gc_visit(const Visitor& g) override { g(get); g(set); g(del); g(doc); g(name); } };
 struct WrapObj : Obj { V fn; WrapObj(Kind k, const V& f) : Obj(k), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(fn); } };

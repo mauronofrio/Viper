@@ -8,7 +8,7 @@ using namespace ext;
 #define FN [](const Args& a) -> V
 namespace {
 typedef unsigned __int128 U;
-const int64_t FAR = 1000000000000000000;           // exponents beyond this are left to the Python version
+const int64_t FAR_EXP = 1000000000000000000;           // exponents beyond this are left to the Python version
 struct Num { bool neg; U c; int64_t e; int digits; };
 struct Names { int sign = intern("_sign"), coef = intern("_int"), exp = intern("_exp"), special = intern("_is_special"), prec = intern("prec"), emin = intern("Emin"), emax = intern("Emax"), clamp = intern("clamp"), rounding = intern("rounding"), flags = intern("flags"), traps = intern("traps"), ignored = intern("_ignored_flags"), capitals = intern("capitals"), get = intern("get"); };
 const Names& N() { static Names n; return n; }
@@ -21,7 +21,7 @@ bool read(const V& v, Num& n) {
     if (v.t == INT || v.t == BOOL) { int64_t i = v.t == INT ? v.i : v.b; n.neg = i < 0; n.c = i < 0 ? 0 - (uint64_t)i : (uint64_t)i; n.e = 0; n.digits = count(n.c); return true; }
     if (!v.is(K_INST) || !(v.as<InstObj>()->c() == cls_decimal->as<ClassObj>() || v.as<InstObj>()->c()->subof(cls_decimal->as<ClassObj>()))) return false;
     V *sp = field(v, N().special), *s = field(v, N().sign), *c = field(v, N().coef), *e = field(v, N().exp);
-    if (!sp || !s || !c || !e || sp->t != BOOL || sp->b || s->t != INT || e->t != INT || !c->is(K_STR) || e->i > FAR || e->i < -FAR) return false;
+    if (!sp || !s || !c || !e || sp->t != BOOL || sp->b || s->t != INT || e->t != INT || !c->is(K_STR) || e->i > FAR_EXP || e->i < -FAR_EXP) return false;
     auto& t = c->as<StrObj>()->s; if (t.empty() || t.size() > 38) return false;
     U x = 0; for (char ch : t) { if (ch < '0' || ch > '9') return false; x = x * 10 + (unsigned)(ch - '0'); }
     n = {s->i != 0, x, e->i, (int)t.size()}; return true;
@@ -95,7 +95,7 @@ V context_of(const V& given) {                     // the one passed, or that of
 struct Digits { bool neg; const std::string* c; int64_t e; };
 bool read(const V& v, Digits& d) {
     if (!decimal(v)) return false; V *sp = field(v, N().special), *s = field(v, N().sign), *c = field(v, N().coef), *e = field(v, N().exp);
-    if (!sp || !s || !c || !e || sp->t != BOOL || sp->b || s->t != INT || e->t != INT || !c->is(K_STR) || e->i > FAR || e->i < -FAR) return false;
+    if (!sp || !s || !c || !e || sp->t != BOOL || sp->b || s->t != INT || e->t != INT || !c->is(K_STR) || e->i > FAR_EXP || e->i < -FAR_EXP) return false;
     d = {s->i != 0, &c->as<StrObj>()->s, e->i}; return true;
 }
 bool scientific(const Digits& d, std::string& o) {  // Decimal.__str__
@@ -175,7 +175,7 @@ bool context_init(const Args& a) {
     if (a.kw) for (auto& p : a.kw->v) { int k = 0; while (k < 9 && ids[k] != p.first) ++k; if (k == 9 || v[k].set()) return false; v[k] = p.second; }
     auto dc = default_context->as<InstObj>(); if (dc->attrs.d.set()) return false; for (int i = 0; i < 6; ++i) if (!v[i].set() || v[i].none()) { V* x = field(*default_context, ids[i]); if (!x) return false; v[i] = *x; }
     Mode m; for (int i : {0, 2, 3, 4, 5}) if (v[i].t != INT) return false; if (!mode_of(v[1], m) || v[0].i < 1 || v[2].i > 0 || v[3].i < 0 || (v[4].i | v[5].i) & ~1LL) return false;
-    auto copy = [](const V& d) { auto n = new DictObj; V r(n); auto o = d.as<DictObj>(); n->es = o->es; n->idx = o->idx; n->live = o->live; n->fill = o->fill; return r; };
+    auto copy = [](const V& d) { auto n = new DictObj; V r(n); auto o = d.as<DictObj>(); n->es = o->es; n->idx = o->idx; n->live = o->live; n->fill = o->fill; n->head = o->head; return r; };
     for (int i : {6, 7}) if (!v[i].set() || v[i].none()) { V* x = i == 6 ? no_flags : field(*default_context, N().traps); if (!x || !x->is(K_DICT)) return false; v[i] = copy(*x); }
         else { if (!v[i].is(K_DICT)) return false; auto d = v[i].as<DictObj>(); if (d->live != no_flags->as<DictObj>()->live) return false; for (auto& e : no_flags->as<DictObj>()->es) if (!d->get(e.k)) return false; }
     if (!v[8].set() || v[8].none()) v[8] = list({}); auto& at = self->attrs; at.v.reserve(9); for (int i : {0, 1, 2, 3, 4, 5, 8, 7, 6}) at.add(ids[i], v[i]); return true;
@@ -223,12 +223,12 @@ V mod_dec() {
         hook(d, M_ROUND, "__round__", FN {
             Num p; if (!a.n || a.n > 2 || a.kw || !decimal(a[0]) || !read(a[0], p)) return rest(M_ROUND, a);
             if (a.n == 1 || a[1].none()) { if (p.e < 0) cut(p.c, -p.e, p.neg, EVEN); else if (!lift(p, 0)) return rest(M_ROUND, a); if (p.c <= (U)INT64_MAX) return V::Int(p.neg ? -(int64_t)p.c : (int64_t)p.c); return rest(M_ROUND, a); }
-            if (a[1].t == INT && a[1].i < FAR && a[1].i > -FAR) { V c = context_of(V()); Context x(c); if (x.ok) { V r = quantize(p, -a[1].i, x.mode, x); if (!r.none()) return r; } } return rest(M_ROUND, a); });
+            if (a[1].t == INT && a[1].i < FAR_EXP && a[1].i > -FAR_EXP) { V c = context_of(V()); Context x(c); if (x.ok) { V r = quantize(p, -a[1].i, x.mode, x); if (!r.none()) return r; } } return rest(M_ROUND, a); });
         hook(d, M_QUANTIZE, "quantize", FN {
             if (a.n < 1 || a.n > 4 || !decimal(a[0])) return rest(M_QUANTIZE, a); V e = a.opt(1, "exp"), r = a.opt(2, "rounding"), c = context_of(a.opt(3, "context")); Num p, q; Context x(c); Mode mode = x.mode;
             if (!e.set() || !x.ok || (r.set() && !r.none() && !mode_of(r, mode)) || !read(a[0], p) || !read(e, q)) return rest(M_QUANTIZE, a); V o = quantize(p, q.e, mode, x); return o.none() ? rest(M_QUANTIZE, a) : o; });
         hook(d, M_SCALEB, "scaleb", FN {
-            if (a.n < 1 || a.n > 3 || !decimal(a[0])) return rest(M_SCALEB, a); V b = a.opt(1, "other"), c = context_of(a.opt(2, "context")); Num p, q; Context x(c); if (!b.set() || !x.ok || x.emax > FAR / 4 || x.prec > FAR / 4 || !read(a[0], p) || !read(b, q) || q.e || q.c > (U)(2 * (x.emax + x.prec))) return rest(M_SCALEB, a);
+            if (a.n < 1 || a.n > 3 || !decimal(a[0])) return rest(M_SCALEB, a); V b = a.opt(1, "other"), c = context_of(a.opt(2, "context")); Num p, q; Context x(c); if (!b.set() || !x.ok || x.emax > FAR_EXP / 4 || x.prec > FAR_EXP / 4 || !read(a[0], p) || !read(b, q) || q.e || q.c > (U)(2 * (x.emax + x.prec))) return rest(M_SCALEB, a);
             V o = finish(x, p.neg, p.c, p.e + (q.neg ? -(int64_t)q.c : (int64_t)q.c)); return o.none() ? rest(M_SCALEB, a) : o; });
         hook(d, M_INTEGRAL, "to_integral_value", integral<M_INTEGRAL>); hook(d, M_INTEGRAL2, "to_integral", integral<M_INTEGRAL2>);
         hook(d, M_NEG, "__neg__", sign<M_NEG, 1>); hook(d, M_POS, "__pos__", sign<M_POS, 0>); hook(d, M_ABS, "__abs__", sign<M_ABS, 2>);

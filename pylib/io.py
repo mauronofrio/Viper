@@ -1,3 +1,4 @@
+import _membuf
 import _viper
 import abc as _abc
 
@@ -127,6 +128,8 @@ class _BufferedIOBase(_IOBase):
 
 class _TextIOBase(_IOBase):
     encoding = errors = newlines = None
+
+    def detach(self): raise UnsupportedOperation("detach")
 
 
 class FileIO(_RawIOBase):
@@ -377,89 +380,8 @@ class BufferedRWPair(_BufferedIOBase):
     def closed(self): return self.writer.closed
 
 
-class _Memory:
-    """Shared by StringIO and BytesIO: chunks are joined lazily so that writing at the end is cheap."""
-
-    def _init(self, empty, value):
-        self._empty, self._parts, self._n, self._pos = empty, [value] if value else [], len(value), 0
-
-    _closed_text = "I/O operation on closed file."
-
-    def _check(self):
-        if self.closed:
-            raise ValueError(self._closed_text)
-
-    def getvalue(self):
-        self._check()
-        if len(self._parts) != 1:
-            self._parts = [self._empty.join(self._parts)]
-        return self._parts[0]
-
-    def _put(self, s):
-        self._check()
-        n = len(s)
-        if not n:
-            return 0
-        if self._pos == self._n:
-            self._parts.append(s)
-            self._n += n
-        else:
-            v = self.getvalue()
-            if self._pos > self._n:
-                v += (b"\0" if self._empty == b"" else "\0") * (self._pos - self._n)
-            v = v[:self._pos] + s + v[self._pos + n:]
-            self._parts, self._n = [v], len(v)
-        self._pos += n
-        return n
-
-    def read(self, n=-1):
-        v = self.getvalue()
-        a = self._pos
-        b = self._n if n is None or n < 0 else min(self._n, a + n)
-        if a >= self._n:
-            return self._empty
-        self._pos = b
-        return v[a:b]
-
-    def readline(self, size=-1):
-        v = self.getvalue()
-        a = self._pos
-        if a >= self._n:
-            return self._empty
-        i = v.find(b"\n" if self._empty == b"" else "\n", a)
-        b = self._n if i < 0 else i + 1
-        if size is not None and size >= 0:
-            b = min(b, a + size)
-        self._pos = b
-        return v[a:b]
-
-    def tell(self):
-        self._check()
-        return self._pos
-
-    def seek(self, pos, whence=0):
-        self._check()
-        self._pos = max(0, pos + (0 if whence == 0 else self._pos if whence == 1 else self._n))
-        return self._pos
-
-    def truncate(self, size=None):
-        self._check()
-        size = self._pos if size is None else size
-        if size < 0:
-            raise ValueError(f"Negative size value {size}")
-        v = self.getvalue()[:size]
-        self._parts, self._n = [v], len(v)
-        return size
-
-    def readable(self): return True
-    def writable(self): return True
-    def seekable(self): return True
-
-
-class StringIO(_Memory, _TextIOBase):
+class StringIO(_TextIOBase):
     encoding = errors = None
-    line_buffering = False
-    _closed_text = "I/O operation on closed file"
 
     def __init__(self, initial_value="", newline="\n"):
         if newline is not None and not isinstance(newline, str):
@@ -468,123 +390,92 @@ class StringIO(_Memory, _TextIOBase):
             raise ValueError(f"illegal newline value: {newline!r}")
         if initial_value is not None and not isinstance(initial_value, str):
             raise TypeError(f"initial_value must be str or None, not {type(initial_value).__name__}")
-        self._newline, self._seen = newline, 0
-        self._init("", self._translate(initial_value or ""))
+        self._newline = newline
+        self._buf = _membuf.text(str(initial_value or ""), ("\n", None, "", "\r", "\r\n").index(newline))
 
-    def _translate(self, s):
-        """What is stored for a written text."""
-        nl = self._newline
-        if nl == "\n":
-            return s
-        if nl:
-            return s.replace("\n", nl)
-        both = s.count("\r\n")
-        self._seen |= (s.count("\r") > both) | (s.count("\n") > both) << 1 | (both > 0) << 2
-        return s.replace("\r\n", "\n").replace("\r", "\n") if nl is None else s
+    read, readline, __next__ = _membuf.text_read, _membuf.text_readline, _membuf.text_next
+    getvalue, write = _membuf.text_value, _membuf.text_write
+    seek, tell, truncate = _membuf.text_seek, _membuf.text_tell, _membuf.text_truncate
+    _check, _found = _membuf.text_check, _membuf.text_seen
+
+    def __iter__(self): return self
+    def readable(self): return self._check() or True
+    def writable(self): return self._check() or True
+    def seekable(self): return self._check() or True
+
+    @property
+    def line_buffering(self): return self._check() or False
 
     @property
     def newlines(self):
-        found = tuple([x for i, x in enumerate(("\r", "\n", "\r\n")) if self._seen >> i & 1])
+        seen = self._found()
+        found = tuple([x for i, x in enumerate(("\r", "\n", "\r\n")) if seen >> i & 1])
         return None if not found else found[0] if len(found) == 1 else found
 
-    def write(self, s):
-        if not isinstance(s, str):
-            raise TypeError(f"string argument expected, got '{type(s).__name__}'")
-        if self._newline == "\n":
-            return self._put(s)
-        self._put(self._translate(s))
-        return len(s)
+    def close(self):
+        if not self.closed:
+            _membuf.text_close(self._buf)
+            self.closed = True
 
-    def readline(self, size=-1):
-        nl = self._newline
-        if nl is None or nl == "\n":
-            return super().readline(size)
-        v = self.getvalue()
-        a = self._pos
-        if a >= self._n:
-            return ""
-        if nl:
-            i = v.find(nl, a)
-            b = self._n if i < 0 else i + len(nl)
-        else:                                      # any of the three
-            b, i = v.find("\n", a) + 1 or self._n, v.find("\r", a)
-            if 0 <= i < b - 1 and v[i:i + 2] != "\r\n":
-                b = i + 1
-        if size is not None and size >= 0:
-            b = min(b, a + size)
-        self._pos = b
-        return v[a:b]
+    def __getstate__(self):
+        rest = {k: v for k, v in self.__dict__.items() if k not in ("_buf", "_newline", "closed")}
+        return self.getvalue(), self._newline, self.tell(), rest or None
 
-    def seek(self, pos, whence=0):
-        self._check()
-        if whence not in (0, 1, 2):
-            raise ValueError(f"Invalid whence ({whence}, should be 0, 1 or 2)")
-        if whence == 0 and pos < 0:
-            raise ValueError(f"Negative seek position {pos}")
-        if whence and pos:
-            raise OSError("Can't do nonzero cur-relative seeks")
-        return super().seek(pos, whence)
+    def __setstate__(self, state):
+        value, newline, pos, rest = state
+        self._newline = newline
+        self._buf = _membuf.text(value, 0)                      # it has been translated already
+        _membuf.text_mode(self._buf, ("\n", None, "", "\r", "\r\n").index(newline))
+        self.seek(pos)
+        if rest:
+            self.__dict__.update(rest)
 
 
-class BytesIO(_Memory, _BufferedIOBase):
-    _view = None
-
+class BytesIO(_BufferedIOBase):
     def __init__(self, initial_bytes=b""):
-        self._init(b"", bytes(memoryview(initial_bytes)) if initial_bytes else b"")
+        if "_buf" in self.__dict__:
+            _membuf.check(self._buf)
+        self._buf = _membuf.make(b"" if initial_bytes is None else initial_bytes)
 
-    def _exported(self):
-        """Takes back what was written through getbuffer()."""
-        view, data = self._view
-        try:
-            len(view)
-            released = False
-        except ValueError:
-            released, self._view = True, None
-        self._parts = [bytes(data)]
-        return not released
+    read, read1, readline, __next__ = _membuf.read, _membuf.read1, _membuf.readline, _membuf.__next__
+    getvalue, getbuffer, write = _membuf.getvalue, _membuf.getbuffer, _membuf.write
+    seek, tell, truncate = _membuf.seek, _membuf.tell, _membuf.truncate
 
-    def getvalue(self):
-        if self._view is not None:
-            self._check()
-            self._exported()
-        return super().getvalue()
+    def readable(self): return self._checkClosed() or True
+    def writable(self): return self._checkClosed() or True
+    def seekable(self): return self._checkClosed() or True
 
-    def _resize(self):
-        if self._view is not None and self._exported():
-            raise BufferError("Existing exports of data: object cannot be re-sized")
-
-    def write(self, b):
-        if self._view is not None:
-            self._check()
-            self._resize()
-        if type(b) is bytes:
-            return self._put(b)
-        self._check()
-        if isinstance(b, str):
-            raise TypeError("a bytes-like object is required, not 'str'")
-        return self._put(bytes(memoryview(b)))
-
-    def truncate(self, size=None):
-        self._resize()
-        return super().truncate(size)
-
-    def seek(self, pos, whence=0):
-        self._check()
-        if whence == 0 and pos < 0:
-            raise ValueError(f"negative seek value {pos}")
-        return super().seek(pos, whence)
+    def isatty(self): return self._checkClosed() or False
+    def __iter__(self): return self
 
     def readinto(self, b):
-        data = self.read(len(b))
-        b[:len(data)] = data
+        m = memoryview(b)
+        if m.readonly:
+            raise TypeError(f"readinto() argument must be read-write bytes-like object, not {type(b).__name__}")
+        data = BytesIO.read(self, m.nbytes)
+        m[:len(data)] = data
         return len(data)
 
-    def getbuffer(self):
-        data = bytearray(self.getvalue())
-        self._view = memoryview(data), data
-        return self._view[0]
+    def writelines(self, lines):
+        self._checkClosed()
+        for x in lines:
+            BytesIO.write(self, x)
 
-    read1 = _Memory.read
+    def close(self):
+        if not self.closed:
+            _membuf.close(self._buf)
+            self.closed = True
+
+    def __getstate__(self):
+        rest = {k: v for k, v in self.__dict__.items() if k not in ("_buf", "closed")}
+        return self.getvalue(), self.tell(), rest or None
+
+    def __setstate__(self, state):
+        value, pos, rest = state
+        BytesIO.__init__(self, value)
+        self.seek(pos)
+        if rest:
+            self.__dict__.update(rest)
 
 
 class TextIOWrapper(_TextIOBase):

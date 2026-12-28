@@ -67,7 +67,15 @@ class MappingProxyType:
     def items(self): return self._m.items()
     def copy(self): return self._m.copy()
     def __eq__(self, o): return self._m == (o._m if isinstance(o, MappingProxyType) else o)
+    def __lt__(self, o): return self._m < o
+    def __le__(self, o): return self._m <= o
+    def __gt__(self, o): return self._m > o
+    def __ge__(self, o): return self._m >= o
     def __repr__(self): return f"mappingproxy({self._m!r})"
+
+
+MappingProxyType.__name__ = MappingProxyType.__qualname__ = "mappingproxy"
+MappingProxyType.__module__ = "builtins"
 
 
 class DynamicClassAttribute:

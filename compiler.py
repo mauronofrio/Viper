@@ -24,7 +24,7 @@ import tables
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_bz2rt", "_lzmart"}      # native modules linked only when used
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 LIBRARIES = {"_bz2": "bzlib.h", "_lzma": "lzma.h"}      # modules that need a C library which may not be there
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError"} | {"__import__"}
@@ -478,7 +478,8 @@ REPLACED = {    # modules whose source only works with the interpreter's own imp
 }
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
     "html": [("import re as _re\n", "import re as _re\nfrom _accel import escape as _escape\n"), ('    s = s.replace("&", "&amp;")', '    if type(s) is str:\n        return _escape(s, 1 if quote else 0)\n    s = s.replace("&", "&amp;")')],
-    "pickle": [("        self.current_frame = io.BytesIO(self.file_read(frame_size))\n", "        frame = self.file_read(frame_size)\n        if len(frame) < frame_size:\n            raise UnpicklingError(\"pickle data was truncated\")\n        self.current_frame = io.BytesIO(frame)\n"),
+    "pickle": [("    Pickler, Unpickler = _Pickler, _Unpickler\n    dump, dumps, load, loads = _dump, _dumps, _load, _loads\n", "    from _viper_pickle import Pickler, Unpickler, dump, dumps, load, loads\n"),
+               ("        self.current_frame = io.BytesIO(self.file_read(frame_size))\n", "        frame = self.file_read(frame_size)\n        if len(frame) < frame_size:\n            raise UnpicklingError(\"pickle data was truncated\")\n        self.current_frame = io.BytesIO(frame)\n"),
                ("    def find_class(self, module, name):\n        # Subclasses", "    def _exactly(self, n):\n        d = self._unframer.read(n)\n        if len(d) < n:\n            raise UnpicklingError(\"pickle data was truncated\")\n        return d\n\n"
                 "    def _line(self):\n        d = self._unframer.readline()\n        if len(d) < 2 or d[-1] != 10:\n            raise UnpicklingError(\"pickle data was truncated\")\n        return d\n\n    def find_class(self, module, name):\n        # Subclasses"),
                ("        self.read = self._unframer.read\n", "        self.read = self._exactly\n"), ("        self.readline = self._unframer.readline\n", "        self.readline = self._line\n"),
@@ -589,7 +590,8 @@ def _frozen_get_del_attr(cls, fields, func_builder):
                    (re.compile(r"\bstr\("), "_str("), (re.compile(r"\bint\("), "_int(")],
     "zoneinfo._zoneinfo": [('f"{self.__class__.__name__}(', 'f"{self.__class__.__module__}.{self.__class__.__name__}('), ("class ZoneInfo(tzinfo):\n", "class ZoneInfo(tzinfo):\n    __module__ = 'zoneinfo'\n")],
     "gettext": [(re.compile(r"        ns = \{'_as_int'.*?        return ns\['func'\]\n", re.S), "        from _plural import compile_rule\n        return compile_rule(result, _as_int)\n")],
-    "_pydatetime": [('__all__ = ("date"', '__name__ = "datetime"\nimport _dt\n__all__ = ("date"'), (re.compile(r"\Z"), "\n_dt.setup(datetime, timedelta)\n"),
+    "_pydatetime": [(re.compile(r"def _get_class_module\(self\):\n(?:    .*\n)+"), "def _get_class_module(self): return 'datetime.' if self.__class__.__module__ == 'datetime' else ''\n"), (re.compile(r'"%s\.%s\('), '"%s%s('),
+                    ('__all__ = ("date"', '__name__ = "datetime"\nimport _dt\n__all__ = ("date"'), (re.compile(r"\Z"), "\n_dt.setup(datetime, timedelta, date)\n"),
                     ('        "Add a datetime and a timedelta."\n', '        r = _dt.shift(self, other, 1)\n        if r is not None:\n            return r\n'),
                     ('        "Subtract two datetimes, or a datetime and a timedelta."\n', '        r = _dt.minus(self, other)\n        if r is None:\n            r = _dt.shift(self, other, -1)\n        if r is not None:\n            return r\n'),
                     ("    def __add__(self, other):\n        if isinstance(other, timedelta):\n            # for", "    def __add__(self, other):\n        r = _dt.sum(self, other, 1)\n        if r is not None:\n            return r\n        if isinstance(other, timedelta):\n            # for"),

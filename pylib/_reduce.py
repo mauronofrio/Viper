@@ -37,8 +37,8 @@ def _newargs(o):
 def getstate(o):
     """The state as object.__getstate__ gives it."""
     state = getattr(o, "__dict__", None)
-    state = dict(state) if state else None
     names = copyreg._slotnames(type(o)) if not isinstance(o, type) else []
+    state = {k: v for k, v in state.items() if k not in names} or None if state else None
     slots = {n: getattr(o, n) for n in names if hasattr(o, n)}
     return (state, slots) if slots else state
 

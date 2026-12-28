@@ -1,5 +1,5 @@
 """What collections takes from C. deque and the constructor of named tuples are in the runtime."""
-from _viper import deque, nt_new as _nt_new, tuplegetter as _tuplegetter
+from _viper import od_move as _od_move, od_popitem as _od_popitem, deque, nt_new as _nt_new, tuplegetter as _tuplegetter
 
 
 class defaultdict(dict):
@@ -39,22 +39,35 @@ class defaultdict(dict):
         return new
 
 
+def _od_update(self, other, kwds):
+    if type(self) is OrderedDict or type(self).__setitem__ is dict.__setitem__:
+        dict.update(self, other, **kwds)
+        return
+    if isinstance(other, dict) or hasattr(other, "keys"):
+        for k in other.keys():
+            self[k] = other[k]
+    else:
+        for k, v in other:
+            self[k] = v
+    for k, v in kwds.items():
+        self[k] = v
+
+
 class OrderedDict(dict):
+    def __init__(self, other=(), /, **kwds):
+        _od_update(self, other, kwds)
+
+    def update(self, other=(), /, **kwds):
+        _od_update(self, other, kwds)
+
     def move_to_end(self, key, last=True):
         "Move an existing element to the end (or beginning if last is false)."
-        if key not in self:
-            raise KeyError(key)
-        v = dict.pop(self, key)
-        if last:
-            dict.__setitem__(self, key, v)
-        else:
-            items = list(dict.items(self))
-            dict.clear(self)
-            dict.__setitem__(self, key, v)
-            dict.update(self, items)
+        _od_move(self, key, last)
 
     def popitem(self, last=True):
         "Remove and return a (key, value) pair, the last one or the first one."
+        if type(self) is OrderedDict:
+            return _od_popitem(self, last)
         if not self:
             raise KeyError("dictionary is empty")
         k = next(reversed(self) if last else iter(self))

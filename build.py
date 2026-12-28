@@ -43,6 +43,9 @@ EXTENSIONS = {
     "_win": ("ext_win.cpp", [], []),
     "_ctypes_rt": ("ext_ctypes.cpp", [], ["-ldl"]),
     "_csvrt": ("ext_csv.cpp", [], []),
+    "_iter": ("ext_iter.cpp", [], []),
+    "_membuf": ("ext_mem.cpp", [], []),
+    "_picklert": ("ext_pickle.cpp", [], []),
     "_mmap": ("ext_mmap.cpp", [], []),
     "_dt": ("ext_dt.cpp", [], []),
     "_dec": ("ext_dec.cpp", [], []),
@@ -93,6 +96,10 @@ def plain(path):
     if ctypes.windll.kernel32.GetShortPathNameW(str(folder.resolve()), text, len(text)) and text.value.isascii() and (folder == path or path.name.isascii()):
         return Path(text.value) if folder == path else Path(text.value) / path.name
     raise BuildError(f"the C++ compiler cannot read the path {path}: set VIPER_CACHE and TEMP to folders with names in plain ASCII letters")
+
+
+class DamagedCache(BuildError):
+    """Some object files of the cache were unreadable; they are gone now."""
 
 
 def run(cmd):
@@ -150,8 +157,10 @@ def cached(cxx, name, content, command):
         if obj.exists():        # another process was faster, and may be linking its file right now
             tmp.unlink()
         else:
+            mark = digest(tmp)
             try:
                 os.replace(tmp, obj)
+                obj.with_suffix(".sum").write_text(mark)
             except PermissionError:
                 if not obj.exists():
                     raise
@@ -159,8 +168,21 @@ def cached(cxx, name, content, command):
     return obj
 
 
+@functools.lru_cache(None)
+def library_headers(cxx, names):
+    """What the headers of C libraries say: the object files depend on their version."""
+    if not names:
+        return b""
+    found = subprocess.run([cxx, "-x", "c++", "-M", *[x for n in names for x in ("-include", n)], os.devnull], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    paths = [Path(p.replace("\\ ", " ")) for p in re.findall(r"(?:\\ |\S)+", found.replace("\\\n", " "))]
+    wanted = [Path(n) for n in names]
+    return b"".join(p.read_bytes() for p in paths if any(p.parts[-len(w.parts):] == w.parts for w in wanted) and p.exists())
+
+
 def cached_object(cxx, source, deps):
-    content = " ".join([*FLAGS, table_dir().name]).encode() + b"".join(f.read_bytes() for f in sorted([source, *deps]))
+    text = source.read_text(encoding="utf-8")
+    libraries = tuple(n for n in ("zlib.h", "bzlib.h", "lzma.h") if f"#include <{n}>" in text) + (("openssl/opensslv.h",) if "#include <openssl/" in text else ())
+    content = library_headers(cxx, libraries) + " ".join([*FLAGS, table_dir().name]).encode() + b"".join(f.read_bytes() for f in sorted([source, *deps]))
     # __FILE__, which some macros of OpenSSL mention, must not tell where Viper is on this machine.
     return cached(cxx, source.stem, b"no paths" + content, lambda out: [cxx, *FLAGS, f"-fmacro-prefix-map={plain(RUNTIME)}{os.sep}=", "-I", table_dir(), "-c", source, "-o", out])
 
@@ -231,6 +253,7 @@ def clean_cache(megabytes=2000):
                     shutil.rmtree(gone, ignore_errors=True)
                 else:
                     os.unlink(path)
+                    Path(path).with_suffix(".sum").unlink(missing_ok=True)
             except OSError:
                 pass
 
@@ -239,8 +262,35 @@ def runtime_object(cxx):
     return cached_object(cxx, RUNTIME / "viper_rt.cpp", [RUNTIME / "viper_rt.hpp", *RUNTIME.glob("rt_*.inc")])
 
 
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def drop_damaged(objs):
+    """Removes from the cache the object files that are not as they were written; True if there were any. For when a link fails: the linker takes half a file for a good one."""
+    def whole(o):
+        try:
+            return o.with_suffix(".sum").read_text() == digest(o)
+        except (OSError, ValueError):
+            return False
+    kept = [o for o in objs if o.parent == cache_dir()]
+    with concurrent.futures.ThreadPoolExecutor(jobs()) as pool:
+        bad = [o for o, ok in zip(kept, pool.map(whole, kept)) if not ok]
+    for o in bad:
+        o.unlink(missing_ok=True)
+    return bool(bad)
+
+
 def build(units, exe_path):
     """Compile translation units to an executable. Library modules are compiled once and kept in the cache."""
+    try:
+        link(units, exe_path)
+    except DamagedCache:
+        link(units, exe_path)
+    clean_cache()
+
+
+def link(units, exe_path):
     cxx = find_compiler()
     names = used_extensions(units[-1].code)
     for flags in {tuple(f if f != "-O2" or not u.library else "-Os" for f in FLAGS) for u in units}:
@@ -258,9 +308,13 @@ def build(units, exe_path):
         listing = Path(tmp) / "objects.txt"         # the command line could get too long
         listing.write_text("\n".join('"' + plain(o).as_posix() + '"' for o in objs), encoding="utf-8")
         exe, made = Path(exe_path), Path(tmp) / "program.exe"          # its name may have letters the linker does not know
-        run([cxx, f"@{plain(listing)}", "-s", "-o", made, *ext_libs(names), *LINK])
+        try:
+            run([cxx, f"@{plain(listing)}", "-s", "-o", made, *ext_libs(names), *LINK])
+        except BuildError:
+            if drop_damaged(objs):
+                raise DamagedCache from None
+            raise
         shutil.move(made, exe.with_name(exe.name + ".exe") if sys.platform == "win32" and "." not in exe.name else exe)
-    clean_cache()
 
 
 def standalone(units):
@@ -282,7 +336,13 @@ def standalone(units):
     cpp = expand(RUNTIME / "viper_rt.cpp")
     names = used_extensions(units[-1].code)
     for n in names:
-        cpp += "\n" + expand(RUNTIME / EXTENSIONS[n][0]) + "#undef FN\n#undef C\n"
+        # Each in a namespace of its own, without its macros after it: the files use the same short names.
+        text = expand(RUNTIME / EXTENSIONS[n][0])
+        text = text.replace("namespace vp {\n", f"namespace vp {{ namespace x{n} {{\n", 1)
+        end = text.rindex("}")
+        text = text[:end] + f"}} V mod_{n.lstrip('_')}() {{ return x{n}::mod_{n.lstrip('_')}(); }} }}" + text[end + 1:]
+        macros = dict.fromkeys(re.findall(r"^[ \t]*#[ \t]*define[ \t]+(\w+)", text, re.M))
+        cpp += "\n" + text + "".join(f"#undef {x}\n" for x in macros)
     cpp = f"// Build with: g++ {' '.join([*FLAGS, 'FILE.cpp', '-o', 'FILE', *ext_libs(names), *LINK])}\n" + cpp
     code = "\n".join(u.code for u in units)
     return cpp + "\n" + code

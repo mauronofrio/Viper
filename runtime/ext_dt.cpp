@@ -6,7 +6,7 @@ namespace vp {
 using namespace ext;
 #define FN [](const Args& a) -> V
 namespace {
-V *cls_dt, *cls_td;                                // never freed: other objects may outlive them at exit
+V *cls_dt, *cls_td, *cls_d, *slow[3][5];                                // never freed: other objects may outlive them at exit
 struct Names {
     int part[7] = {intern("_year"), intern("_month"), intern("_day"), intern("_hour"), intern("_minute"), intern("_second"), intern("_microsecond")}, tz = intern("_tzinfo"), hash = intern("_hashcode"), fold = intern("_fold"),
         days = intern("_days"), secs = intern("_seconds"), us = intern("_microseconds");
@@ -29,6 +29,33 @@ bool read(const V& v, Moment& r) {
 }
 bool read(const V& v, Span& r) { return exact(v, cls_td) && whole(v, N().days, r.day) && whole(v, N().secs, r.sec) && whole(v, N().us, r.us); }
 void carry(int64_t& hi, int64_t& lo, int64_t unit) { int64_t q = lo / unit; if (lo % unit < 0) --q; hi += q; lo -= q * unit; }
+// Comparisons. slow: the Python versions, for subclasses, other types and different time zones.
+bool order(int kind, const V& a, const V& b, int& r) {
+    auto step = [&](int id) { int64_t x, y; if (!whole(a, id, x) || !whole(b, id, y)) return false; r = x < y ? -1 : x > y; return true; };
+    if (kind == 2) { if (!exact(a, cls_td) || !exact(b, cls_td)) return false; for (int id : {N().days, N().secs, N().us}) { if (!step(id)) return false; if (r) break; } return true; }
+    V* c = kind ? cls_d : cls_dt; if (!exact(a, c) || !exact(b, c)) return false; if (!kind) { V *x = field(a, N().tz), *y = field(b, N().tz); if (!x || !y || !is_(*x, *y)) return false; }
+    for (int i = 0; i < (kind ? 3 : 7); ++i) { if (!step(N().part[i])) return false; if (r) break; } return true;
+}
+template <int kind, int op> V compared(const Args& a) {
+    int r; if (a.n == 2 && !a.kw && order(kind, a[0], a[1], r)) return V::Bool(op == 0 ? r < 0 : op == 1 ? r <= 0 : op == 2 ? r > 0 : op == 3 ? r >= 0 : r == 0); return call(*slow[kind][op], a);
+}
+template <int kind, int op> void put_order(const V& cls) {
+    static const char* names[] = {"__lt__", "__le__", "__gt__", "__ge__", "__eq__"}; auto& at = cls.as<ClassObj>()->attrs; int id = intern(names[op]); V* p = at.get(id); if (!p) return;
+    slow[kind][op] = new V(*p); auto n = new NativeObj(names[op], compared<kind, op>); n->meth = true; at.put(id, V(n));
+}
+template <int kind> void put_orders(const V& cls) { put_order<kind, 0>(cls); put_order<kind, 1>(cls); put_order<kind, 2>(cls); put_order<kind, 3>(cls); put_order<kind, 4>(cls); }
+V* slow_text[3];                                   // the Python versions of datetime.isoformat, date.isoformat, datetime.__str__
+template <int kind> V text_(const Args& a) {
+    int64_t p[7] = {0, 0, 0, 0, 0, 0, 0}; bool ok = a.n == 1 && !a.kw && exact(a[0], kind == 1 ? cls_d : cls_dt); for (int i = 0; ok && i < (kind == 1 ? 3 : 7); ++i) ok = whole(a[0], N().part[i], p[i]); if (ok && kind != 1) { V* tz = field(a[0], N().tz); ok = tz && tz->none(); }
+    if (!ok) {
+        if (a.n && !(a[0].is(K_INST) && a[0].as<InstObj>()->cls.as<ClassObj>()->subof((kind == 1 ? cls_d : cls_dt)->as<ClassObj>()))) raise(E_TypeError, std::string("descriptor '") + (kind == 2 ? "__str__" : "isoformat") + "' for 'datetime." + (kind == 1 ? "date" : "datetime") + "' objects doesn't apply to a '" + type_name(a[0]) + "' object");
+        if (kind == 0) if (V s = a.opt(1, "sep"); s.set() && (!unwrapped(s).is(K_STR) || len(s) != 1)) raise(E_TypeError, "isoformat() argument 1 must be a unicode character, not " + type_name(s));
+        return call(*slow_text[kind], a);
+    }
+    char b[40], *q = b; auto put = [&](int64_t x, int n) { for (int i = n; i--; x /= 10) q[i] = (char)('0' + x % 10); q += n; };
+    put(p[0], 4); *q++ = '-'; put(p[1], 2); *q++ = '-'; put(p[2], 2); if (kind != 1) { *q++ = kind ? ' ' : 'T'; put(p[3], 2); *q++ = ':'; put(p[4], 2); *q++ = ':'; put(p[5], 2); if (p[6]) { *q++ = '.'; put(p[6], 6); } } return str(std::string(b, q));
+}
+template <int kind> void put_text(const V& cls, const char* name) { auto& at = cls.as<ClassObj>()->attrs; int id = intern(name); V* p = at.get(id); if (!p) return; slow_text[kind] = new V(*p); auto n = new NativeObj(name, text_<kind>); n->meth = true; at.put(id, V(n)); }
 V span(int64_t day, int64_t sec, int64_t us) {
     carry(sec, us, 1000000); carry(day, sec, DAY); if (day > 999999999 || day < -999999999) return V::Nil();
     auto i = new InstObj; V r(i); i->cls = *cls_td; auto& v = i->attrs; v.v.reserve(4); v.add(N().days, V::Int(day)); v.add(N().secs, V::Int(sec)); v.add(N().us, V::Int(us)); v.add(N().hash, V::Int(-1)); return r;
@@ -71,7 +98,7 @@ bool iso_time(const std::string& s, int64_t* o, int64_t* z, bool& zone) {
 }
 V mod_dt() {
     V m = new_module("_dt", {});
-    def(m, "setup", FN { cls_dt = new V(a[0]); cls_td = new V(a[1]); return V::Nil(); });
+    def(m, "setup", FN { cls_dt = new V(a[0]); cls_td = new V(a[1]); cls_d = new V(a[2]); put_orders<0>(a[0]); put_orders<1>(a[2]); put_orders<2>(a[1]); put_text<0>(a[0], "isoformat"); put_text<1>(a[2], "isoformat"); put_text<2>(a[0], "__str__"); return V::Nil(); });
     def(m, "shift", FN { Moment x; Span d; if (!read(a[0], x) || !read(a[1], d)) return V::Nil(); int64_t s = a[2].i; return moment(x.day + s * d.day, x.sec + s * d.sec, x.us + s * d.us, x.tz); });
     def(m, "minus", FN { Moment x, y; if (!read(a[0], x) || !read(a[1], y) || !is_(x.tz, y.tz)) return V::Nil(); return span(x.day - y.day, x.sec - y.sec, x.us - y.us); });
     def(m, "sum", FN { Span x, y; if (!read(a[0], x) || !read(a[1], y)) return V::Nil(); int64_t s = a[2].i; return span(x.day + s * y.day, x.sec + s * y.sec, x.us + s * y.us); });
