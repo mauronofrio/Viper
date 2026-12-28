@@ -166,12 +166,28 @@ def singledispatch(func):
     registry = {object: func}
 
     def dispatch(cls):
-        for c in cls.__mro__:
+        for c in cls.__mro__[:-1]:
             if c in registry:
                 return registry[c]
-        return func
+        found = [t for t in registry if t is not object and issubclass(cls, t)]      # abstract classes
+        best = [t for t in found if not any(u is not t and issubclass(u, t) for u in found)]
+        if len(best) > 1:
+            raise RuntimeError(f"Ambiguous dispatch: {best[0]} or {best[1]}")
+        return registry[best[0]] if best else registry[object]
 
     def register(cls, f=None):
+        if f is None and not isinstance(cls, type) and getattr(cls, "__annotations__", None):      # @f.register reads the first annotation
+            from typing import get_type_hints
+            f, name = cls, next(iter(cls.__annotations__))
+            cls = get_type_hints(f)[name]
+            if not isinstance(cls, type) and not hasattr(cls, "__args__"):
+                raise TypeError(f"Invalid annotation for {name!r}. {cls!r} is not a class.")
+        if not isinstance(cls, type) and hasattr(cls, "__args__"):
+            if f is None:
+                return lambda g: register(cls, g)
+            for c in cls.__args__:
+                registry[c] = f
+            return f
         if f is None:
             def deco(g):
                 registry[cls] = g
@@ -183,6 +199,7 @@ def singledispatch(func):
     def wrapper(*args, **kw):
         return dispatch(type(args[0]))(*args, **kw)
     wrapper.register = register
+    wrapper.registry = registry
     wrapper.dispatch = dispatch
     return update_wrapper(wrapper, func)
 

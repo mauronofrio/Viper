@@ -1,0 +1,51 @@
+// The special methods of built-in values, called by name: (5).__add__(3), dict.__getitem__(d, k), super().__setitem__(k, v).
+#include "rt_names.inc"
+static void slot_args(const Args& a, int n) { if (a.n - 1 != n) raise(E_TypeError, "expected " + std::to_string(n) + " argument" + (n == 1 ? "" : "s") + ", got " + std::to_string(a.n - 1)); }
+static bool int_like(const V& v) { return v.t == INT || v.t == BOOL || v.is(K_BIG); }
+static bool operand_ok(const V& x, const V& y) {         // otherwise the method returns NotImplemented
+    if (int_like(x)) return int_like(y); if (x.t == FLOAT) return y.t == FLOAT || int_like(y);
+    if (x.is(K_VIEW)) return y.is(K_VIEW) || y.is(K_SET); return x.kind() == y.kind();
+}
+template <Op op, bool rev> static V slot_op(const Args& a) {
+    slot_args(a, 1); const V &x = uw(a[0]), &y = uw(a[1]); bool seq = x.is(K_STR) || x.is(K_BYTES) || x.is(K_LIST) || x.is(K_TUPLE);
+    if (seq && op == MUL) { if (!int_like(y)) raise(E_TypeError, "'" + tname(y) + "' object cannot be interpreted as an integer"); return binop(MUL, x, y); }
+    if (seq && rev) return x.kind() == y.kind() ? binop(op, y, x) : NotImplemented; if (!seq && !operand_ok(x, y)) return NotImplemented; return rev ? binop(op, y, x) : binop(op, x, y);
+}
+static V slot_pow(const Args& a) { if (a.n == 3) { static V p = bi("pow"); return callv(p, uw(a[0]), uw(a[1]), uw(a[2])); } return slot_op<POW, false>(a); }
+template <int c> static V slot_cmp(const Args& a) {
+    slot_args(a, 1); const V &x = uw(a[0]), &y = uw(a[1]); if (!operand_ok(x, y) || (c > 1 && (x.is(K_DICT) || x.is(K_RANGE)))) return NotImplemented;
+    return V::Bool(c == 0 ? eq(x, y) : c == 1 ? !eq(x, y) : c == 2 ? lt(x, y) : c == 3 ? le(x, y) : c == 4 ? lt(y, x) : le(y, x));
+}
+static std::unordered_map<std::string, std::vector<int>>& builtin_names() {
+    static std::unordered_map<std::string, std::vector<int>> m; if (m.empty()) for (auto& p : BUILTIN_NAMES) { auto& v = m[p.first]; std::string s = p.second; size_t i = 0; while (i < s.size()) { size_t j = std::min(s.find(' ', i), s.size()); v.push_back(intern(s.substr(i, j - i))); i = j + 1; } } return m;
+}
+static bool defines(const char* type, int id) { auto& v = builtin_names()[type]; return std::find(v.begin(), v.end(), id) != v.end(); }
+static bool has_builtin_name(ClassObj* c, int id) { for (auto k : c->mro) if (k->builtin && k != C_object && defines(k->name.c_str(), id)) return true; return false; }
+static void init_dunders() {
+    auto all = [](std::initializer_list<Kind> ks, const char* n, NF f) { for (Kind k : ks) reg(k, n, f); };
+    const std::initializer_list<Kind> NUM = {K_NONOBJ, K_BIG}, VAL = {K_NONOBJ, K_BIG, K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_VIEW, K_SLICE}, BOX = {K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_VIEW};
+    all(BOX, "__len__", FN { slot_args(a, 0); return V::Int(len(uw(a[0]))); }); all(BOX, "__iter__", FN { slot_args(a, 0); return iter(uw(a[0])); }); all({K_ITER, K_FILE}, "__iter__", FN { return iter(uw(a[0])); });
+    all(BOX, "__contains__", FN { slot_args(a, 1); return V::Bool(contains(uw(a[0]), a[1])); }); all({K_STR, K_BYTES, K_LIST, K_TUPLE, K_RANGE}, "__getitem__", FN { slot_args(a, 1); return getitem(uw(a[0]), a[1]); });
+    reg(K_DICT, "__getitem__", FN { slot_args(a, 1); const V& d = uw(a[0]); if (a[0].is(K_INST) && !contains(d, a[1])) { static int id = intern("__missing__"); if (const V* f = class_lookup(a[0], id)) return call_unbound(*f, a[0], a[1]); } return getitem(d, a[1]); });
+    all({K_LIST, K_DICT, K_BYTES}, "__setitem__", FN { slot_args(a, 2); setitem(uw(a[0]), a[1], a[2]); return V::Nil(); }); all({K_LIST, K_DICT, K_BYTES}, "__delitem__", FN { slot_args(a, 1); delitem(uw(a[0]), a[1]); return V::Nil(); });
+    all({K_LIST, K_TUPLE, K_DICT, K_RANGE, K_VIEW}, "__reversed__", FN { static V r = bi("reversed"); return callv(r, uw(a[0])); });
+    all(VAL, "__repr__", FN { slot_args(a, 0); return str(repr(uw(a[0]))); }); all(VAL, "__str__", FN { slot_args(a, 0); return str(to_str(uw(a[0]))); }); all(VAL, "__hash__", FN { slot_args(a, 0); return V::Int(hash(uw(a[0]))); });
+    all(VAL, "__format__", FN { if (a.n != 2) raise(E_TypeError, tname(uw(a[0])) + ".__format__() takes exactly one argument (" + std::to_string(a.n - 1) + " given)"); if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "__format__() argument must be str, not " + tname(a[1])); return str(format(uw(a[0]), S(a[1]))); });
+    all(VAL, "__eq__", slot_cmp<0>); all(VAL, "__ne__", slot_cmp<1>); all(VAL, "__lt__", slot_cmp<2>); all(VAL, "__le__", slot_cmp<3>); all(VAL, "__gt__", slot_cmp<4>); all(VAL, "__ge__", slot_cmp<5>);
+#define DOP(n, op) all(VAL, "__" n "__", slot_op<op, false>); all(VAL, "__r" n "__", slot_op<op, true>)
+    DOP("add", ADD); DOP("sub", SUB); DOP("mul", MUL); DOP("truediv", DIV); DOP("floordiv", FDIV); DOP("mod", MOD); DOP("and", AND); DOP("or", OR); DOP("xor", XOR); DOP("lshift", LSH); DOP("rshift", RSH); DOP("pow", POW); all(NUM, "__pow__", slot_pow);
+    reg(K_STR, "__mod__", FN { slot_args(a, 1); return binop(MOD, uw(a[0]), a[1]); }); reg(K_BYTES, "__mod__", FN { slot_args(a, 1); return binop(MOD, uw(a[0]), a[1]); });
+#define DIN(n, op) all({K_LIST, K_SET, K_DICT, K_BYTES}, "__i" n "__", FN { slot_args(a, 1); V r = uw(a[0]); if ((r.is(K_SET) || (r.is(K_BYTES) && op != MUL)) && r.kind() != uw(a[1]).kind()) return NotImplemented; V x = r; if (op == ADD) iadd(x, a[1]); else iop(op, x, a[1]); return a[0]; })
+    DIN("add", ADD); DIN("mul", MUL); DIN("or", OR); DIN("and", AND); DIN("sub", SUB); DIN("xor", XOR);
+#define DUN(n, ex) all(NUM, n, FN { slot_args(a, 0); const V& x = uw(a[0]); return ex; })
+    DUN("__neg__", neg(x)); DUN("__pos__", pos(x)); DUN("__invert__", invert(x)); DUN("__abs__", callv(bi("abs"), x)); DUN("__int__", callv(bi("int"), x)); DUN("__trunc__", callv(bi("int"), x)); DUN("__float__", callv(bi("float"), x)); DUN("__bool__", V::Bool(truth(x))); DUN("__index__", pos(x));
+    DUN("__floor__", (x.t == FLOAT ? int_from_double(std::floor(x.f)) : pos(x))); DUN("__ceil__", (x.t == FLOAT ? int_from_double(std::ceil(x.f)) : pos(x)));
+    all(NUM, "__round__", FN { static V r = bi("round"); return a.n > 1 ? callv(r, uw(a[0]), a[1]) : callv(r, uw(a[0])); });
+    all(NUM, "__divmod__", FN { slot_args(a, 1); static V r = bi("divmod"); return operand_ok(uw(a[0]), uw(a[1])) ? callv(r, uw(a[0]), uw(a[1])) : NotImplemented; }); all(NUM, "__rdivmod__", FN { slot_args(a, 1); static V r = bi("divmod"); return operand_ok(uw(a[0]), uw(a[1])) ? callv(r, uw(a[1]), uw(a[0])) : NotImplemented; });
+    all({K_FUNC, K_NATIVE, K_BOUND}, "__call__", FN { return call(a[0], Args{a.a + 1, a.n - 1, a.kw}); });
+    static const std::pair<Kind, const char*> T[] = {{K_STR, "str"}, {K_BYTES, "bytearray"}, {K_LIST, "list"}, {K_TUPLE, "tuple"}, {K_DICT, "dict"}, {K_SET, "set"}, {K_RANGE, "range"}, {K_VIEW, "dict_items"}, {K_SLICE, "slice"}};
+    static const std::pair<Kind, const char*> HASHED[] = {{K_BYTES, "bytes"}, {K_SET, "frozenset"}};
+    for (auto& p : T) for (int id = 0; id < (int)mtab[p.first].size(); ++id) {      // no more than the type really has
+        const std::string& n = name_str(id); if (!mtab[p.first][id] || n.compare(0, 2, "__") != 0) continue; bool ok = defines(p.second, id) || defines("object", id); for (auto& h : HASHED) if (h.first == p.first) ok = ok || defines(h.second, id); if (!ok) mtab[p.first][id] = nullptr;
+    }
+}

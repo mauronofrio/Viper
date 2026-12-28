@@ -64,6 +64,7 @@ class Scope:
         self.is_gen = kind == "genexp"
         self.kind_of_gen = 1        # as FuncInfo::gen: 1 generator, 2 coroutine, 3 async generator
         self.class_cell = False
+        self.qual = ""
 
     @property
     def owner(self):
@@ -88,11 +89,19 @@ class Module:
         self.tree = ast.parse(src, filename=str(path))
         self.scopes, self.uses = {}, []
         self.direct = {}
+        self.ann = 0                # annotations: 0 left out, 1 kept as strings, 2 evaluated
         self.scope = None
 
     @property
     def package(self):
         return self.name if self.is_pkg else self.name.rpartition(".")[0]
+
+
+def annotations(fn):
+    """(name, expression) for every annotation of a function, in the order they are evaluated."""
+    a = fn.args
+    ps = a.args + a.posonlyargs + ([a.vararg] if a.vararg else []) + a.kwonlyargs + ([a.kwarg] if a.kwarg else [])
+    return [(p.arg, p.annotation) for p in ps if p.annotation] + ([("return", fn.returns)] if fn.returns else [])
 
 
 class Analyzer(ast.NodeVisitor):
@@ -170,6 +179,11 @@ class Analyzer(ast.NodeVisitor):
         for d in n.decorator_list:
             self.visit(d)
         self.func_args(n.args)
+        if self.m.ann == 2:
+            for _, a in annotations(n):
+                self.visit(a)
+        if self.m.ann and hasattr(n, "type_param_names"):
+            self.visit(n.type_param_names)
         self.store(self.mangle(n.name))
         s = self.enter("function", n)
         if hasattr(n, "is_async"):
@@ -255,7 +269,11 @@ class Analyzer(ast.NodeVisitor):
             self.c.attr_stores.add(n.attr)
         self.visit(n.value)
 
-    def visit_AnnAssign(self, n):            # annotations are not evaluated
+    def visit_AnnAssign(self, n):
+        if self.m.ann == 2 and self.s.kind != "function":
+            self.visit(n.annotation)
+        if self.m.ann and self.s.kind == "module":
+            self.s.bound.setdefault("__annotations__", 1)
         if n.value:
             self.visit(n.value)
         if n.value or not isinstance(n.target, ast.Name):
@@ -457,6 +475,8 @@ if sys.platform == "win32":
     "asyncio.runners": [("signal.getsignal(signal.SIGINT) is signal.default_int_handler", "False")],
     "concurrent.futures": [("def __getattr__(name):", "from concurrent.futures.thread import ThreadPoolExecutor\n\n\ndef __getattr__(name):")],
     "threading": [("def main_thread():", "import _viper\n_viper.at_shutdown(_shutdown)\n\n\ndef main_thread():")],
+    "typing": [("import types\n", "import types\nimport _annoteval\n"), ("compile(arg_to_compile, '<string>', 'eval')", "_annoteval.parse(arg_to_compile)"),
+               ("eval(self.__forward_code__, globalns, localns)", "_annoteval.run(self.__forward_code__, globalns, localns)")],
     "logging": [("_srcfile = os.path.normcase(addLevelName.__code__.co_filename)", "_srcfile = None")],
 }
 
@@ -468,6 +488,116 @@ class AsyncToDef(ast.NodeTransformer):
         new = ast.copy_location(ast.FunctionDef(**{x: getattr(n, x, None) for x in n._fields}), n)
         new.is_async = True
         return new
+
+
+class TypeParams(ast.NodeTransformer):
+    """PEP 695: `def f[T]`, `class A[T]` and `type X = ...` as ordinary statements with explicit TypeVars."""
+    HELPER = "_tp_"
+
+    def __init__(self):
+        self.pending, self.in_class, self.n = [], False, 0
+
+    @staticmethod
+    def needed(tree):
+        return any(getattr(n, "type_params", None) or type(n).__name__ == "TypeAlias" for n in ast.walk(tree))
+
+    def module(self, tree):
+        tree = self.visit(tree)
+        at = next((i for i, s in enumerate(tree.body) if not (isinstance(s, ast.ImportFrom) and s.module == "__future__")
+                   and not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))), len(tree.body))
+        tree.body[at:at] = ast.parse(f"import _typing as {self.HELPER}").body
+        return ast.fix_missing_locations(tree)
+
+    def declare(self, n, params):
+        """Names for the type parameters and the statements that create them, which go before the outermost class."""
+        self.n += 1
+        names, out = {p.name: f"_tp{self.n}_{p.name}" for p in params}, []
+        lazy = lambda e: ast.Lambda(ast.arguments([], [], None, [], [], None, []), e) if e else ast.Constant(None)
+        for p in params:
+            kind = type(p).__name__
+            args = [ast.Constant(kind), ast.Constant(p.name), lazy(getattr(p, "bound", None)),
+                    ast.Constant(isinstance(getattr(p, "bound", None), ast.Tuple)), lazy(getattr(p, "default_value", None))]
+            call = ast.Call(ast.Attribute(ast.Name(self.HELPER, ast.Load()), "_param", ast.Load()), args, [])
+            out.append(ast.copy_location(ast.Assign([ast.Name(names[p.name], ast.Store())], call), n))
+        for st in out:
+            Renamer(names).visit(st.value)
+        return names, out
+
+    def flush(self, n):
+        if self.in_class:
+            return n
+        out, self.pending = self.pending + [n], []
+        return out
+
+    def params_tuple(self, n, names):
+        n.type_param_names = ast.fix_missing_locations(ast.copy_location(ast.Tuple([ast.Name(x, ast.Load()) for x in names.values()], ast.Load()), n))
+
+    def visit_FunctionDef(self, n):
+        old, self.in_class, outer, self.pending = self.in_class, False, self.pending, []
+        self.generic_visit(n)
+        self.in_class, inner, self.pending = old, self.pending, outer
+        if n.type_params:
+            names, made = self.declare(n, n.type_params)
+            rn = Renamer(names)
+            n.args, n.body, n.returns = rn.visit(n.args), [rn.visit(s) for s in n.body], n.returns and rn.visit(n.returns)
+            self.params_tuple(n, names)
+            self.pending += made
+        self.pending += inner
+        return self.flush(n)
+
+    def visit_ClassDef(self, n):
+        old, self.in_class, outer, self.pending = self.in_class, True, self.pending, []
+        self.generic_visit(n)
+        self.in_class, inner, self.pending = old, self.pending, outer
+        if n.type_params:
+            names, made = self.declare(n, n.type_params)
+            rn = Renamer(names)
+            n.bases, n.keywords = [rn.visit(b) for b in n.bases], [rn.visit(k) for k in n.keywords]
+            n.body, inner = [rn.visit(s) for s in n.body], [rn.visit(s) for s in inner]
+            self.params_tuple(n, names)
+            items = [ast.Starred(ast.Name(names[p.name], ast.Load()), ast.Load()) if type(p).__name__ == "TypeVarTuple"
+                     else ast.Name(names[p.name], ast.Load()) for p in n.type_params]
+            n.bases.append(ast.Subscript(ast.Attribute(ast.Name(self.HELPER, ast.Load()), "Generic", ast.Load()), ast.Tuple(items, ast.Load()), ast.Load()))
+            n.body.insert(0, ast.copy_location(ast.Assign([ast.Name("__type_params__", ast.Store())], n.type_param_names), n))
+            self.pending += made
+        self.pending += inner
+        return self.flush(n)
+
+    def visit_TypeAlias(self, n):
+        names, made = self.declare(n, n.type_params)
+        value = Renamer(names).visit(n.value)
+        code = f"{n.name.id} = {self.HELPER}.TypeAliasType({n.name.id!r}, {self.HELPER}._Lazy(lambda: 0), type_params=({''.join(x + ', ' for x in names.values())}))"
+        st = ast.parse(code).body[0]
+        st.value.args[1].args[0].body = value
+        for x in ast.walk(st):
+            if hasattr(x, "lineno"):
+                x.lineno = x.end_lineno = n.lineno
+        self.pending += made
+        return self.flush(st)
+
+
+class Renamer(ast.NodeTransformer):
+    def __init__(self, names):
+        self.names = names
+
+    def visit_Name(self, n):
+        n.id = self.names.get(n.id, n.id)
+        return n
+
+    def function(self, n):
+        a = n.args
+        own = {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]}
+        body = n.body if isinstance(n.body, list) else [n.body]
+        own |= {x.id for s in body for x in ast.walk(s) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
+        inner = Renamer({k: v for k, v in self.names.items() if k not in own})
+        n.args = self.visit(a)
+        if isinstance(n, ast.FunctionDef):
+            n.returns = n.returns and self.visit(n.returns)
+            n.decorator_list = [self.visit(d) for d in n.decorator_list]
+        n.body = [inner.visit(s) for s in body] if isinstance(n.body, list) else inner.visit(n.body)
+        return n
+
+    visit_FunctionDef = visit_Lambda = function
 
 
 class LibraryPrune(ast.NodeTransformer):
@@ -518,6 +648,14 @@ class SixMoves(ast.NodeTransformer):
         return out
 
 
+class NeedAnnotations(Exception):
+    """The program reads annotations: start again, evaluating them."""
+
+
+READS_ANNOTATIONS = re.compile(r"\b(__annotations__|get_type_hints|get_annotations|signature|getfullargspec|__type_params__|TypedDict|NamedTuple|singledispatch\w*)\b"
+                               r"|dataclass[\s\S]*\bfields\b|\bfields\b[\s\S]*dataclass")
+
+
 class MissingPackage(CompileError):
     """The program imports packages that are not installed: {module: message}."""
     def __init__(self, modules):
@@ -540,7 +678,7 @@ class Compiler:
         self.loading = []
         self.mentioned = {"keys", "write"}                       # the runtime itself calls these: dict(x), print(file=x)
         self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
-        self.failed, self.full_opt = {}, False
+        self.failed, self.full_opt, self.eval_ann = {}, False, False
         self.absent, self.lacking = {}, set()
         self.preload, self.resources, self.optional, self.listings = [], {}, set(), {}
 
@@ -575,6 +713,9 @@ class Compiler:
     def external_module(self, mod):
         return any(mod.path.is_relative_to(b) for b in [PYLIB] + self.external)
 
+    def is_stdlib(self, mod):
+        return PYLIB in mod.path.parents or mod.path.is_relative_to(self.external[-1]) and "site-packages" not in mod.path.parts
+
     def load(self, name, path=None, is_pkg=False):
         if name in self.modules:
             return self.modules[name]
@@ -589,6 +730,14 @@ class Compiler:
             src = REPLACED.get(name, src)
             mod = Module(name, path, src, is_pkg)
             mod.tree = AsyncToDef().visit(mod.tree)
+            if TypeParams.needed(mod.tree):
+                mod.tree = TypeParams().module(mod.tree)
+            if not self.is_stdlib(mod):
+                if not self.eval_ann and READS_ANNOTATIONS.search(src):
+                    raise NeedAnnotations
+                future = any(isinstance(s, ast.ImportFrom) and s.module == "__future__" and any(a.name == "annotations" for a in s.names)
+                             for s in mod.tree.body)
+                mod.ann = 0 if not self.eval_ann else 1 if future else 2
             if "six.moves" in src:
                 mod.tree = SixMoves().visit(mod.tree)
             if self.external_module(mod):
@@ -655,8 +804,7 @@ class Compiler:
                         if isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value != mod.name \
                                 and all(p.isidentifier() for p in c.value.split(".")) and self.find(c.value):
                             attempt(c.value)
-        stdlib = PYLIB in mod.path.parents or mod.path.is_relative_to(self.external[-1]) \
-            and "site-packages" not in mod.path.parts
+        stdlib = self.is_stdlib(mod)
         if ("importlib.resources" in src or "get_data(" in src) and mod.package and not stdlib:
             top = mod.path.parent
             for f in sorted(top.rglob("*")):
@@ -824,7 +972,7 @@ class Compiler:
         for st in tree.body:
             if isinstance(st, ast.Assign) and isinstance(st.targets[0], ast.Name) and st.targets[0].id == "__all__" \
                     and isinstance(st.value, (ast.List, ast.Tuple)):
-                return [e.value for e in st.value.elts]
+                return [e.value for e in st.value.elts if isinstance(e, ast.Constant)]
         scope = self.modules[name].scope
         return [x for x in (scope.bound if scope else ()) if not x.startswith("_")]
 
@@ -968,7 +1116,7 @@ class Compiler:
                 return f"b_{name}"
             if not skip and not self.external_module(self.mod):
                 self.warnings.append(f"{self.mod.path}:{self.f.line}: undefined name '{name}'")
-            return f"ckg(Undef_, {cstr(name)})"
+            return self.tmp(f"module_name({self.imp(self.mod)}(), {self.nid(name)})")
         if d.kind == "class" and name != "__class__":
             t = f"t{self.uid()}"
             self.emit(f"V {t};")
@@ -1275,6 +1423,20 @@ class Compiler:
         self.loop(n, lambda: self.async_loop(it, body))
 
     # calls
+    def local_names(self):
+        s = self.scope
+        while s.kind == "comp":
+            s = s.parent
+        if s.kind == "module":
+            return f"module_dict({self.imp(self.mod)}())"
+        if s.kind == "class":
+            return f"ns_dict(ns_{s.uid})"
+        d = self.tmp("dict()")
+        for owner, name in [(s, x) for x in s.bound] + list(s.free):
+            v = self.var(owner, name)
+            self.emit(f"if ({v}.set()) {d}.as<DictObj>()->put({self.const(name)}, {v});")
+        return d
+
     def x_Call(self, n):
         fn, args = n.func, n.args
         plain = not n.keywords and not any(isinstance(a, ast.Starred) for a in args)
@@ -1289,6 +1451,9 @@ class Compiler:
                     if s is None:
                         self.err(self.mod, n, "super(): no arguments")
                 return self.tmp(f"super_({self.load_name('__class__')}, {self.load_name(s.params[0])})")
+            if is_bi and not args and not n.keywords and name in ("globals", "locals", "vars", "dir"):
+                d = f"module_dict({self.imp(self.mod)}())" if name == "globals" else self.local_names()
+                return self.tmp(f"names_of({d})" if name == "dir" else d)
             if is_bi and plain:
                 if name == "len" and len(args) == 1:
                     return self.tmp(f"V::Int(len({self.expr(args[0])}))")
@@ -1422,6 +1587,22 @@ class Compiler:
             else:
                 self.emit(f"V {v};")
 
+    def annotation(self, e):
+        if self.mod.ann == 1:
+            return self.const(ast.unparse(e))
+        if isinstance(e, ast.Starred):
+            return self.tmp(f"unpack({self.expr(e.value)}, 1)[0]")
+        return self.expr(e)
+
+    def qualname(self, name):
+        """The __qualname__ of something called `name` defined here."""
+        s = self.scope
+        while s.kind in ("comp", "genexp"):
+            s = s.parent
+        if s.kind == "module" or name in s.globals:
+            return name
+        return s.qual + (".<locals>." if s.kind == "function" else ".") + name
+
     def fn_id(self, name):
         """The number of a function in tracebacks, as a C++ expression."""
         self.functions.append(name)
@@ -1430,8 +1611,9 @@ class Compiler:
     def function(self, s, name, params, body):
         """Emit the C++ function for scope s."""
         old, old_scope = self.f, self.scope
+        s.qual = self.qualname({"lambda": "<lambda>", "genexpr": "<genexpr>"}.get(name, name))
         self.f, self.scope = Fn(s), s
-        self.f.fn = self.fn_id({"lambda": "<lambda>", "genexpr": "<genexpr>"}.get(name, name))
+        self.f.fn = self.fn_id(s.qual)
         cells = [self.cell_ref(d, x) for d, x in s.free]
         if s.is_gen:
             for i, c in enumerate(cells):
@@ -1472,7 +1654,8 @@ class Compiler:
         # A plain array: GCC 15 miscompiles static std::vector members here
         self.infos.append(f"static const int fn_{s.uid}[] = {{{', '.join([self.nid(x) for x in names + [p.arg for p in (a.vararg, a.kwarg) if p]] + ['0'])}}};")
         self.infos.append(f"static const FuncInfo {info}{{{cstr(name)}, fn_{s.uid}, {len(pos)}, "
-                          f"{len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, {s.kind_of_gen if s.is_gen else 0}}};")
+                          f"{len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, {s.kind_of_gen if s.is_gen else 0}, "
+                          f"{cstr(s.qual)}, {cstr(self.modname(self.mod))}, file_ | {min([n.lineno] + [d.lineno for d in getattr(n, 'decorator_list', [])])}}};")
         cells = [self.cell_ref(d, x) for d, x in s.free]
         # s.params order: positional, keyword-only, *args, **kwargs = runtime slot order
         call = f"f{s.uid}_{cname(cpp)}({', '.join(cells + [f'a[{i}]' for i in range(len(params))])})"
@@ -1489,13 +1672,20 @@ class Compiler:
             return
         ann = next((a.annotation for a in n.args.posonlyargs + n.args.args if a.annotation), None)
         for i, d in enumerate(n.decorator_list):     # singledispatch: @f.register reads the first annotation
-            if ann and isinstance(d, ast.Attribute) and d.attr == "register":
+            if ann and not self.mod.ann and isinstance(d, ast.Attribute) and d.attr == "register":
                 n.decorator_list[i] = ast.copy_location(ast.Call(d, [ann], []), d)
         decs = [self.tmp(self.expr(d)) for d in n.decorator_list]
         f = self.make_function(n, n.name, lambda: self.stmts(n.body))
         doc = ast.get_docstring(n, clean=True)
         if doc is not None and self.uses_doc:
             self.emit(f"setattr({f}, {self.nid('__doc__')}, {self.const(doc)});")
+        if self.mod.ann and annotations(n):
+            t = self.tmp("dict()")
+            for name, e in annotations(n):
+                self.emit(f"{t}.as<DictObj>()->put({self.const(self.mg(name))}, {self.annotation(e)});")
+            self.emit(f"setattr({f}, {self.nid('__annotations__')}, {t});")
+        if self.mod.ann and hasattr(n, "type_param_names"):
+            self.emit(f"setattr({f}, {self.nid('__type_params__')}, {self.expr(n.type_param_names)});")
         for d in reversed(decs):
             f = self.tmp(f"callv({d}, {f})")
         self.store_name(self.mg(n.name), f)
@@ -1518,13 +1708,16 @@ class Compiler:
             cell = self.cell_ref(s, "__class__")
             self.emit(f"Cell {cell};")
         self.emit(f"{ns}.put({self.nid('__module__')}, {self.const(self.modname(self.mod))});")
+        s.qual = self.qualname(n.name)
+        if s.qual != n.name:
+            self.emit(f"{ns}.put({self.nid('__qualname__')}, {self.const(s.qual)});")
         doc = ast.get_docstring(n, clean=True)
         if doc is not None and self.uses_doc:
             self.emit(f"{ns}.put({self.nid('__doc__')}, {self.const(doc)});")
         anns = [st for st in n.body if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name)]
         if anns:
             d = self.tmp("dict()")
-            for st in anns:
+            for st in anns if not self.mod.ann else ():
                 self.emit(f"{d}.as<DictObj>()->put({self.const(st.target.id)}, {self.const(ast.unparse(st.annotation))});")
             self.emit(f"{ns}.put({self.nid('__annotations__')}, {d});")
         old_scope, old_cls, old_ctx = self.scope, self.cls, self.f.ctx
@@ -1604,6 +1797,12 @@ class Compiler:
     def s_AnnAssign(self, n):
         if n.value:
             self.assign(n.target, self.tmp(self.expr(n.value)))
+        kind = self.scope.kind
+        if self.mod.ann and kind in ("module", "class"):
+            e = self.annotation(n.annotation)
+            if isinstance(n.target, ast.Name):
+                d = self.gvar("__annotations__") if kind == "module" else f"(*ns_{self.scope.uid}.get({self.nid('__annotations__')}))"
+                self.emit(f"{d}.as<DictObj>()->put({self.const(self.mg(n.target.id))}, {e});")
 
     def s_AugAssign(self, n):
         t, op = n.target, type(n.op)
@@ -2072,6 +2271,8 @@ class Compiler:
         self.emit(f"{self.gvar('__package__')} = {self.const(None if m is self.main else m.package)};")
         self.emit(f"{self.gvar('__file__')} = {self.const(m.path.name)};")
         self.emit(f"{self.gvar('__doc__')} = {self.const(ast.get_docstring(m.tree))};")
+        if "__annotations__" in m.scope.bound:
+            self.emit(f"{self.gvar('__annotations__')} = dict();")
         self.stmts(m.tree.body)
         for name in m.scope.bound:
             self.protos.append(f"static V {self.gvar(name)};")
@@ -2134,7 +2335,12 @@ def translate(path, search=None, packages=None):
     try:
         c = Compiler(path, search, packages)
         try:
-            return c.compile(), c.warnings
+            try:
+                return c.compile(), c.warnings
+            except NeedAnnotations:
+                c = Compiler(path, search, packages)
+                c.eval_ann = True
+                return c.compile(), c.warnings
         except SyntaxError as e:
             raise CompileError(f"{e.filename}:{e.lineno}: {e.msg}") from e
     finally:

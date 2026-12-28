@@ -1,4 +1,4 @@
-# The parts of inspect that do not need source code, bytecode or stack frames. Annotations of functions are not kept.
+# The parts of inspect that do not need source code, bytecode or stack frames.
 import _viper
 import enum
 import sys
@@ -148,7 +148,16 @@ def getattr_static(obj, attr, default=_void):
 
 
 def get_annotations(obj, *, globals=None, locals=None, eval_str=False):
-    return dict(getattr(obj, "__annotations__", None) or {})
+    ann = obj.__dict__.get("__annotations__") if isinstance(obj, type) else getattr(obj, "__annotations__", None)
+    if ann is None and not callable(obj) and not isinstance(obj, _Module):
+        raise TypeError(f"{obj!r} is not a module, class, or callable.")
+    if not eval_str:
+        return dict(ann or {})
+    import _annoteval
+    while hasattr(obj, "__wrapped__"):
+        obj = obj.__wrapped__
+    space = sys.modules[obj.__module__].__dict__ if hasattr(obj, "__module__") else getattr(obj, "__dict__", {})
+    return {k: _annoteval.run(_annoteval.parse(v), globals or space, locals) if isinstance(v, str) else v for k, v in (ann or {}).items()}
 
 
 def currentframe(): return None
@@ -180,6 +189,9 @@ _PO, _PK, _VP, _KO, _VK = _ParameterKind
 
 
 def formatannotation(annotation, base_module=None):
+    if getattr(annotation, "__module__", None) == "typing":
+        words = repr(annotation).split("typing.")
+        return "".join(w if i == 0 or not (words[i - 1][-1:].isalnum() or words[i - 1][-1:] in ("_", ".")) else "typing." + w for i, w in enumerate(words))
     if isinstance(annotation, type):
         return annotation.__qualname__ if annotation.__module__ in ("builtins", base_module) else annotation.__module__ + "." + annotation.__qualname__
     return repr(annotation)
@@ -389,15 +401,17 @@ class Signature:
 
 def _of_function(f, cls):
     names, npos, nposonly, nkw, var, kw, gen, defaults, kwdefaults = _viper.func_info(f)
+    ann = f.__annotations__
     first = npos - len(defaults)
-    ps = [Parameter(names[i], _PO if i < nposonly else _PK, default=defaults[i - first] if i >= first else _empty) for i in range(npos)]
+    ps = [Parameter(names[i], _PO if i < nposonly else _PK, default=defaults[i - first] if i >= first else _empty,
+                    annotation=ann.get(names[i], _empty)) for i in range(npos)]
     rest = names[npos + nkw:]
     if var:
-        ps.append(Parameter(rest[0], _VP))
-    ps += [Parameter(n, _KO, default=kwdefaults.get(n, _empty)) for n in names[npos:npos + nkw]]
+        ps.append(Parameter(rest[0], _VP, annotation=ann.get(rest[0], _empty)))
+    ps += [Parameter(n, _KO, default=kwdefaults.get(n, _empty), annotation=ann.get(n, _empty)) for n in names[npos:npos + nkw]]
     if kw:
-        ps.append(Parameter(rest[-1], _VK))
-    return cls(ps, __validate_parameters__=False)
+        ps.append(Parameter(rest[-1], _VK, annotation=ann.get(rest[-1], _empty)))
+    return cls(ps, return_annotation=ann.get("return", _empty), __validate_parameters__=False)
 
 
 def _without_first(sig, obj):
@@ -465,8 +479,13 @@ FullArgSpec = _nt("FullArgSpec", "args, varargs, varkw, defaults, kwonlyargs, kw
 def getfullargspec(func):
     if isinstance(func, _Method):
         func = func.__func__
-    args, var, kw, defaults, ko, kod = [], None, None, [], [], {}
-    for p in _signature(func, False).parameters.values():
+    args, var, kw, defaults, ko, kod, ann = [], None, None, [], [], {}, {}
+    sig = _signature(func, False)
+    if sig.return_annotation is not _empty:
+        ann["return"] = sig.return_annotation
+    for p in sig.parameters.values():
+        if p.annotation is not _empty:
+            ann[p.name] = p.annotation
         if p.kind in (_PO, _PK):
             args.append(p.name)
             if p.default is not _empty:
@@ -479,4 +498,4 @@ def getfullargspec(func):
             ko.append(p.name)
             if p.default is not _empty:
                 kod[p.name] = p.default
-    return FullArgSpec(args, var, kw, tuple(defaults) or None, ko, kod or None, {})
+    return FullArgSpec(args, var, kw, tuple(defaults) or None, ko, kod or None, ann)

@@ -43,6 +43,7 @@ static void reg(Kind k, const char* n, NF f) { int id = intern(n); if ((int)mtab
 static void def(const char* n, NF f) { builtins()[n] = V(new NativeObj(n, f)); }
 #define FN [](const Args& a) -> V
 static ClassObj* mkcls(const char* n, std::vector<V> bases, Kind nat = K_NONOBJ, NF ctor = nullptr) { auto c = new ClassObj; V r(c); ++c->rc; c->name = n; c->builtin = true; c->native = nat; c->ctor = ctor; c->bases = bases; if (bases.empty()) c->mro = {c}; else compute_mro(c); return c; }
+static void init_generic(); static void init_modict();                        // rt_generic.inc
 V bi(const char* n) { auto it = builtins().find(n); if (it == builtins().end()) raise(E_NameError, std::string("name '") + n + "' is not defined"); return it->second; }
 
 static V to_int(const Args& a) {
@@ -155,6 +156,7 @@ static void init_builtins() {
 #define X(n, p) { auto c = mkcls(#n, {builtins().count(#p) ? builtins()[#p] : O}); c->is_exc = true; E_##n = V(c); builtins()[#n] = E_##n; }
     VP_EXC(X)
 #undef X
+    init_generic(); init_modict();
     builtins()["IOError"] = builtins()["EnvironmentError"] = E_OSError;
 #ifdef _WIN32
     builtins()["WindowsError"] = E_OSError;
@@ -190,7 +192,7 @@ static void init_builtins() {
     def("next", FN { a.need(1, 2, "next"); if (is_coro(a[0])) raise(E_TypeError, "'coroutine' object is not an iterator"); V o; if (a[0].is(K_INST) && a.n == 1) { static int id = intern("__next__"); if (class_lookup(a[0], id)) return callm(a[0], id); } if (!a[0].is(K_ITER) && !a[0].is(K_FILE) && !a[0].is(K_INST)) raise(E_TypeError, "'" + tname(a[0]) + "' object is not an iterator"); if (iter_next(a[0], o)) return o; if (a.n > 1) return a[1]; if (auto g = as_gen(a[0])) g->stop(); throw_exc(mkexc(E_StopIteration, {})); });
     def("vars", FN { a.need(1, 1, "vars"); static int id = intern("__dict__"); return getattr(a[0], id); });
     def("__import__", dunder_import);
-    def("dir", FN { a.need(0, 1, "dir"); if (!a.n) return list({}); /* names of the current scope are not tracked */ std::vector<std::string> n; auto addm = [&](AttrMap& m) { if (m.d.set()) for (auto& e : m.d.as<DictObj>()->es) if (e.k.is(K_STR)) n.push_back(S(e.k)); for (auto& e : m.v) n.push_back(name_str(e.first)); }; if (a[0].is(K_INST)) addm(a[0].as<InstObj>()->attrs); if (a[0].is(K_MODULE)) { addm(a[0].as<ModuleObj>()->attrs); for (auto& e : a[0].as<ModuleObj>()->ext) if (e.second->set()) n.push_back(name_str(e.first)); } else { ClassObj* c = a[0].is(K_CLASS) ? a[0].as<ClassObj>() : class_of(a[0]); for (auto k : c->mro) addm(k->attrs); } std::sort(n.begin(), n.end()); n.erase(std::unique(n.begin(), n.end()), n.end()); std::vector<V> r; for (auto& s : n) r.push_back(str(s)); return list(r); });
+    def("dir", FN { a.need(0, 1, "dir"); if (!a.n) return list({}); /* names of the current scope are not tracked */ std::vector<std::string> n; auto addm = [&](AttrMap& m) { if (m.d.set()) for (auto& e : m.d.as<DictObj>()->es) if (e.k.is(K_STR)) n.push_back(S(e.k)); for (auto& e : m.v) n.push_back(name_str(e.first)); }; if (a[0].is(K_INST)) addm(a[0].as<InstObj>()->attrs); if (a[0].is(K_MODULE)) { addm(a[0].as<ModuleObj>()->attrs); for (auto& e : a[0].as<ModuleObj>()->ext) if (e.second->set()) n.push_back(name_str(e.first)); } else { ClassObj* c = a[0].is(K_CLASS) ? a[0].as<ClassObj>() : class_of(a[0]); static const std::vector<const char*> own{"__dict__", "__module__", "__weakref__", "__doc__"}; for (auto k : c->mro) { addm(k->attrs); if (k->builtin) for (int id : builtin_names()[k->name]) n.push_back(name_str(id)); else for (auto x : own) n.push_back(x); } } std::sort(n.begin(), n.end()); n.erase(std::unique(n.begin(), n.end()), n.end()); std::vector<V> r; for (auto& s : n) r.push_back(str(s)); return list(r); });
     def("open", py_open); NF ex = FN { throw_exc(mkexc(E_SystemExit, a.n ? std::vector<V>{a[0]} : std::vector<V>{})); }; def("exit", ex); def("quit", ex);
 }
 bool is_ws(uint32_t c) { return c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xA0 || c == 0x3000 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f; }
@@ -346,32 +348,16 @@ static void init_coll() {
     reg(K_NONOBJ, "as_integer_ratio", FN { if (a[0].t != FLOAT) return tuple({pos(a[0]), V::Int(1)}); int e; double m = std::frexp(a[0].f, &e); while (m != std::floor(m)) { m *= 2; --e; } V n = int_from_double(m), d = V::Int(1); if (e > 0) n = binop(LSH, n, V::Int(e)); else d = binop(LSH, d, V::Int(-e)); return tuple({n, d}); });
     NF tb = FN { V nv = a.opt(1, "length"), ov = a.opt(2, "byteorder"); int64_t n = nv.set() ? index_of(nv) : 1; bool big = !ov.set() || S(ov) == "big"; V sg = a.kwget("signed"); if (num_neg(a[0]) && !(sg.set() && truth(sg))) raise(E_OverflowError, "can't convert negative int to unsigned"); V m = binop(SUB, binop(LSH, V::Int(1), V::Int(8 * n)), V::Int(1)); if (!num_neg(a[0]) && gt(a[0], m)) raise(E_OverflowError, "int too big to convert"); Big b = to_big(binop(AND, a[0], m)); std::string s(n, '\0'); for (int64_t i = 0; i < n; ++i) if ((size_t)i / 4 < b.d.size()) s[big ? n - 1 - i : i] = (char)(b.d[i / 4] >> (i % 4 * 8)); return bytes(s); }; reg(K_NONOBJ, "to_bytes", tb); reg(K_BIG, "to_bytes", tb);
 }
-// Dunder access on builtin values (x.__len__(), dict.__getitem__(self, k), super().__setitem__(k, v))
-static void init_dunders() {
-    auto all = [](std::initializer_list<Kind> ks, const char* n, NF f) { for (Kind k : ks) reg(k, n, f); };
-    all({K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_VIEW}, "__len__", FN { return V::Int(len(uw(a[0]))); }); all({K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_VIEW, K_ITER, K_FILE}, "__iter__", FN { return iter(uw(a[0])); });
-    all({K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_VIEW}, "__contains__", FN { return V::Bool(contains(uw(a[0]), a[1])); }); all({K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_RANGE}, "__getitem__", FN { return getitem(uw(a[0]), a[1]); });
-    reg(K_DICT, "__getitem__", FN { const V& d = uw(a[0]); if (a[0].is(K_INST) && !contains(d, a[1])) { static int id = intern("__missing__"); if (const V* f = class_lookup(a[0], id)) return call_unbound(*f, a[0], a[1]); } return getitem(d, a[1]); });
-    all({K_LIST, K_DICT}, "__setitem__", FN { setitem(uw(a[0]), a[1], a[2]); return V::Nil(); }); all({K_LIST, K_DICT}, "__delitem__", FN { delitem(uw(a[0]), a[1]); return V::Nil(); });
-    all({K_NONOBJ, K_BIG, K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE}, "__eq__", FN { return V::Bool(eq(uw(a[0]), uw(a[1]))); }); all({K_NONOBJ, K_BIG, K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET}, "__repr__", FN { return str(repr(uw(a[0]))); }); all({K_NONOBJ, K_BIG, K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET}, "__str__", FN { return str(to_str(uw(a[0]))); }); all({K_NONOBJ, K_BIG, K_STR, K_BYTES, K_TUPLE}, "__hash__", FN { return V::Int(hash(uw(a[0]))); });
-#define DOP(n, op) all({K_NONOBJ, K_BIG, K_STR, K_LIST, K_TUPLE}, n, FN { return binop(op, uw(a[0]), uw(a[1])); })
-    DOP("__add__", ADD); DOP("__sub__", SUB); DOP("__mul__", MUL); DOP("__truediv__", DIV); DOP("__floordiv__", FDIV); DOP("__mod__", MOD);
-    DOP("__and__", AND); DOP("__or__", OR); DOP("__xor__", XOR); DOP("__lshift__", LSH); DOP("__rshift__", RSH); DOP("__pow__", POW);
-#define DCM(n, ex) all({K_NONOBJ, K_BIG, K_STR, K_BYTES, K_LIST, K_TUPLE}, n, FN { const V &x = uw(a[0]), &y = uw(a[1]); return V::Bool(ex); })
-    DCM("__lt__", lt(x, y)); DCM("__le__", le(x, y)); DCM("__gt__", lt(y, x)); DCM("__ge__", le(y, x)); DCM("__ne__", !eq(x, y));
-#define DUN(n, ex) all({K_NONOBJ, K_BIG}, n, FN { const V& x = uw(a[0]); return ex; })
-    DUN("__neg__", neg(x)); DUN("__pos__", pos(x)); DUN("__invert__", invert(x)); DUN("__abs__", callv(bi("abs"), x)); DUN("__int__", callv(bi("int"), x)); DUN("__trunc__", callv(bi("int"), x)); DUN("__float__", callv(bi("float"), x)); DUN("__bool__", V::Bool(truth(x)));
-    DUN("__index__", (x.t == FLOAT ? (raise(E_AttributeError, "'float' object has no attribute '__index__'"), V()) : callv(bi("int"), x)));
-    all({K_FUNC, K_NATIVE, K_BOUND}, "__call__", FN { return call(a[0], Args{a.a + 1, a.n - 1, a.kw}); });
-}
+#include "rt_dunder.inc"
 static NF object_method(int id) {
     static std::unordered_map<int, NF>* m = nullptr;
     if (!m) { m = new std::unordered_map<int, NF>(); auto d = [&](const char* n, NF f) { (*m)[intern(n)] = f; };
         d("__init__", FN { if (a[0].is(K_INST)) obj_init(a[0], Args{a.a + 1, a.n - 1, a.kw}); return V::Nil(); }); d("__init_subclass__", FN { return V::Nil(); }); for (auto n : {"__reduce__", "__reduce_ex__"}) d(n, FN { raise(E_NotImplementedError, "pickling is not supported by Viper"); return V(); });
+        d("__subclasshook__", FN { return NotImplemented; }); d("__instancecheck__", FN { a.need(2, 2, "__instancecheck__"); return V::Bool(issub(class_of(a[1]), a[0].as<ClassObj>())); }); d("__subclasscheck__", FN { a.need(2, 2, "__subclasscheck__"); if (!a[1].is(K_CLASS)) raise(E_TypeError, "issubclass() arg 1 must be a class"); return V::Bool(issub(a[1].as<ClassObj>(), a[0].as<ClassObj>())); });
         d("__new__", FN { if (!a.n || !a[0].is(K_CLASS)) raise(E_TypeError, "object.__new__(X): X is not a type object"); auto c = a[0].as<ClassObj>(); if (c->subof(C_type)) { AttrMap ns; for (auto& e : uw(a[3]).as<DictObj>()->es) if (e.k.set()) ns.put(id_of(e.k), e.v); return type_new(to_str(a[1]), to_vec(a[2]), ns, c == C_type ? V() : a[0]); } return obj_new(c, Args{a.a + 1, a.n - 1, a.kw}); });
         d("__setattr__", FN { raw_setattr(a[0], id_of(a[1]), a[2]); return V::Nil(); }); d("__getattribute__", FN { int id = id_of(a[1]); plain_get = a[0].is(K_INST) && a[0].as<InstObj>()->c()->own_get; return getattr(a[0], id); }); d("__delattr__", FN { if (!a[0].as<InstObj>()->attrs.erase(id_of(a[1]))) raise(E_AttributeError, to_str(a[1])); return V::Nil(); });
         d("__eq__", FN { return is_same(a[0], a[1]) ? V::Bool(true) : NotImplemented; }); d("__ne__", FN { return is_same(a[0], a[1]) ? V::Bool(false) : NotImplemented; }); d("__hash__", FN { return V::Int((int64_t)((uintptr_t)a[0].o >> 4)); });
-        d("__repr__", FN { if (a[0].is(K_INST)) { auto i = a[0].as<InstObj>(); if (i->c()->is_exc) return str(i->c()->name + "(" + join_repr(T(i->payload)) + ")"); if (i->payload.set()) return str(repr(i->payload)); return str("<" + (i->c()->module.set() ? to_str(i->c()->module) : std::string("__main__")) + "." + i->c()->name + " object at " + addr(a[0]) + ">"); } return str(repr(a[0])); });
+        d("__repr__", FN { if (a[0].is(K_INST)) { auto i = a[0].as<InstObj>(); if (i->c()->is_exc) return str(i->c()->name + "(" + join_repr(T(i->payload)) + ")"); if (i->payload.set()) return str(repr(i->payload)); return str("<" + (i->c()->module.set() ? to_str(i->c()->module) : std::string("__main__")) + "." + (i->c()->qual.empty() ? i->c()->name : i->c()->qual) + " object at " + addr(a[0]) + ">"); } return str(repr(a[0])); });
         d("__str__", FN { if (a[0].is(K_INST) && a[0].as<InstObj>()->c()->is_exc) { auto& v = T(a[0].as<InstObj>()->payload); return str(v.empty() ? "" : v.size() == 1 ? to_str(v[0]) : repr(a[0].as<InstObj>()->payload)); } return str(repr(a[0])); }); d("__format__", FN { return str(format(str(to_str(a[0])), S(a[1]))); });
         d("__call__", FN { if (a[0].is(K_CLASS)) return instantiate(a[0].as<ClassObj>(), Args{a.a + 1, a.n - 1, a.kw}); raise(E_TypeError, "object is not callable"); }); d("with_traceback", FN { static int id = intern("__traceback__"); a[0].as<InstObj>()->attrs.put(id, a[1]); return a[0]; }); d("add_note", FN { static int nid = intern("__notes__"); if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "note must be a str, not '" + tname(a[1]) + "'"); auto& at = a[0].as<InstObj>()->attrs; V* l = at.get(nid); if (!l) { at.put(nid, list({a[1]})); } else L(*l).push_back(a[1]); return V::Nil(); });
         d("mro", FN { std::vector<V> v; for (auto k : a[0].as<ClassObj>()->mro) v.push_back(V(k)); return list(v); }); d("__subclasses__", FN { std::vector<V> v; for (auto k : ClassObj::all()) for (auto& b : k->bases) if (b.o == a[0].o) { v.push_back(V(k)); break; } return list(v); });
@@ -480,6 +466,7 @@ static V dunder_import(const Args& a) {
 static V mod_viper() {                                                 // hooks for pylib
     V m = new_module("_viper", {});
     mfn(m, "isinst", FN { return V::Bool(issub(class_of(a[0]), a[1].as<ClassObj>())); }); mfn(m, "issub", FN { return V::Bool(issub(a[0].as<ClassObj>(), a[1].as<ClassObj>())); });
+    mfn(m, "abc_check", FN { if (!a[1].is(K_CLASS)) raise(E_TypeError, "issubclass() arg 1 must be a class"); return V::Bool(abc_check(a[0].as<ClassObj>(), a[1])); });
     mfn(m, "register", FN { ++a[0].o->rc; ++a[1].o->rc; abc_registry.push_back({a[0].as<ClassObj>(), a[1].as<ClassObj>()}); return a[1]; });
     mfn(m, "weak_new", FN { if (a[0].t != OBJ) raise(E_TypeError, "cannot create weak reference to '" + class_of(a[0])->name + "' object"); auto w = new WeakObj(a[0].o, a[1]); V r(w); weaks().insert({a[0].o, w}); ++weak_n; return r; });
     mfn(m, "func_info", FN {                                             // for inspect
@@ -745,12 +732,22 @@ void rt_init(int argc, char** argv) {
     py_argv = list(av);
 }
 static const char* file_name(int line) { auto& f = file_names(); return line >> 20 < (int)f.size() ? f[line >> 20] : "?"; }
+static std::string last_name(const char* q) { std::string s = q; size_t i = s.rfind('.'); return i == std::string::npos ? s : s.substr(i + 1); }
+static V code_object(const char* file, const char* qual, int line, const FuncInfo* fi) {
+    static V CO; if (!CO.set()) { V O(C_object); CO = V(mkcls("code", {O}, K_NONOBJ, nullptr)); }
+    auto o = new InstObj; V r(o); o->cls = CO; std::vector<V> names; int n = fi ? fi->npos + fi->nkw + fi->vararg + fi->kwarg : 0; for (int i = 0; i < n; ++i) names.push_back(name_val(fi->names[i]));
+    auto put = [&](const char* k, const V& v) { o->attrs.put(intern(k), v); }; put("co_filename", str(file)); put("co_name", str(last_name(qual))); put("co_qualname", str(qual)); put("co_firstlineno", V::Int(line));
+    put("co_argcount", V::Int(fi ? fi->npos : 0)); put("co_posonlyargcount", V::Int(fi ? fi->nposonly : 0)); put("co_kwonlyargcount", V::Int(fi ? fi->nkw : 0)); put("co_varnames", tuple(names));      // co_varnames: only the parameters
+    int flags = 3; if (fi) flags |= (fi->vararg ? 4 : 0) | (fi->kwarg ? 8 : 0) | (fi->gen == 1 ? 32 : fi->gen == 2 ? 128 : fi->gen == 3 ? 512 : 0); put("co_flags", V::Int(flags));
+    return r;
+}
+static V code_of(const FuncInfo* fi) { return code_object(file_name(fi->line), fi->qual, fi->line & 0xFFFFF, fi); }
 V traceback_of(const V& e) {                       // objects with tb_frame, tb_lineno and tb_next
-    static V TB, FR, CO; if (!TB.set()) { V O(C_object); TB = V(mkcls("traceback", {O}, K_NONOBJ, nullptr)); FR = V(mkcls("frame", {O}, K_NONOBJ, nullptr)); CO = V(mkcls("code", {O}, K_NONOBJ, nullptr)); }
+    static V TB, FR; if (!TB.set()) { V O(C_object); TB = V(mkcls("traceback", {O}, K_NONOBJ, nullptr)); FR = V(mkcls("frame", {O}, K_NONOBJ, nullptr)); }
     auto t = trace_of(e); V next = V::Nil(); if (!t) return next;
     auto obj = [](const V& c, std::initializer_list<std::pair<const char*, V>> at) { auto o = new InstObj; V r(o); o->cls = c; for (auto& a : at) o->attrs.put(intern(a.first), a.second); return r; };
     for (auto& x : *t) {
-        V code = obj(CO, {{"co_filename", str(file_name(x.line))}, {"co_name", str(function_names()[x.fn])}, {"co_qualname", str(function_names()[x.fn])}, {"co_firstlineno", V::Int(0)}, {"co_flags", V::Int(0)}});
+        V code = code_object(file_name(x.line), function_names()[x.fn], 0, nullptr);
         V frame = obj(FR, {{"f_code", code}, {"f_lineno", V::Int(x.line & 0xFFFFF)}, {"f_globals", dict()}, {"f_locals", dict()}, {"f_builtins", dict()}, {"f_back", V::Nil()}, {"f_lasti", V::Int(-1)}});
         next = obj(TB, {{"tb_frame", frame}, {"tb_lineno", V::Int(x.line & 0xFFFFF)}, {"tb_lasti", V::Int(-1)}, {"tb_next", next}});
     }
@@ -764,7 +761,7 @@ static void print_error(const V& e, std::vector<Obj*>& seen) {      // as the in
     auto t = trace_of(e);
     if (t && !t->empty()) {
         std::fprintf(stderr, "Traceback (most recent call last):\n"); int same = 0; auto rep = [&] { if (same > 3) std::fprintf(stderr, "  [Previous line repeated %d more time%s]\n", same - 3, same == 4 ? "" : "s"); };
-        for (size_t i = t->size(); i--;) { auto& x = (*t)[i]; bool eq = i + 1 < t->size() && (*t)[i + 1].line == x.line && (*t)[i + 1].fn == x.fn; if (!eq) { rep(); same = 0; } if (++same <= 3) std::fprintf(stderr, "  File \"%s\", line %d, in %s\n", file_name(x.line), x.line & 0xFFFFF, function_names()[x.fn]); }
+        for (size_t i = t->size(); i--;) { auto& x = (*t)[i]; bool eq = i + 1 < t->size() && (*t)[i + 1].line == x.line && (*t)[i + 1].fn == x.fn; if (!eq) { rep(); same = 0; } if (++same <= 3) std::fprintf(stderr, "  File \"%s\", line %d, in %s\n", file_name(x.line), x.line & 0xFFFFF, last_name(function_names()[x.fn]).c_str()); }
         rep();
     }
     std::fprintf(stderr, "%s\n", exc_text(e).c_str());

@@ -17,14 +17,12 @@ class ABCMeta(type):
         _viper.register(cls, sub)
         return sub
 
+    def __instancecheck__(cls, o): return _viper.abc_check(cls, type(o))
+    def __subclasscheck__(cls, c): return _viper.abc_check(cls, c)
 
-class ABC:
+
+class ABC(metaclass=ABCMeta):
     __abstract__ = True
-
-    @classmethod
-    def register(cls, sub):
-        _viper.register(cls, sub)
-        return sub
 
 
 def get_cache_token():

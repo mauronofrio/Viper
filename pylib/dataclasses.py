@@ -4,7 +4,10 @@ class _Missing:
 
 
 MISSING = _Missing()
-KW_ONLY = object()
+class _KW_ONLY_TYPE: pass
+
+
+KW_ONLY = _KW_ONLY_TYPE()
 
 
 class FrozenInstanceError(AttributeError):
@@ -40,17 +43,17 @@ def _process(cls, init, repr_, eq, order, frozen, kw_only, unsafe_hash, slots, m
     initvars = []
     after_kw = kw_only
     for n, t in own.get("__annotations__", {}).items():
-        t = t.strip("'\"")
+        given, t = t, t.strip("'\"") if isinstance(t, str) else repr(t) if type(t).__module__ in ("typing", "dataclasses") else ""
         if t.startswith("ClassVar") or t.startswith("typing.ClassVar"):
             continue
-        if t in ("KW_ONLY", "dataclasses.KW_ONLY"):
+        if t in ("KW_ONLY", "dataclasses.KW_ONLY") or given is KW_ONLY:
             after_kw = True
             continue
         d = own.get(n, MISSING)
         f = d if isinstance(d, Field) else Field(d)
         if isinstance(f.default, (list, dict, set)):
             raise ValueError(f"mutable default {type(f.default)} for field {n} is not allowed: use default_factory")
-        f.name, f.type = n, t
+        f.name, f.type = n, given
         f.kw_only = f.kw_only or after_kw
         f._initvar = t.startswith("InitVar") or t.startswith("dataclasses.InitVar")
         fields[n] = f
@@ -173,7 +176,12 @@ def dataclass(cls=None, *, init=True, repr=True, eq=True, order=False, unsafe_ha
 
 
 class InitVar:
-    pass
+    def __init__(self, type): self.type = type
+    def __class_getitem__(cls, type): return InitVar(type)
+
+    def __repr__(self):
+        t = self.type
+        return f"dataclasses.InitVar[{t.__name__ if isinstance(t, type) else repr(t)}]"
 
 
 def fields(obj):

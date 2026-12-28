@@ -149,6 +149,7 @@ struct AttrMap {                                   // small, insertion ordered
 struct FuncInfo {
     const char* name; const int* names;            // positional params, then keyword-only
     int npos; int nposonly; int nkw; bool vararg; bool kwarg; int gen;    // gen: 1 generator, 2 coroutine, 3 async generator
+    const char* qual; const char* module; int line;
 };
 typedef std::function<V(const V*)> Body;
 struct FuncObj : Obj {
@@ -159,7 +160,7 @@ struct NativeObj : Obj { const char* name; NF fn; bool meth = false;   /* method
     NativeObj(const char* n, NF f) : Obj(K_NATIVE), name(n), fn(f) {} };
 struct BoundObj : Obj { V self, fn; BoundObj(const V& s, const V& f) : Obj(K_BOUND), self(s), fn(f) {} };
 struct ClassObj : Obj {
-    std::string name; std::vector<V> bases; std::vector<ClassObj*> mro;
+    std::string name, qual; std::vector<V> bases; std::vector<ClassObj*> mro;
     AttrMap attrs; std::unordered_map<int, V> cache; int64_t cache_ver = -1;
     struct Fast { int id = -1; const V* p = nullptr; } fast[64];   // direct-mapped front of `cache`
     Kind native = K_NONOBJ;                        // builtin payload type for instances
@@ -179,7 +180,7 @@ struct ClassObj : Obj {
 struct TbEntry { int line, fn; };                  // one call in a traceback; fn: see add_functions
 struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) {} virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
 struct IterObj : Obj { const char* tname = "iterator"; IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; };
-struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; AttrMap attrs; bool absent = false; ModuleObj() : Obj(K_MODULE) {} };
+struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; bool absent = false; ModuleObj() : Obj(K_MODULE) {} };
 struct PropObj : Obj { V get, set, del; PropObj() : Obj(K_PROP) {} };
 struct WrapObj : Obj { V fn; WrapObj(Kind k, const V& f) : Obj(k), fn(f) {} };
 struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) {} };
@@ -450,6 +451,10 @@ void add_resource(const char* name, std::string data);     // package data files
 V native_module(const char* name);                 // UNDEF if unknown
 void add_module(const V& m);                        // in sys.modules
 void python_version(int major, int minor, int micro);   // version whose standard library was translated
+V module_dict(const V& m);                         // globals()
+V module_name(const V& m, int id);
+V ns_dict(const AttrMap& ns);                      // locals() in a class body
+V names_of(const V& d);                            // dir() without arguments
 V new_module(const char* name, std::vector<std::pair<const char*, V*>> vars);
 bool match_class(const V& subj, const V& cls);
 V match_args(const V& cls);

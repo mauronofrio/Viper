@@ -33,13 +33,13 @@ class _Meta(ABCMeta):
         if _viper.isinst(o, cls):
             return True
         need = cls.__dict__.get("_duck")
-        return need is not None and _has(type(o), need)
+        return need is not None and _has(type(o), need) or _viper.abc_check(cls, type(o))
 
     def __subclasscheck__(cls, c):
         if _viper.issub(c, cls):
             return True
         need = cls.__dict__.get("_duck")
-        return need is not None and _has(c, need)
+        return need is not None and _has(c, need) or _viper.abc_check(cls, c)
 
 
 class Hashable(metaclass=_Meta):

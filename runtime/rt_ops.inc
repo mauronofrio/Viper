@@ -92,11 +92,10 @@ static bool dunder2(const V& a, int id, const V& b, V& out) {
     const V* f = class_lookup(a, id); if (!f || f->none()) return false;
     out = call_unbound(*f, a, b); return !(out.is(K_NOTIMPL));
 }
+static bool try_union(const V& a, const V& b, V& out); V generic_alias(const V& origin, const V& args);
+static bool subscriptable(ClassObj* c);
 static V try_binop(Op op, const V& a, const V& b) {
-    if (op == OR && (a.is(K_CLASS) || a.none() || a.is(K_TUPLE)) && (b.is(K_CLASS) || b.none() || b.is(K_TUPLE)) && !(a.none() && b.none())) {   // X | Y as a type: a tuple works in isinstance()
-        static int oid = intern("__or__"); std::vector<V> v; bool ok = !(a.is(K_CLASS) && class_lookup(a, oid)); for (auto* x : {&a, &b}) if (x->is(K_TUPLE)) for (auto& e : T(*x)) { ok &= e.is(K_CLASS) || e.none(); v.push_back(e); } else v.push_back(*x);
-        if (ok && !(a.is(K_TUPLE) && b.is(K_TUPLE))) return tuple(v);
-    }
+    if (op == OR && a.t != INT && b.t != INT) { V u; if (try_union(a, b, u)) return u; }      // X | Y as a type
     static int ids[13], rids[13]; static bool init = false;
     if (!init) { for (int i = 0; i < 13; ++i) { ids[i] = intern(std::string("__") + OPN[i] + "__"); rids[i] = intern(std::string("__r") + OPN[i] + "__"); } init = true; }
     bool ia = has_class(a), ib = has_class(b); V r;
@@ -223,7 +222,7 @@ V getitem_slow(const V& c, const V& k0) {
         const V& p = uw(c); if (&p != &c) { if (p.is(K_DICT)) { V* x = p.as<DictObj>()->get(k0); if (x) return *x; f = class_lookup(c, mid); if (f) return call_unbound(*f, c, k0); raise_key(k0); } return getitem_slow(p, k0); }
         raise(E_TypeError, "'" + tname(c) + "' object is not subscriptable");
     }
-    if (c.is(K_CLASS)) { static int gid = intern("__getitem__"), cid = intern("__class_getitem__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0); V m; if (try_getattr(c, cid, m)) return callv(m, k0); return c; }  // Generic[T], list[int]
+    if (c.is(K_CLASS)) { static int gid = intern("__getitem__"), cid = intern("__class_getitem__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0); V m; if (c.as<ClassObj>()->lookup(cid) || (c.as<ClassObj>()->meta.set() && class_lookup(c, cid))) return try_getattr(c, cid, m) ? callv(m, k0) : V(); if (subscriptable(c.as<ClassObj>())) return generic_alias(c, k0); raise(E_TypeError, "type '" + c.as<ClassObj>()->name + "' is not subscriptable"); }  // list[int]
     if (c.is(K_DICT)) { V* x = c.as<DictObj>()->get(k0); if (!x) raise_key(k0); return *x; }
     if (c.is(K_MEM)) return mem_get(c, k0);
     const V& k = uw(k0);
@@ -309,10 +308,10 @@ std::string repr(const V& v) {
         case K_SET: { auto o = v.as<SetObj>(); if (!o->used) return o->frozen ? "frozenset()" : "set()"; std::string s; for (auto& e : o->tab) if (e.k.set()) { if (!s.empty()) s += ", "; s += repr(e.k); } return o->frozen ? "frozenset({" + s + "})" : "{" + s + "}"; }
         case K_RANGE: { auto r = v.as<RangeObj>(); return "range(" + std::to_string(r->a) + ", " + std::to_string(r->b) + (r->s != 1 ? ", " + std::to_string(r->s) : "") + ")"; }
         case K_SLICE: { auto s = v.as<SliceObj>(); return "slice(" + repr(s->a) + ", " + repr(s->b) + ", " + repr(s->s) + ")"; }
-        case K_FUNC: { V q; static int id = intern("__name__"); V* p = v.as<FuncObj>()->attrs.get(id); return "<function " + (p ? to_str(*p) : std::string(v.as<FuncObj>()->fi->name)) + " at " + addr(v) + ">"; }
+        case K_FUNC: { V q; static int id = intern("__qualname__"); V* p = v.as<FuncObj>()->attrs.get(id); return "<function " + (p ? to_str(*p) : std::string(v.as<FuncObj>()->fi->qual)) + " at " + addr(v) + ">"; }
         case K_NATIVE: return std::string("<built-in function ") + v.as<NativeObj>()->name + ">";
-        case K_BOUND: return "<bound method at " + addr(v) + ">";
-        case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); auto c = v.as<ClassObj>(); return "<class '" + (c->builtin ? "" : (c->module.set() ? to_str(c->module) : std::string("__main__")) + ".") + c->name + "'>"; }
+        case K_BOUND: { auto b = v.as<BoundObj>(); if (b->fn.is(K_NATIVE)) return "<built-in method " + std::string(b->fn.as<NativeObj>()->name) + " of " + tname(b->self) + " object at " + addr(b->self) + ">"; static int id = intern("__qualname__"); V q; return "<bound method " + (try_getattr(b->fn, id, q) ? to_str(q) : std::string("?")) + " of " + repr(b->self) + ">"; }
+        case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); auto c = v.as<ClassObj>(); return "<class '" + (c->builtin && !c->module.set() ? "" : (c->module.set() ? to_str(c->module) : std::string("__main__")) + ".") + (c->qual.empty() ? c->name : c->qual) + "'>"; }
         case K_NOTIMPL: return "NotImplemented"; case K_ELLIPSIS: return "Ellipsis"; case K_MODULE: return "<module '" + v.as<ModuleObj>()->name + "'>";
         case K_VIEW: { static const char* N[] = {"dict_keys([", "dict_values([", "dict_items(["}; return N[v.as<ViewObj>()->what] + join_repr(to_vec(v)) + "])"; }
         case K_INST: {
@@ -320,8 +319,9 @@ std::string repr(const V& v) {
             auto c = v.as<InstObj>()->c(); const V& p = v.as<InstObj>()->payload;
             if (c->is_exc) return c->name + "(" + join_repr(T(p)) + ")";
             if (p.set()) return p.is(K_SET) ? c->name + "(" + (p.as<SetObj>()->used ? repr(copy_set(p, false)) : "") + ")" : repr(p);
-            return "<" + (c->module.set() ? to_str(c->module) : std::string("__main__")) + "." + c->name + " object at " + addr(v) + ">";
+            return "<" + (c->module.set() ? to_str(c->module) : std::string("__main__")) + "." + (c->qual.empty() ? c->name : c->qual) + " object at " + addr(v) + ">";
         }
+        case K_ITER: { static int id = intern("__qualname__"); V q; if (v.o->kind == K_ITER && try_getattr(v, id, q) && q.is(K_STR)) return "<" + tname(v) + " object " + to_str(q) + " at " + addr(v) + ">"; return "<" + tname(v) + " object at " + addr(v) + ">"; }
         default: return "<" + tname(v) + " object at " + addr(v) + ">";
     }
 }
@@ -420,7 +420,8 @@ static V pct_format(const std::string& f, const V& args, bool by) {
         int64_t pad = w - u8len(b); if (pad > 0) { if (left) b += std::string(pad, ' '); else if (zero) b.insert(b[0] == '-' || b[0] == '+' ? 1 : 0, pad, '0'); else b.insert(0, pad, ' '); }
         o += b;
     }
-    if (args.is(K_TUPLE) && !mapped && ai < T(args).size()) raise(E_TypeError, by ? "not all arguments converted during bytes formatting" : "not all arguments converted during string formatting");
+    static int gi = intern("__getitem__"); const V& ua = uw(args); bool map = !args.is(K_TUPLE) && (ua.is(K_DICT) || ua.is(K_LIST) || ua.is(K_RANGE) || (ua.is(K_BYTES) && !by) || (args.is(K_INST) && class_lookup(args, gi)));
+    if (!mapped && !map && ai < (args.is(K_TUPLE) ? T(args).size() : 1)) raise(E_TypeError, by ? "not all arguments converted during bytes formatting" : "not all arguments converted during string formatting");
     return str(o);
 }
 // bytes % args: formatted as text where every character is one byte

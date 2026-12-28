@@ -38,8 +38,8 @@ class TracebackType: pass
 class FrameType: pass
 class GetSetDescriptorType: pass
 class MemberDescriptorType: pass
-class GenericAlias: pass
-class UnionType: pass
+GenericAlias = type(list[int])
+UnionType = type(int | str)
 class CellType: pass
 
 

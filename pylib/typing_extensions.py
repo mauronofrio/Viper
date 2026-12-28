@@ -1,21 +1,42 @@
-"""typing_extensions for compiled programs: the names exist and annotations accept them; nothing is checked."""
+"""typing_extensions for compiled programs: everything of typing, plus what only the extension has."""
 from typing import *
-from typing import _Form
+from typing import is_protocol, get_protocol_members, no_type_check_decorator, get_overloads, clear_overloads, ParamSpecArgs, ParamSpecKwargs, NoDefault, TypeAliasType, get_type_hints, _SpecialForm, _type_check, _alias
+import abc
 import typing
 import functools
 import warnings
 from collections.abc import *
 from inspect import get_annotations
 
-ParamSpecArgs = ParamSpecKwargs = _Form("ParamSpecArgs")
-Buffer = _Form("Buffer")
-SupportsComplex = _Form("SupportsComplex")
-Reader = _Form("Reader")
-Writer = _Form("Writer")
-TypeForm = _Form("TypeForm")
-NoDefault = _Form("NoDefault")
-NoExtraItems = _Form("NoExtraItems")
-CapsuleType = _Form("CapsuleType")
+from collections.abc import Buffer
+from typing import _TypedDictMeta
+
+
+class _Named:
+    def __init__(self, name): self._name = name
+    def __repr__(self): return "typing_extensions." + self._name
+    def __getitem__(self, item): return self
+    def __or__(self, other): return Union[self, other]
+    def __ror__(self, other): return Union[other, self]
+
+
+TypeForm = _Named("TypeForm")
+NoExtraItems = _Named("NoExtraItems")
+CapsuleType = _Named("CapsuleType")
+
+
+@runtime_checkable
+class Reader(Protocol[TypeVar("T_co", covariant=True)]):
+    @abc.abstractmethod
+    def read(self, size=..., /): ...
+
+
+@runtime_checkable
+class Writer(Protocol[TypeVar("T_contra", contravariant=True)]):
+    @abc.abstractmethod
+    def write(self, data, /): ...
+
+
 runtime = runtime_checkable
 IntVar = TypeVar
 
@@ -35,14 +56,6 @@ class Doc:
     def __repr__(self): return f"Doc({self.documentation!r})"
     def __hash__(self): return hash(self.documentation)
     def __eq__(self, other): return self.documentation == other.documentation if isinstance(other, Doc) else NotImplemented
-
-
-class TypeAliasType:
-    def __init__(self, name, value, *, type_params=()):
-        self.__name__, self.__value__, self.__type_params__ = name, value, type_params
-
-    def __repr__(self): return self.__name__
-    def __getitem__(self, item): return self
 
 
 class deprecated:
@@ -65,10 +78,5 @@ class deprecated:
 
 
 def disjoint_base(cls): return cls
-def get_overloads(func): return []
-def clear_overloads(): pass
-def no_type_check_decorator(decorator): return decorator
 def get_original_bases(cls, /): return cls.__dict__.get("__orig_bases__", cls.__bases__)
-def is_protocol(tp, /): return isinstance(tp, type) and Protocol in tp.__bases__
-def is_typeddict(tp): return isinstance(tp, type) and tp is not TypedDict and issubclass(tp, TypedDict)
 def type_repr(value): return value.__qualname__ if isinstance(value, type) else repr(value)
