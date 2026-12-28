@@ -36,6 +36,7 @@ EXTENSIONS = {
     "_cjk": ("ext_cjk.cpp", [], []),
     "_ucd": ("ext_ucd.cpp", [], []),
     "_nd": ("ext_nd.cpp", [], []),
+    "_sqlite": ("ext_sqlite.cpp", [], ["-ldl"]),
     "_net": ("ext_net.cpp", ["-lws2_32"], []),
     "_zlib": ("ext_zlib.cpp", ["-lz"], ["-lz"]),
     "_tls": ("ext_tls.cpp", [*SSL_LIBS, "-lcrypt32", "-lws2_32", "-lgdi32", "-ladvapi32", "-luser32"], SSL_LIBS),
