@@ -9,9 +9,10 @@ def warn(message, category=None, stacklevel=1, source=None, *, skip_file_prefixe
         category = type(message)
     elif category is None:
         category = UserWarning
+    text = str(message)
     action = "default"
-    for a, c in filters:
-        if issubclass(category, c):
+    for a, c, m in filters:
+        if issubclass(category, c) and (m is None or m.match(text)):
             action = a
             break
     else:
@@ -19,17 +20,19 @@ def warn(message, category=None, stacklevel=1, source=None, *, skip_file_prefixe
             action = "ignore"
     if action == "error":
         raise message if isinstance(message, Warning) else category(message)
-    if _records:
-        if action != "ignore":
-            _records[-1].append(WarningMessage(message if isinstance(message, Warning) else category(message), category))
-        return
     if action == "ignore":
         return
-    key = (str(message), category)
-    if action != "always" and key in _seen:
-        return
-    _seen.add(key)
-    print(f"{category.__name__}: {message}", file=sys.stderr)
+    key = (text, category)
+    if action != "always" and not _records:
+        if key in _seen:
+            return
+        _seen.add(key)
+    if not isinstance(message, Warning):
+        message = category(message)
+    if _records:
+        _records[-1].append(WarningMessage(message, category))
+    else:
+        showwarning(message, category, sys.argv[0] if sys.argv else "", 0)
 
 
 def warn_explicit(message, category, filename, lineno, module=None, registry=None, module_globals=None, source=None):
@@ -45,7 +48,10 @@ def formatwarning(message, category, filename, lineno, line=None):
 
 
 def filterwarnings(action, message="", category=Warning, module="", lineno=0, append=False):
-    filters.insert(len(filters) if append else 0, (action, category))
+    if message:
+        import re
+        message = re.compile(message, re.I)
+    filters.insert(len(filters) if append else 0, (action, category, message or None))
 
 
 def simplefilter(action, category=Warning, lineno=0, append=False):

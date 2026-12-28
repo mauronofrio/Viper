@@ -34,9 +34,9 @@ Numeric code gains the most; code made of objects, strings and dicts runs 1.5 to
 | Input | Python | Python | Python | rewrite by hand |
 | Result | one native file | native code + Python runtime | bundled interpreter | one native file |
 | Python compatibility | [large subset](#limits) | nearly full | full | none |
-| C extensions (`numpy`) | no | yes | yes | no |
+| C extensions | [`numpy`, rewritten](#numpy); no others | yes | yes | no |
 
-If you need full compatibility or C extensions today, use Nuitka or PyInstaller.
+If you need full compatibility or other C extensions today, use Nuitka or PyInstaller.
 
 ## Modules
 
@@ -53,12 +53,20 @@ package. Nothing is installed in your Python.
 - **Standard library**: `socket`, `ssl`, `http.client`, `zlib`, `json`,
   `re`, `datetime`, `decimal`, `pathlib`, `argparse`, `logging`, `csv`, `dataclasses`, `typing`, `enum`,
   `collections`, `itertools`, `functools`, `random`, `hashlib`, `xml.etree` and many more.
-- **Do not work**: `numpy`, `sqlite3`, `subprocess`, `ctypes` and whatever else needs a C extension missing from `pylib/`;
+- **Do not work**: `sqlite3`, `subprocess`, `ctypes` and whatever else needs a C extension missing from `pylib/`;
   `attrs` and `jinja2`, which write Python code at run time. If a library imports an unsupported module, the program is built with
   a warning and gets an `ImportError` only if it uses it.
 
 The first build of a big package is slow (`requests`: about 3 minutes), then its modules come from a cache (6 seconds).
 OpenSSL is linked into the executable on Windows: rebuild your programs to get its security updates.
+
+## numpy
+
+`import numpy` uses Viper's own version: a C++ engine linked into the executable, so nothing of Python or numpy has to be shipped.
+
+- **Covered**: integer, float, bool, string and object arrays, indexing and broadcasting, ufuncs, reductions, statistics, sorting and sets, `linalg`, `random` (the same seed gives the same numbers), printing, `loadtxt`/`savetxt`, `.npy` files.
+- **Missing**: complex numbers, dates, structured types, `fft`, `ma`, `polynomial`, `.npz`. Asking for them is an error, never a wrong result.
+- **Different**: arrays are always stored in C order, `order="F"` is accepted and ignored; eigenvectors and singular vectors can have the opposite sign; packages that use numpy from C (`pandas`, `scipy`) do not work.
 
 ## Limits
 

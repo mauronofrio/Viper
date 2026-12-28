@@ -21,7 +21,7 @@ static ClassObj* class_of(const V& v) {
         default: return C_object;
     }
 }
-static std::string tname(const V& v) { if (v.is(K_ITER)) return v.as<IterObj>()->tname; return class_of(v)->name; }
+static std::string tname(const V& v) { if (v.is(K_ITER)) return v.as<IterObj>()->tname; auto c = class_of(v); if (!c->builtin && c->module.is(K_STR) && to_str(c->module) == "numpy") return "numpy." + c->name; return c->name; }
 V type_of(const V& v) { return V(class_of(v)); }
 static const V& uw(const V& v) { if (v.is(K_MEM)) return mem_snap(v); if (v.is(K_INST)) { auto o = v.as<InstObj>(); if (o->payload.set() && !o->c()->is_exc) return o->payload; } return v; }
 static bool is_same(const V& a, const V& b) { if (a.t == FLOAT && b.t == FLOAT) return std::memcmp(&a.f, &b.f, 8) == 0; if (a.t != b.t) return false; if (a.t == OBJ) return a.o == b.o; if (a.t == NONE) return true; return a.t == BOOL ? a.b == b.b : a.i == b.i; }

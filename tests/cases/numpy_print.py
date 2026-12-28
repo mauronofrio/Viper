@@ -1,0 +1,18 @@
+import numpy as np
+def show(*a):
+    for x in a: print(str(x)); print(repr(x))
+show(np.array([1.0, 2.5, 3.25]), np.array([1e10, 1.0]), np.array([1e-5, 1.0]), np.array([0.1, 0.123456789012]), np.array([np.nan, 1, np.inf, -np.inf]))
+show(np.array([[1.5, 2], [100, 0.001]]), np.array([1, -20, 300]), np.array([True, False]), np.array(["a", "bcd"]), np.array([b"x", b"yz"]), np.array([1, "a", None], dtype=object))
+show(np.arange(2000), np.arange(10000).reshape(100, 100), np.arange(40) * 1000, np.zeros((2, 3, 4)), np.array([]), np.zeros((0, 3)), np.array(5), np.array(2.5), np.array("q"))
+show(np.float32(0.1), np.float64(0.1), np.float16(0.1), np.float32(1e10), np.float32(1e-7), np.float64(1e16), np.float64(1e-5), np.int8(3), np.True_, np.str_("a"), np.float64("nan"), np.float32(16777216.0), np.float16(1000), np.float16(1024))
+show(np.array([1, 2], dtype=np.int32), np.array([1.1, 2.2], dtype=np.float32), np.array([0.1, 1000.5], dtype=np.float16), np.array([1, 2], dtype="u1"), np.array([1e-20, 1e20]), np.array([1e300, 1e-300]))
+show(np.dtype("int32"), np.dtype("<U3"), np.dtype(float), np.dtype("S5"), np.dtype(object), np.dtype(bool))
+show(np.array([[["a", "b"], ["c", "d"]]]), np.array([-0.0, 0.0]), np.array([1.0, -1.0]), np.random.default_rng(0).random((3, 7)))
+with np.printoptions(precision=3, suppress=True): show(np.array([1.23456, 1e-10, 12345.678]), np.array([1e-10]))
+with np.printoptions(threshold=5, edgeitems=2, linewidth=40): show(np.arange(100), np.arange(100.0).reshape(10, 10))
+with np.printoptions(formatter={"float": lambda x: f"<{x:.1f}>"}): show(np.array([1.0, 2.0]))
+with np.printoptions(floatmode="fixed", precision=2, sign="+"): show(np.array([1.0, 2.123]))
+print(np.array2string(np.arange(6.0).reshape(2, 3), separator=", ", precision=2), np.array_str(np.eye(2)), np.array_repr(np.eye(2)))
+print(np.format_float_positional(1.5), np.format_float_scientific(12345.678), np.format_float_positional(3.14159, precision=2), np.format_float_positional(1.0, trim="-"))
+print(np.finfo(np.float32), np.iinfo(np.int8), np.finfo(float).eps, np.iinfo("int64").max, [np.float64(1), np.int64(2)], (np.bool_(False),))
+print("%d %s %.2f" % (np.int64(3), np.int64(4), np.float64(1.234)), f"{np.float32(1.5)} {np.int64(7):>5} {np.float64(3.14159):.3} {np.array(3.5):.2f}")

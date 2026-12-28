@@ -115,6 +115,7 @@ static V try_binop(Op op, const V& a, const V& b) {
 V binop(Op op, const V& a, const V& b) {
     if ((a.t == INT || a.t == FLOAT) && (b.t == INT || b.t == FLOAT)) { V r = num_op(op, a, b); if (r.set()) return r; }
     else if (op == ADD && a.is(K_STR) && b.is(K_STR)) return builtin_op(op, a, b);
+    else if (op == MOD && (a.is(K_STR) || a.is(K_BYTES)) && uw(b).kind() != a.kind()) return builtin_op(op, a, b);      // formatting comes before the other side's __rmod__
     if (op == ADD && b.is(K_MEM) && a.is(K_BYTES)) return binop(op, a, uw(b)); V r = try_binop(op, a, b); if (!r.set()) bad_op(op, a, b, false); return r; }
 void iop(Op op, V& a, const V& b) {
     if ((a.t == INT || a.t == FLOAT) && (b.t == INT || b.t == FLOAT)) { a = binop(op, a, b); return; }
@@ -203,7 +204,7 @@ int64_t len(const V& v) {
         case K_STR: return v.as<StrObj>()->len; case K_BYTES: return (int64_t)v.as<BytesObj>()->s.size(); case K_LIST: return (int64_t)L(v).size(); case K_TUPLE: return (int64_t)T(v).size();
         case K_DICT: return v.as<DictObj>()->live; case K_SET: return v.as<SetObj>()->used; case K_RANGE: return v.as<RangeObj>()->n; case K_VIEW: return v.as<ViewObj>()->d.as<DictObj>()->live;
         case K_MEM: return mem_len(v);
-        case K_INST: case K_CLASS: { V r; if (user_dunder(v, "__len__", r)) { int64_t n = index_of(r); if (n < 0) raise(E_ValueError, "__len__() should return >= 0"); return n; } const V& p = uw(v); if (&p != &v) return len(p); break; }
+        case K_INST: case K_CLASS: { V r; if (user_dunder(v, "__len__", r)) { int64_t n = index_of(r); if (n < 0) raise(E_ValueError, "__len__() should return >= 0"); return n; } const V& p = uw(v); if (&p != &v && p.t == OBJ) return len(p); break; }
         default: break;
     }
     raise(E_TypeError, "object of type '" + tname(v) + "' has no len()");

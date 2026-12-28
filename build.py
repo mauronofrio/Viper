@@ -35,6 +35,7 @@ SSL_LIBS = ["-lssl", "-lcrypto"]
 EXTENSIONS = {
     "_cjk": ("ext_cjk.cpp", [], []),
     "_ucd": ("ext_ucd.cpp", [], []),
+    "_nd": ("ext_nd.cpp", [], []),
     "_net": ("ext_net.cpp", ["-lws2_32"], []),
     "_zlib": ("ext_zlib.cpp", ["-lz"], ["-lz"]),
     "_tls": ("ext_tls.cpp", [*SSL_LIBS, "-lcrypt32", "-lws2_32", "-lgdi32", "-ladvapi32", "-luser32"], SSL_LIBS),
@@ -159,7 +160,7 @@ def clean_cache(days=30):
 
 
 def runtime_object(cxx):
-    return cached_object(cxx, RUNTIME / "viper_rt.cpp", [RUNTIME / "viper_rt.hpp", *RUNTIME.glob("*.inc")])
+    return cached_object(cxx, RUNTIME / "viper_rt.cpp", [RUNTIME / "viper_rt.hpp", *RUNTIME.glob("rt_*.inc")])
 
 
 def build(units, exe_path):
@@ -170,7 +171,7 @@ def build(units, exe_path):
         header_dir(cxx, list(flags))
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(jobs()) as pool:
         tasks = [pool.submit(runtime_object, cxx)]
-        tasks += [pool.submit(cached_object, cxx, RUNTIME / EXTENSIONS[n][0], list(RUNTIME.glob("*.hpp"))) for n in names]
+        tasks += [pool.submit(cached_object, cxx, RUNTIME / EXTENSIONS[n][0], [*RUNTIME.glob("*.hpp"), *RUNTIME.glob(EXTENSIONS[n][0][4:-4] + "_*.inc")]) for n in names]
         big_first = sorted(units, key=lambda u: -len(u.code))
         tasks += [pool.submit(unit_object, cxx, u, tmp) for u in big_first]
         try:
