@@ -12,7 +12,7 @@ python viper.py app.py -I libdir    # extra folder to search for modules
 python viper.py app.py --fetch      # downloads imported packages that are not installed
 ```
 
-**Requirements**: Python 3.10+ and g++ with C++20; OpenSSL and zlib development files for programs that use them.
+**Requirements**: Python 3.10+ and g++ with C++20; development files of OpenSSL, zlib, bzip2 and xz for programs that use them.
 Developed with g++ 15 (MSYS2) and Python 3.13 on Windows. **Linux is untested.**
 
 ## Comparison
@@ -49,12 +49,14 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 machine while building; still, check the spelling of what you import, because a misspelled name may belong to a stranger's
 package. Nothing is installed in your Python.
 
-- **Packages tried** with small programs, comparing the output with CPython: `requests`, `httpx`, `urllib3`, `tornado`, `starlette`, `websockets`, `h11`,
+- **Packages tried** with small programs, comparing the output with CPython: `flask`, `django`, `requests`, `httpx`, `urllib3`, `tornado`, `starlette`, `websockets`, `h11`,
   `dnspython`, `SQLAlchemy`, `openpyxl`, `fpdf2`, `docutils`, `Pygments`, `Markdown`, `markdown-it-py`, `jinja2`, `beautifulsoup4`, `rich`, `typer`,
   `click`, `tqdm`, `attrs`, `pluggy`, `tenacity`, `cachetools`, `PyYAML`, `tomlkit`, `toml`, `python-dotenv`, `python-dateutil`, `packaging`, `rsa`,
   `m3u8`, `segno`, `narwhals`, `tabulate`, `humanize`, `python-slugify`, `inflection`, `more-itertools`, `sortedcontainers`.
+- **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
+  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executable is about 95 MB (Flask: 60).
 - **Standard library**: most of it, often CPython's own Python files translated (`typing`, `enum`, `dataclasses`, `decimal`, `asyncio`, `email`,
-  `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `hashlib`, `mmap`, `winreg`...).
+  `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `bz2`, `lzma`, `hashlib`, `mmap`, `winreg`...).
 - `eval`, `exec`, `compile` and `ast` work: programs that use them get a Python parser and interpreter, also translated to C++ (about 4 MB more).
 - `sqlite3` works through the SQLite library already in Windows 10 and later (`libsqlite3` on Linux); authorizers, tracing, blobs and window functions written in Python are missing.
 - `threading`, `queue`, `concurrent.futures` with threads: one thread at a time runs Python code, as in CPython, so threads
@@ -62,7 +64,7 @@ package. Nothing is installed in your Python.
 - `asyncio`: tasks, streams, servers, UDP, child processes. On Windows every loop uses `select()`; named pipes are missing.
 - `subprocess` and `os.popen` work on Windows only, for now.
 - `ctypes`: types, structures, calls and callbacks on Windows x64; on Linux callbacks and structures passed by value are missing.
-- **Do not work**: `bz2`, `lzma`, `marshal`, `tkinter`, and packages made mostly of C such as `pandas` and `scipy`. If a library imports an
+- **Do not work**: `marshal`, `tkinter`, and packages made mostly of C such as `pandas` and `scipy`. If a library imports an
   unsupported module, the program is built with a warning and gets an `ImportError` only if it uses it.
 
 The first build of a big package is slow (`requests`: about 3 minutes), then its modules come from a cache (6 seconds).
@@ -82,7 +84,7 @@ OpenSSL is linked into the executable on Windows: rebuild your programs to get i
 - Signal handlers get `None` instead of the stack frame.
 - Library functions that nothing names are left out: reaching one dynamically raises `NotImplementedError`.
 - Annotations are evaluated only if the program reads them (`get_type_hints`, `inspect.signature`, `__annotations__`...).
-- `inspect` does not know source code or running stack frames. Tracebacks list every call, without the source lines.
+- Source code and the local variables of other functions are not available (`inspect.getsource`, `f_locals`). Tracebacks list every call, without the source lines.
 - Reference cycles are never freed.
 - Text files default to UTF-8 on every system.
 

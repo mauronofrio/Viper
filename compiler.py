@@ -17,13 +17,15 @@ import sysconfig
 import types
 from pathlib import Path
 
+import build
 import tables
 
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt"}      # native modules linked only when used
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_bz2rt", "_lzmart"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
+LIBRARIES = {"_bz2": "bzlib.h", "_lzma": "lzma.h"}      # modules that need a C library which may not be there
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError"} | {"__import__"}
 GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen", "eval": "_pyexec", "exec": "_pyexec", "compile": "_pyexec"}      # builtins written in pylib
 UNSUPPORTED_BUILTINS = {"globals", "locals", "breakpoint", "help"}
@@ -581,6 +583,10 @@ def _frozen_get_del_attr(cls, fields, func_builder):
                     (re.compile(r"(?<=must be in 0\.\.59'), \w+|(?<=in 0\.\.23'), \w+|(?<=0\.\.999999'), \w+|(?<=either 0 or 1'), \w+"), ""),
                     (re.compile(r'"result out of range"'), '"date value out of range"'), ('"cannot compare naive and aware times"', '"can\'t compare offset-naive and offset-aware times"'),
                     ('"cannot compare naive and aware datetimes"', '"can\'t compare offset-naive and offset-aware datetimes"'), ('"cannot mix naive and timezone-aware time"', '"can\'t subtract offset-naive and offset-aware datetimes"')],
+    # The source lines are not there to be shown.
+    "warnings": [("            import linecache\n            line = linecache.getline(msg.filename, msg.lineno)", "            line = linecache = None"),
+                 ("    import linecache\n    linecache.getlines(filename, module_globals)\n", ""), ("import linecache, traceback", "import traceback"), ("line = linecache.getline(filename, lineno)", "line = ''"),
+                 (re.compile(r"            import tracemalloc\n.*?(?=        if tb is not None)", re.S), "            suggest_tracemalloc, tb = True, None\n        except Exception:\n            pass\n\n")],
     # The version comes from sys.getwindowsversion, not from running `ver`.
     "platform": [("supported_platforms=('win32', 'win16', 'dos')", "supported_platforms=()")],
     # Windows: _winapi and msvcrt come from pylib; communicate() reads the pipes with native threads. Elsewhere only the import works.
@@ -1346,6 +1352,8 @@ class Compiler:
             self.require("_reduce")
         if name in NATIVE_MODULES and not any((b / f"{name}.py").is_file() for b in self.search):
             return
+        if name in LIBRARIES and not build.has_header(LIBRARIES[name]):
+            raise CompileError(f"module '{name}' needs {LIBRARIES[name]}: install the development files of that library")
         if name == "__main__":
             self.modules.setdefault(name, self.modules[self.main_path.stem])
             return

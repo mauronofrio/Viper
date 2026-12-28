@@ -79,6 +79,15 @@ class Size(unittest.TestCase):
         self.assertFalse([n for n in names if "_pyexec" in n or "_pyparse" in n])
 
 
+class Quiet(unittest.TestCase):
+    def test_common_modules_translate_without_warnings(self):
+        """Whoever imports tempfile does not care about parts of the standard library that do not work yet."""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "a.py"
+            p.write_text("import tempfile, shutil, logging, warnings, zipfile, tarfile, json, argparse, subprocess, urllib.request\nprint(tempfile, shutil)\n")
+            self.assertEqual(compiler.translate(p)[1], [])
+
+
 class Standalone(unittest.TestCase):
     def test_single_file_compiles_alone(self):
         """-o x.cpp needs nothing of Viper, extensions included."""

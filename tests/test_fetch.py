@@ -35,14 +35,15 @@ class Base(unittest.TestCase):
         wheel(w, "vipertest_dep", "1.0", {"vipertest_dep.py": "def up(s): return s.upper()\n"})
         wheel(w, "pyusb", "9.0", {"usb/__init__.py": "name = 'fake usb'\n"})
 
-    def viper(self, code, *options, requirements=None):
+    def viper(self, code, *options, requirements=None, before=""):
         app = self.dir / "app" / "main.py"
         app.write_text(code, encoding="utf-8")
         if requirements is not None:
             (app.parent / "requirements.txt").write_text(requirements, encoding="utf-8")
         env = dict(os.environ, PIP_NO_INDEX="1", PIP_FIND_LINKS=str(self.dir / "wheels"), PIP_CONFIG_FILE=os.devnull,
                    VIPER_FETCH_DIR=str(self.dir / "fetched"))
-        return subprocess.run([sys.executable, ROOT / "viper.py", app, *options, "--run"], capture_output=True, text=True, env=env)
+        start = [ROOT / "viper.py"] if not before else ["-c", f"import sys; sys.path.insert(0, {str(ROOT)!r}); sys.argv[0] = 'viper.py'; {before}; import viper; sys.exit(viper.main())"]
+        return subprocess.run([sys.executable, *start, app, *options, "--run"], capture_output=True, text=True, env=env)
 
 
 class Fetch(Base):
@@ -93,9 +94,10 @@ class Gaps(Base):
         self.assertIn("_overlapped", r.stderr)
 
     def test_missing_compression_modules_fail_at_import(self):
-        """tarfile, zipfile and shutil look for them in a try, and do without."""
+        """Without the libraries on this machine: tarfile, zipfile and shutil look for them in a try, and do without."""
         r = self.viper("import tarfile, io\nb = io.BytesIO()\nt = tarfile.open(fileobj=b, mode='w')\nt.close()\nprint(tarfile.open(fileobj=io.BytesIO(b.getvalue())).getnames())\n"
-                       "try: tarfile.open('x.tar.bz2', 'w:bz2')\nexcept tarfile.CompressionError as e: print(e)\n")
+                       "try: tarfile.open('x.tar.bz2', 'w:bz2')\nexcept tarfile.CompressionError as e: print(e)\n",
+                       before="import build; build.has_header = lambda name: False")
         self.assertEqual(r.stdout, "[]\nbz2 module is not available\n", r.stderr)
 
     def test_module_not_installed_is_an_import_error(self):

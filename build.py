@@ -49,6 +49,8 @@ EXTENSIONS = {
     "_proc": ("ext_proc.cpp", [], ["-pthread"]),
     "_net": ("ext_net.cpp", ["-lws2_32"], []),
     "_zlib": ("ext_zlib.cpp", ["-lz"], ["-lz"]),
+    "_bz2rt": ("ext_bz2.cpp", ["-lbz2"], ["-lbz2"]),
+    "_lzmart": ("ext_lzma.cpp", ["-llzma"], ["-llzma"]),
     "_tls": ("ext_tls.cpp", [*SSL_LIBS, "-lcrypt32", "-lws2_32", "-lgdi32", "-ladvapi32", "-luser32"], SSL_LIBS),
 }
 
@@ -102,6 +104,22 @@ def table_dir():
 @functools.lru_cache(None)
 def compiler_id(cxx):
     return cxx.encode() + subprocess.run([cxx, "--version"], capture_output=True).stdout + table_dir().name.encode()
+
+
+@functools.lru_cache(None)
+def has_header(name):
+    """Whether the development files of an optional C library are installed."""
+    try:
+        cxx = find_compiler()
+    except BuildError:
+        return False
+    known = cache_dir() / f"has-{Path(name).stem}-{hashlib.sha256(compiler_id(cxx)).hexdigest()[:20]}"
+    if known.exists():
+        return True
+    found = subprocess.run([cxx, "-x", "c++", "-E", "-include", name, os.devnull], capture_output=True).returncode == 0
+    if found:                   # it may be installed later: only the good news is kept
+        known.touch()
+    return found
 
 
 def cached(cxx, name, content, command):
