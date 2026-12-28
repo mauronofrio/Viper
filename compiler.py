@@ -584,7 +584,9 @@ def _frozen_get_del_attr(cls, fields, func_builder):
     # The version comes from sys.getwindowsversion, not from running `ver`.
     "platform": [("supported_platforms=('win32', 'win16', 'dos')", "supported_platforms=()")],
     # Windows: _winapi and msvcrt come from pylib; communicate() reads the pipes with native threads. Elsewhere only the import works.
-    "subprocess": [("""try:
+    "subprocess": [("                args = list2cmdline(args)\n", "                args = list2cmdline(os._once(executable or (args := list(args))[0], args) if args else args)\n"),
+                   ("            else:\n                args = list(args)\n\n            if shell:", "            else:\n                args = list(args)\n                args = os._once(executable or args[0], args) if args else args\n\n            if shell:"),
+                   ("""try:
     import msvcrt
 except ModuleNotFoundError:
     _mswindows = False
@@ -625,7 +627,6 @@ if sys.platform == "win32":
     "threading": [("def main_thread():", "import _viper\n_viper.at_shutdown(_shutdown)\n\n\ndef main_thread():")],
     "typing": [("import types\n", "import types\nimport _annoteval\n"), ("compile(arg_to_compile, '<string>', 'eval')", "_annoteval.parse(arg_to_compile)"),
                ("eval(self.__forward_code__, globalns, localns)", "_annoteval.run(self.__forward_code__, globalns, localns)")],
-    "logging": [("_srcfile = os.path.normcase(addLevelName.__code__.co_filename)", "_srcfile = None")],
 }
 
 
@@ -2756,7 +2757,7 @@ class Compiler:
         out += self.protos + [body, "static void init() {", *self.const_lines]
         out += [f"    b_{b} = bi(\"{b}\");" for b in sorted(self.builtins_used)]
         out += ["}", "static const V& imp() {", "    static V m;", "    if (!m.set()) {",
-                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m);", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im;") + " run();" + ("" if m is self.main or "." not in m.name else " bind_submodule(m);"), "    }", "    return m;", "}", "}",
+                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m, file_, {str(m.path.is_relative_to(PYLIB) and self.written_in_c(m.name) is None).lower()});", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im;") + " run();" + ("" if m is self.main or "." not in m.name else " bind_submodule(m);"), "    }", "    return m;", "}", "}",
                 f"const vp::V& vpu::{me}() {{ return m_{me[4:]}::imp(); }}", ""]
         return Unit(m.name, "\n".join(out), self.external_module(m) and not self.full_opt)
 

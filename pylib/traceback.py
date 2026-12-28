@@ -181,7 +181,19 @@ def clear_frames(tb): pass
 
 
 # The calls in progress are not recorded: only those an exception has gone through.
-def walk_stack(f): return iter(())
-def extract_stack(f=None, limit=None): return StackSummary()
-def format_stack(f=None, limit=None): return []
-def print_stack(f=None, limit=None, file=None): pass
+def walk_stack(f):
+    if f is None:
+        f = sys._getframe().f_back.f_back.f_back.f_back
+    while f is not None:
+        yield f, f.f_lineno
+        f = f.f_back
+
+
+def extract_stack(f=None, limit=None):
+    stack = StackSummary.extract(walk_stack(f if f is not None else sys._getframe().f_back), limit=limit)
+    stack.reverse()
+    return stack
+
+
+def format_stack(f=None, limit=None): return format_list(extract_stack(f if f is not None else sys._getframe().f_back, limit))
+def print_stack(f=None, limit=None, file=None): print("".join(format_list(extract_stack(f if f is not None else sys._getframe().f_back, limit))), end="", file=file or sys.stderr)

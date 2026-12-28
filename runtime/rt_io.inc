@@ -100,7 +100,7 @@ static size_t utf8_tail(const std::string& s) {        // bytes at the end that 
     return 0;
 }
 struct FileObj : Obj {
-    std::shared_ptr<FileCore> c; int level; V child, mode; bool gone = false;      // child: the layer below, once asked; gone: after detach()
+    std::shared_ptr<FileCore> c; int level; V child, mode; AttrMap attrs; bool gone = false;      // child: the layer below, once asked; gone: after detach()
     // The text layer.
     std::string enc = "utf-8", errs = "strict", nl; bool universal = true, line_buf = false, through = false, iterating = false;
     enum Step { UTF8, SINGLE, WHOLE } step = UTF8; bool sig = false, mark = false;  // sig: a byte order mark may come; mark: one is still to be written
@@ -262,6 +262,7 @@ static V py_open(const Args& a) {
 static V file_layer(const V& f) {                       // the layer below, always the same object
     auto F = f.as<FileObj>(); if (!F->child.set()) { auto n = new FileObj(F->c, F->level == L_TEXT ? L_BUF : L_RAW); F->child = V(n); } return F->child;
 }
+static AttrMap& file_attrs(const V& f) { return f.as<FileObj>()->attrs; }
 static bool file_attr(const V& f, int id, V& out) {
     static int nm = intern("name"), md = intern("mode"), cl = intern("closed"), en = intern("encoding"), er = intern("errors"), nw = intern("newlines"), lb = intern("line_buffering"), wt = intern("write_through"), bu = intern("buffer"), rw = intern("raw"), cf = intern("closefd"), cs = intern("_CHUNK_SIZE");
     auto F = f.as<FileObj>(); bool t = F->level == L_TEXT; if (id == cl) { if (F->gone) F->chk(true); out = V::Bool(F->closed()); return true; }

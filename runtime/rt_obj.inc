@@ -3,10 +3,10 @@
 VP_EXC(X)
 #undef X
 V NotImplemented, EllipsisV;
-int cur_line = 0; int64_t rec_depth = 0, rec_limit = 1000;
+Frame* Frame::top = nullptr; int cur_line = 0; int64_t rec_depth = 0, rec_limit = 1000;
 static std::unordered_map<std::string, V>& builtins() { static auto* m = new std::unordered_map<std::string, V>(); return *m; }
 static ClassObj* C_complex; static ClassObj* C_deque; static V deque_iter(const V& v, bool rev); static void deque_init(DequeObj* d, const Args& a); 
-static ClassObj* file_class(const V& f); static bool file_attr(const V& f, int id, V& out); static bool file_method(const V& f, int id); static bool file_set(const V& f, int id, const V& v);
+static ClassObj* file_class(const V& f); static bool file_attr(const V& f, int id, V& out); static AttrMap& file_attrs(const V& f); static bool file_method(const V& f, int id); static bool file_set(const V& f, int id, const V& v);
 static ClassObj *C_object, *C_type, *C_int, *C_float, *C_bool, *C_str, *C_bytes, *C_bytearray, *C_list, *C_tuple, *C_dict, *C_set, *C_frozenset, *C_range, *C_slice, *C_none, *C_func, *C_native, *C_method, *C_prop, *C_static, *C_classm, *C_super, *C_module, *C_iter, *C_gen, *C_coro, *C_file, *C_notimpl, *C_ellipsis, *C_mem, *C_view[3];
 int64_t class_ver = 0;
 static V cur_exc;                                  // the exception being handled here
@@ -306,6 +306,7 @@ V call_method(const V* a, int n, int id, const KW* kw) {
             break;
         }
         case K_MODULE: case K_CLASS: case K_SUPER: case K_FUNC: case K_NATIVE: case K_BOUND: break;
+        case K_FILE: if (file_attrs(o).get(id)) break; [[fallthrough]];
         default: { NF m = native_method(o, id); if (m) return m(Args{a, n, kw}); }
     }
     return call(getattr(o, id), Args{a + 1, n - 1, kw});
@@ -417,7 +418,7 @@ bool try_getattr(const V& o, int id, V& out) {
         case K_FUNC: { auto f = o.as<FuncObj>(); if (V* p = f->attrs.get(id)) { out = *p; return true; } static int gt = intern("__get__"); if (id == gt && f->nobind) return false; static int clo = intern("__closure__"); if (id == clo) { out = V::Nil(); return true; } if (id == nm || id == qn) { out = str(id == nm ? f->fi->name : f->fi->qual); return true; } if (id == doc) { out = V::Nil(); return true; } if (id == dc) { out = f->attrs.live(); return true; } if (id == mod) { out = str(f->fi->module); return true; } static int an = intern("__annotations__"), gl = intern("__globals__"), kd = intern("__kwdefaults__"), tp = intern("__type_params__"), co = intern("__code__"); if (id == an) { V d = dict(); f->attrs.put(id, d); out = d; return true; } if (id == tp) { out = tuple({}); return true; } if (id == gl) { V* m = modules().as<DictObj>()->get(str(f->fi->module)); if (!m) return false; out = module_dict(*m); return true; } if (id == kd) { V d = dict(); for (size_t i = 0; i < f->kwdefs.size(); ++i) if (f->kwdefs[i].set()) d.as<DictObj>()->put(name_val(f->fi->names[f->fi->npos + i]), f->kwdefs[i]); out = len(d) ? d : V::Nil(); return true; } if (id == co) { static int fv = intern("co_freevars"); V* names = f->attrs.get(fv); out = code_of(f->fi); out.as<InstObj>()->attrs.put(fv, names ? *names : tuple({})); f->attrs.put(id, out); return true; } static int df = intern("__defaults__"); if (id == df) { out = f->defs.empty() ? V::Nil() : tuple(f->defs); return true; } break; }
         case K_BOUND: { auto b = o.as<BoundObj>(); if (id == sf) { out = b->self; return true; } if (id == fu) { out = b->fn; return true; } static int gt = intern("__get__"); if (id == gt && b->fn.is(K_NATIVE)) return false; return try_getattr(b->fn, id, out); }
         case K_MEM: if (mem_attr(o, id, out)) return true; break;
-        case K_FILE: if (file_attr(o, id, out)) return true; break;
+        case K_FILE: { auto& at = file_attrs(o); if (id == dc) { out = at.live(); return true; } if (V* p = at.get(id)) { out = *p; return true; } if (file_attr(o, id, out)) return true; break; }
         case K_CPLX: if (cplx_attr(o, id, out)) return true; break;
         case K_DEQUE: if (deque_attr(o, id, out)) return true; break;
         case K_NATIVE: { static int gt = intern("__get__"); if (id == gt && !binds(o)) return false; } if (id == nm || id == qn) { out = str(o.as<NativeObj>()->name); return true; } if (id == mod) { out = o.as<NativeObj>()->mod ? str(o.as<NativeObj>()->mod) : V::Nil(); return true; } break;
@@ -450,7 +451,7 @@ V getattr(const V& o, int id) {
     if (o.is(K_MODULE) && o.as<ModuleObj>()->absent && name_str(id).rfind("__", 0) != 0) return absent((o.as<ModuleObj>()->name + "." + name_str(id)).c_str());   // stops when called
     if (o.is(K_MODULE)) if (const V* f = module_getattr(o, id)) return callv(*f, str(name_str(id)));      // raises its own message
     if (o.is(K_MODULE)) raise_attr(o, id, "module '" + o.as<ModuleObj>()->name + "' has no attribute '" + name_str(id) + "'");
-    raise_attr(o, id, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
+    raise_attr(o, id, std::string(o.is(K_FILE) ? "'_io." : "'") + tname(o) + "' object has no attribute '" + name_str(id) + "'");
 }
 static bool settable(ClassObj* c, int id); [[noreturn]] static void no_slot(const V& o, int id);
 [[noreturn]] static void no_dict(const V& o, int id) { raise_attr(o, id, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "' and no __dict__ for setting new attributes"); }
@@ -473,7 +474,7 @@ static void raw_setattr(const V& o, int id, const V& v) {
     if (o.is(K_PROP) && id == intern("__doc__")) { o.as<PropObj>()->doc = v; return; }
     if (o.is(K_MODULE)) { auto m = o.as<ModuleObj>(); auto it = m->ext.find(id); if (it != m->ext.end()) *it->second = v; else m->attrs.put(id, v); return; }
     if (o.is(K_CLASS)) raise(E_TypeError, "cannot set '" + name_str(id) + "' attribute of immutable type '" + o.as<ClassObj>()->name + "'");
-    if (o.is(K_FILE) && file_set(o, id, v)) return;
+    if (o.is(K_FILE)) { if (!file_set(o, id, v)) file_attrs(o).put(id, v); return; }
     V t; if (try_getattr(o, id, t) && !t.is(K_BOUND) && !t.is(K_NATIVE) && !t.is(K_FUNC)) raise(E_AttributeError, "attribute '" + name_str(id) + "' of '" + tname(o) + "' objects is not writable");
     if (t.set()) raise(E_AttributeError, "'" + tname(o) + "' object attribute '" + name_str(id) + "' is read-only");
     no_dict(o, id);
@@ -508,6 +509,7 @@ static void raw_delattr(const V& o, int id) {
         if (o.as<InstObj>()->c()->slotted) { if (!settable(o.as<InstObj>()->c(), id)) no_slot(o, id); raise(E_AttributeError, name_str(id)); } raise(E_AttributeError, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'"); }
     if (o.is(K_CLASS) && o.as<ClassObj>()->attrs.erase(id)) { ++class_ver; return; }
     if (o.is(K_FUNC) && o.as<FuncObj>()->attrs.erase(id)) return;
+    if (o.is(K_FILE) && file_attrs(o).erase(id)) return;
     if (o.is(K_CLASS)) { if (o.as<ClassObj>()->builtin) raise(E_TypeError, "cannot set '" + name_str(id) + "' attribute of immutable type '" + o.as<ClassObj>()->name + "'"); raise_attr(o, id, "type object '" + o.as<ClassObj>()->name + "' has no attribute '" + name_str(id) + "'"); }
     if (o.is(K_FUNC) || o.is(K_MODULE)) raise_attr(o, id, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
     V t; if (try_getattr(o, id, t)) raise(E_AttributeError, "'" + tname(o) + "' object attribute '" + name_str(id) + "' is read-only"); no_dict(o, id);

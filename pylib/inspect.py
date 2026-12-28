@@ -1,5 +1,6 @@
 # The parts of inspect that do not need source code, bytecode or stack frames.
 import _viper
+import collections
 import enum
 import sys
 import types
@@ -198,9 +199,46 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False):
     return {k: _annoteval.run(_annoteval.parse(v), globals or space, locals) if isinstance(v, str) else v for k, v in (ann or {}).items()}
 
 
-def currentframe(): return None
-def stack(context=1): return []
-def trace(context=1): return []
+def currentframe(): return sys._getframe(1)
+
+
+Traceback = collections.namedtuple("Traceback", "filename lineno function code_context index")
+FrameInfo = collections.namedtuple("FrameInfo", "frame filename lineno function code_context index")
+
+
+def getframeinfo(frame, context=1):
+    """The lines of the source are not there: code_context and index are None."""
+    lineno = frame.tb_lineno if istraceback(frame) else frame.f_lineno
+    frame = frame.tb_frame if istraceback(frame) else frame
+    if not isframe(frame):
+        raise TypeError("{!r} is not a frame or traceback object".format(frame))
+    return Traceback(frame.f_code.co_filename, lineno, frame.f_code.co_name, None, None)
+
+
+def getouterframes(frame, context=1):
+    out = []
+    while frame:
+        out.append(FrameInfo(frame, *getframeinfo(frame, context)))
+        frame = frame.f_back
+    return out
+
+
+def getinnerframes(tb, context=1):
+    out = []
+    while tb:
+        out.append(FrameInfo(tb.tb_frame, *getframeinfo(tb, context)))
+        tb = tb.tb_next
+    return out
+
+
+def stack(context=1): return getouterframes(sys._getframe(1), context)
+
+
+def trace(context=1):
+    exc = sys.exception()
+    return getinnerframes(exc.__traceback__ if exc else None, context)
+
+
 def getfile(object):
     """The path the file would have next to the program; the file itself is not there."""
     if ismodule(object):
@@ -217,9 +255,7 @@ def getfile(object):
     if ismethod(object):
         object = object.__func__
     if isfunction(object):
-        path = getattr(sys.modules.get(object.__module__), "__file__", None) or ""
-        name = object.__code__.co_filename
-        return path if path.replace("\\", "/").rsplit("/", 1)[-1] == name else name
+        object = object.__code__
     if istraceback(object):
         object = object.tb_frame
     if isframe(object):

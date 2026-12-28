@@ -183,7 +183,7 @@ struct ClassObj : Obj {
 struct TbEntry { int line, fn; };                  // one call in a traceback; fn: see add_functions
 struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) {} virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
 struct IterObj : Obj { const char* tname = "iterator"; IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; };
-struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; bool absent = false; ModuleObj() : Obj(K_MODULE) {} };
+struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false; ModuleObj() : Obj(K_MODULE) {} };
 struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) {} };
 struct WrapObj : Obj { V fn; WrapObj(Kind k, const V& f) : Obj(k), fn(f) {} };
 struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) {} };
@@ -253,10 +253,10 @@ inline const V& ckg(const V& v, const char* n) { if (__builtin_expect(v.t == UND
 extern int64_t rec_depth, rec_limit;
 [[noreturn]] void too_deep();
 struct Frame {
-    int saved, fn;
-    explicit Frame(int f = 0) : saved(cur_line), fn(f) { if (__builtin_expect(++rec_depth > rec_limit, 0)) deep(); }
+    int saved, fn; Frame* prev; static Frame* top;     // saved: the line of the caller; top: the innermost call of this thread
+    explicit Frame(int f = 0) : saved(cur_line), fn(f), prev(top) { if (__builtin_expect(++rec_depth > rec_limit, 0)) deep(); top = this; }
     static void deep();
-    ~Frame() { --rec_depth; if (__builtin_expect(tb_on, 0)) tb_add(fn); cur_line = saved; }
+    ~Frame() { --rec_depth; if (__builtin_expect(tb_on, 0)) tb_add(fn); cur_line = saved; top = prev; }
 };
 
 // ---------- threads ----------
@@ -267,7 +267,7 @@ void lock_yield();
 void run_signals(); bool signals_pending(); bool main_waits(); void wait_seconds(double s);
 inline void tick() { if (__builtin_expect(lock_wanted.load(std::memory_order_relaxed), 0)) lock_yield(); }
 struct Unlocked {                                  // no V may be created, copied or destroyed while one is alive
-    bool on; int line; int64_t depth; ExcBase* top; V exc;
+    bool on; int line; int64_t depth; ExcBase* top; Frame* frame; V exc;
     Unlocked(); ~Unlocked();                       // keeps errno and GetLastError()
 };
 struct Locked { explicit Locked(int64_t depth); ~Locked(); };   // native code calling back: takes the lock on any thread
@@ -467,7 +467,7 @@ void add_native(const char* name, V (*make)());     // modules of linked extensi
 void add_compiled(const char* name, const V& (*get)(), int package);   // translated modules, for importlib; package: 1 with an __init__.py, 2 without
 void add_resource(const char* name, std::string data);     // package data files
 V native_module(const char* name);                 // UNDEF if unknown
-void add_module(const V& m);                        // in sys.modules
+void add_module(const V& m, int file, bool in_c);   // in sys.modules; file: from add_file, << 20; in_c: written in C in CPython, so without frames
 void bind_submodule(const V& m);                       // a.b becomes the attribute b of a, once loaded
 bool from_replaced(const V& m, int id, V& out);        // `from m import x` when the module put something else in sys.modules
 V virtual_path(const char* rel);                       // the path a source or data file would have next to the executable

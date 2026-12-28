@@ -28,8 +28,8 @@ static void lock_drop(bool hand_over) {            // hand_over: wait until some
     LOCKED(false);     std::unique_lock<std::mutex> l(gl_m); uint64_t t = gl_turn; gl_held = false; gl_free.notify_one();
     if (hand_over) while (gl_waiting && gl_turn == t) gl_taken.wait(l);
 }
-static void state_out(Unlocked& u) { u.line = cur_line; u.depth = rec_depth; u.top = exc_base; u.exc = std::move(cur_exc); cur_exc = V(); }
-static void state_in(Unlocked& u) { cur_line = u.line; rec_depth = u.depth; exc_base = u.top; cur_exc = std::move(u.exc); }
+static void state_out(Unlocked& u) { u.line = cur_line; u.frame = Frame::top; u.depth = rec_depth; u.top = exc_base; u.exc = std::move(cur_exc); cur_exc = V(); }
+static void state_in(Unlocked& u) { cur_line = u.line; Frame::top = u.frame; rec_depth = u.depth; exc_base = u.top; cur_exc = std::move(u.exc); }
 Unlocked::Unlocked() : on(gl_used) { if (on) { state_out(*this); lock_drop(false); } }
 Unlocked::~Unlocked() {
     if (!on) return; int e = errno;
@@ -41,13 +41,13 @@ Unlocked::~Unlocked() {
     state_in(*this); errno = e;
 }
 void lock_yield() { run_signals(); if (importing) return; Unlocked u; if (u.on) { std::unique_lock<std::mutex> l(gl_m); uint64_t t = gl_turn; while (gl_waiting && gl_turn == t) gl_taken.wait(l); } }
-Locked::Locked(int64_t depth) { lock_take(); cur_line = 0; rec_depth = depth; exc_base = nullptr; cur_exc = V(); }
+Locked::Locked(int64_t depth) { lock_take(); cur_line = 0; Frame::top = nullptr; rec_depth = depth; exc_base = nullptr; cur_exc = V(); }
 Locked::~Locked() { cur_exc = V(); lock_drop(false); }
 void use_threads() { gl_used = true; THREADS(); }
 void (*on_fault)() = nullptr;
 Importing::Importing() { ++importing; } Importing::~Importing() { --importing; }
 static void thread_main(V* f) {
-    lock_take(); cur_line = 0; rec_depth = 0; exc_base = nullptr; cur_exc = V();
+    lock_take(); cur_line = 0; Frame::top = nullptr; rec_depth = 0; exc_base = nullptr; cur_exc = V();
     try { callv(*f); } catch (PyExc&) {}
     delete f; cur_exc = V(); lock_drop(false);
 }

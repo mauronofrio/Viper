@@ -100,8 +100,8 @@ static V mod_vars(const V& m) {                    // as a dict, in order of fir
 }
 static V mod_of(const V& d) { return *d.as<InstObj>()->attrs.get(ID_mod); }
 V module_dict(const V& m) {
-    static int home = intern("__dict__"); auto mo = m.as<ModuleObj>(); if (V* p = mo->attrs.get(home)) return *p;
-    auto o = new InstObj; V r(o); o->cls = V(C_modict); o->attrs.put(ID_mod, m); return r;
+    static int home = intern("__dict__"); auto mo = m.as<ModuleObj>(); if (V* p = mo->attrs.get(home)) return *p; if (mo->vars.set()) return mo->vars;
+    auto o = new InstObj; V r(o); o->cls = V(C_modict); o->attrs.put(ID_mod, m); return mo->vars = r;     // always the same one
 }
 V module_name(const V& m, int id) {                // a global the compiler has never seen assigned
     if (V* p = m.as<ModuleObj>()->attrs.get(id)) return *p; unbound(name_str(id).c_str(), false);

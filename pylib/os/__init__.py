@@ -365,6 +365,64 @@ def urandom(n):
     return _os.urandom(n)
 
 
+def _once(file, args):
+    """[sys.executable, sys.argv[0], ...] is how a program starts itself again: here both are the same file, given once."""
+    if len(args) > 1 and isinstance(args[1], (str, PathLike)) and isinstance(file, (str, PathLike)):
+        me = path.normcase(sys.executable)
+        script = fspath(args[1])
+        if path.normcase(path.abspath(file)) == me and script and (script == sys.argv[0] or path.normcase(path.abspath(script)) == me):
+            return [args[0], *args[2:]]
+    return args
+
+
+def _start(what, mode, file, args, env, say=False):
+    if not isinstance(args, (list, tuple)):
+        raise TypeError(f"{what}() arg 2 must be a tuple or list")
+    if not args:
+        raise ValueError(f"{what}() arg 2 must not be empty")
+    args = [fsdecode(x) for x in args]
+    if not args[0]:
+        raise ValueError(f"{what}() arg 2 first element cannot be empty")
+    file = fsdecode(file)
+    return _os.start(mode, file, _once(file, args), [f"{fsdecode(k)}={fsdecode(v)}" for k, v in env.items()], say)
+
+
+def execv(path, argv, /): _start("execv", -1, path, argv, environ)
+def execve(path, argv, env): _start("execve", -1, path, argv, env, True)
+def execl(file, *args): execv(file, args)
+def execle(file, *args): execve(file, args[:-1], args[-1])
+def execlp(file, *args): execvp(file, args)
+def execlpe(file, *args): execvpe(file, args[:-1], args[-1])
+def execvp(file, args): execvpe(file, args, environ)
+
+
+def execvpe(file, args, env):
+    file = fsdecode(file)
+    if path.dirname(file):
+        execve(file, args, env)
+        return
+    saved = None
+    for folder in get_exec_path(env):
+        try:
+            execve(path.join(folder, file), args, env)
+        except (FileNotFoundError, NotADirectoryError) as e:
+            last = e
+        except OSError as e:
+            last, saved = e, saved or e
+    raise saved or last
+
+
+P_WAIT, P_NOWAIT, P_NOWAITO = 0, 1, 3 if sys.platform == "win32" else 1
+if sys.platform == "win32":
+    P_OVERLAY, P_DETACH = 2, 4
+
+
+def spawnv(mode, path, argv, /): return _start("spawnv", mode, path, argv, environ)
+def spawnve(mode, path, argv, env, /): return _start("spawnve", mode, path, argv, env)
+def spawnl(mode, file, *args): return spawnv(mode, file, args)
+def spawnle(mode, file, *args): return spawnve(mode, file, args[:-1], args[-1])
+
+
 def _exit(status):
     _os._exit(status)
 
@@ -521,7 +579,7 @@ def get_terminal_size(fd=1):
 
 
 def get_exec_path(env=None):
-    return environ.get("PATH", defpath).split(pathsep)
+    return (environ if env is None else env).get("PATH", defpath).split(pathsep)
 
 
 from . import path

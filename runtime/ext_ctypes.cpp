@@ -233,9 +233,9 @@ V foreign_call(const Args& a) {
 #endif
         if (flags & USE_ERRNO) saved_errno = errno;
     };
-    bool kept = keeps_lock; int64_t up = depth_now; depth_now = rec_depth; fault_at = 0; std::fflush(stdout);
+    bool kept = keeps_lock; int64_t up = depth_now; depth_now = rec_depth; Frame* top = Frame::top; fault_at = 0; std::fflush(stdout);
     if (flags & PYAPI) { keeps_lock = true; ok = try_run(&go); } else { keeps_lock = false; Unlocked u; ok = try_run(&go); }
-    keeps_lock = kept; depth_now = up; if (!ok) fault();
+    keeps_lock = kept; depth_now = up; if (!ok) { Frame::top = top; fault(); }
     if (!rc) return V::Nil();
     if (rc == 'V') return bytes(out.empty() ? std::string((char*)&r, rsize) : out.substr(0, rsize));
     if (rc == 'd' || rc == 'g') return V::Flt(d); if (rc == 'f') return V::Flt(fl);
