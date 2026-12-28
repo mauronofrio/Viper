@@ -1,19 +1,32 @@
-// Dense linear algebra on row-major doubles. Written for precision first: Jacobi rotations for symmetric problems and singular values.
+// Dense linear algebra on row-major doubles. Written for precision first: Jacobi rotations for singular values.
 static double* dbls(const V& a) { return (double*)nd(a).data; }
-// a (n x n, symmetric) -> eigenvalues in w, ascending, and eigenvectors in the columns of v
+// Sum of products in 8 lanes, that the compiler turns into vector code.
+static double dotp(const double* __restrict x, const double* __restrict y, int64_t n) {
+    double t[8] = {}, r = 0; int64_t i = 0; for (; i + 8 <= n; i += 8) for (int k = 0; k < 8; ++k) t[k] += x[i + k] * y[i + k]; for (; i < n; ++i) r += x[i] * y[i]; for (double k : t) r += k; return r;
+}
+static void rotate(double* __restrict x, double* __restrict y, double c, double s, int64_t n) { for (int64_t i = 0; i < n; ++i) { double k = x[i], z = y[i]; x[i] = c * k - s * z; y[i] = s * k + c * z; } }
+// a (n x n, symmetric) -> eigenvalues in w, ascending, and eigenvectors in the columns of v.
+// Householder tridiagonal form, then QL with implicit shifts; the rows of q are the vectors.
 static void eigh(std::vector<double>& a, int64_t n, double* w, double* v) {
-    std::vector<double> q(n * n); for (int64_t i = 0; i < n; ++i) q[i * n + i] = 1;                 // rows of q are the vectors
-    for (int sweep = 0; sweep < 60; ++sweep) {
-        double off = 0, all = 0; for (int64_t i = 0; i < n; ++i) for (int64_t j = 0; j < n; ++j) { double x = a[i * n + j] * a[i * n + j]; all += x; if (i != j) off += x; } if (off <= all * 1e-33 || off == 0) break;
-        for (int64_t p = 0; p < n; ++p) for (int64_t r = p + 1; r < n; ++r) {
-            double x = a[p * n + r]; if (x == 0) continue; double th = (a[r * n + r] - a[p * n + p]) / (2 * x), t = (th >= 0 ? 1 : -1) / (std::fabs(th) + std::sqrt(th * th + 1)), c = 1 / std::sqrt(t * t + 1), s = t * c;
-            for (int64_t k = 0; k < n; ++k) { double y = a[p * n + k], z = a[r * n + k]; a[p * n + k] = c * y - s * z; a[r * n + k] = s * y + c * z; }
-            for (int64_t k = 0; k < n; ++k) { double y = a[k * n + p], z = a[k * n + r]; a[k * n + p] = c * y - s * z; a[k * n + r] = s * y + c * z; }
-            a[p * n + r] = a[r * n + p] = 0; for (int64_t k = 0; k < n; ++k) { double y = q[p * n + k], z = q[r * n + k]; q[p * n + k] = c * y - s * z; q[r * n + k] = s * y + c * z; }
-        }
+    std::vector<double> d(n), e(n + 1), q(n * n), u(n), p(n); for (int64_t i = 0; i < n; ++i) q[i * n + i] = 1;
+    for (int64_t k = 0; k + 2 < n; ++k) {
+        double* x = &a[k * n]; int64_t m = n - k - 1; double top = 0; for (int64_t i = k + 2; i < n; ++i) top = std::max(top, std::fabs(x[i])); if (top == 0) continue; top = std::max(top, std::fabs(x[k + 1]));
+        for (int64_t i = 0; i < m; ++i) u[i] = x[k + 1 + i] / top; double r = -std::copysign(std::sqrt(dotp(&u[0], &u[0], m)), u[0]); u[0] -= r; double h = dotp(&u[0], &u[0], m) / 2;
+        for (int64_t i = 0; i < m; ++i) p[i] = dotp(&a[(k + 1 + i) * n + k + 1], &u[0], m) / h; double g = dotp(&u[0], &p[0], m) / (2 * h); for (int64_t i = 0; i < m; ++i) p[i] -= g * u[i];
+        for (int64_t i = 0; i < m; ++i) { double *y = &a[(k + 1 + i) * n + k + 1], c = u[i], z = p[i]; for (int64_t j = 0; j < m; ++j) y[j] -= c * p[j] + z * u[j]; }
+        x[k + 1] = a[(k + 1) * n + k] = r * top; for (int64_t i = k + 2; i < n; ++i) x[i] = a[i * n + k] = 0;
+        std::vector<double> t(n); for (int64_t i = 0; i < m; ++i) { double* y = &q[(k + 1 + i) * n]; for (int64_t j = 0; j < n; ++j) t[j] += u[i] * y[j]; } for (int64_t i = 0; i < m; ++i) { double *y = &q[(k + 1 + i) * n], c = u[i] / h; for (int64_t j = 0; j < n; ++j) y[j] -= c * t[j]; }
     }
-    std::vector<int64_t> o(n); for (int64_t i = 0; i < n; ++i) o[i] = i; std::stable_sort(o.begin(), o.end(), [&](int64_t x, int64_t y) { return a[x * n + x] < a[y * n + y]; });
-    for (int64_t i = 0; i < n; ++i) { w[i] = a[o[i] * n + o[i]]; for (int64_t k = 0; k < n; ++k) v[k * n + i] = q[o[i] * n + k]; }
+    for (int64_t i = 0; i < n; ++i) { d[i] = a[i * n + i]; e[i] = i + 1 < n ? a[i * n + i + 1] : 0; }
+    for (int64_t l = 0; l < n; ++l) for (int iter = 0;; ++iter) {
+        int64_t m = l; for (; m + 1 < n; ++m) if (std::fabs(e[m]) <= 1.1e-16 * (std::fabs(d[m]) + std::fabs(d[m + 1]))) break;
+        if (m == l) break; if (iter == 200) raise(E_ValueError, "Eigenvalues did not converge");
+        double g = (d[l + 1] - d[l]) / (2 * e[l]), r = std::hypot(g, 1.0), s = 1, c = 1, z = 0; g = d[m] - d[l] + e[l] / (g + std::copysign(r, g)); int64_t i = m - 1;
+        for (; i >= l; --i) { double f = s * e[i], b = c * e[i]; e[i + 1] = r = std::hypot(f, g); if (r == 0) { d[i + 1] -= z; e[m] = 0; break; } s = f / r; c = g / r; g = d[i + 1] - z; r = (d[i] - g) * s + 2 * c * b; z = s * r; d[i + 1] = g + z; g = c * r - b; rotate(&q[i * n], &q[(i + 1) * n], c, s, n); }
+        if (r == 0 && i >= l) continue; d[l] -= z; e[l] = g; e[m] = 0;
+    }
+    std::vector<int64_t> o(n); for (int64_t i = 0; i < n; ++i) o[i] = i; std::stable_sort(o.begin(), o.end(), [&](int64_t x, int64_t y) { return d[x] < d[y]; });
+    for (int64_t i = 0; i < n; ++i) { w[i] = d[o[i]]; for (int64_t k = 0; k < n; ++k) v[k * n + i] = q[o[i] * n + k]; }
 }
 // Householder QR of a (m x n) in place; q becomes m x m
 static void qr(double* a, int64_t m, int64_t n, std::vector<double>& q) {
@@ -31,9 +44,9 @@ static void svd(const double* a, int64_t m, int64_t n, std::vector<double>& u, s
     for (int sweep = 0; sweep < 60; ++sweep) {
         bool done = true;
         for (int64_t p = 0; p < n; ++p) for (int64_t r = p + 1; r < n; ++r) {
-            double *x = &c[p * m], *y = &c[r * m], al = 0, be = 0, g = 0; for (int64_t i = 0; i < m; ++i) { al += x[i] * x[i]; be += y[i] * y[i]; g += x[i] * y[i]; } if (std::fabs(g) <= 1e-16 * std::sqrt(al * be) || g == 0) continue; done = false;
+            double *x = &c[p * m], *y = &c[r * m], al = dotp(x, x, m), be = dotp(y, y, m), g = dotp(x, y, m); if (std::fabs(g) <= 1e-16 * std::sqrt(al * be) || g == 0) continue; done = false;
             double z = (be - al) / (2 * g), t = (z >= 0 ? 1 : -1) / (std::fabs(z) + std::sqrt(1 + z * z)), cs = 1 / std::sqrt(1 + t * t), sn = cs * t;
-            for (int64_t i = 0; i < m; ++i) { double k = x[i]; x[i] = cs * k - sn * y[i]; y[i] = sn * k + cs * y[i]; } for (int64_t i = 0; i < n; ++i) { double k = q[p * n + i]; q[p * n + i] = cs * k - sn * q[r * n + i]; q[r * n + i] = sn * k + cs * q[r * n + i]; }
+            rotate(x, y, cs, sn, m); rotate(&q[p * n], &q[r * n], cs, sn, n);
         }
         if (done) break;
     }

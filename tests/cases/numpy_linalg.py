@@ -14,3 +14,6 @@ def err(f):
     except (LinAlgError, ValueError) as e: print(type(e).__name__, e)
 err(lambda: np.linalg.inv(np.ones((2, 2)))); err(lambda: np.linalg.inv(t)); err(lambda: np.linalg.cholesky(-a)); err(lambda: np.linalg.solve(a, [1, 2])); err(lambda: np.linalg.solve(np.zeros((2, 2)), [1, 2])); err(lambda: np.linalg.det(b))
 h = 1 / (np.arange(20)[:, None] + np.arange(20) + 1.0) + np.eye(20); p(np.abs(np.linalg.inv(h) @ h - np.eye(20)).max()); w, v = np.linalg.eigh(h); p(np.abs(v * w @ v.T - h).max()); p(np.linalg.svd(h, compute_uv=False)); p(w)
+for k in (np.zeros((3, 3)), np.eye(4), np.diag([3.0, 1, 2]), np.array([[2.0, 1], [1, 2]]), np.array([[5.0]]), np.ones((5, 5)), h * 1e-200, np.random.default_rng(1).random((60, 60))):
+    k = k + k.T; w, v = np.linalg.eigh(k); t = abs(k).max() or 1; p(w / t); p([abs((v * w @ v.T - k) / t).max(), abs(v.T @ v - np.eye(len(k))).max()])
+k = np.random.default_rng(2).random((50, 30)); u, s, vt = np.linalg.svd(k, full_matrices=False); p(s); p([abs(u * s @ vt - k).max(), abs(u.T @ u - np.eye(30)).max(), abs(vt @ vt.T - np.eye(30)).max()])
