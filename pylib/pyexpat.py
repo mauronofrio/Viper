@@ -114,7 +114,11 @@ class XMLParserType:
     def GetBase(self): return self._base
     def GetInputContext(self): return _xml.context(self._p)
     def GetReparseDeferralEnabled(self): return self._defer
-    def SetReparseDeferralEnabled(self, enabled, /): self.__dict__["_defer"] = bool(enabled)
+
+    def SetReparseDeferralEnabled(self, enabled, /):
+        self.__dict__["_defer"] = bool(enabled)
+        _xml.option(self._p, "defer", bool(enabled))
+
     def UseForeignDTD(self, flag=True, /): raise NotImplementedError("Viper: UseForeignDTD")
 
     def SetParamEntityParsing(self, flag, /):

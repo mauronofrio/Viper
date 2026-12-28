@@ -2,6 +2,8 @@
 #include "viper_ext.hpp"
 #include <map>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 namespace vp {
 using namespace ext;
 #define FN [](const Args& a) -> V
@@ -13,6 +15,11 @@ struct Bad { int code; size_t at; };               // `at` is an offset in the t
 struct More {};                                    // the token goes on after the end of the text
 struct Entity { std::string text, sys, pub, note; bool internal = false, open = false, has_pub = false; };
 struct Att { std::string name, value; bool cdata = true, has = false; };
+struct AttList {                                   // of an element, in the order of the declarations
+    std::vector<Att> all; std::unordered_map<std::string, size_t> where;
+    const Att* find(const std::string& n) const { auto i = where.find(n); return i == where.end() ? nullptr : &all[i->second]; }
+    void add(const Att& a) { if (where.emplace(a.name, all.size()).second) all.push_back(a); }
+};
 struct Bind { std::string prefix, uri, old; bool def = false, had = false; };
 struct Tag { std::string raw, shown; size_t binds = 0; };
 const std::string XML_NS = "http://www.w3.org/XML/1998/namespace", XMLNS_NS = "http://www.w3.org/2000/xmlns/";
@@ -25,7 +32,7 @@ struct Parser {
     enum State { START, PROLOG, SUBSET, CONTENT, CDATA, EPILOG, DONE } st = START;
     V h[H_COUNT]; bool expand = true, ns = false, triplets = false, ordered = false, specified = false, buffered = false, busy = false, child = false; std::string sep;
     std::string pending; size_t buffer_size = 8192; std::vector<Tag> tags; std::vector<Bind> binds; std::map<std::string, std::pair<std::string, bool>> bound;       // prefix -> uri, or unbound
-    std::map<std::string, Entity> ents, pents; std::map<std::string, std::vector<Att>> atts; std::map<std::string, V> names;
+    std::map<std::string, Entity> ents, pents; std::map<std::string, AttList> atts; std::map<std::string, V> names;
     std::string doctype, dsys, dpub; bool has_sys = false, has_pub = false, pe_refs = false, standalone = false, keep = true; int pe_mode = 0; uint64_t direct = 0, indirect = 0; std::string xbase; bool has_base = false;
     int depth = 0; int err = 0; size_t nspec = 0;
     std::string enc; bool enc_given = false; std::vector<std::string> table; std::string rawrest; int wide = 0;        // wide: 1 UTF-16LE, 2 UTF-16BE
@@ -132,15 +139,15 @@ struct Parser {
         tags.push_back({s.substr(p + 1, ne - p - 1), "", 0}); try { open_tag2(s, p, e, ra, empty); } catch (Bad& y) { this->at(y.at); if (empty) unbind(); throw; }
     }
     void open_tag2(const std::string& s, size_t p, size_t e, std::vector<Raw>& ra, bool empty) {
-        std::string raw = tags.back().raw; auto dit = atts.find(raw); std::vector<Att>* da = dit == atts.end() ? nullptr : &dit->second;
-        std::vector<std::pair<std::string, std::string>> at; std::vector<std::string> seen; seen.reserve(ra.size());
+        std::string raw = tags.back().raw; auto dit = atts.find(raw); AttList* da = dit == atts.end() ? nullptr : &dit->second;
+        std::vector<std::pair<std::string, std::string>> at; std::unordered_set<std::string> seen; seen.reserve(ra.size());
         auto add = [&](const std::string& n, const std::string& v) { if (ns && n == "xmlns") bind("", true, v); else if (ns && n.compare(0, 6, "xmlns:") == 0) bind(n.substr(6), false, v); else at.emplace_back(n, v); };
         for (auto& r : ra) {
-            std::string n = s.substr(r.n, r.ne - r.n), v; if (std::find(seen.begin(), seen.end(), n) != seen.end()) throw Bad{DUPLICATE, r.n}; seen.push_back(n);
-            bool cd = true; if (da) for (auto& d : *da) if (d.name == n) { cd = d.cdata; break; } value(s, r.v, r.ve, cd, v, false); add(n, v);
+            std::string n = s.substr(r.n, r.ne - r.n), v; if (!seen.insert(n).second) throw Bad{DUPLICATE, r.n};
+            bool cd = true; if (da) if (auto d = da->find(n)) cd = d->cdata; value(s, r.v, r.ve, cd, v, false); add(n, v);
         }
-        nspec = at.size() * 2; if (da) for (auto& d : *da) if (d.has && std::find(seen.begin(), seen.end(), d.name) == seen.end()) { seen.push_back(d.name); add(d.name, d.value); }
-        if (ns) { for (auto& x : at) x.first = qualify(x.first, true); if (at.size() > 1) for (size_t i = 0; i < at.size(); ++i) for (size_t j = 0; j < i; ++j) if (at[i].first == at[j].first) throw Bad{DUPLICATE, ev}; }
+        nspec = at.size() * 2; if (da) for (auto& d : da->all) if (d.has && seen.insert(d.name).second) add(d.name, d.value);
+        if (ns) { for (auto& x : at) x.first = qualify(x.first, true); seen.clear(); if (at.size() > 1) for (auto& x : at) if (!seen.insert(x.first).second) throw Bad{DUPLICATE, ev}; }
         tags.back().shown = qualify(raw, false); V nm = name(tags.back().shown); if (specified && at.size() * 2 > nspec) at.resize(nspec / 2); bool none = true;
         if (h[H_START].set()) {
             none = false; V x; if (ordered) { std::vector<V> l; for (auto& y : at) { l.push_back(name(y.first)); l.push_back(str(y.second)); } x = list(std::move(l)); } else { x = dict(); for (auto& y : at) setitem(x, name(y.first), str(y.second)); }
@@ -322,7 +329,7 @@ struct Parser {
                 auto dv = [&](const Tok& z) { try { value(s, z.a + 1, z.e - 1, x.cdata, x.value, false); } catch (More&) { throw Bad{INVALID, z.a}; } for (size_t i = z.a + 1; i < z.e - 1; ++i) if (s[i] == '<') throw Bad{INVALID, i}; x.has = true; };
                 if (y->t == T_HASH) { std::string w = r.text(*y); if (w == "#REQUIRED") req = true; else if (w == "#FIXED") { r.take(); y = &r.need(T_LIT); dv(*y); req = true; } else if (w != "#IMPLIED") throw wrong(*y); }
                 else dv(r.need(T_LIT)); size_t ya = y->a;
-                if (keep) { auto& l = atts[n]; bool dup = false; for (auto& z : l) dup |= z.name == x.name; if (!dup) l.push_back(x); at(ya); if (h[H_ATTLIST].set()) emit(H_ATTLIST, name(n), name(x.name), str(ty), opt(x.has, x.value), V::Int(req)); } r.take();
+                if (keep) { atts[n].add(x); at(ya); if (h[H_ATTLIST].set()) emit(H_ATTLIST, name(n), name(x.name), str(ty), opt(x.has, x.value), V::Int(req)); } r.take();
             }
             at(r.next()->a); r.take();
         }
@@ -425,14 +432,24 @@ struct Parser {
         }
         else if (!table.empty()) for (unsigned char c : s) b += table[c]; else b += s;
     }
+    // A token that arrives in many pieces is not read again at each of them: as in expat, only once twice as much is there, or if expat's
+    // buffer would have to grow. The size of that buffer, which this parser does not have, decides when events are reported.
+    bool defer = true; int64_t before = 0, cap = 0, from = 0, to = 0;
+    void room(int64_t n) {
+        if (cap && n <= cap - to) return; int64_t keep = std::min<int64_t>(from, 1024), need = n + (to - from) + keep;
+        if (need <= cap) { if (keep < from) { to -= from - keep; from = keep; } return; }
+        int64_t size = cap ? cap : 1024; do size *= 2; while (size < need); cap = size; to = to - from + keep; from = keep;
+    }
+    bool wait(int64_t n) const { return defer && to - from < 2 * before && n <= cap - to + std::max<int64_t>(from - 1024, 0); }
     int parse(const std::string& s, bool text_, bool last) {
-        if (st == DONE) { return FINISHED; } direct += s.size();
+        if (st == DONE) { return FINISHED; } direct += s.size(); room((int64_t)s.size()); to += (int64_t)s.size();
         if (text_ && !enc_given) { enc_given = true; enc = "utf-8"; table.clear(); }
         if (st == START && !child && !base && b.empty() && !enc_given && !wide && table.empty()) {
-            rawrest += s; if (rawrest.size() < 2 && !last) return 0; std::string r; r.swap(rawrest); unsigned char x = r.size() > 1 ? r[0] : 1, y = r.size() > 1 ? r[1] : 1;
+            rawrest += s; if (rawrest.size() < 2 && !last) { before = to - from; return 0; } std::string r; r.swap(rawrest); unsigned char x = r.size() > 1 ? r[0] : 1, y = r.size() > 1 ? r[1] : 1;
             if (x == 0xFF && y == 0xFE) { wide = 1; r.erase(0, 2); } else if (x == 0xFE && y == 0xFF) { wide = 2; r.erase(0, 2); } else if (x == '<' && y == 0) wide = 1; else if (x == 0 && y == '<') wide = 2; if (x >= 0xFE && wide) { base = 2; col = 1; } add(r);
         }
         else add(s);
+        if (!last && wait((int64_t)s.size())) return 0; size_t was = pos; int64_t had = to - from;
         int code = 0; size_t at_ = 0;
         try {
             try {
@@ -442,6 +459,7 @@ struct Parser {
             } catch (More&) { if (last) { unsigned char c = pos < b.size() ? b[pos] : 0; throw Bad{st == CDATA ? UNCLOSED_CDATA : (c & 0x80) ? PARTIAL : UNCLOSED, pos}; } }
         } catch (Bad& e) { code = e.code; at_ = e.at; }
         if (code) { ev = at_; place(ev); st = DONE; err = code; return code; }
+        before = pos == was ? had : 0; from = to - units(pos, b.size());
         flush(); if (last) { place(b.size()); ev = b.size(); st = DONE; return 0; }
         if (pos > (1u << 16) || pos == b.size()) { place(pos); base += units(0, pos); b.erase(0, pos); lp = 0; ev = 0; pos = 0; } return 0;
     }
@@ -455,15 +473,17 @@ V mod_xml() {
     def(m, "set", FN { Parser* p = P(a[0]); int k = (int)integer(a[1]); p->flush(); V old = p->h[k]; p->h[k] = a[2].none() ? V() : a[2]; if (k == H_DEFAULT) p->expand = truth(a[3]); return V::Nil(); });
     def(m, "option", FN {
         Parser* p = P(a[0]); std::string n = data(a[1]); if (n == "ordered_attributes") p->ordered = truth(a[2]); else if (n == "specified_attributes") p->specified = truth(a[2]); else if (n == "namespace_prefixes") p->triplets = truth(a[2]);
-        else if (n == "buffer_text") { p->flush(); p->buffered = truth(a[2]); } else if (n == "buffer_size") { p->flush(); p->buffer_size = (size_t)integer(a[2]); } else if (n == "base") { p->has_base = !a[2].none(); if (p->has_base) p->xbase = data(a[2]); } else if (n == "pe") p->pe_mode = (int)integer(a[2]); return V::Nil(); });
+        else if (n == "buffer_text") { p->flush(); p->buffered = truth(a[2]); } else if (n == "buffer_size") { p->flush(); p->buffer_size = (size_t)integer(a[2]); } else if (n == "base") { p->has_base = !a[2].none(); if (p->has_base) p->xbase = data(a[2]); } else if (n == "defer") p->defer = truth(a[2]); else if (n == "pe") p->pe_mode = (int)integer(a[2]); return V::Nil(); });
     def(m, "parse", FN {                            // (parser, data, last) -> error code
         Parser* p = P(a[0]); if (p->busy) raise(E_RuntimeError, "the parser cannot be used from its own handlers"); struct Busy { bool& b; Busy(bool& x) : b(x) { b = true; } ~Busy() { b = false; } } g(p->busy);
-        try { return V::Int(p->parse(data(a[1]), a[1].is(K_STR), truth(a[2]))); } catch (...) { p->st = Parser::DONE; p->pending.clear(); for (auto& x : p->h) x = V(); throw; } });
+        try {
+            std::string s = data(a[1]); bool t = a[1].is(K_STR), last = truth(a[2]); const size_t most = 1 << 20; if (s.size() <= most) return V::Int(p->parse(s, t, last));
+            size_t i = 0; for (; s.size() - i > most; i += most) if (int e = p->parse(s.substr(i, most), t, false)) return V::Int(e); return V::Int(p->parse(s.substr(i), t, last)); } catch (...) { p->st = Parser::DONE; p->pending.clear(); for (auto& x : p->h) x = V(); throw; } });
     def(m, "where", FN { Parser* p = P(a[0]); p->place(p->ev); return tuple({V::Int(p->line), V::Int(p->col), V::Int((int64_t)p->base + p->units(0, p->ev))}); });
     def(m, "used", FN { return V::Int((int64_t)P(a[0])->pending.size()); }); def(m, "nspec", FN { return V::Int((int64_t)P(a[0])->nspec); });
     def(m, "context", FN { Parser* p = P(a[0]); size_t e = p->pos; return p->busy ? bytes(p->b.substr(0, e)) : V::Nil(); });
     def(m, "child", FN {                            // (parser, new parser, context): for an external entity
-        Parser *p = P(a[0]), *c = P(a[1]); c->child = true; c->st = Parser::CONTENT; c->ns = p->ns; c->sep = p->sep; c->bound = p->bound; c->ents = p->ents; c->pents = p->pents; c->atts = p->atts; c->pe_refs = p->pe_refs; c->standalone = p->standalone; c->expand = p->expand; c->triplets = p->triplets; for (int i = 0; i < H_COUNT; ++i) c->h[i] = p->h[i]; return V::Nil(); });
+        Parser *p = P(a[0]), *c = P(a[1]); c->child = true; c->st = Parser::CONTENT; c->ns = p->ns; c->defer = p->defer; c->sep = p->sep; c->bound = p->bound; c->ents = p->ents; c->pents = p->pents; c->atts = p->atts; c->pe_refs = p->pe_refs; c->standalone = p->standalone; c->expand = p->expand; c->triplets = p->triplets; for (int i = 0; i < H_COUNT; ++i) c->h[i] = p->h[i]; return V::Nil(); });
     return m;
 }
 }

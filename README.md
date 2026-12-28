@@ -21,10 +21,10 @@ Seconds, lower is better. The Python source is the same for the first three colu
 
 | Program | CPython 3.13 | **Viper** | Nuitka 4.4 | Node.js 24 | Go 1.25 | C++ `-O2` |
 |---|---:|---:|---:|---:|---:|---:|
-| `fib`: recursive calls | 0.82 | **0.17** | 0.91 | 0.10 | 0.04 | 0.01 |
-| `loops`: integer arithmetic | 1.51 | **0.09** | 1.41 | 0.48 | 0.07 | 0.07 |
-| `nbody`: objects and floats | 0.56 | **0.19** | 0.89 | 0.04 | 0.02 | 0.01 |
-| `words`: strings and dicts | 0.34 | **0.18** | 0.35 | 0.20 | 0.07 | 0.10 |
+| `fib`: recursive calls | 0.83 | **0.17** | 0.91 | 0.10 | 0.04 | 0.01 |
+| `loops`: integer arithmetic | 1.49 | **0.09** | 1.41 | 0.47 | 0.07 | 0.07 |
+| `nbody`: objects and floats | 0.57 | **0.19** | 0.89 | 0.05 | 0.02 | 0.01 |
+| `words`: strings and dicts | 0.34 | **0.18** | 0.35 | 0.21 | 0.07 | 0.10 |
 
 Ryzen 9 7950X, Windows 11, best of 10 runs, start-up included; the Nuitka column comes from an earlier run on the same machine. Repeat with `python benchmarks/run.py`.
 Numeric code gains the most; code made of objects, strings and dicts runs 1.5 to 3 times as fast as in CPython.
@@ -32,18 +32,18 @@ What CPython writes in C is not always faster here: `Decimal`, `datetime`, `io.S
 
 ### Flask and Django
 
-**They answer more slowly than in CPython, for now**, but start 4 to 5 times as fast. Requests per second, higher is better:
+**They answer more slowly than in CPython, for now**, but start about 4 times as fast. Requests per second, higher is better:
 
 | | Flask, CPython | **Flask, Viper** | Django, CPython | **Django, Viper** |
 |---|---:|---:|---:|---:|
-| HTML page with 50 rows, no network | 4143 | **1382** | 985 | **381** |
-| JSON with 20 rows, no network | 9326 | **4486** | 4271 | **2460** |
-| HTML page, development server | 455 | **353** | 498 | **277** |
-| JSON, development server | 469 | **440** | 755 | **621** |
-| Start, first two answers, exit | 0.26 s | **0.06 s** | 0.46 s | **0.09 s** |
-| Memory after 3000 requests | 26 MB | **36 MB** | 46 MB | **52 MB** |
+| HTML page with 50 rows, no network | 4431 | **1654** | 1124 | **458** |
+| JSON with 20 rows, no network | 10013 | **5020** | 4893 | **2930** |
+| HTML page, development server | 433 | **392** | 629 | **307** |
+| JSON, development server | 437 | **413** | 986 | **697** |
+| Start, first two answers, exit | 0.19 s | **0.05 s** | 0.34 s | **0.08 s** |
+| Memory after 3000 requests | 26 MB | **36 MB** | 46 MB | **53 MB** |
 
-Django reads its rows from SQLite; the server gets 8 requests at a time. After 9000 requests memory is still at the same level. Most of the
+Django reads its rows from SQLite; the server gets 8 requests at a time. After 12000 requests Django takes 52 to 59 MB. Most of the
 time goes into `Decimal`, which CPython has in C, and into Jinja templates, which are interpreted while the program runs. Repeat with `python benchmarks/web.py`.
 
 | | Viper | Nuitka | PyInstaller | Go, C++ |
@@ -60,17 +60,18 @@ If you need full compatibility or other C extensions today, use Nuitka or PyInst
 Imports are looked up next to your program and in `-I` folders, then in `pylib/` (Viper's versions of modules that
 CPython writes in C), then among the installed packages and the standard library.
 
-With `--fetch`, packages that are missing come from PyPI through pip, with what they need. The versions are those of
-`requirements.txt` next to the program, if there is one. Only wheels are accepted, so no package code runs on your
-machine while building; still, check the spelling of what you import, because a misspelled name may belong to a stranger's
-package. Nothing is installed in your Python.
+With `--fetch`, packages that are missing come from PyPI through pip, with what they need. Nothing is installed in your Python.
+
+- `requirements.txt` next to the program decides the versions, also of what the packages need. If it has hashes they are checked, and every package must have one. Lines that cannot be used are reported.
+- Downloads are kept, checked again at every build, and looked up again after a day unless hashes fix them.
+- Only wheels are accepted, so no package code runs on your machine while building. Still, check the spelling of what you import: a misspelled name may belong to a stranger's package.
 
 - **Packages tried** with small programs, comparing the output with CPython: `flask`, `django`, `requests`, `httpx`, `urllib3`, `tornado`, `starlette`, `websockets`, `h11`,
   `dnspython`, `SQLAlchemy`, `openpyxl`, `fpdf2`, `docutils`, `Pygments`, `Markdown`, `markdown-it-py`, `jinja2`, `beautifulsoup4`, `rich`, `typer`,
   `click`, `tqdm`, `attrs`, `pluggy`, `tenacity`, `cachetools`, `PyYAML`, `tomlkit`, `toml`, `python-dotenv`, `python-dateutil`, `packaging`, `rsa`,
   `m3u8`, `segno`, `narwhals`, `tabulate`, `humanize`, `python-slugify`, `inflection`, `more-itertools`, `sortedcontainers`.
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
-  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. Executables take 80 to 95 MB (Flask: 50 to 60).
+  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 81 MB (Flask: 52).
   See their [speed](#flask-and-django).
 - **Standard library**: most of it, often CPython's own Python files translated (`typing`, `enum`, `dataclasses`, `decimal`, `asyncio`, `email`,
   `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `bz2`, `lzma`, `hashlib`, `mmap`, `winreg`...).
@@ -95,7 +96,17 @@ OpenSSL is linked into the executable on Windows: rebuild your programs to get i
 - **Missing**: complex arrays, dates, structured types, `fft`, `ma`, `polynomial`, `.npz`. Asking for them is an error, never a wrong result.
 - **Different**: arrays are always stored in C order, `order="F"` is accepted and ignored; eigenvectors and singular vectors can have the opposite sign; packages that use numpy from C (`pandas`, `scipy`) do not work.
 
+## What the executable contains
+
+Your program and its modules as machine code, the C++ runtime, and the data files of packages and web projects (templates, static files, translations).
+
+- **Files that look private stay out**: `.env`, keys and certificates, databases, backups, hidden files. The build lists what it puts in and what it leaves out: read it before you distribute the program.
+- Text written in the program can be read in the executable, passwords included. Docstrings are there only if the program or a package may read them; the path of your folders is not.
+- A data file next to the executable is used in place of the one inside.
+
 ## Limits
+
+- All NaN are the same object: `float("nan") in [float("nan")]` is `True`, and a set keeps only one of them. In CPython each has its own identity.
 
 - `exec` does not accept type parameters (`def f[T]`, `type X = ...`).
 - Signal handlers get `None` instead of the stack frame.
@@ -109,7 +120,7 @@ OpenSSL is linked into the executable on Windows: rebuild your programs to get i
 
 ```bash
 python tests/run_conformance.py [filter]   # compares the output of tests/cases with CPython
-python tests/test_build.py                 # cache and single-file output
+python tests/test_build.py                 # cache, contents of the executable, single-file output
 python tests/test_fetch.py                 # --fetch, without network
 python tools/unicode_tables.py             # rebuilds the Unicode tables from the running Python
 python test_suite.py                       # old static engine
