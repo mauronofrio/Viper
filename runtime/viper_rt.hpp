@@ -221,6 +221,7 @@ VP_EXC(X)
 [[noreturn]] void raise_key(const V& key);
 [[noreturn]] void raise_stmt(const V& exc);
 [[noreturn]] void raise_from(const V& exc, const V& cause);
+bool bare_raise(const V& e);                       // e comes from a bare `raise`
 [[noreturn]] void reraise();                       // bare `raise`
 bool exc_match(const V& exc, const V& spec);
 V current_exc();                                   // the exception being handled, or an unset value

@@ -703,6 +703,11 @@ class Compiler:
                 self.load_import(mod, n, guarded)
             elif isinstance(n, ast.If) and is_type_checking(n.test):
                 self.scan(mod, n.orelse, guarded, lazy)
+            elif isinstance(n, getattr(ast, "TryStar", ())):
+                self.require("_exceptiongroup")
+                for name in ("_match_", "_raised_", "_finish_"):
+                    self.mention(name)
+                self.scan(mod, ast.iter_child_nodes(n), guarded, lazy)
             elif isinstance(n, ast.Try):
                 self.scan(mod, n.body, True, lazy)
                 self.scan(mod, n.handlers, guarded or self.external_module(mod), lazy)     # fallbacks fail when reached
@@ -1766,16 +1771,57 @@ class Compiler:
 
     def s_Try(self, n):
         if not n.finalbody:
-            self.try_except(n)
+            self.handlers(n)
             return
 
         def cleanup(k):
             self.emit(f"ExcScope fs_{k}(ex_{k}.set() ? ex_{k} : current_exc());")
             self.stmts(n.finalbody)
             self.emit(f"if (ex_{k}.set()) throw PyExc(ex_{k}, ln_{k});")
-        self.protected(lambda: self.try_except(n) if n.handlers else self.nested(n.body), cleanup)
+        self.protected(lambda: self.handlers(n) if n.handlers else self.nested(n.body), cleanup)
 
-    s_TryStar = lambda self, n: self.err(self.mod, n, "except* is not supported yet")
+    s_TryStar = s_Try
+
+    def try_star(self, n):
+        """except*: class _Star of pylib/_exceptiongroup.py splits the group and puts together what is left."""
+        k = self.uid()
+        self.emit(f"V ex_{k}; int ln_{k} = 0;")
+        with self.block("try"):
+            self.nested(n.body)
+        self.emit(f"catch (PyExc& e) {{ ex_{k} = e.v; ln_{k} = e.line; }}")
+        with self.block(f"if (ex_{k}.set())"):
+            self.emit(f"ExcScope sc_{k}(ex_{k});")
+            star = self.tmp(f"callv(getattr({self.modref('_exceptiongroup')}, {self.nid('_Star')}), ex_{k})")
+            for h in n.handlers:
+                with self.block():
+                    t = self.expr(h.type)
+                    m = self.tmp(f"callm({star}, {self.nid('_match_')}, {t})")
+                    x = self.uid()
+                    with self.block(f"if (!{m}.none())"):
+                        self.emit(f"V ex_{x};")
+                        with self.block("try"):
+                            self.emit(f"ExcScope sc_{x}({m});")
+                            sure = set(self.f.sure)
+                            if h.name:
+                                self.store_name(self.mg(h.name), m)
+                            self.stmts(h.body)
+                            self.f.sure = sure
+                        self.emit(f"catch (PyExc& e) {{ ex_{x} = e.v; }}")
+                        lv = h.name and self.lvalue(self.mg(h.name))
+                        if lv:
+                            self.emit(f"{lv} = V();")
+                        self.emit(f"if (ex_{x}.set()) callm({star}, {self.nid('_raised_')}, ex_{x}, V::Bool(bare_raise(ex_{x})));")
+            left = self.tmp(f"callm({star}, {self.nid('_finish_')})")
+            self.emit(f"if (!{left}.none()) throw PyExc({left}, ln_{k});")
+        if n.orelse:
+            with self.block("else"):
+                self.nested(n.orelse)
+
+    def handlers(self, n):
+        if isinstance(n, getattr(ast, "TryStar", ())):
+            self.try_star(n)
+        else:
+            self.try_except(n)
 
     def try_except(self, n):
         k = self.uid()

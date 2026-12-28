@@ -67,13 +67,16 @@ static int ID_ctx, ID_cause;
 [[noreturn]] static void throw_exc(const V& e) { auto o = e.as<InstObj>(); const V& h = handled(); if (h.t == OBJ && h.o != e.o && !o->attrs.get(ID_ctx)) o->attrs.put(ID_ctx, h); throw PyExc(e); }
 void raise(const V& cls, const std::string& msg) { throw_exc(mkexc(cls, {str(msg)})); }
 void raise_key(const V& k) { throw_exc(mkexc(E_KeyError, {k})); }
+static V bare_exc;                                 // what the last bare `raise` threw
 void raise_stmt(const V& e) {
+    bare_exc = V();
     if (e.is(K_CLASS) && e.as<ClassObj>()->is_exc) throw_exc(callv(e));
     if (!is_exc_inst(e)) raise(E_TypeError, "exceptions must derive from BaseException");
     throw_exc(e);
 }
 void raise_from(const V& e0, const V& cause) { V e = e0.is(K_CLASS) ? callv(e0) : e0; if (!is_exc_inst(e)) raise(E_TypeError, "exceptions must derive from BaseException"); e.as<InstObj>()->attrs.put(ID_cause, cause.is(K_CLASS) ? callv(cause) : cause); throw_exc(e); }
-void reraise() { V h = handled(); if (h.t != OBJ) raise(E_RuntimeError, "No active exception to reraise"); throw PyExc(h); }
+bool bare_raise(const V& e) { return bare_exc.t == OBJ && bare_exc.o == e.o; }
+void reraise() { V h = handled(); bare_exc = h; if (h.t != OBJ) raise(E_RuntimeError, "No active exception to reraise"); throw PyExc(h); }
 bool exc_match(const V& e, const V& s) {
     if (s.is(K_TUPLE)) { for (auto& x : T(s)) if (exc_match(e, x)) return true; return false; }
     if (!s.is(K_CLASS) || !s.as<ClassObj>()->is_exc) raise(E_TypeError, "catching classes that do not inherit from BaseException is not allowed");
@@ -281,7 +284,7 @@ bool try_getattr(const V& o, int id, V& out) {
             if (id == cl) { out = i->cls; return true; }
             if (id == dc) { out = i->attrs.live(); return true; }
             if (c->is_exc && c->subof(E_UnicodeError.as<ClassObj>()) && T(i->payload).size() == 5) { static const int U[] = {intern("encoding"), intern("object"), intern("start"), intern("end"), intern("reason")}; for (int k = 0; k < 5; ++k) if (id == U[k]) { out = T(i->payload)[k]; return true; } }
-            if (c->is_exc) { if (id == ar) { out = i->payload; return true; } if (id == ID_cause || id == ID_ctx || id == tb) { out = V::Nil(); return true; } auto& a = T(i->payload); if (id == val && c->subof(E_StopIteration.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } static int code = intern("code"); if (id == code && c->subof(E_SystemExit.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } if (c->subof(E_OSError.as<ClassObj>()) && a.size() == 2) { static int en = intern("errno"), se = intern("strerror"); if (id == en) { out = a[0]; return true; } if (id == se) { out = a[1]; return true; } }
+            if (c->is_exc) { if (id == ar) { out = i->payload; return true; } if (id == ID_cause || id == ID_ctx || id == tb) { out = V::Nil(); return true; } static int sup = intern("__suppress_context__"); if (id == sup) { out = V::Bool(i->attrs.get(ID_cause)); return true; } auto& a = T(i->payload); if (id == val && c->subof(E_StopIteration.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } static int code = intern("code"); if (id == code && c->subof(E_SystemExit.as<ClassObj>())) { out = a.empty() ? V::Nil() : a[0]; return true; } if (c->subof(E_OSError.as<ClassObj>()) && a.size() == 2) { static int en = intern("errno"), se = intern("strerror"); if (id == en) { out = a[0]; return true; } if (id == se) { out = a[1]; return true; } }
                 static int none_os[] = {intern("errno"), intern("strerror"), intern("filename"), intern("filename2")}, none_im[] = {intern("name"), intern("path")}, ms = intern("msg");
 #ifdef _WIN32
                 static int we = intern("winerror"); if (id == we && c->subof(E_OSError.as<ClassObj>())) { out = V::Nil(); return true; }
