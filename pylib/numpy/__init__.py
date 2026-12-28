@@ -190,6 +190,7 @@ for _t in [generic, number, integer, signedinteger, unsignedinteger, inexact, fl
 byte, short, intc, int_, longlong, intp = int8, int16, int32, int64, int64, int64
 ubyte, ushort, uintc, uint, ulonglong, uintp = uint8, uint16, uint32, uint64, uint64, uint64
 half, single, double = float16, float32, float64
+longdouble = float64       # as on Windows, where they have the same size
 long, ulong = (int32, uint32) if sys.platform == "win32" else (int64, uint64)
 _ALIASES = {"int": _I8, "float": _F8, "uint": _U8, "intp": _I8, "intc": _I4, "double": _F8, "single": _F4, "half": _F2, "long": _codes[long], "O": _OB, "?": _B1,
             "b": _I1, "h": _I2, "i": _I4, "l": _codes[long], "q": _I8, "p": _I8, "B": _U1, "H": _U2, "I": _U4, "L": _codes[ulong], "Q": _U8, "P": _U8, "e": _F2, "f": _F4, "d": _F8,

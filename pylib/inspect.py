@@ -39,9 +39,42 @@ def markcoroutinefunction(func):
     return func
 
 
-def istraceback(object): return False
-def isframe(object): return False
-def iscode(object): return False
+def istraceback(object): return isinstance(object, types.TracebackType)
+def isframe(object): return isinstance(object, types.FrameType)
+def iscode(object): return isinstance(object, types.CodeType)
+def isgetsetdescriptor(object): return False
+def ismemberdescriptor(object): return False
+def ismethodwrapper(object): return False
+
+
+CO_OPTIMIZED, CO_NEWLOCALS, CO_VARARGS, CO_VARKEYWORDS, CO_NESTED, CO_GENERATOR = 1, 2, 4, 8, 16, 32
+CO_NOFREE, CO_COROUTINE, CO_ITERABLE_COROUTINE, CO_ASYNC_GENERATOR = 64, 128, 256, 512
+TPFLAGS_IS_ABSTRACT = 1 << 20
+GEN_CREATED, GEN_RUNNING, GEN_SUSPENDED, GEN_CLOSED = "GEN_CREATED", "GEN_RUNNING", "GEN_SUSPENDED", "GEN_CLOSED"
+CORO_CREATED, CORO_RUNNING, CORO_SUSPENDED, CORO_CLOSED = "CORO_CREATED", "CORO_RUNNING", "CORO_SUSPENDED", "CORO_CLOSED"
+AGEN_CREATED, AGEN_RUNNING, AGEN_SUSPENDED, AGEN_CLOSED = "AGEN_CREATED", "AGEN_RUNNING", "AGEN_SUSPENDED", "AGEN_CLOSED"
+
+
+def getgeneratorstate(generator):
+    if generator.gi_running:
+        return GEN_RUNNING
+    if generator.gi_suspended:
+        return GEN_SUSPENDED
+    return GEN_CLOSED if generator.gi_frame is None else GEN_CREATED
+
+
+def getcoroutinestate(coroutine):
+    if coroutine.cr_running:
+        return CORO_RUNNING
+    if coroutine.cr_suspended:
+        return CORO_SUSPENDED
+    return CORO_CLOSED if coroutine.cr_frame is None else CORO_CREATED
+
+
+def getcallargs(func, /, *positional, **named):
+    b = _signature(func, False).bind(*positional, **named)
+    b.apply_defaults()
+    return b.arguments
 
 
 def isdatadescriptor(object):
@@ -83,6 +116,11 @@ def getmembers(object, predicate=None):
             out.append((name, v))
     out.sort(key=lambda p: p[0])
     return out
+
+
+def getmembers_static(object, predicate=None):
+    out = [(name, getattr_static(object, name)) for name in dir(object) if getattr_static(object, name, _void) is not _void]
+    return sorted([p for p in out if predicate is None or predicate(p[1])], key=lambda p: p[0])
 
 
 def getmro(cls): return cls.__mro__
@@ -168,7 +206,9 @@ def getsourcefile(object): return None
 def getsource(object): raise OSError("could not get source code")
 def getsourcelines(object): raise OSError("could not get source code")
 def getcomments(object): return None
-def getmodulename(path): return None
+def getmodulename(path):
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    return name[:-3] if name.endswith(".py") else name[:-4] if name.endswith((".pyc", ".pyw")) else None
 
 
 class _ParameterKind(enum.IntEnum):

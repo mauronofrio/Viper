@@ -51,7 +51,7 @@ class Match:
 
     def _get(self, g, default=None):
         a = self._s[2 * g]
-        return default if a < 0 else self.string[a:self._s[2 * g + 1]]
+        return default if a < 0 else self.string[a:self._s[2 * g + 1]] if self.re._empty == "" or type(self.string) is bytes else bytes(self.string[a:self._s[2 * g + 1]])
 
     def group(self, *args):
         if not args:
@@ -229,6 +229,8 @@ class Pattern:
 
     def split(self, string, maxsplit=0):
         out, last, n = [], 0, 0
+        if self._bytes and type(string) is not bytes and isinstance(string, (bytes, bytearray, memoryview)):
+            string = bytes(string)
         for m in self.finditer(string):
             if maxsplit and n >= maxsplit:
                 break
@@ -242,6 +244,8 @@ class Pattern:
     def subn(self, repl, string, count=0):
         out, last, n = [], 0, 0
         parts = None if callable(repl) else _template(self, _text(repl))
+        if self._bytes and type(string) is not bytes and isinstance(string, (bytes, bytearray, memoryview)):
+            string = bytes(string)
         for m in self.finditer(string):
             if count and n >= count:
                 break

@@ -92,7 +92,7 @@ static void init_generic() {
 }
 
 // globals() and module.__dict__: a mapping over the module's variables, which stay C++ statics. Writes go to the module.
-static ClassObj* C_modict; static int ID_mod = intern("_module");
+static int ID_mod = intern("_module");
 static V mod_vars(const V& m) {                    // as a dict, in order of first appearance in the source
     V d = dict(); auto mo = m.as<ModuleObj>(); auto o = d.as<DictObj>(); static int nm = intern("__name__");
     if (!mo->ext.count(nm)) o->put(name_val(nm), str(mo->name)); for (int id : mo->order) if (mo->ext[id]->set()) o->put(name_val(id), *mo->ext[id]); for (auto& e : mo->attrs.v) o->put(name_val(e.first), e.second);

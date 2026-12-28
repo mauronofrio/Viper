@@ -85,3 +85,12 @@ for rule in ("x", "n+", "(n", "n ** 2"):
         print(e)
 shutil.rmtree(d)
 print(os.path.exists(d))
+import os.path, tempfile
+d = os.path.realpath(tempfile.mkdtemp())
+os.makedirs(os.path.join(d, "Sub"))
+print(os.path.realpath(os.path.join(d, "sUB", "..", "SUB")) == os.path.join(d, "Sub"), os.path.realpath(os.path.join(d, "no", "file"), strict=False) == os.path.join(d, "no", "file"))
+try:
+    os.path.realpath(os.path.join(d, "no", "file"), strict=True)
+except OSError as e:
+    print(type(e).__name__, e.errno)
+os.rmdir(os.path.join(d, "Sub")); os.rmdir(d)

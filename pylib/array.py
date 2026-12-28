@@ -62,7 +62,8 @@ _CHECK = {c: _checker(c) for c in typecodes}
 class array:
     __hash__ = None
 
-    def __init__(self, *args):
+    def __new__(cls, *args):
+        self = object.__new__(cls)
         if not args:
             raise TypeError("array() takes at least 1 argument (0 given)")
         if len(args) > 2:
@@ -82,6 +83,7 @@ class array:
             self.frombytes(init)
         else:
             self._l = [self._check(v) for v in init]
+        return self
 
     def _new(self, items):
         r = array(self.typecode)

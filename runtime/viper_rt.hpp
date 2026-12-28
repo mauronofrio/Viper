@@ -276,6 +276,7 @@ V dict();
 V set_(bool frozen = false);
 V set_const(std::vector<V> v);                     // literal made only of constants
 V slice(const V& a, const V& b, const V& s);
+void set_closure(const V& f, std::initializer_list<V> names, std::initializer_list<Cell> cells);
 V mkfunc(const FuncInfo* fi, Body b, std::vector<V> defs = {}, std::vector<V> kwdefs = {});
 V bi(const char* name);                            // builtin by name
 extern V NotImplemented, EllipsisV;
@@ -449,7 +450,7 @@ struct CallBuf {
 V make_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const Cell* cell, const KW& kw);
 V super_(const V& cls, const V& self);
 V absent(const char* name);                        // module (or name in it) that could not be translated
-V left_out(const char* name);                      // library function the compiler found unused
+V left_out();                      // library function the compiler found unused
 void add_native(const char* name, V (*make)());     // modules of linked extensions
 void add_compiled(const char* name, const V& (*get)());   // translated modules, for importlib
 void add_resource(const char* name, std::string data);     // package data files

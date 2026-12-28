@@ -168,3 +168,54 @@ def kind(x):
 
 for x in ([1, 2], (1,), collections.deque([3, 4]), range(2), memoryview(b"ab"), Seq(), Map(), {"k": 1, "z": 2}, {}, "ab", b"ab", {1}, collections.UserList([5]), collections.ChainMap({"k": 4}), collections.OrderedDict(k=3), collections.UserDict(k=1), iter([1])):
     print(kind(x))
+
+
+def fn(a, b=1, *, c=2): return a, b, c
+
+
+fn.__defaults__ = (5, 6)
+fn.__kwdefaults__ = {"c": 7}
+print(fn(), fn(1), fn.__defaults__, fn.__kwdefaults__)
+fn.__defaults__ = None
+try:
+    fn()
+except TypeError as e:
+    print(e)
+fn.__qualname__ = "Other.fn"
+try:
+    fn()
+except TypeError as e:
+    print(e)
+
+
+class OnlySet:
+    def __set__(self, o, v): o.__dict__["x"] = v * 2
+
+
+class HasSet:
+    x = OnlySet()
+
+
+h = HasSet()
+print(type(h.x).__name__)
+h.x = 4
+print(h.x)
+
+
+class Lazy:
+    def __getattr__(self, name): raise AttributeError("asked " + name)
+
+
+import copy
+z = Lazy()
+z.v = [1]
+print(copy.copy(z).v, z.__init__() is None, z.__new__(Lazy).__class__.__name__, hasattr(z, "nope"))
+
+
+class St:
+    @staticmethod
+    def s(a: int): "doc"
+
+
+w = St.__dict__["s"]
+print(w.__name__, w.__qualname__, w.__doc__, w.__isabstractmethod__, w.__annotations__)

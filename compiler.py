@@ -23,8 +23,8 @@ NATIVE_MODULES = {"math", "sys", "_time", "_os", "_random", "_re", "_viper", "bu
 EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} | {"__import__"}
-GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen"}      # builtins written in pylib
-UNSUPPORTED_BUILTINS = {"eval", "exec", "compile", "globals", "locals", "breakpoint", "help"}
+GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen", "eval": "_pyexec", "exec": "_pyexec", "compile": "_pyexec"}      # builtins written in pylib
+UNSUPPORTED_BUILTINS = {"globals", "locals", "breakpoint", "help"}
 OPS = {ast.Add: "ADD", ast.Sub: "SUB", ast.Mult: "MUL", ast.Div: "DIV", ast.FloorDiv: "FDIV", ast.Mod: "MOD",
        ast.Pow: "POW", ast.LShift: "LSH", ast.RShift: "RSH", ast.BitAnd: "AND", ast.BitOr: "OR",
        ast.BitXor: "XOR", ast.MatMult: "MATMUL"}
@@ -783,8 +783,9 @@ class Compiler:
         self.loading = []
         self.mentioned = {"keys", "write"}                       # the runtime itself calls these: dict(x), print(file=x)
         self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
+        self.binary = {}
         self.failed, self.full_opt, self.eval_ann = {}, False, False
-        self.absent, self.lacking = {}, set()
+        self.absent, self.lacking, self.evaluating = {}, set(), set()
         self.waiting_for_user, self.user_words = {}, set()      # as `waiting`, but for words of the user's program only
         self.preload, self.resources, self.optional, self.listings = [], {}, set(), {}
 
@@ -801,10 +802,18 @@ class Compiler:
         for base in self.search + [PYLIB] + self.external:
             if base in self.external and name in NATIVE_MODULES:
                 continue
+            if base in self.external and self.compiled(base / name.split(".")[0]):
+                return None
             for p, pkg in ((base / rel / "__init__.py", True), (base / (rel + ".py"), False)):
                 if p.is_file() and self.same_case(base, p):
                     return p, pkg
         return None
+
+    def compiled(self, folder):
+        """Whether a package is mostly C (pandas, scipy): its Python part alone is of no use. A few C modules are usually only faster versions."""
+        if folder not in self.binary:
+            self.binary[folder] = "site-packages" in folder.parts and folder.is_dir() and sum(1 for p in folder.rglob("*") if p.suffix in (".pyd", ".so")) > 12
+        return self.binary[folder]
 
     def same_case(self, base, path):
         """Windows and macOS also find timeout.py for the class Timeout: compare with the real names."""
@@ -858,9 +867,9 @@ class Compiler:
             self.load_imports(mod)
             self.expand_enums(mod)
             self.load_dynamic(mod, src)
-            self.n = 0
+            outer, self.n = self.n, 0       # analysing a module can load another one
             Analyzer(mod, self)
-            mod.uids = self.n
+            mod.uids, self.n = self.n, outer
             self.order.append(mod)
         except CompileError as e:      # forget everything loaded on behalf of this module
             self.modules = {k: self.modules[k] for k in before}
@@ -938,13 +947,20 @@ class Compiler:
         if not stdlib and "_cjkcodecs" not in self.preload and words & cjk_names() and attempt("_cjkcodecs"):
             self.preload.append("_cjkcodecs")
 
+    @staticmethod
+    def wants_others(path, leaf):
+        """Whether a module is about a package that is not the one it is in."""
+        tops = re.findall(r"^(?:from|import) (\w+)", path.read_text("utf-8", "replace"), re.M)
+        return any(t == leaf.strip("_") and t not in sys.stdlib_module_names for t in tops)
+
     def wait_dynamic(self, mod, src):
         """Modules imported by a name made at run time: loaded once the part of the name that varies, or the key of the table, is mentioned."""
         def wait(word, name, table=self.waiting):
             node = ast.Import([ast.alias(name)], lineno=1, col_offset=0, end_lineno=1, end_col_offset=0)
             table.setdefault(word, []).append((mod, ast.If(ast.Constant(True), [node], [], lineno=1, col_offset=0)))
         if "import_module(" in src or "__import__(" in src:
-            heads = {c.value for c in ast.walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str) and re.fullmatch(r"[\w.]*\w\.", c.value)}
+            heads = {c.value for c in ast.walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str) and re.fullmatch(r"[\w.]*\w\.", c.value)
+                     and c.value.split(".")[0] in ("", mod.name.split(".")[0])}
             for c in ast.walk(mod.tree):                # import_module("pkg.readers." + name), import_module(f"pkg._{name}")
                 if isinstance(c, ast.Call) and c.args and ast.unparse(c.func).split(".")[-1] in ("import_module", "__import__"):
                     arg = c.args[0]
@@ -959,7 +975,14 @@ class Compiler:
                     for f in sorted(path[0].parent.iterdir()):
                         leaf = f.stem if f.suffix == ".py" else f.name if (f / "__init__.py").is_file() else ""
                         if leaf.startswith(start) and leaf.isidentifier() and leaf != "__init__":
-                            wait(leaf[len(start):], f"{pkg}.{leaf}")
+                            # a plugin for another package (anyio._backends._trio) is there for programs that name it
+                            wait(leaf[len(start):], f"{pkg}.{leaf}", self.waiting_for_user if self.wants_others(f if f.suffix == ".py" else f / "__init__.py", leaf) else self.waiting)
+        for c in ast.walk(mod.tree):                    # @preload_module("pkg.module")
+            for d in getattr(c, "decorator_list", ()):
+                for x in d.args if isinstance(d, ast.Call) else ():
+                    if isinstance(x, ast.Constant) and isinstance(x.value, str) and re.fullmatch(r"\w+(\.\w+)+", x.value) \
+                            and x.value.split(".")[0] == mod.name.split(".")[0] and self.find(x.value):
+                        wait(x.value.split(".")[0], x.value)
         for d in [c for c in ast.walk(mod.tree) if isinstance(c, ast.Dict)]:      # {"Name": "pkg.module"}, {"Name": ("pkg.module", label, aliases)}
             for k, v in zip(d.keys, d.values):
                 first = v.elts[0] if isinstance(v, (ast.Tuple, ast.List)) and v.elts else v
@@ -983,7 +1006,7 @@ class Compiler:
         that can run (see `load_reachable`); until then their imports are not loaded, and in
         the end those never mentioned are left out of the generated program.
         """
-        self.scan(mod, mod.tree.body, False, self.external_module(mod))
+        self.scan(mod, mod.tree.body, False, self.external_module(mod) and mod.name != "_pyexec")       # its methods are found by the kind of node
 
     def scan(self, mod, nodes, guarded, lazy):
         for n in nodes:
@@ -991,6 +1014,19 @@ class Compiler:
                 self.mention(n.id)
                 if n.id in GROUPS and mod.name != GROUPS[n.id]:
                     self.require(GROUPS[n.id])
+                    if GROUPS[n.id] == "_pyexec" and mod.name not in self.evaluating:      # the text may name anything the module does
+                        self.evaluating.add(mod.name)
+                        docs = {id(x.value) for x in ast.walk(mod.tree) if isinstance(x, ast.Expr)}
+                        for c in ast.walk(mod.tree):
+                            if isinstance(c, ast.Constant) and isinstance(c.value, str) and id(c) not in docs:
+                                for word in re.findall(r"[^\W\d]\w*", c.value):
+                                    self.mention(word)
+                                if "import " in c.value:
+                                    try:
+                                        inner = ast.parse(c.value)
+                                    except (SyntaxError, ValueError):
+                                        continue
+                                    self.scan(mod, [x for x in ast.walk(inner) if isinstance(x, (ast.Import, ast.ImportFrom)) and not getattr(x, "level", 0)], True, False)
             elif isinstance(n, ast.Attribute):
                 self.mention(n.attr)
             elif isinstance(n, ast.Constant) and isinstance(n.value, str):
@@ -1009,7 +1045,8 @@ class Compiler:
                     self.prefixes.add(n.value.split("%s")[0])
             if isinstance(n, (ast.Import, ast.ImportFrom)):
                 for a in n.names:
-                    self.mention(a.name)
+                    if a.asname not in (None, a.name) or not self.external_module(mod):      # a library that only passes a function on does not use it
+                        self.mention(a.name)
                 self.load_import(mod, n, guarded)
             elif isinstance(n, ast.If) and is_type_checking(n.test):
                 self.scan(mod, n.orelse, guarded, lazy)
@@ -1137,6 +1174,9 @@ class Compiler:
                 raise CompileError(self.failed[sub])
             if self.find(sub) is None:
                 chain = " -> ".join(self.loading[1:] + [name])
+                if any(self.compiled(b / parts[0]) for b in self.external):
+                    raise CompileError(f"module '{parts[0]}' is mostly written in C, and Viper does not have its own version of it yet"
+                                       + (f" (needed by {chain})" if len(self.loading) > 1 else ""))
                 raise CompileError(f"module '{name}' has no Python source that Viper can translate"
                                    + (f" (needed by {chain})" if len(self.loading) > 1 else ""))
             self.load(sub)
@@ -1649,6 +1689,12 @@ class Compiler:
             if is_bi and not args and not n.keywords and name in ("globals", "locals", "vars", "dir"):
                 d = f"module_dict({self.imp(self.mod)}())" if name == "globals" else self.local_names()
                 return self.tmp(f"names_of({d})" if name == "dir" else d)
+            if is_bi and name in ("eval", "exec") and self.mod.name != "_pyexec":
+                m = self.modref("_pyexec")
+                f = self.tmp(f"getattr({m}, {self.nid('_here')})")
+                g, l = self.tmp(f"module_dict({self.imp(self.mod)}())"), self.tmp(self.local_names())
+                f = self.tmp(f"callv({f}, {self.const(name)}, {g}, {l})")
+                return self.tmp(f"{self.callbuf(args, n.keywords)}.go({f})")
             if is_bi and plain:
                 if name == "len" and len(args) == 1:
                     return self.tmp(f"V::Int(len({self.expr(args[0])}))")
@@ -1834,6 +1880,17 @@ class Compiler:
         self.last_fn = int(self.f.fn.split()[-1])
         self.f, self.scope = old, old_scope
 
+    def stub(self, n):
+        """A library function that nothing names: only its signature is there."""
+        a, s = n.args, self.mod.scopes[n]
+        pos, b = a.posonlyargs + a.args, lambda x: "true" if x else "false"
+        names = [self.mg(p.arg) for p in pos + a.kwonlyargs] + [p.arg for p in (a.vararg, a.kwarg) if p]
+        self.infos.append(f"static const int fn_{s.uid}[] = {{{', '.join([self.nid(x) for x in names] + ['0'])}}};")
+        self.infos.append(f"static const FuncInfo fi_{s.uid}{{{cstr(n.name)}, fn_{s.uid}, {len(pos)}, {len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, "
+                          f"0, {cstr(self.qualname(n.name))}, {cstr(self.shown_name(self.mod))}, file_ | {n.lineno}}};")
+        value = lambda d: "V()" if d is None else self.const(d.value) if isinstance(d, ast.Constant) else "V::Nil()"
+        return self.tmp(f"mkfunc(&fi_{s.uid}, [](const V*) -> V {{ return left_out(); }}, {{{', '.join(map(value, a.defaults))}}}, {{{', '.join(map(value, a.kw_defaults))}}})")
+
     def make_function(self, n, name, body):
         a, s = n.args, self.mod.scopes[n]
         defs = self.operands(a.defaults)
@@ -1858,12 +1915,17 @@ class Compiler:
         if s.is_gen:
             arr = f"const Cell cs[] = {{{', '.join(cells)}}}; " if cells else ""
             code = f"{arr}return mkgen(f{s.uid}_{cname(cpp)}({'cs' if cells else 'nullptr'}, a), {cstr(name)}, {s.kind_of_gen}, {fn});"
-        return self.tmp(f"mkfunc(&{info}, [{', '.join(dict.fromkeys(cells))}](const V* a) -> V {{ {code} }}, "
+        f = self.tmp(f"mkfunc(&{info}, [{', '.join(dict.fromkeys(cells))}](const V* a) -> V {{ {code} }}, "
                         f"{{{', '.join(defs)}}}, {{{', '.join(kwd)}}})")
+        if s.free and not self.mentioned.isdisjoint(("__closure__", "co_freevars")):
+            by_name = sorted(zip([x for _, x in s.free], cells))
+            self.emit(f"set_closure({f}, {{{', '.join(self.const(x) for x, _ in by_name)}}}, {{{', '.join(c for _, c in by_name)}}});")
+        return f
 
     def s_FunctionDef(self, n):
         if n in self.dead:
-            self.store_name(self.mg(n.name), f"left_out({cstr(n.name)})")
+            f = self.stub(n)
+            self.store_name(self.mg(n.name), f)
             return
         ann = next((a.annotation for a in n.args.posonlyargs + n.args.args if a.annotation), None)
         for i, d in enumerate(n.decorator_list):     # singledispatch: @f.register reads the first annotation
