@@ -319,7 +319,7 @@ int64_t hash(const V& v) {
         }
         case K_SET: if (!v.as<SetObj>()->frozen) break; { uint64_t h = 0; for (auto& e : v.as<SetObj>()->tab) if (e.k.set()) h ^= ((uint64_t)e.h ^ 89869747ull ^ ((uint64_t)e.h << 16)) * 3644798167ull; h ^= (v.as<SetObj>()->used + 1) * 1927868237ull; h ^= (h >> 11) ^ (h >> 25); h = h * 69069ull + 907133923ull; return (int64_t)h; }
         case K_RANGE: { auto r = v.as<RangeObj>(); return hash(tuple({V::Int(r->n), r->n ? V::Int(r->a) : V::Nil(), r->n > 1 ? V::Int(r->s) : V::Nil()})); }
-        case K_LIST: case K_DICT: case K_SLICE: break;
+        case K_LIST: case K_DICT: case K_SLICE: case K_DEQUE: break;
         case K_INST: {
             V r; auto c = v.as<InstObj>()->c(); static int hid = intern("__hash__"), eid = intern("__eq__");
             for (auto k : c->mro) { V* h = k->attrs.get(hid); if (h) { if (h->none()) goto bad; r = callv(*h, v); if (r.t == INT) return r.i == -1 ? -2 : r.i; if (!r.is(K_BIG) && r.t != BOOL && !r.is(K_INST)) raise(E_TypeError, "__hash__ method should return an integer"); return hash(r); } if (k->attrs.get(eid)) goto bad; }

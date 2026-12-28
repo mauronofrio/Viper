@@ -15,7 +15,7 @@ from pathlib import Path
 import tables
 
 RUNTIME = Path(__file__).resolve().parent / "runtime"
-FLAGS = ["-std=c++20", "-O2", "-w", "-fno-threadsafe-statics"]
+FLAGS = ["-std=c++20", "-O2", "-w", "-fno-threadsafe-statics", *os.environ.get("VIPER_CXXFLAGS", "").split()]
 
 
 class BuildError(Exception):

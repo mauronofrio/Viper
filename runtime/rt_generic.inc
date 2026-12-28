@@ -60,7 +60,7 @@ static V substitute(const V& self, const V& item0) {       // list[T][int]
     return tuple(walk_args(getattr(self, ID_targs)));
 }
 static bool subscriptable(ClassObj* c) {            // of the classes without __class_getitem__
-    if (c->builtin) return c == C_list || c == C_dict || c == C_tuple || c == C_set || c == C_frozenset || c == C_type || c == C_gen || c == C_coro || c->name == "Pattern" || c->name == "Match";
+    if (c->builtin) return c == C_list || c == C_dict || c == C_tuple || c == C_set || c == C_frozenset || c == C_type || c == C_deque || c == C_gen || c == C_coro || c->name == "Pattern" || c->name == "Match";
     for (auto k : c->mro) if (k != C_object && (k->builtin ? subscriptable(k) : k->module.is(K_STR) && S(k->module) != "__main__")) return true; return false;   // the library's own classes accept them
 }
 static void init_generic() {
@@ -69,6 +69,7 @@ static void init_generic() {
     auto d = [](ClassObj* c, const char* n, NF f) { auto x = new NativeObj(n, f); x->meth = true; c->attrs.put(intern(n), V(x)); };
     { auto x = new NativeObj("__new__", FN { a.need(3, 3, "GenericAlias.__new__"); return make_alias(a[0].as<ClassObj>(), a[1], a[2]); }); C_alias->attrs.put(intern("__new__"), V(new WrapObj(K_STATICM, V(x)))); }
     d(C_alias, "__init__", FN { return V::Nil(); });
+    NF rd = FN { if (truth(getattr(a[0], ID_unpacked))) return tuple({bi("next"), tuple({iter(make_alias(a[0].as<InstObj>()->c(), getattr(a[0], ID_origin), getattr(a[0], ID_targs)))})}); return tuple({class_of(a[0]) == C_alias ? V(C_alias) : type_of(a[0]), tuple({getattr(a[0], ID_origin), getattr(a[0], ID_targs)})}); }; d(C_alias, "__reduce__", rd); d(C_alias, "__reduce_ex__", rd);
     d(C_alias, "__repr__", FN { V g = getattr(a[0], ID_targs); std::string s; for (auto& x : to_vec(g)) s += (s.empty() ? "" : ", ") + type_text(x); if (s.empty()) s = "()"; return str((truth(getattr(a[0], ID_unpacked)) ? "*" : "") + type_text(getattr(a[0], ID_origin)) + "[" + s + "]"); });
     d(C_alias, "__call__", FN { static int oc = intern("__orig_class__"); V r = call(getattr(a[0], ID_origin), Args{a.a + 1, a.n - 1, a.kw}); if (r.is(K_INST)) try { setattr(r, oc, a[0]); } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError) && !exc_match(e.v, E_TypeError)) throw; } return r; });
     d(C_alias, "__eq__", FN { if (!is_alias(a[1])) return NotImplemented; return V::Bool(eq(getattr(a[0], ID_origin), getattr(a[1], ID_origin)) && eq(getattr(a[0], ID_targs), getattr(a[1], ID_targs)) && eq(getattr(a[0], ID_unpacked), getattr(a[1], ID_unpacked))); });
@@ -79,7 +80,7 @@ static void init_generic() {
     d(C_alias, "__subclasscheck__", FN { raise(E_TypeError, "issubclass() argument 2 cannot be a parameterized generic"); return V(); });
     d(C_alias, "__iter__", FN { V o = getattr(a[0], ID_origin), g = getattr(a[0], ID_targs); return iter(tuple({make_alias(a[0].as<InstObj>()->c(), o, g, true)})); });
     d(C_alias, "__getattr__", FN {
-        const std::string& n = S(a[1]); static const std::set<std::string> own{"__copy__", "__deepcopy__", "__reduce__", "__reduce_ex__", "__typing_is_unpacked_typevartuple__", "__bases__", "__orig_class__"};
+        const std::string& n = S(a[1]); static const std::set<std::string> own{"__copy__", "__deepcopy__", "__typing_is_unpacked_typevartuple__", "__bases__", "__orig_class__"};
         if (n == "__typing_unpacked_tuple_args__") { V o = getattr(a[0], ID_origin); return truth(getattr(a[0], ID_unpacked)) && o.is(K_CLASS) && o.as<ClassObj>() == C_tuple ? getattr(a[0], ID_targs) : V::Nil(); }
         if (own.count(n)) raise(E_AttributeError, "'types.GenericAlias' object has no attribute '" + n + "'"); return getattr(getattr(a[0], ID_origin), intern(n)); });
     d(C_union, "__repr__", FN { std::string s; for (auto& x : to_vec(getattr(a[0], ID_targs))) s += (s.empty() ? "" : " | ") + type_text(x); return str(s); });

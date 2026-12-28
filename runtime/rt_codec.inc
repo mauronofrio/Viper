@@ -26,7 +26,7 @@ static bool mem_attr(const V& o, int id, V& out) {
     if (n == "nbytes") out = V::Int(m->n); else if (n == "itemsize" || n == "ndim") out = V::Int(1); else if (n == "format") out = str("B"); else if (n == "readonly") out = V::Bool(m->ro); else if (n == "obj") out = m->base; else if (n == "shape") out = tuple({V::Int(m->n)}); else if (n == "strides") out = tuple({V::Int(m->step)}); else if (n == "contiguous" || n == "c_contiguous") out = V::Bool(m->step == 1); else return false;
     return true;
 }
-static V mem_new(const Args& a) { a.need(1, 1, "memoryview"); const V& b = a[0].is(K_INST) ? uw(a[0]) : a[0]; if (b.is(K_MEM)) { auto m = b.as<MemObj>(); mem_len(b); return V(new MemObj(m->base, m->off, m->n, m->step, m->ro)); } if (!b.is(K_BYTES)) raise(E_TypeError, "memoryview: a bytes-like object is required, not '" + tname(a[0]) + "'"); return V(new MemObj(b, 0, len(b), 1, !b.as<BytesObj>()->mut)); }
+static V mem_new(const Args& a) { a.need(1, 1, "memoryview"); static int bu = intern("__buffer__"); if (a[0].is(K_INST)) if (const V* f = class_lookup(a[0], bu)) return call_unbound(*f, a[0], V::Int(0)); const V& b = a[0].is(K_INST) ? uw(a[0]) : a[0]; if (b.is(K_MEM)) { auto m = b.as<MemObj>(); mem_len(b); return V(new MemObj(m->base, m->off, m->n, m->step, m->ro)); } if (!b.is(K_BYTES)) raise(E_TypeError, "memoryview: a bytes-like object is required, not '" + tname(a[0]) + "'"); return V(new MemObj(b, 0, len(b), 1, !b.as<BytesObj>()->mut)); }
 static void init_mem() {
     reg(K_MEM, "tobytes", FN { return bytes(a[0].as<MemObj>()->copy()); }); reg(K_MEM, "tolist", FN { return list(to_vec(mem_snap(a[0]))); });
     reg(K_MEM, "hex", FN { static int id = intern("hex"); return callm(mem_snap(a[0]), id); });
@@ -79,7 +79,7 @@ static std::string enc_key(const std::string& n) { std::string s; for (char c : 
 static const Charmap* charmap(const std::string& key) { auto lo = std::lower_bound(std::begin(CHARMAP_NAMES), std::end(CHARMAP_NAMES), key, [](const CharmapName& a, const std::string& k) { return k.compare(a.name) > 0; }); return lo != std::end(CHARMAP_NAMES) && key == lo->name ? &CHARMAPS[lo->index] : nullptr; }
 // Canonical names of the native encodings; "" if `n` is not one of them.
 static std::string enc_native(const std::string& k) {
-    static const std::unordered_map<std::string, std::string> M = {{"", "utf-8"}, {"utf8", "utf-8"}, {"u8", "utf-8"}, {"utf", "utf-8"}, {"cp65001", "utf-8"}, {"ascii", "ascii"}, {"usascii", "ascii"}, {"us", "ascii"}, {"646", "ascii"}, {"ansix3.41968", "ascii"}, {"iso646us", "ascii"}, {"latin1", "latin-1"}, {"latin", "latin-1"}, {"l1", "latin-1"}, {"iso88591", "latin-1"}, {"88591", "latin-1"}, {"8859", "latin-1"}, {"cp819", "latin-1"}, {"utf8sig", "utf-8-sig"},
+    static const std::unordered_map<std::string, std::string> M = {{"", "utf-8"}, {"unicodeescape", "unicode-escape"}, {"rawunicodeescape", "raw-unicode-escape"}, {"utf8", "utf-8"}, {"u8", "utf-8"}, {"utf", "utf-8"}, {"cp65001", "utf-8"}, {"ascii", "ascii"}, {"usascii", "ascii"}, {"us", "ascii"}, {"646", "ascii"}, {"ansix3.41968", "ascii"}, {"iso646us", "ascii"}, {"latin1", "latin-1"}, {"latin", "latin-1"}, {"l1", "latin-1"}, {"iso88591", "latin-1"}, {"88591", "latin-1"}, {"8859", "latin-1"}, {"cp819", "latin-1"}, {"utf8sig", "utf-8-sig"},
         {"utf16", "utf-16"}, {"u16", "utf-16"}, {"utf16le", "utf-16-le"}, {"utf16be", "utf-16-be"}, {"unicodelittleunmarked", "utf-16-le"}, {"unicodebigunmarked", "utf-16-be"}, {"utf32", "utf-32"}, {"u32", "utf-32"}, {"utf32le", "utf-32-le"}, {"utf32be", "utf-32-be"}};
     auto i = M.find(k); return i == M.end() ? "" : i->second;
 }
@@ -88,12 +88,39 @@ static const Hook* find_hook(const std::string& key) {
     auto j = compiled().find("encodings." + key); if (j == compiled().end()) return nullptr;     // translated standard codec: idna, punycode
     V info = callm(j->second(), intern("getregentry")); return &(hooks()[key] = Hook{getattr(info, intern("encode")), getattr(info, intern("decode")), to_str(getattr(info, intern("name")))});
 }
+static void dec_escape(Dec& d, const std::string& s, bool raw) {      // unicode-escape and raw-unicode-escape
+    int64_t n = s.size();
+    for (int64_t p = 0; p < n;) {
+        unsigned char c = s[p]; if (c != '\\') { put_u8(d.out, c); ++p; continue; }
+        char e = p + 1 < n ? s[p + 1] : 0; int64_t q = p + 2;
+        if (raw && e != 'u' && e != 'U') { d.out += '\\'; ++p; if (e == '\\') { d.out += '\\'; ++p; } continue; }
+        if (p + 1 >= n) { d.fail(p, n, "\\ at end of string"); return; }
+        int w = e == 'x' ? 2 : e == 'u' ? 4 : e == 'U' ? 8 : 0;
+        if (w) {
+            uint64_t v = 0; int k = 0; for (; k < w && q < n && std::isxdigit((unsigned char)s[q]); ++k, ++q) v = v * 16 + (std::isdigit((unsigned char)s[q]) ? s[q] - '0' : (s[q] | 32) - 'a' + 10);
+            if (k < w) d.fail(p, q, w == 2 ? "truncated \\xXX escape" : w == 4 ? "truncated \\uXXXX escape" : "truncated \\UXXXXXXXX escape"); else if (v > 0x10FFFF) d.fail(p, q, raw ? "\\Uxxxxxxxx out of range" : "illegal Unicode character"); else put_u8(d.out, (uint32_t)v);
+        } else if (e >= '0' && e <= '7') { uint32_t v = e - '0'; for (int k = 0; k < 2 && q < n && s[q] >= '0' && s[q] <= '7'; ++k, ++q) v = v * 8 + (s[q] - '0'); put_u8(d.out, v); }
+        else if (e == 'N') { size_t z = q < n && s[q] == '{' ? s.find('}', q) : std::string::npos; if (z == std::string::npos || (int64_t)z == q + 1) { d.fail(p, z == std::string::npos ? (q < n && s[q] == '{' ? n : q) : z + 1, "malformed \\N character escape"); q = z == std::string::npos ? (q < n && s[q] == '{' ? n : q) : z + 1; } else raise(E_NotImplementedError, "decoding \\N{...} escapes is not supported by Viper"); }
+        else { static const char *from = "\n\\'\"bftnrva", *to = "\0\\'\"\b\f\t\n\r\v\a"; const char* at = std::strchr(from, e); if (!e || !at) { d.out += '\\'; put_u8(d.out, (unsigned char)e); } else if (e != '\n') d.out += to[at - from]; }
+        p = q;
+    }
+}
+static std::string enc_escape(const std::string& s, bool raw) {
+    std::string out; char t[16]; auto u = cps(s);
+    for (uint32_t c : u) {
+        if (raw ? c < 256 : c >= 32 && c < 127 && c != '\\') { out += (char)c; continue; }
+        if (!raw && (c == '\\' || c == '\n' || c == '\r' || c == '\t')) { out += c == '\\' ? "\\\\" : c == '\n' ? "\\n" : c == '\r' ? "\\r" : "\\t"; continue; }
+        std::snprintf(t, 16, c < 0x100 ? "\\x%02x" : c < 0x10000 ? "\\u%04x" : "\\U%08x", c); out += t;
+    }
+    return out;
+}
 static V codec_decode(const V& b, const std::string& enc, const std::string& er) {
     std::string k = enc_key(enc), n = enc_native(k); const std::string s = b.as<BytesObj>()->s; Dec d{n, b, er, {}};
     if (n == "utf-8") { bool ok = true; for (char c : s) if (c & 0x80) { ok = false; break; } if (ok) return str(s); dec_utf8(d, s); }
     else if (n == "utf-8-sig") { bool bom = !s.compare(0, 3, "\xef\xbb\xbf"); d.name = "utf-8"; V rest = bom ? bytes(s.substr(3)) : b; d.obj = rest; dec_utf8(d, rest.as<BytesObj>()->s); }
     else if (n == "ascii") { for (size_t i = 0; i < s.size(); ++i) if (s[i] & 0x80) d.fail(i, i + 1, "ordinal not in range(128)"); else d.out += s[i]; }
     else if (n == "latin-1") for (unsigned char c : s) put_u8(d.out, c);
+    else if (n == "unicode-escape" || n == "raw-unicode-escape") { d.name = n[0] == 'r' ? "rawunicodeescape" : "unicodeescape"; dec_escape(d, s, n[0] == 'r'); }
     else if (!n.empty()) {
         int w = n[4] == '1' ? 2 : 4; bool big = n.find("-be") != std::string::npos; int64_t p = 0;
         if (n.size() == 6) { static const std::string L2("\xff\xfe"), B2("\xfe\xff"), L4("\xff\xfe\0\0", 4), B4("\0\0\xfe\xff", 4); if (!s.compare(0, w, w == 2 ? L2 : L4)) p = w; else if (!s.compare(0, w, w == 2 ? B2 : B4)) { p = w; big = true; } if (!p) d.name = n + "-le"; else d.name = n + (big ? "-be" : "-le"); if (s.size() < (size_t)w && s.size()) d.name = n + "-le"; }
@@ -107,6 +134,7 @@ static V codec_decode(const V& b, const std::string& enc, const std::string& er)
 static V codec_encode(const V& v, const std::string& enc, const std::string& er) {
     std::string k = enc_key(enc), n = enc_native(k); const std::string& s = S(v); std::string out, name = n; const char* why = "";
     if (n == "utf-8" || n == "utf-8-sig") { std::string pre = n == "utf-8" ? "" : "\xef\xbb\xbf"; bool bad = false; for (size_t p = s.find('\xed'); p != std::string::npos && !bad; p = s.find('\xed', p + 1)) bad = p + 1 < s.size() && (unsigned char)s[p + 1] >= 0xA0; if (!bad || er == "surrogatepass") return bytes(pre + s); out = pre; name = "utf-8"; }
+    if (n == "unicode-escape" || n == "raw-unicode-escape") return bytes(enc_escape(s, n[0] == 'r'));
     std::function<bool(uint32_t)> put; auto wide = [&](int w, bool big, uint32_t c) { for (int i = 0; i < w; ++i) out += (char)(c >> 8 * (big ? w - 1 - i : i)); };
     if (name == "utf-8") { why = "surrogates not allowed"; put = [&](uint32_t c) { if (c >= 0xD800 && c < 0xE000) return false; put_u8(out, c); return true; }; }
     else if (n == "ascii" || n == "latin-1") { uint32_t lim = n == "ascii" ? 128 : 256; why = lim == 128 ? "ordinal not in range(128)" : "ordinal not in range(256)"; put = [&, lim](uint32_t c) { if (c >= lim) return false; out += (char)c; return true; }; }

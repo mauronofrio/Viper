@@ -425,6 +425,10 @@ REPLACED = {    # modules whose source only works with the interpreter's own imp
     "requests.packages": "from .compat import chardet\nimport urllib3, idna\nimport urllib3.exceptions, urllib3.util\n",
 }
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
+    "collections": [(re.compile(r"    namespace = \{\n        '_tuple_new'.*?        __new__\.__defaults__ = defaults\n", re.S), """    __new__ = _nt_new(typename, field_names, defaults)
+    __new__.__doc__ = f'Create new instance of {typename}({arg_list})'
+"""), (re.compile(r"class _OrderedDictKeysView.*?(?=try:\n    from _collections import OrderedDict)", re.S), ""),
+                    ("from _collections import _tuplegetter", "from _collections import _tuplegetter, _nt_new")],
     "socket": [("__all__.extend(os._get_exports_list(_socket))", ""), ("__all__", "_names"),
                *((f'if hasattr(_socket.socket, "{x}"):', "if sys.version_info < (3, 0):") for x in ("sendmsg", "recvmsg"))],
     "http.client": [("globals().update(http.HTTPStatus.__members__)",
@@ -437,6 +441,79 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
 """)''', """    def raise_from(value, from_value):
         raise value from from_value"""),
             ('if globals().get("__spec__") is not None:\n    __spec__.submodule_search_locations = []', "")],
+    # exec is not available: the generated methods come from runtime/rt_data.inc.
+    "dataclasses": [("import inspect\n", "import _viper\n"), ("inspect.get_annotations(cls)", "_annotations(cls)"),
+                    (re.compile(r"    if not getattr\(cls, '__doc__'\):.*?cls\.__name__ \+ text_sig\)\n", re.S), ""),
+                    (re.compile(r"class _FuncBuilder:.*?(?=def _is_classvar)", re.S), '''
+def _annotations(cls):
+    """The annotations of the class itself. Those that are text in quotes keep them when the program does not read annotations."""
+    return {k: v[1:-1] if isinstance(v, str) and v[:1] in ("'", '"') and v[-1:] == v[:1] else v
+            for k, v in cls.__dict__.get("__annotations__", {}).items()}
+
+
+class _FuncBuilder:
+    def __init__(self, cls): self.cls, self.fns = cls, []
+
+    def add(self, fn, overwrite_error=False, unconditional=False): self.fns.append((fn, overwrite_error, unconditional))
+
+    def add_fns_to_class(self, cls):
+        for fn, error, unconditional in self.fns:
+            if unconditional:
+                setattr(cls, fn.__name__, fn)
+            elif _set_new_attribute(cls, fn.__name__, fn) and error:
+                raise TypeError(f'Cannot overwrite attribute {fn.__name__} in class {cls.__name__}'
+                                + ('' if error is True else ' ' + error))
+
+
+def _init_fn(fields, std_fields, kw_only_fields, frozen, has_post_init, self_name, func_builder, slots):
+    seen_default = None
+    for f in std_fields:
+        if f.init:
+            if not (f.default is MISSING and f.default_factory is MISSING):
+                seen_default = f
+            elif seen_default:
+                raise TypeError(f'non-default argument {f.name!r} follows default argument {seen_default.name!r}')
+    plan = []
+    for f in fields:
+        if f._field_type is _FIELD_INITVAR:
+            continue
+        if f.default_factory is not MISSING:
+            plan.append((f.name, 1 if f.init else 2, f.default_factory))
+        elif f.init:
+            plan.append((f.name, 0, None))
+        elif slots and f.default is not MISSING:
+            plan.append((f.name, 3, f.default))
+    given = [_HAS_DEFAULT_FACTORY if f.default is MISSING and f.default_factory is not MISSING else f.default for f in (*std_fields, *kw_only_fields)]
+    n = len(std_fields)
+    post = [f.name for f in fields if f._field_type is _FIELD_INITVAR] if has_post_init else None
+    fn = _viper.dc_init(func_builder.cls, self_name, [f.name for f in std_fields], [f.name for f in kw_only_fields],
+                        [d for d in given[:n] if d is not MISSING], given[n:], MISSING, plan, frozen, post, _HAS_DEFAULT_FACTORY)
+    fn.__annotations__ = {**{f.name: f.type for f in (*std_fields, *kw_only_fields)}, 'return': None}
+    func_builder.add(fn)
+
+
+def _frozen_get_del_attr(cls, fields, func_builder):
+    names = [f.name for f in fields]
+    func_builder.add(_viper.dc_frozen(cls, names, False, FrozenInstanceError), True)
+    func_builder.add(_viper.dc_frozen(cls, names, True, FrozenInstanceError), True)
+
+
+'''),
+                    (re.compile(r"    self_tuple = _tuple_str\('self', flds\)\n    func_builder\.add_fn\('__hash__'.*?unconditional_add=True\)", re.S),
+                     "    func_builder.add(_viper.dc_hash(cls, [f.name for f in flds]), False, True)"),
+                    ("func_builder = _FuncBuilder(globals)", "func_builder = _FuncBuilder(cls)"),
+                    (re.compile(r"    if repr:\n        flds = .*?(?=    if frozen:\n        _frozen_get)", re.S), '''
+    if repr:
+        func_builder.add(_viper.dc_repr(cls, [f.name for f in field_list if f.repr]))
+    compared = [f.name for f in field_list if f.compare]
+    if eq:
+        func_builder.add(_viper.dc_eq(cls, compared))
+    if order:
+        for i in range(4):
+            func_builder.add(_viper.dc_order(cls, compared, i), 'Consider using functools.total_ordering')
+
+''')],
+    "_pydatetime": [('__all__ = ("date"', '__name__ = "datetime"\n__all__ = ("date"')],
     # The version comes from sys.getwindowsversion, not from running `ver`.
     "platform": [("supported_platforms=('win32', 'win16', 'dos')", "supported_platforms=()")],
     # Windows: _winapi and msvcrt come from pylib; communicate() reads the pipes with native threads. Elsewhere only the import works.
@@ -738,6 +815,10 @@ class Compiler:
                 future = any(isinstance(s, ast.ImportFrom) and s.module == "__future__" and any(a.name == "annotations" for a in s.names)
                              for s in mod.tree.body)
                 mod.ann = 0 if not self.eval_ann else 1 if future else 2
+            if ("namedtuple(" in src or "make_dataclass(" in src) and name not in ("collections", "dataclasses"):      # which module calls it is not known at run time
+                for c in ast.walk(mod.tree):
+                    if isinstance(c, ast.Call) and ast.unparse(c.func).split(".")[-1] in ("namedtuple", "make_dataclass") and all(k.arg not in ("module", None) for k in c.keywords):
+                        c.keywords.append(ast.keyword("module", ast.copy_location(ast.Name("__name__", ast.Load()), c)))
             if "six.moves" in src:
                 mod.tree = SixMoves().visit(mod.tree)
             if self.external_module(mod):
@@ -944,7 +1025,13 @@ class Compiler:
             self.require("_asyncgen")
 
     def require(self, name):
+        if name == "copyreg" and "_reduce" not in self.preload:      # pickle and copy
+            self.preload.append("_reduce")
+            self.require("_reduce")
         if name in NATIVE_MODULES and not any((b / f"{name}.py").is_file() for b in self.search):
+            return
+        if name == "__main__":
+            self.modules.setdefault(name, self.modules[self.main_path.stem])
             return
         parts = name.split(".")
         for i in range(1, len(parts) + 1):
@@ -1660,7 +1747,7 @@ class Compiler:
         self.infos.append(f"static const int fn_{s.uid}[] = {{{', '.join([self.nid(x) for x in names + [p.arg for p in (a.vararg, a.kwarg) if p]] + ['0'])}}};")
         self.infos.append(f"static const FuncInfo {info}{{{cstr(name)}, fn_{s.uid}, {len(pos)}, "
                           f"{len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, {s.kind_of_gen if s.is_gen else 0}, "
-                          f"{cstr(s.qual)}, {cstr(self.modname(self.mod))}, file_ | {min([n.lineno] + [d.lineno for d in getattr(n, 'decorator_list', [])])}}};")
+                          f"{cstr(s.qual)}, {cstr(self.shown_name(self.mod))}, file_ | {min([n.lineno] + [d.lineno for d in getattr(n, 'decorator_list', [])])}}};")
         cells = [self.cell_ref(d, x) for d, x in s.free]
         # s.params order: positional, keyword-only, *args, **kwargs = runtime slot order
         call = f"f{s.uid}_{cname(cpp)}({', '.join(cells + [f'a[{i}]' for i in range(len(params))])})"
@@ -1712,7 +1799,7 @@ class Compiler:
             s.cells.add("__class__")
             cell = self.cell_ref(s, "__class__")
             self.emit(f"Cell {cell};")
-        self.emit(f"{ns}.put({self.nid('__module__')}, {self.const(self.modname(self.mod))});")
+        self.emit(f"{ns}.put({self.nid('__module__')}, {self.const(self.shown_name(self.mod))});")
         s.qual = self.qualname(n.name)
         if s.qual != n.name:
             self.emit(f"{ns}.put({self.nid('__qualname__')}, {self.const(s.qual)});")
@@ -2101,6 +2188,13 @@ class Compiler:
         self.protected(body, cleanup)
 
     # ---- imports ----
+    def shown_name(self, m):
+        """What __module__ says: _pydatetime, for one, sets its __name__ to 'datetime'."""
+        for st in m.tree.body[:12]:
+            if isinstance(st, ast.Assign) and isinstance(st.value, ast.Constant) and ast.unparse(st.targets[0]) == "__name__":
+                return st.value.value
+        return self.modname(m)
+
     def modname(self, m):
         return "__main__" if m is self.main else m.name
 

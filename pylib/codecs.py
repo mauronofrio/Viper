@@ -37,7 +37,55 @@ def decode(obj, encoding="utf-8", errors="strict"):
         return base64.decodebytes(obj)
     if n in ("rot13", "rot_13"):
         return "".join(_rot13(c) for c in obj)
+    if n in ("unicode_escape", "raw_unicode_escape") and isinstance(obj, str):
+        obj = obj.encode()
     return str(obj, encoding, errors)
+
+
+def escape_decode(data, errors="strict", /):
+    """Bytes with the escapes of a bytes literal."""
+    if isinstance(data, str):
+        data = data.encode()
+    out, i, n = bytearray(), 0, len(data)
+    while i < n:
+        c = data[i]
+        i += 1
+        if c != 92:
+            out.append(c)
+            continue
+        if i >= n:
+            raise ValueError("Trailing \\ in string")
+        c = chr(data[i])
+        i += 1
+        if c in "01234567":
+            j = i
+            while j < n and j < i + 2 and 48 <= data[j] <= 55:
+                j += 1
+            out.append(int(data[i - 1:j], 8) & 255)
+            i = j
+        elif c == "x":
+            h = data[i:i + 2]
+            if len(h) == 2 and all(chr(d) in "0123456789abcdefABCDEF" for d in h):
+                out.append(int(h, 16))
+                i += 2
+            elif errors == "strict":
+                raise ValueError(f"invalid \\x escape at position {i - 2}")
+            else:
+                if errors == "replace":
+                    out.append(63)
+                elif errors != "ignore":
+                    raise ValueError(f"decoding error; unknown error handling code: {errors}")
+                if h[:1] and chr(h[0]) in "0123456789abcdefABCDEF":
+                    i += 1
+        elif c != "\n":
+            k = "\\'\"abfnrtv".find(c)
+            out += b"\\'\"\a\b\f\n\r\t\v"[k:k + 1] if k >= 0 else b"\\" + bytes([ord(c)])
+    return bytes(out), n
+
+
+def escape_encode(data, errors="strict", /):
+    r = repr(bytes(data))[2:-1]
+    return (r.replace("'", "\\'") if b'"' not in data or b"'" not in data else r).encode(), len(data)
 
 
 def _rot13(c):

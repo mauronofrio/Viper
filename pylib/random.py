@@ -37,6 +37,10 @@ class Random:
         _random.setstate(self._i, state[1])
         self._gauss = state[2]
 
+    def __getstate__(self): return self.getstate()
+    def __setstate__(self, state): self.setstate(state)
+    def __reduce__(self): return self.__class__, (), self.getstate()
+
     def randbytes(self, n):
         return self.getrandbits(n * 8).to_bytes(n, "little")
 

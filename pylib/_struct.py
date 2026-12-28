@@ -88,7 +88,16 @@ def pack(fmt, *args):
     return bytes(out)
 
 
+def _bytes_like(b):
+    if isinstance(b, (bytes, bytearray, memoryview)):
+        return b
+    if not hasattr(type(b), "__buffer__"):
+        raise TypeError(f"a bytes-like object is required, not '{type(b).__name__}'")
+    return memoryview(b)
+
+
 def unpack_from(fmt, buffer, offset=0):
+    buffer = _bytes_like(buffer)
     _, _, total, native = _parse(fmt)
     if offset < 0:
         if offset + len(buffer) < 0:
@@ -101,6 +110,7 @@ def unpack_from(fmt, buffer, offset=0):
 
 
 def unpack(fmt, buffer):
+    buffer = _bytes_like(buffer)
     _, _, n, native = _parse(fmt)
     if len(buffer) != n:
         raise error(f"unpack requires a buffer of {n} bytes")

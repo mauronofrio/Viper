@@ -9,6 +9,7 @@
 #include <limits>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -18,7 +19,7 @@ enum Tag : uint8_t { UNDEF, NONE, BOOL, INT, FLOAT, OBJ };
 enum Kind : uint8_t {
     K_NONOBJ, K_STR, K_BIG, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_SLICE,
     K_FUNC, K_NATIVE, K_BOUND, K_CLASS, K_INST, K_ITER, K_MODULE, K_PROP, K_STATICM,
-    K_CLASSM, K_SUPER, K_NOTIMPL, K_ELLIPSIS, K_FILE, K_VIEW, K_MEM, K_CPLX, K_COUNT
+    K_CLASSM, K_SUPER, K_NOTIMPL, K_ELLIPSIS, K_FILE, K_VIEW, K_MEM, K_CPLX, K_DEQUE, K_COUNT
 };
 
 extern int64_t class_ver;                          // grows whenever a class is created or changed
@@ -156,7 +157,7 @@ struct FuncObj : Obj {
     const FuncInfo* fi; Body body; std::vector<V> defs, kwdefs; AttrMap attrs; bool nobind = false;   // nobind: stands in for a C function
     FuncObj() : Obj(K_FUNC) {}
 };
-struct NativeObj : Obj { const char* name; NF fn; bool meth = false;   /* methods bind to the instance, builtin functions do not */
+struct NativeObj : Obj { const char* name; NF fn; const char* mod = nullptr; Kind kind = K_NONOBJ; bool meth = false;   /* methods bind to the instance, builtin functions do not */
     NativeObj(const char* n, NF f) : Obj(K_NATIVE), name(n), fn(f) {} };
 struct BoundObj : Obj { V self, fn; BoundObj(const V& s, const V& f) : Obj(K_BOUND), self(s), fn(f) {} };
 struct ClassObj : Obj {
@@ -166,6 +167,7 @@ struct ClassObj : Obj {
     Kind native = K_NONOBJ;                        // builtin payload type for instances
     bool native_scalar = false;                    // payload is int/float
     bool is_exc = false; bool builtin = false; bool own_get = false;     // own_get: defines __getattribute__
+    bool slotted = false; std::vector<int> slots;  // slotted: instances have no __dict__, only `slots` can be set
     NF ctor = nullptr; V meta; V module;
     size_t nattr = 0;                              // attributes of the largest instance so far
     static std::vector<ClassObj*>& all() { static auto* v = new std::vector<ClassObj*>(); return *v; }   // for __subclasses__
@@ -181,7 +183,7 @@ struct TbEntry { int line, fn; };                  // one call in a traceback; f
 struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) {} virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
 struct IterObj : Obj { const char* tname = "iterator"; IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; };
 struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; bool absent = false; ModuleObj() : Obj(K_MODULE) {} };
-struct PropObj : Obj { V get, set, del; PropObj() : Obj(K_PROP) {} };
+struct PropObj : Obj { V get, set, del, doc; PropObj() : Obj(K_PROP) {} };
 struct WrapObj : Obj { V fn; WrapObj(Kind k, const V& f) : Obj(k), fn(f) {} };
 struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) {} };
 struct ViewObj : Obj { V d; int what; ViewObj(const V& x, int w) : Obj(K_VIEW), d(x), what(w) {} };

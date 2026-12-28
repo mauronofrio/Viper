@@ -162,6 +162,9 @@ class Enum(metaclass=EnumMeta):
     def __copy__(self):
         return self
 
+    def __reduce_ex__(self, proto):
+        return self.__class__, (self._value_,)
+
     def __deepcopy__(self, memo):
         return self
 

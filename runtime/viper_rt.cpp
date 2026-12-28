@@ -1,5 +1,6 @@
 // Viper runtime implementation. Compiled once and cached by build.py.
 #include "viper_rt.hpp"
+#include <deque>
 #include <csignal>
 #include <algorithm>
 #include <cerrno>
@@ -101,7 +102,7 @@ static double lgamma(double x) {
 }
 #include "rt_alloc.inc"
 namespace vp {
-static std::vector<std::string>& names() { static auto* n = new std::vector<std::string>(); return *n; }
+static std::deque<std::string>& names() { static auto* n = new std::deque<std::string>(); return *n; }      // a deque: name_str(id).c_str() stays valid
 static std::string tname(const V& v);
 static const V& uw(const V& v);                    // builtin payload of a subclass instance, or v itself
 static bool is_same(const V& a, const V& b);
@@ -120,6 +121,7 @@ static std::string pathstr(const std::filesystem::path& p) { auto u = p.u8string
 #include "rt_ops.inc"
 #include "rt_obj.inc"
 #include "rt_complex.inc"
+#include "rt_deque.inc"
 #include "rt_re.inc"
 #include "rt_thread.inc"
 #include "rt_lib.inc"

@@ -258,6 +258,10 @@ class Pattern:
     def __eq__(self, o):
         return isinstance(o, Pattern) and type(self.pattern) is type(o.pattern) and (self.pattern, self.flags) == (o.pattern, o.flags)
 
+    def __copy__(self): return self
+    def __deepcopy__(self, memo): return self
+    def __reduce__(self): return compile, (self.pattern, self.flags)
+
     def __hash__(self):
         return hash((self.pattern, self.flags))
 

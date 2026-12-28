@@ -12,6 +12,21 @@ static Big bbit(Op op, const Big& a, const Big& b) {
 }
 static V cplx_op(Op op, const V& a, const V& b); static std::string cplx_repr(const V& v); static double cplx_abs(const V& v); static V cplx_neg(const V& v); static bool cplx_eq(const V& a, const V& b);      // rt_complex.inc
 static std::string cplx_text(const V& v, char ty, int prec, bool alt, char sep, char sign);
+struct DequeObj : Obj {
+    std::vector<V> b; size_t h = 0, n = 0; int64_t maxlen = -1; uint64_t state = 0;      // the size of b is a power of two; state changes with every change of size
+    DequeObj() : Obj(K_DEQUE) {}
+    V& at(size_t i) { return b[(h + i) & (b.size() - 1)]; }
+    void grow() { if (n < b.size()) return; std::vector<V> c(b.empty() ? 8 : b.size() * 2); for (size_t i = 0; i < n; ++i) c[i] = std::move(at(i)); b.swap(c); h = 0; }
+    void push(const V& v) { V x = v; ++state; if (!maxlen) return; if ((int64_t)n == maxlen) popleft(); grow(); ++n; at(n - 1) = std::move(x); }
+    void pushleft(const V& v) { V x = v; ++state; if (!maxlen) return; if ((int64_t)n == maxlen) pop(); grow(); h = (h - 1) & (b.size() - 1); ++n; at(0) = std::move(x); }
+    V pop() { V r = std::move(at(n - 1)); at(n - 1) = V(); --n; ++state; return r; }
+    V popleft() { V r = std::move(at(0)); at(0) = V(); h = (h + 1) & (b.size() - 1); --n; ++state; return r; }
+    std::vector<V> all() { std::vector<V> r; r.reserve(n); for (size_t i = 0; i < n; ++i) r.push_back(at(i)); return r; }
+    void clear() { std::vector<V> c; b.swap(c); h = n = 0; ++state; }
+    void set(const std::vector<V>& v) { clear(); for (auto& x : v) push(x); }
+};
+static int64_t len_deque(const V& v); static V deque_get(const V& v, const V& k); static void deque_set(const V& v, const V& k, const V& x); static void deque_del(const V& v, const V& k); static V deque_repeat(const V& v, int64_t k);      // rt_deque.inc
+static V deque_copy(const V& v, const std::vector<V>& items); static V deque_add(const V& a, const V& b); static V deque_cmp(Cmp op, const V& a, const V& b); static std::string deque_repr(const V& v, const std::string& name, bool again); static void deque_extend(const V& self, const V& it, bool left);
 static double pyfmod(double a, double b) { double r = std::fmod(a, b); if (r != 0) { if ((r < 0) != (b < 0)) r += b; } else r = std::copysign(0.0, b); return r; }
 static V num_op(Op op, const V& a, const V& b) {
     if (a.t == FLOAT || b.t == FLOAT) {
@@ -67,6 +82,7 @@ static V pct_bytes(const V& f, const V& args);
 static V builtin_op(Op op, const V& a, const V& b) {
     if (is_num(a) && is_num(b)) return num_op(op, a, b);
     if (a.is(K_CPLX) || b.is(K_CPLX)) { V r = cplx_op(op, a, b); if (r.set()) return r; }
+    if (a.is(K_DEQUE) && op == ADD) return deque_add(a, b); if (op == MUL && a.is(K_DEQUE) && is_int(b)) return deque_repeat(a, index_of(b)); if (op == MUL && b.is(K_DEQUE) && is_int(a)) return deque_repeat(b, index_of(a));
     if (op == ADD && a.kind() == b.kind()) {
         if (a.is(K_STR)) { std::string r; r.reserve(S(a).size() + S(b).size()); r += S(a); r += S(b); return str(std::move(r)); }
         if (a.is(K_LIST)) { std::vector<V> r; r.reserve(L(a).size() + L(b).size()); r = L(a); r.insert(r.end(), L(b).begin(), L(b).end()); return list(std::move(r)); }
@@ -109,7 +125,7 @@ static V try_binop(Op op, const V& a, const V& b) {
         if (!rfirst && ib && dunder2(b, rids[op], a, r)) return r;
         if (op == MOD && uw(a).is(K_BYTES)) return pct_bytes(uw(a), uw(b).is(K_TUPLE) ? uw(b) : b);
         if (op == MOD && uw(a).is(K_STR)) return pct_format(S(a), uw(b).is(K_TUPLE) ? uw(b) : b);
-        const V &x = uw(a), &y = uw(b); if (&x != &a || &y != &b) return builtin_op(op, x, y);
+        const V &x = uw(a), &y = uw(b); if (&x != &a || &y != &b) { r = builtin_op(op, x, y); return ia && x.is(K_DEQUE) && r.set() ? deque_copy(a, r.as<DequeObj>()->all()) : r; }
         return V();
     }
     return builtin_op(op, a, b);
@@ -117,8 +133,10 @@ static V try_binop(Op op, const V& a, const V& b) {
 V binop(Op op, const V& a, const V& b) {
     if ((a.t == INT || a.t == FLOAT) && (b.t == INT || b.t == FLOAT)) { V r = num_op(op, a, b); if (r.set()) return r; }
     else if (op == ADD && a.is(K_STR) && b.is(K_STR)) return builtin_op(op, a, b);
-    else if (op == MOD && (a.is(K_STR) || a.is(K_BYTES)) && uw(b).kind() != a.kind()) return builtin_op(op, a, b);      // formatting comes before the other side's __rmod__
-    if (op == ADD && b.is(K_MEM) && a.is(K_BYTES)) return binop(op, a, uw(b)); V r = try_binop(op, a, b); if (!r.set()) bad_op(op, a, b, false); return r; }
+    else if (op == MOD && (a.is(K_STR) || a.is(K_BYTES)) && uw(b).kind() != a.kind()) return builtin_op(op, a, uw(b).is(K_TUPLE) ? uw(b) : b);      // formatting comes before the other side's __rmod__
+    if (op == ADD && b.is(K_MEM) && a.is(K_BYTES)) return binop(op, a, uw(b)); V r = try_binop(op, a, b); if (r.set()) return r;
+    static int bu = intern("__buffer__"); if (op == ADD && a.is(K_BYTES) && b.is(K_INST) && class_lookup(b, bu)) return binop(op, a, uw(call_unbound(*class_lookup(b, bu), b, V::Int(0))));
+    bad_op(op, a, b, false); return r; }
 void iop(Op op, V& a, const V& b) {
     if ((a.t == INT || a.t == FLOAT) && (b.t == INT || b.t == FLOAT)) { a = binop(op, a, b); return; }
     if (a.t == OBJ) {
@@ -128,6 +146,8 @@ void iop(Op op, V& a, const V& b) {
         }
         if (has_class(a)) { static int ids[13]; if (!ids[0]) for (int i = 0; i < 13; ++i) ids[i] = intern(std::string("__i") + OPN[i] + "__"); V r; if (dunder2(a, ids[op], b, r)) { a = r; return; } }
         const V& x = uw(a); const V& y = uw(b);
+        if (x.is(K_DEQUE) && op == ADD) { deque_extend(x, b, false); return; }
+        if (x.is(K_DEQUE) && op == MUL && is_int(y)) { V r = deque_repeat(x, index_of(y)); x.as<DequeObj>()->set(r.as<DequeObj>()->all()); return; }
         if (x.is(K_LIST) && op == ADD) { auto v = to_vec(b); L(x).insert(L(x).end(), v.begin(), v.end()); return; }
         if (x.is(K_BYTES) && x.as<BytesObj>()->mut && ((op == ADD && y.is(K_BYTES)) || (op == MUL && is_int(y)))) { V r = binop(op, x, y); x.as<BytesObj>()->s = r.as<BytesObj>()->s; return; }
         if (x.is(K_LIST) && op == MUL && is_int(y)) { V r = repeat(x, index_of(y)); L(x).swap(L(r)); return; }
@@ -161,7 +181,7 @@ static V builtin_cmp(Cmp op, const V& a, const V& b) {
         case K_STR: { int c = S(a).compare(S(b)); return V::Bool(cmp_ok(op, c)); }
         case K_BYTES: return V::Bool(cmp_ok(op, a.as<BytesObj>()->s.compare(b.as<BytesObj>()->s)));
         case K_LIST: return seq_cmp(op, L(a), L(b));
-        case K_TUPLE: return seq_cmp(op, T(a), T(b));
+        case K_TUPLE: return seq_cmp(op, T(a), T(b)); case K_DEQUE: return deque_cmp(op, a, b);
         case K_DICT: if (op == EQ || op == NE) { auto x = a.as<DictObj>(), y = b.as<DictObj>(); bool e = x->live == y->live; if (e) for (size_t i = 0; i < x->es.size() && e; ++i) if (x->es[i].k.set()) { int64_t j = y->find(x->es[i].k, x->es[i].h); e = j >= 0 && eq(x->es[i].v, y->es[j].v); } return V::Bool(e == (op == EQ)); } break;
         case K_RANGE: if (op == EQ || op == NE) { auto x = a.as<RangeObj>(), y = b.as<RangeObj>(); bool e = x->n == y->n && (!x->n || (x->a == y->a && (x->n == 1 || x->s == y->s))); return V::Bool(e == (op == EQ)); } break;
         case K_BOUND: if (op == EQ || op == NE) return V::Bool((is_same(a.as<BoundObj>()->self, b.as<BoundObj>()->self) && eq(a.as<BoundObj>()->fn, b.as<BoundObj>()->fn)) == (op == EQ)); break;
@@ -197,7 +217,7 @@ bool truth_slow(const V& v) {
     switch (v.kind()) {
         case K_CPLX: return !cplx_eq(v, V::Int(0)); case K_STR: return !S(v).empty(); case K_BYTES: return !v.as<BytesObj>()->s.empty(); case K_LIST: return !L(v).empty(); case K_TUPLE: return !T(v).empty();
         case K_DICT: return v.as<DictObj>()->live != 0; case K_SET: return v.as<SetObj>()->used != 0; case K_RANGE: return v.as<RangeObj>()->n != 0; case K_VIEW: return len(v) != 0;
-        case K_MEM: return mem_len(v) != 0;
+        case K_MEM: return mem_len(v) != 0; case K_DEQUE: return len_deque(v) != 0;
         case K_INST: { V r; if (user_dunder(v, "__bool__", r)) return truth(r); if (user_dunder(v, "__len__", r)) return truth(r); const V& p = uw(v); return &p == &v ? true : truth(p); }
         default: return v.t != UNDEF;
     }
@@ -206,7 +226,7 @@ int64_t len(const V& v) {
     switch (v.kind()) {
         case K_STR: return v.as<StrObj>()->len; case K_BYTES: return (int64_t)v.as<BytesObj>()->s.size(); case K_LIST: return (int64_t)L(v).size(); case K_TUPLE: return (int64_t)T(v).size();
         case K_DICT: return v.as<DictObj>()->live; case K_SET: return v.as<SetObj>()->used; case K_RANGE: return v.as<RangeObj>()->n; case K_VIEW: return v.as<ViewObj>()->d.as<DictObj>()->live;
-        case K_MEM: return mem_len(v);
+        case K_MEM: return mem_len(v); case K_DEQUE: return len_deque(v);
         case K_INST: case K_CLASS: { V r; if (user_dunder(v, "__len__", r)) { int64_t n = index_of(r); if (n < 0) raise(E_ValueError, "__len__() should return >= 0"); return n; } const V& p = uw(v); if (&p != &v && p.t == OBJ) return len(p); break; }
         default: break;
     }
@@ -228,7 +248,7 @@ V getitem_slow(const V& c, const V& k0) {
     }
     if (c.is(K_CLASS)) { static int gid = intern("__getitem__"), cid = intern("__class_getitem__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0); V m; if (c.as<ClassObj>()->lookup(cid) || (c.as<ClassObj>()->meta.set() && class_lookup(c, cid))) return try_getattr(c, cid, m) ? callv(m, k0) : V(); if (subscriptable(c.as<ClassObj>())) return generic_alias(c, k0); raise(E_TypeError, "type '" + c.as<ClassObj>()->name + "' is not subscriptable"); }  // list[int]
     if (c.is(K_DICT)) { V* x = c.as<DictObj>()->get(k0); if (!x) raise_key(k0); return *x; }
-    if (c.is(K_MEM)) return mem_get(c, k0);
+    if (c.is(K_MEM)) return mem_get(c, k0); if (c.is(K_DEQUE)) return deque_get(c, k0);
     const V& k = uw(k0);
     if (k.is(K_SLICE) && (is_seqk(c) || c.is(K_RANGE))) {
         int64_t a, st, n; slice_idx(k.as<SliceObj>(), len(c), a, st, n);
@@ -265,7 +285,7 @@ void setitem_slow(const V& c, const V& k0, const V& v) {
         if (!is_int(k) && !k.is(K_INST)) raise(E_TypeError, "list indices must be integers or slices, not " + tname(k));
         int64_t n = (int64_t)l.size(), i = index_of(k); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "list assignment index out of range"); l[i] = v; return;
     }
-    if (c.is(K_MEM)) return mem_set(c, k, v);
+    if (c.is(K_MEM)) return mem_set(c, k, v); if (c.is(K_DEQUE)) return deque_set(c, k, v);
     if (c.is(K_BYTES) && c.as<BytesObj>()->mut && k.is(K_SLICE)) { int64_t a, st, n; slice_idx(k.as<SliceObj>(), len(c), a, st, n); if (st == 1 && uw(v).is(K_BYTES)) { std::string x = uw(v).as<BytesObj>()->s; c.as<BytesObj>()->s.replace(a, n, x); return; } std::vector<V> x = to_vec(v); if (st != 1 && (int64_t)x.size() != n) raise(E_ValueError, "attempt to assign bytes of size " + std::to_string(x.size()) + " to extended slice of size " + std::to_string(n)); V t = list(to_vec(c)); setitem(t, k, list(x)); c.as<BytesObj>()->s = to_bytes(t); return; }
     if (c.is(K_BYTES) && c.as<BytesObj>()->mut) { auto& s = c.as<BytesObj>()->s; int64_t n = (int64_t)s.size(), i = index_of(k); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "bytearray index out of range"); int64_t x = index_of(v); if (x < 0 || x > 255) raise(E_ValueError, "byte must be in range(0, 256)"); s[i] = (char)x; return; }
     raise(E_TypeError, "'" + tname(c) + "' object does not support item assignment");
@@ -274,6 +294,7 @@ void delitem(const V& c, const V& k0) {
     if (c.is(K_BYTES) && c.as<BytesObj>()->mut) { V t = list(to_vec(c)); delitem(t, k0); c.as<BytesObj>()->s = to_bytes(t); return; }
     if (has_class(c)) { static int id = intern("__delitem__"); const V* f = class_lookup(c, id); if (f) { call_unbound(*f, c, k0); return; } const V& p = uw(c); if (&p != &c) { delitem(p, k0); return; } }
     if (c.is(K_DICT)) { if (!c.as<DictObj>()->erase(k0)) raise_key(k0); return; }
+    if (c.is(K_DEQUE)) return deque_del(c, k0);
     if (c.is(K_LIST)) {
         auto& l = L(c);
         if (k0.is(K_SLICE)) { int64_t a, st, n; slice_idx(k0.as<SliceObj>(), (int64_t)l.size(), a, st, n); if (st < 0) { a += (n - 1) * st; st = -st; } std::vector<V> keep, gone; int64_t nx = a, j = 0; for (int64_t i = 0; i < (int64_t)l.size(); ++i) if (j < n && i == nx) { gone.push_back(l[i]); nx += st; ++j; } else keep.push_back(l[i]); l.swap(keep); return; }
@@ -305,7 +326,7 @@ std::string repr(const V& v) {
     switch (v.t) { case NONE: return "None"; case BOOL: return v.b ? "True" : "False"; case INT: return std::to_string(v.i); case FLOAT: return float_repr(v.f); case UNDEF: return "<undef>"; default: break; }
     ReprGuard g(v.o); Kind k = v.kind();
     switch (k) {
-        case K_STR: return str_repr(S(v)); case K_BIG: return int_str(v); case K_CPLX: return cplx_repr(v);
+        case K_DEQUE: return deque_repr(v, "deque", g.again); case K_STR: return str_repr(S(v)); case K_BIG: return int_str(v); case K_CPLX: return cplx_repr(v);
         case K_BYTES: return v.as<BytesObj>()->mut ? "bytearray(" + bytes_repr(v.as<BytesObj>()->s) + ")" : bytes_repr(v.as<BytesObj>()->s);
         case K_LIST: return g.again ? "[...]" : "[" + join_repr(L(v)) + "]"; case K_TUPLE: return g.again ? "(...)" : "(" + join_repr(T(v)) + (T(v).size() == 1 ? ",)" : ")");
         case K_DICT: { if (g.again) return "{...}"; std::string s = "{"; bool first = true; for (auto& e : v.as<DictObj>()->es) if (e.k.set()) { if (!first) s += ", "; first = false; s += repr(e.k) + ": " + repr(e.v); } return s + "}"; }
@@ -322,7 +343,7 @@ std::string repr(const V& v) {
             V r; if (user_dunder(v, "__repr__", r)) { if (!r.is(K_STR)) raise(E_TypeError, "__repr__ returned non-string (type " + tname(r) + ")"); return S(r); }
             auto c = v.as<InstObj>()->c(); const V& p = v.as<InstObj>()->payload;
             if (c->is_exc) return c->name + "(" + join_repr(T(p)) + ")";
-            if (p.set()) return p.is(K_SET) ? c->name + "(" + (p.as<SetObj>()->used ? repr(copy_set(p, false)) : "") + ")" : repr(p);
+            if (p.is(K_DEQUE)) return deque_repr(p, c->name, g.again); if (p.set()) return p.is(K_SET) ? c->name + "(" + (p.as<SetObj>()->used ? repr(copy_set(p, false)) : "") + ")" : repr(p);
             return "<" + (c->module.set() ? to_str(c->module) : std::string("__main__")) + "." + (c->qual.empty() ? c->name : c->qual) + " object at " + addr(v) + ">";
         }
         case K_ITER: { static int id = intern("__qualname__"); V q; if (v.o->kind == K_ITER && try_getattr(v, id, q) && q.is(K_STR)) return "<" + tname(v) + " object " + to_str(q) + " at " + addr(v) + ">"; return "<" + tname(v) + " object at " + addr(v) + ">"; }
@@ -337,7 +358,7 @@ std::string to_str(const V& v) {
             static int fn = intern("filename"), f2 = intern("filename2"); V *f = o->attrs.get(fn), *g = o->attrs.get(f2); static int we = intern("winerror"); V* w = o->attrs.get(we); std::string s = (w && !w->none() ? "[WinError " + to_str(*w) : "[Errno " + to_str(a[0])) + "] " + to_str(a[1]);
             if (f && !f->none()) { s += ": " + repr(*f); if (g && !g->none()) s += " -> " + repr(*g); } return s;
         } return repr(o->payload); }
-        static int rid = intern("__repr__"); if (o->payload.set() && !class_lookup(v, rid)) return to_str(o->payload);
+        static int rid = intern("__repr__"); if (o->payload.set() && !class_lookup(v, rid)) return o->payload.is(K_SET) || o->payload.is(K_DEQUE) ? repr(v) : to_str(o->payload);
     }
     return repr(v);
 }
