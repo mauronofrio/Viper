@@ -1008,27 +1008,33 @@ class Compiler:
         """
         self.scan(mod, mod.tree.body, False, self.external_module(mod) and mod.name != "_pyexec")       # its methods are found by the kind of node
 
+    def written_builtin(self, mod, name):
+        """A builtin that is a function of pylib."""
+        if name in GROUPS and mod.name != GROUPS[name]:
+            self.require(GROUPS[name])
+            if GROUPS[name] == "_pyexec" and mod.name not in self.evaluating:      # the text may name anything the module does
+                self.evaluating.add(mod.name)
+                docs = {id(x.value) for x in ast.walk(mod.tree) if isinstance(x, ast.Expr)}
+                for c in ast.walk(mod.tree):
+                    if isinstance(c, ast.Constant) and isinstance(c.value, str) and id(c) not in docs:
+                        for word in re.findall(r"[^\W\d]\w*", c.value):
+                            self.mention(word)
+                        if "import " in c.value:
+                            try:
+                                inner = ast.parse(c.value)
+                            except (SyntaxError, ValueError):
+                                continue
+                            self.scan(mod, [x for x in ast.walk(inner) if isinstance(x, (ast.Import, ast.ImportFrom)) and not getattr(x, "level", 0)], True, False)
+
     def scan(self, mod, nodes, guarded, lazy):
         for n in nodes:
             if isinstance(n, ast.Name):
                 self.mention(n.id)
-                if n.id in GROUPS and mod.name != GROUPS[n.id]:
-                    self.require(GROUPS[n.id])
-                    if GROUPS[n.id] == "_pyexec" and mod.name not in self.evaluating:      # the text may name anything the module does
-                        self.evaluating.add(mod.name)
-                        docs = {id(x.value) for x in ast.walk(mod.tree) if isinstance(x, ast.Expr)}
-                        for c in ast.walk(mod.tree):
-                            if isinstance(c, ast.Constant) and isinstance(c.value, str) and id(c) not in docs:
-                                for word in re.findall(r"[^\W\d]\w*", c.value):
-                                    self.mention(word)
-                                if "import " in c.value:
-                                    try:
-                                        inner = ast.parse(c.value)
-                                    except (SyntaxError, ValueError):
-                                        continue
-                                    self.scan(mod, [x for x in ast.walk(inner) if isinstance(x, (ast.Import, ast.ImportFrom)) and not getattr(x, "level", 0)], True, False)
+                self.written_builtin(mod, n.id)
             elif isinstance(n, ast.Attribute):
                 self.mention(n.attr)
+                if n.attr in ("eval", "exec") and isinstance(n.value, ast.Name) and n.value.id == "builtins":
+                    self.written_builtin(mod, n.attr)
             elif isinstance(n, ast.Constant) and isinstance(n.value, str):
                 if not self.external_module(mod):
                     self.user_words.add(n.value)
@@ -1690,11 +1696,7 @@ class Compiler:
                 d = f"module_dict({self.imp(self.mod)}())" if name == "globals" else self.local_names()
                 return self.tmp(f"names_of({d})" if name == "dir" else d)
             if is_bi and name in ("eval", "exec") and self.mod.name != "_pyexec":
-                m = self.modref("_pyexec")
-                f = self.tmp(f"getattr({m}, {self.nid('_here')})")
-                g, l = self.tmp(f"module_dict({self.imp(self.mod)}())"), self.tmp(self.local_names())
-                f = self.tmp(f"callv({f}, {self.const(name)}, {g}, {l})")
-                return self.tmp(f"{self.callbuf(args, n.keywords)}.go({f})")
+                return self.evaluate(name, args, n.keywords)
             if is_bi and plain:
                 if name == "len" and len(args) == 1:
                     return self.tmp(f"V::Int(len({self.expr(args[0])}))")
@@ -1707,6 +1709,8 @@ class Compiler:
                 call = f"f{self.mod.scopes[t].uid}_{cname(name)}({', '.join(a)})"
                 return self.tmp(f"(ckg({self.gvar(name)}, {cstr(name)}), {call})")
         if isinstance(fn, ast.Attribute):
+            if fn.attr in ("eval", "exec") and isinstance(fn.value, ast.Name) and fn.value.id == "builtins":
+                return self.evaluate(fn.attr, args, n.keywords)
             if plain:
                 a = self.operands([fn.value] + args)
                 return self.tmp(f"callm({a[0]}, {self.nid(self.mg(fn.attr))}{''.join(', ' + x for x in a[1:])})")
@@ -1718,6 +1722,13 @@ class Compiler:
             return self.tmp(f"callv({', '.join(a)})")
         f = self.tmp(self.expr(fn))
         return self.tmp(f"{self.callbuf(args, n.keywords)}.go({f})")
+
+    def evaluate(self, name, args, keywords):
+        """eval() or exec(), which get the namespaces of the place they are called from."""
+        f = self.tmp(f"getattr({self.modref('_pyexec')}, {self.nid('_here')})")
+        g, l = self.tmp(f"module_dict({self.imp(self.mod)}())"), self.tmp(self.local_names())
+        f = self.tmp(f"callv({f}, {self.const(name)}, {g}, {l})")
+        return self.tmp(f"{self.callbuf(args, keywords)}.go({f})")
 
     def callbuf(self, args, kws, first=None):
         b = f"cb{self.uid()}"
