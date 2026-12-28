@@ -1,6 +1,13 @@
 // Allocator behind operator new. Python programs create and drop small objects all the time: blocks up to 512 bytes
 // come from per-size free lists, which is several times faster than the system heap. Bigger ones go to malloc.
-// Not thread safe: Viper programs run Python code on one thread, and nothing in the runtime allocates from another.
+// Not thread safe: whoever allocates or frees must hold the global lock (inside `Unlocked`, and on helper threads, use malloc).
+// With VIPER_CXXFLAGS=-DVIPER_CHECK_LOCK a program stops where this is not so.
+#ifdef VIPER_CHECK_LOCK
+extern bool vp_threads; extern thread_local bool vp_locked; [[noreturn]] void vp_no_lock();
+#define CHECK_LOCK if (vp_threads && !vp_locked) vp_no_lock()
+#else
+#define CHECK_LOCK
+#endif
 #ifdef _WIN32
 extern "C" __declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, unsigned long, unsigned long);
 #else
@@ -37,7 +44,7 @@ static void* big(size_t n) {
 }
 }  // namespace vp_alloc
 void* operator new(size_t n) {
-    using namespace vp_alloc;
+    using namespace vp_alloc; CHECK_LOCK;
     if (__builtin_expect(n > MAX, 0)) return big(n);
     size_t c = n ? (n - 1) / STEP : 0;
     if (Free* f = lists[c]) { lists[c] = f->next; return f; }
@@ -45,7 +52,7 @@ void* operator new(size_t n) {
     void* p = slow(c); return p ? p : big(n);
 }
 void operator delete(void* p) noexcept {
-    using namespace vp_alloc;
+    using namespace vp_alloc; if (p) { CHECK_LOCK; }
     size_t d = (size_t)((char*)p - base);
     if (__builtin_expect(!base || d >= REGION, 0)) { std::free(p); return; }
     auto& l = lists[size_of[d / CHUNK]]; auto f = (Free*)p; f->next = l; l = f;

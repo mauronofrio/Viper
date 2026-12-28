@@ -28,9 +28,9 @@ struct FileObj : Obj {
     ~FileObj() override { close(); }
     void close() { if (!closed && !std_) std::fclose(fp); closed = true; }
     void chk(bool w) { if (closed) raise(E_ValueError, "I/O operation on closed file."); if (w ? !wr : !rd) raise(E_OSError, w ? "not writable" : "not readable"); }
-    void load() { if (loaded) return; loaded = true; { std::string r; { Unlocked u; char t[65536]; size_t n; while ((n = std::fread(t, 1, sizeof t, fp)) > 0) r.append(t, n); } buf += r; } if (!bin) { buf = S(codec_decode(bytes(buf), enc, errs)); size_t w = 0; for (size_t r = 0; r < buf.size(); ++r) { if (buf[r] == '\r') { buf[w++] = '\n'; if (r + 1 < buf.size() && buf[r + 1] == '\n') ++r; } else buf[w++] = buf[r]; } buf.resize(w); } }
+    void load() { if (loaded) return; loaded = true; { char t[65536]; size_t n; for (;;) { { Unlocked u; n = std::fread(t, 1, sizeof t, fp); } if (!n) break; buf.append(t, n); } } if (!bin) { buf = S(codec_decode(bytes(buf), enc, errs)); size_t w = 0; for (size_t r = 0; r < buf.size(); ++r) { if (buf[r] == '\r') { buf[w++] = '\n'; if (r + 1 < buf.size() && buf[r + 1] == '\n') ++r; } else buf[w++] = buf[r]; } buf.resize(w); } }
     bool line(std::string& o) {
-        if (std_) { std::fflush(stdout); for (;;) { o.clear(); bool cut = false; { Unlocked u; int c; while ((c = std::getc(fp)) != EOF) { if (c == '\r') continue; o += (char)c; if (c == '\n') break; } if (o.empty()) cut = read_cut(fp); } if (!cut) return !o.empty(); run_signals(); } }
+        if (std_) { std::fflush(stdout); for (;;) { o.clear(); bool cut = false, more = true; while (more) { char t[4096]; size_t k = 0; { Unlocked u; int c = 0; while (k < sizeof t && (c = std::getc(fp)) != EOF) { if (c == '\r') continue; t[k++] = (char)c; if (c == '\n') break; } more = k == sizeof t && c != '\n'; if (!k && o.empty()) cut = read_cut(fp); } o.append(t, k); } if (!cut) return !o.empty(); run_signals(); } }
         load(); if (pos >= buf.size()) return false; size_t e = buf.find('\n', pos); e = e == std::string::npos ? buf.size() : e + 1; o = buf.substr(pos, e - pos); pos = e; return true;
     }
     void write(const std::string& s0) {

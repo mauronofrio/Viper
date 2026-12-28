@@ -263,6 +263,7 @@ struct Unlocked {                                  // no V may be created, copie
     Unlocked(); ~Unlocked();                       // keeps errno and GetLastError()
 };
 struct Importing { Importing(); ~Importing(); };   // no switch in tick(): others would see half a module
+void helper_thread(void (*f)(void*), void* p);      // native code only, never holds the global lock: memory from malloc
 void start_thread(const V& f);                     // calls f() on a new thread
 
 // ---------- constructors ----------

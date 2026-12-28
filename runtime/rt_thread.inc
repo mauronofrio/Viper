@@ -1,14 +1,31 @@
 // The global lock and the threads. A program with one thread never touches the mutex.
+#ifdef VIPER_CHECK_LOCK
+}
+bool vp_threads = false; thread_local bool vp_locked = false;
+void vp_no_lock() {
+    vp_threads = false; std::fprintf(stderr, "Viper: memory was used without the global lock, at");
+#ifdef _WIN32
+    void* b[12]; int n = CaptureStackBackTrace(1, 12, b, nullptr); for (int i = 0; i < n; ++i) std::fprintf(stderr, " %llx", (unsigned long long)((char*)b[i] - (char*)GetModuleHandle(nullptr)) + 0x140000000ull);
+#endif
+    std::fprintf(stderr, "\n"); std::fflush(stderr); std::_Exit(134);
+}
+namespace vp {
+#define LOCKED(x) vp_locked = x
+#define THREADS() if (!vp_threads) { vp_locked = true; vp_threads = true; }
+#else
+#define LOCKED(x)
+#define THREADS()
+#endif
 std::atomic<bool> lock_wanted{false};
 static std::mutex gl_m; static std::condition_variable gl_free, gl_taken;
 static bool gl_held = true, gl_used = false; static int gl_waiting = 0; static uint64_t gl_turn = 0; static int importing = 0;
 static void lock_take() {
     std::unique_lock<std::mutex> l(gl_m); ++gl_waiting;
     while (gl_held) if (gl_free.wait_for(l, std::chrono::milliseconds(5)) == std::cv_status::timeout && gl_held) lock_wanted = true;
-    --gl_waiting; gl_held = true; ++gl_turn; lock_wanted = signals_pending(); if (lock_wanted) rec_limit = -1; gl_taken.notify_all();
+    --gl_waiting; gl_held = true; ++gl_turn; lock_wanted = signals_pending(); if (lock_wanted) rec_limit = -1; gl_taken.notify_all(); l.unlock(); LOCKED(true);
 }
 static void lock_drop(bool hand_over) {            // hand_over: wait until somebody else had the lock
-    std::unique_lock<std::mutex> l(gl_m); uint64_t t = gl_turn; gl_held = false; gl_free.notify_one();
+    LOCKED(false);     std::unique_lock<std::mutex> l(gl_m); uint64_t t = gl_turn; gl_held = false; gl_free.notify_one();
     if (hand_over) while (gl_waiting && gl_turn == t) gl_taken.wait(l);
 }
 static void state_out(Unlocked& u) { u.line = cur_line; u.depth = rec_depth; u.top = exc_base; u.exc = std::move(cur_exc); cur_exc = V(); }
@@ -30,8 +47,17 @@ static void thread_main(V* f) {
     try { callv(*f); } catch (PyExc&) {}
     delete f; cur_exc = V(); lock_drop(false);
 }
+void helper_thread(void (*f)(void*), void* p) {
+    THREADS(); struct Job { void (*f)(void*); void* p; }; auto j = (Job*)std::malloc(sizeof(Job)); *j = {f, p}; bool ok;
+#ifdef _WIN32
+    HANDLE h = CreateThread(nullptr, 0, [](void* x) -> DWORD { Job j = *(Job*)x; std::free(x); j.f(j.p); return 0; }, j, 0, nullptr); if ((ok = h)) CloseHandle(h);
+#else
+    pthread_t t; ok = !pthread_create(&t, nullptr, [](void* x) -> void* { Job j = *(Job*)x; std::free(x); j.f(j.p); return nullptr; }, j); if (ok) pthread_detach(t);
+#endif
+    if (!ok) { std::free(j); raise(E_RuntimeError, "can't start new thread"); }
+}
 void start_thread(const V& f) {
-    gl_used = true; V* p = new V(f); const size_t stack = 128u << 20; bool ok;
+    V* p = new V(f); gl_used = true; THREADS(); const size_t stack = 128u << 20; bool ok;
 #ifdef _WIN32
     HANDLE h = CreateThread(nullptr, stack, [](void* x) -> DWORD { thread_main((V*)x); return 0; }, p, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr); if ((ok = h)) CloseHandle(h);
 #else

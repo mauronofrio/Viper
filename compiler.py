@@ -363,6 +363,30 @@ def plain_decorators(n):
         "cached_property", "contextmanager", "total_ordering") for d in n.decorator_list)
 
 
+def asked_names(st, arg):
+    """The names for which `if arg == "name":` or `if arg in ("a", "b"):` holds, when that is all `st` does."""
+    if isinstance(st, ast.If) and not st.orelse and isinstance(st.test, ast.Compare) and len(st.test.ops) == 1 \
+            and isinstance(st.test.ops[0], (ast.Eq, ast.In)) and ast.unparse(st.test.left) == arg:
+        try:
+            v = ast.literal_eval(st.test.comparators[0])
+        except ValueError:
+            return None
+        names = [v] if isinstance(st.test.ops[0], ast.Eq) else v
+        if isinstance(names, (list, tuple, set)) and all(isinstance(x, str) for x in names):
+            return names
+    return None
+
+
+def script_functions(tree):
+    """Functions that only the `if __name__ == "__main__":` block of a library module calls."""
+    blocks = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "__name__ == '__main__'"]
+    used = {x.id for b in blocks for x in ast.walk(b) if isinstance(x, ast.Name)}
+    for n in tree.body:
+        if n not in blocks and used:
+            used -= {x.id for x in ast.walk(n) if isinstance(x, ast.Name)} | {x.value for x in ast.walk(n) if isinstance(x, ast.Constant) and isinstance(x.value, str)}
+    return used & {"main", "_main", "test", "_test", "usage", "_usage"}
+
+
 def static_test(t):
     """Value of a platform or version test that is already known when compiling, else None."""
     if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not):
@@ -516,6 +540,7 @@ def _frozen_get_del_attr(cls, fields, func_builder):
     # Decimal has no limit on the digits of an int.
     "_pydecimal": [("import math as _math", "import math as _math; from _viper import free_str as _str, free_int as _int"),
                    (re.compile(r"\bstr\("), "_str("), (re.compile(r"\bint\("), "_int(")],
+    "zoneinfo._zoneinfo": [('f"{self.__class__.__name__}(', 'f"{self.__class__.__module__}.{self.__class__.__name__}('), ("class ZoneInfo(tzinfo):\n", "class ZoneInfo(tzinfo):\n    __module__ = 'zoneinfo'\n")],
     "_pydatetime": [('__all__ = ("date"', '__name__ = "datetime"\n__all__ = ("date"')],
     # The version comes from sys.getwindowsversion, not from running `ver`.
     "platform": [("supported_platforms=('win32', 'win16', 'dos')", "supported_platforms=()")],
@@ -824,6 +849,8 @@ class Compiler:
             if "six.moves" in src:
                 mod.tree = SixMoves().visit(mod.tree)
             if self.external_module(mod):
+                script = script_functions(mod.tree)
+                mod.tree.body = [n for n in mod.tree.body if not (isinstance(n, ast.FunctionDef) and n.name in script)] or [ast.Pass()]
                 mod.tree = LibraryPrune().visit(mod.tree)
             self.modules[name] = mod
             self.load_imports(mod)
@@ -893,6 +920,11 @@ class Compiler:
             for f in sorted(top.rglob("*")):
                 if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed") and "__pycache__" not in f.parts:
                     self.resources[f"{mod.package.replace('.', '/')}/{f.relative_to(top).as_posix()}"] = f
+        if mod.name == "zoneinfo._common" and importlib.util.find_spec("tzdata"):      # the time zones, as `pip install tzdata` brought them
+            top = Path(importlib.util.find_spec("tzdata").origin).parent
+            for f in [top / "zones", *(top / "zoneinfo").rglob("*")]:
+                if f.is_file() and "." not in f.name and f.name != "leapseconds":
+                    self.resources[f"tzdata/{f.relative_to(top).as_posix()}"] = f
         words = {c.value.lower().replace("-", "").replace("_", "") for c in ast.walk(mod.tree)
                  if isinstance(c, ast.Constant) and isinstance(c.value, str) and len(c.value) < 20}
         for codec in {"idna", "punycode"} & words:
@@ -929,7 +961,7 @@ class Compiler:
                 elif " " in n.value and not self.is_stdlib(mod) and all(x.isidentifier() for x in n.value.split()):
                     for x in n.value.split():           # "sin cos tan".split()
                         self.mention(x)
-                elif "%s" in n.value and n.value.split("%s")[0].isidentifier() and n.value.split("%s")[0].endswith("_"):
+                elif "%s" in n.value and n.value.split("%s")[0].isidentifier() and n.value.split("%s")[0].endswith("_") and len(n.value.split("%s")[0]) > 2:
                     self.prefixes.add(n.value.split("%s")[0])
             if isinstance(n, (ast.Import, ast.ImportFrom)):
                 for a in n.names:
@@ -955,6 +987,13 @@ class Compiler:
                 self.scan(mod, n.orelse, guarded or live, lazy)
             elif lazy and isinstance(n, ast.FunctionDef) and not n.name.startswith("__") and plain_decorators(n):
                 self.waiting.setdefault(n.name, []).append((mod, n))
+            elif lazy and isinstance(n, ast.FunctionDef) and n.name == "__getattr__" and nodes is mod.tree.body:       # names made on demand
+                for st in n.body:
+                    names = asked_names(st, n.args.args[0].arg) if n.args.args else None
+                    for x in names or ():
+                        self.waiting.setdefault(x, []).append((mod, st))
+                    if not names:
+                        self.scan(mod, [st], True, False)
             elif lazy and isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "__all__":
                 pass
             else:
@@ -968,6 +1007,7 @@ class Compiler:
             self.mentioned.update(name.split("."))
 
     def load_reachable(self):
+        alive = set()
         while True:
             ready = [x for x in self.waiting if x in self.mentioned or x.startswith(tuple(self.prefixes)) or x.endswith(tuple(self.suffixes))]
             if not ready:
@@ -975,8 +1015,12 @@ class Compiler:
             for name in ready:
                 for mod, n in self.waiting.pop(name):
                     if self.modules.get(mod.name) is mod:
+                        alive.add(n)
                         self.scan(mod, ast.iter_child_nodes(n), True, False)
-        self.dead = {n for v in self.waiting.values() for _, n in v}
+        self.dead = {n for v in self.waiting.values() for _, n in v} - alive
+        for n in self.dead:
+            if isinstance(n, ast.If):
+                n.body = [ast.copy_location(ast.Pass(), n)]
 
     def load_import(self, mod, n, guarded):
         if isinstance(n, ast.ImportFrom) and not n.level:      # requests re-exports these under its own name

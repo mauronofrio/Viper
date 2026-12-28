@@ -1,9 +1,9 @@
 // _proc: processes and pipes. pylib/_winapi.py, msvcrt.py and _viper_pipe.py build the modules that subprocess needs.
 #include "viper_ext.hpp"
 #include <condition_variable>
-#include <memory>
+#include <atomic>
+#include <cstdlib>
 #include <mutex>
-#include <thread>
 #ifdef _WIN32
 #include <windows.h>
 #include <conio.h>
@@ -20,11 +20,18 @@ namespace vp {
 using namespace ext;
 #define FN [](const Args& a) -> V
 // Reads a pipe to its end in the background, so the other pipes of the process cannot block. The thread touches no Python object.
-struct Drain { std::mutex m; std::condition_variable cv; std::string s; bool done = false; };
-typedef std::shared_ptr<Drain>* DrainRef;
-static void drain(std::shared_ptr<Drain> d, int fd) {
-    std::unique_ptr<char[]> b(new char[65536]); for (;;) { int n = (int)_read(fd, b.get(), 65536); std::lock_guard<std::mutex> l(d->m); if (n <= 0) break; d->s.append(b.get(), n); }
-    { std::lock_guard<std::mutex> l(d->m); d->done = true; } d->cv.notify_all();
+// It does not hold the global lock, so its memory comes from malloc.
+struct Drain {
+    std::mutex m; std::condition_variable cv; char* p = nullptr; size_t n = 0, cap = 0; bool done = false; std::atomic<int> refs{2}; int fd = 0;
+    static void drop(Drain* d) { if (--d->refs == 0) { std::free(d->p); d->~Drain(); std::free(d); } }
+};
+static void drain(void* x) {
+    auto d = (Drain*)x; char* b = (char*)std::malloc(65536);
+    for (;;) {
+        int n = (int)_read(d->fd, b, 65536); std::lock_guard<std::mutex> l(d->m); if (n <= 0) break;
+        if (d->n + n > d->cap) { size_t c = std::max(d->cap * 2, d->n + n); char* q = (char*)std::realloc(d->p, c); if (!q) break; d->p = q; d->cap = c; } std::memcpy(d->p + d->n, b, n); d->n += n;
+    }
+    std::free(b); { std::lock_guard<std::mutex> l(d->m); d->done = true; } d->cv.notify_all(); Drain::drop(d);
 }
 #ifdef _WIN32
 static HANDLE hv(const V& v) { return (HANDLE)(intptr_t)integer(v); }
@@ -52,9 +59,11 @@ V mod_proc() {
     def(m, "read", FN { int64_t n = integer(a[1]); std::string s((size_t)std::min<int64_t>(n, 1 << 20), 0); int fd = (int)integer(a[0]), k; { Unlocked u; k = (int)_read(fd, &s[0], (unsigned)s.size()); } if (k < 0) os_error(errno); s.resize(k); return bytes(s); });
     def(m, "write", FN { std::string s = data(a[1]); int fd = (int)integer(a[0]), k; { Unlocked u; k = (int)_write(fd, s.data(), (unsigned)std::min<size_t>(s.size(), 1 << 20)); } if (k < 0) os_error(errno); return V::Int(k); });
     def(m, "close", FN { if (_close((int)integer(a[0]))) os_error(errno); return V::Nil(); });
-    def(m, "drain", FN { auto d = std::make_shared<Drain>(); std::thread(drain, d, (int)integer(a[0])).detach(); return handle<DrainRef>(new std::shared_ptr<Drain>(d), [](DrainRef p) { delete p; }); });
-    def(m, "drained", FN { auto d = *get<DrainRef>(a[0]); Deadline t(a[1]); bool r; { Unlocked u; std::unique_lock<std::mutex> l(d->m); if (t.forever) d->cv.wait(l, [&] { return d->done; }); else d->cv.wait_until(l, t.t, [&] { return d->done; }); r = d->done; } return V::Bool(r); });
-    def(m, "take", FN { auto d = *get<DrainRef>(a[0]); size_t n = (size_t)integer(a[1]); std::string s; { Unlocked u; std::unique_lock<std::mutex> l(d->m); d->cv.wait(l, [&] { return d->done; }); s = d->s.substr(0, n); d->s.erase(0, n); } return bytes(s); });
+    def(m, "drain", FN { auto d = new (std::malloc(sizeof(Drain))) Drain; d->fd = (int)integer(a[0]); helper_thread(drain, d); return handle<Drain*>(d, Drain::drop); });
+    def(m, "drained", FN { auto d = get<Drain*>(a[0]); Deadline t(a[1]); bool r; { Unlocked u; std::unique_lock<std::mutex> l(d->m); if (t.forever) d->cv.wait(l, [&] { return d->done; }); else d->cv.wait_until(l, t.t, [&] { return d->done; }); r = d->done; } return V::Bool(r); });
+    def(m, "take", FN {
+        auto d = get<Drain*>(a[0]); size_t n = (size_t)integer(a[1]); { Unlocked u; std::unique_lock<std::mutex> l(d->m); d->cv.wait(l, [&] { return d->done; }); }
+        n = std::min(n, d->n); std::string s(d->p, n); if (n < d->n) std::memmove(d->p, d->p + n, d->n - n); d->n -= n; return bytes(s); });            // the thread is over
 #ifdef _WIN32
     def(m, "create", create);
     def(m, "pipe", FN { HANDLE r, w; if (!CreatePipe(&r, &w, nullptr, 0)) return failure(); return tuple({vh(r), vh(w)}); });
