@@ -34,15 +34,23 @@ struct DequeObj : Obj {
 static int64_t len_deque(const V& v); static V deque_get(const V& v, const V& k); static void deque_set(const V& v, const V& k, const V& x); static void deque_del(const V& v, const V& k); static V deque_repeat(const V& v, int64_t k);      // rt_deque.inc
 static V deque_copy(const V& v, const std::vector<V>& items); static V deque_add(const V& a, const V& b); static V deque_cmp(Cmp op, const V& a, const V& b); static std::string deque_repr(const V& v, const std::string& name, bool again); static void deque_extend(const V& self, const V& it, bool left);
 static double pyfmod(double a, double b) { double r = std::fmod(a, b); if (r != 0) { if ((r < 0) != (b < 0)) r += b; } else r = std::copysign(0.0, b); return r; }
+static V mkexc(const V& cls, std::vector<V> args);
+[[noreturn]] static void too_far() {
+#ifdef _WIN32
+    throw PyExc(mkexc(E_OverflowError, {V::Int(34), str("Result too large")}));
+#else
+    throw PyExc(mkexc(E_OverflowError, {V::Int(34), str("Numerical result out of range")}));
+#endif
+}
 static V num_op(Op op, const V& a, const V& b) {
     if (a.t == FLOAT || b.t == FLOAT) {
         double x = num(a), y = num(b);
         switch (op) {
             case ADD: return V::Flt(x + y); case SUB: return V::Flt(x - y); case MUL: return V::Flt(x * y);
             case DIV: if (y == 0) raise(E_ZeroDivisionError, "float division by zero"); return V::Flt(x / y);
-            case MOD: if (y == 0) raise(E_ZeroDivisionError, "float modulo"); return V::Flt(pyfmod(x, y));
+            case MOD: if (y == 0) raise(E_ZeroDivisionError, "float modulo by zero"); return V::Flt(pyfmod(x, y));
             case FDIV: { if (y == 0) raise(E_ZeroDivisionError, "float floor division by zero"); double m = std::fmod(x, y), d = (x - m) / y; if (m != 0 && (m < 0) != (y < 0)) d -= 1; if (d != 0) { double f = std::floor(d); if (d - f > 0.5) f += 1; return V::Flt(f); } return V::Flt(std::copysign(0.0, x / y)); }
-            case POW: if (x == 0 && y < 0) raise(E_ZeroDivisionError, "0.0 cannot be raised to a negative power"); if (x < 0 && y != std::floor(y) && std::isfinite(y)) return cplx_op(POW, complex_(x, 0), V::Flt(y)); { double r = cm::pow(x, y); if (std::isinf(r) && std::isfinite(x) && std::isfinite(y)) raise(E_OverflowError, "(34, 'Numerical result out of range')"); return V::Flt(r); }
+            case POW: if (x == 0 && y < 0 && std::isfinite(y)) raise(E_ZeroDivisionError, "0.0 cannot be raised to a negative power"); if (x < 0 && std::isfinite(x) && y != std::floor(y) && std::isfinite(y)) return cplx_op(POW, complex_(x, 0), V::Flt(y)); { double r = cm::pow(x, y); if (std::isinf(r) && std::isfinite(x) && std::isfinite(y)) too_far(); return V::Flt(r); }
             default: return V();
         }
     }
@@ -55,7 +63,7 @@ static V num_op(Op op, const V& a, const V& b) {
         case DIV: {
             if (!truth(b)) raise(E_ZeroDivisionError, "division by zero");
             if (sm && std::llabs(x) < (1ll << 53) && std::llabs(y) < (1ll << 53)) return V::Flt((double)x / (double)y);
-            Big A = to_big(a), B = to_big(b); if (A.d.empty()) return V::Flt(0.0);
+            Big A = to_big(a), B = to_big(b); if (A.d.empty()) return V::Flt(num_neg(b) ? -0.0 : 0.0);
             bool ng = A.neg != B.neg; A.neg = B.neg = false; int64_t sh = 66 - ((int64_t)bbits(A) - (int64_t)bbits(B));   // correctly rounded quotient
             if (sh > 0) A = bshl(A, sh); else B = bshl(B, -sh);
             Big q, m; bdivmod(A, B, q, m); if (!m.d.empty()) q.d[0] |= 1;
@@ -508,6 +516,7 @@ static V pct_format(const std::string& f, const V& args, bool by) {
         else {
             if (!is_num(uw(v)) && std::strchr("eEfFgG", c)) raise(E_TypeError, "must be real number, not " + tname(v));
             if (!is_num(uw(v))) raise(E_TypeError, std::string("%") + c + " format: a real number is required, not " + tname(v));
+            if (std::strchr("xXo", c) && uw(v).t == FLOAT) raise(E_TypeError, std::string("%") + c + " format: an integer is required, not " + tname(v));
             std::string sp2 = plus ? "+" : sp ? " " : ""; if (alt) sp2 += "#";
             if (c == 'd' || c == 'i' || c == 'u') b = format(v.t == FLOAT ? int_from_double(v.f) : v, sp2 + "d"); else if (std::strchr("xXo", c)) b = format(v, sp2 + c); else b = format(v, sp2 + (pr >= 0 ? "." + std::to_string(pr) : "") + c);
         }

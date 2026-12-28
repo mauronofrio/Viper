@@ -51,6 +51,31 @@ class CacheSize(unittest.TestCase):
             self.assertEqual(sorted(f.stem for f in build.cache_dir().glob("*.o")), ["new", "recent"])
 
 
+class Embedded(unittest.TestCase):
+    def test_private_files_stay_out_and_the_others_are_listed(self):
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d) / "site"
+            secret = ("templates/.env", "templates/.git/config", "static/server.key", "static/id_rsa", "static/data.sqlite3", "templates/page.html~", "templates/page.html.bak",
+                      "static/view.py", "static/.page.swp", "fixtures/dump.sql", "templates/__pycache__/x.txt")
+            for name in ("templates/page.html", "static/css/site.css", *secret):
+                f = top / name
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("SECRET" if name in secret else "public")
+            (Path(d) / "outside.txt").write_text("SECRET")
+            try:
+                (top / "static" / "link.txt").symlink_to(Path(d) / "outside.txt")
+            except OSError:
+                pass                                         # Windows wants a privilege for links
+            (top / "app.py").write_text("import flask\n")
+            c = compiler.Compiler(top / "app.py")
+            mod = compiler.Module("app", top / "app.py", "import flask\n", False)
+            c.site_files(mod)
+            self.assertEqual(sorted(c.resources), ["static/css/site.css", "templates/page.html"])
+            text = " ".join(c.warnings)
+            for name in ("page.html", "site.css", "server.key", "data.sqlite3"):
+                self.assertIn(name, text)
+
+
 class Units(unittest.TestCase):
     def test_program_called_main_has_its_own_source_file(self):
         """The unit of main.py and the one with the C++ main() have the same name and are compiled at the same time."""

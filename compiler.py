@@ -55,6 +55,15 @@ def plain_generator(f):
     return True
 
 
+PRIVATE = re.compile(r"""(?ix) ^\. | ~$ | ^\#.*\#$ | ^id_(rsa|dsa|ecdsa|ed25519) | ^__pycache__$ | ^Thumbs\.db$
+    | \.(py[cdiw]?|bak|old|orig|rej|sw[a-p]|tmp|key|pem|p12|pfx|jks|keystore|kdbx|ppk|sqlite3?|db|db3|sql|log|env)$""")
+
+
+def is_private(path):
+    """A file, relative to its folder, that is not meant to be given away with the program."""
+    return any(PRIVATE.search(x) for x in path.parts)
+
+
 class CompileError(Exception):
     pass
 
@@ -994,7 +1003,7 @@ class Compiler:
         if ("importlib.resources" in src or "get_data(" in src or "__file__" in src) and mod.package and not stdlib and self.external_module(mod):
             top = mod.path.parent
             for f in sorted(top.rglob("*")):
-                if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed", ".po") and "__pycache__" not in f.parts:
+                if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed", ".po") and not any(x[0] == "." or x == "__pycache__" or x[-1] == "~" for x in f.relative_to(top).parts):
                     self.resources[f"{mod.package.replace('.', '/')}/{f.relative_to(top).as_posix()}"] = f
                     self.template_words(f)
         if not self.external_module(mod) and re.search(r"^\s*(?:from|import)\s+(?:flask|django|jinja2)\b", src, re.M):
@@ -1023,15 +1032,20 @@ class Compiler:
     def site_files(self, mod, embed=True):
         """The templates and the static files of a site, next to the modules of the user that make it."""
         top = mod.path.parent
-        files = [f for d in ("templates", "jinja2", "static", "locale", "fixtures") for f in sorted((top / d).rglob("*")) if f.is_file()]
-        if top in self.sites or not files:
+        found = [f for d in ("templates", "jinja2", "static", "locale", "fixtures") for f in sorted((top / d).rglob("*")) if f.is_file()]
+        if top in self.sites or not found:
             return
         self.sites.add(top)
+        files = [f for f in found if not is_private(f.relative_to(top)) and f.resolve().is_relative_to(top.resolve())]
+        names = lambda fs: ", ".join(f.relative_to(top).as_posix() for f in fs[:20]) + (f" and {len(fs) - 20} more" if len(fs) > 20 else "")
+        if len(files) < len(found) and embed:
+            self.warnings.append(f"{top}: not embedded because they look private: {names([f for f in found if f not in set(files)])}")
         for f in files:
             self.template_words(f)
         if embed and sum(f.stat().st_size for f in files) > 50_000_000:
             self.warnings.append(f"{top}: more than 50 MB of templates and static files: they are not embedded, ship them next to the program")
-        elif embed:
+        elif embed and files:
+            self.warnings.append(f"{top}: anyone who has the program can read these embedded files: {names(files)}")
             for f in files:
                 self.resources["/".join([*(mod.package.split(".") if mod.package else ()), f.relative_to(top).as_posix()])] = f
 
@@ -1109,7 +1123,7 @@ class Compiler:
         self.named.add(("app", name))
         top = self.find(name)[0].parent
         for f in sorted(top.rglob("*")):
-            if any(top.is_relative_to(b) for b in self.external) and f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".po") and "__pycache__" not in f.parts:
+            if any(top.is_relative_to(b) for b in self.external) and f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".po") and not any(x[0] == "." or x == "__pycache__" or x[-1] == "~" for x in f.relative_to(top).parts):
                 self.resources[f"{name.replace('.', '/')}/{f.relative_to(top).as_posix()}"] = f
                 self.template_words(f)
             if f.suffix != ".py":

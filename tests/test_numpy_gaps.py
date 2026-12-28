@@ -39,6 +39,25 @@ class Gaps(unittest.TestCase):
         self.assertEqual([CALLS[int(x.split()[1])] for x in out if x.startswith("RESULT")], [])
         self.assertEqual(sum(x.startswith("error") for x in out), len(CALLS))
 
+    def test_a_list_that_changes_while_it_is_read(self):       # numpy itself crashes here
+        src = """import numpy as np
+l = []
+class Grow:
+    def __float__(self): l.extend([1.0] * 200000); return 1.0
+class Clear:
+    def __float__(self): l.clear(); return 1.0
+for c in (Grow, Clear):
+    l[:] = [c(), 2.0, 3.0]
+    try: print(np.array(l, dtype=float).shape)
+    except RuntimeError as e: print("RuntimeError")
+"""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            py, exe = Path(tmp) / "grow.py", Path(tmp) / "grow.exe"
+            py.write_text(src, encoding="utf-8")
+            subprocess.run([sys.executable, ROOT / "viper.py", py, "-o", exe], check=True, capture_output=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout.split()), (0, ["RuntimeError"] * 2))
+
 
 if __name__ == "__main__":
     unittest.main()

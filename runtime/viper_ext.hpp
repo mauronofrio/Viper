@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 namespace vp::ext {
+std::string text(const V& v, const char* error = "embedded null character");   // as data(), for C functions that stop at a NUL
 std::string data(const V& v);                      // contents of a str or bytes-like value
 const V& unwrapped(const V& v);                        // the built-in value inside an instance of a subclass of int, str, dict...
 std::string type_name(const V& v);

@@ -397,8 +397,29 @@ class ndarray:
     def __new__(cls, shape, dtype=float, buffer=None, offset=0, strides=None, order=None):
         c, z = _code(dtype)
         if buffer is not None:
-            a = frombuffer(buffer, dtype, offset=offset)
-            return _nd.view(a, shape, strides if strides is not None else _nd.info(_nd.make(shape, c, z))[3], 0)
+            shape = _shape(shape)
+            z = z or _SIZES[c]
+            if c == _OB:
+                raise TypeError("Viper cannot make an object array on top of a buffer")
+            need = z
+            for x in shape:
+                if x < 0:
+                    raise ValueError("negative dimensions are not allowed")
+                need *= x
+            data = bytes(buffer)
+            if offset < 0 or offset > len(data) or need > len(data) - offset:
+                raise TypeError("buffer is too small for requested array")
+            data = data[offset:]
+            a = _nd.frombytes(data[:len(data) // z * z], c, z)
+            if strides is None:
+                strides, k = [], z
+                for x in shape[::-1]:
+                    strides.insert(0, k)
+                    k *= x or 1
+            r = _nd.view(a, shape, _shape(strides), 0)
+            if isinstance(buffer, bytes):
+                r.flags.writeable = False
+            return r
         return _nd.make(shape, c, z)
 
     def __init__(self, *a, **k): pass
@@ -1052,7 +1073,12 @@ def fromfunction(f, shape, *, dtype=float, **k): return f(*indices(shape, dtype)
 def frombuffer(buffer, dtype=float, count=-1, offset=0, device=None, like=None):
     c, z = _code(dtype)
     z = z or _SIZES[c]
-    data = bytes(buffer)[offset:]
+    if z <= 0:
+        raise ValueError("itemsize cannot be zero in type")
+    data = bytes(buffer)
+    if offset < 0 or offset > len(data):
+        raise ValueError(f"offset must be non-negative and no greater than buffer length ({len(data)})")
+    data = data[offset:]
     if count >= 0:
         if len(data) < count * z:
             raise ValueError("buffer is smaller than requested size")
@@ -2224,7 +2250,7 @@ def nanmean(a, axis=None, dtype=None, out=None, keepdims=False):
     if any(n == 0):
         warnings.warn("Mean of empty slice", RuntimeWarning, stacklevel=2)
     with errstate(divide="ignore", invalid="ignore"):
-        r = true_divide(sum(x, axis, dtype, keepdims=keepdims), n)
+        r = true_divide(sum(x, axis, dtype or (float if x.dtype.kind in "biu" else None), keepdims=keepdims), n)
     return r.astype(x.dtype) if x.dtype.kind == "f" and dtype is None else r
 
 
@@ -2232,7 +2258,7 @@ def nanvar(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False):
     x, m = _nanfix(a, 0)
     n = sum(~m, axis, keepdims=True)
     with errstate(divide="ignore", invalid="ignore"):
-        d = where(m, 0, x - sum(x, axis, keepdims=True) / n)
+        d = where(m, 0, x - sum(x, axis, float if x.dtype.kind in "biu" else None, keepdims=True) / n)
         n = sum(~m, axis, keepdims=keepdims) - ddof
         if any(n <= 0):
             warnings.warn("Degrees of freedom <= 0 for slice.", RuntimeWarning, stacklevel=2)
@@ -2981,7 +3007,12 @@ def _read_npy(data):
         s = h[h.index(f"'{key}':") + len(key) + 3:].lstrip()
         return s[1:s.index("'", 1)] if s[0] == "'" else s[1:s.index(")")] if s[0] == "(" else s.split(",")[0].strip()
     shape_ = tuple(int(x) for x in field("shape").split(",") if x.strip())
-    a = frombuffer(bytearray(data[8 + k + n:]), field("descr"))
+    count = 1
+    for x in shape_:
+        if x < 0:
+            raise ValueError("negative dimensions are not allowed")
+        count *= x
+    a = frombuffer(bytearray(data[8 + k + n:]), field("descr"), count)
     return a.reshape(shape_[::-1]).T if field("fortran_order") == "True" else a.reshape(shape_)
 
 

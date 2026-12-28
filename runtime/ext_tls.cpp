@@ -66,7 +66,7 @@ V mod_tls() {
     def(m, "options", FN { auto c = get<SSL_CTX*>(a[0]); if (!a[1].none()) { uint64_t want = (uint64_t)integer(a[1]), cur = SSL_CTX_get_options(c); SSL_CTX_clear_options(c, cur & ~want); SSL_CTX_set_options(c, want); } return V::Int((int64_t)SSL_CTX_get_options(c)); });
     def(m, "verify_flags", FN { auto p = SSL_CTX_get0_param(get<SSL_CTX*>(a[0])); if (!a[1].none()) { unsigned long w = (unsigned long)integer(a[1]), cur = X509_VERIFY_PARAM_get_flags(p); X509_VERIFY_PARAM_clear_flags(p, cur & ~w); X509_VERIFY_PARAM_set_flags(p, w); } return V::Int((int64_t)X509_VERIFY_PARAM_get_flags(p)); });
     def(m, "versions", FN { auto c = get<SSL_CTX*>(a[0]); if (!SSL_CTX_set_min_proto_version(c, (int)integer(a[1])) || !SSL_CTX_set_max_proto_version(c, (int)integer(a[2]))) return failure("ssl"); return V::Nil(); });
-    def(m, "ciphers", FN { if (!SSL_CTX_set_cipher_list(get<SSL_CTX*>(a[0]), data(a[1]).c_str())) { failure("ssl"); return V::Bool(false); } return V::Bool(true); });
+    def(m, "ciphers", FN { if (!SSL_CTX_set_cipher_list(get<SSL_CTX*>(a[0]), text(a[1]).c_str())) { failure("ssl"); return V::Bool(false); } return V::Bool(true); });
     def(m, "alpn", FN { auto c = get<SSL_CTX*>(a[0]); auto p = new std::string(data(a[1])); SSL_CTX_set_alpn_protos(c, (const unsigned char*)p->data(), (unsigned)p->size()); SSL_CTX_set_alpn_select_cb(c, alpn_pick, p); return V::Nil(); });
     def(m, "load_files", FN { std::string f = a[1].none() ? "" : data(a[1]), p = a[2].none() ? "" : data(a[2]); if (!SSL_CTX_load_verify_locations(get<SSL_CTX*>(a[0]), a[1].none() ? nullptr : f.c_str(), a[2].none() ? nullptr : p.c_str())) return failure("ssl"); return V::Nil(); });
     def(m, "load_data", FN {                                            // PEM text or concatenated DER; returns how many were added
@@ -86,7 +86,7 @@ V mod_tls() {
     def(m, "enum_store", FN {                                           // Windows system store -> [(DER, True or the purposes it is trusted for)]
         std::vector<V> o;
 #ifdef _WIN32
-        std::string nm = data(a[0]); HCERTSTORE h = CertOpenStore(CERT_STORE_PROV_SYSTEM_A, 0, 0, CERT_STORE_READONLY_FLAG | CERT_SYSTEM_STORE_LOCAL_MACHINE, nm.c_str());
+        std::string nm = text(a[0]); HCERTSTORE h = CertOpenStore(CERT_STORE_PROV_SYSTEM_A, 0, 0, CERT_STORE_READONLY_FLAG | CERT_SYSTEM_STORE_LOCAL_MACHINE, nm.c_str());
         std::vector<HCERTSTORE> all; if (h) all.push_back(h); if ((h = CertOpenSystemStoreA(0, nm.c_str()))) all.push_back(h);
         std::set<std::string> seen;
         for (auto st : all) {
@@ -101,15 +101,15 @@ V mod_tls() {
 #endif
         return list(o); });
     auto obj = [](ASN1_OBJECT* x) { if (!x) { ERR_clear_error(); return V::Nil(); } int nid = OBJ_obj2nid(x); if (nid == NID_undef) { ASN1_OBJECT_free(x); return V::Nil(); } char b[128]; OBJ_obj2txt(b, sizeof b, x, 1); V r = tuple({V::Int(nid), str(OBJ_nid2sn(nid)), str(OBJ_nid2ln(nid)), str(b)}); ASN1_OBJECT_free(x); return r; }; static auto out = obj;
-    def(m, "find_object", FN { return out(OBJ_txt2obj(data(a[0]).c_str(), truth(a[1]) ? 0 : 1)); });
+    def(m, "find_object", FN { return out(OBJ_txt2obj(text(a[0]).c_str(), truth(a[1]) ? 0 : 1)); });
     def(m, "find_nid", FN { return out(OBJ_dup(OBJ_nid2obj((int)integer(a[0])))); });
     def(m, "cert_count", FN { auto o = X509_STORE_get1_objects(SSL_CTX_get_cert_store(get<SSL_CTX*>(a[0]))); int64_t n = 0; for (int i = 0; i < sk_X509_OBJECT_num(o); ++i) n += X509_OBJECT_get_type(sk_X509_OBJECT_value(o, i)) == X509_LU_X509; sk_X509_OBJECT_pop_free(o, X509_OBJECT_free); return V::Int(n); });
-    def(m, "load_chain", FN { auto c = get<SSL_CTX*>(a[0]); std::string cf = data(a[1]), kf = a[2].none() ? cf : data(a[2]), pw = a[3].none() ? "" : data(a[3]);
+    def(m, "load_chain", FN { auto c = get<SSL_CTX*>(a[0]); std::string cf = text(a[1]), kf = a[2].none() ? cf : data(a[2]), pw = a[3].none() ? "" : data(a[3]);
         if (!a[3].none()) { SSL_CTX_set_default_passwd_cb(c, nullptr); SSL_CTX_set_default_passwd_cb_userdata(c, pw.data()); }
         bool ok = SSL_CTX_use_certificate_chain_file(c, cf.c_str()) == 1 && SSL_CTX_use_PrivateKey_file(c, kf.c_str(), SSL_FILETYPE_PEM) == 1 && SSL_CTX_check_private_key(c) == 1; SSL_CTX_set_default_passwd_cb(c, no_password); SSL_CTX_set_default_passwd_cb_userdata(c, nullptr); return ok ? V::Nil() : failure("ssl"); });
     def(m, "connection", FN {                                           // (ctx, fd, server side, host or None, check host, host flags)
         SSL* s = SSL_new(get<SSL_CTX*>(a[0])); if (!s) return failure("ssl"); V r = handle<SSL*>(s, SSL_free); SSL_set_fd(s, (int)integer(a[1])); if (truth(a[2])) SSL_set_accept_state(s); else SSL_set_connect_state(s);
-        if (!a[3].none()) { std::string h = data(a[3]); auto ip = a2i_IPADDRESS(h.c_str()); if (!ip) { ERR_clear_error(); if (!SSL_set_tlsext_host_name(s, h.c_str())) return failure("ssl"); }
+        if (!a[3].none()) { std::string h = text(a[3]); auto ip = a2i_IPADDRESS(h.c_str()); if (!ip) { ERR_clear_error(); if (!SSL_set_tlsext_host_name(s, h.c_str())) return failure("ssl"); }
             if (truth(a[4])) { auto p = SSL_get0_param(s); X509_VERIFY_PARAM_set_hostflags(p, (unsigned)integer(a[5])); int ok = ip ? X509_VERIFY_PARAM_set1_ip(p, ASN1_STRING_get0_data(ip), ASN1_STRING_length(ip)) : X509_VERIFY_PARAM_set1_host(p, h.data(), h.size()); if (!ok) { ASN1_OCTET_STRING_free(ip); return failure("ssl"); } }
             ASN1_OCTET_STRING_free(ip); }
         else if (truth(a[4])) raise(E_ValueError, "check_hostname requires server_hostname");

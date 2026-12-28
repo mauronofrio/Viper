@@ -240,13 +240,26 @@ def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
     return r
 
 
+def _no_nul(host, f):
+    if ("\0" if isinstance(host, str) else b"\0") in host:
+        raise TypeError(f"{f}() argument 1 must be encoded string without null bytes, not {type(host).__name__}")
+
+
+def _name(s):
+    if "\0" in s:
+        raise ValueError("embedded null character")
+    return s
+
+
 def gethostbyname(host):
+    _no_nul(host, "gethostbyname")
     if host == "":
         return "0.0.0.0"
     return getaddrinfo(host, None, AF_INET, SOCK_STREAM)[0][4][0]
 
 
 def gethostbyname_ex(host):
+    _no_nul(host, "gethostbyname_ex")
     r = getaddrinfo(host, None, AF_INET, SOCK_STREAM, 0, _net.AI_CANONNAME)
     return r[0][3] or host, [], [x[4][0] for x in r]
 
@@ -259,6 +272,7 @@ def getnameinfo(sockaddr, flags):
 
 
 def gethostbyaddr(host):
+    _no_nul(host, "gethostbyaddr")
     ip = getaddrinfo(host, None, 0, SOCK_STREAM)[0][4]
     try:
         return getnameinfo((ip[0], 0), 8 if not _WIN else 4)[0], [], [ip[0]]
@@ -267,6 +281,8 @@ def gethostbyaddr(host):
 
 
 def getservbyname(name, proto=None):
+    _name(name)
+    _name(proto or "")
     try:
         return getaddrinfo(None, name, AF_INET, SOCK_DGRAM if proto == "udp" else SOCK_STREAM)[0][4][1]
     except gaierror:
@@ -275,7 +291,7 @@ def getservbyname(name, proto=None):
 
 def getprotobyname(name):
     try:
-        return {"tcp": 6, "udp": 17, "icmp": 1, "ip": 0, "ipv6": 41}[name.lower()]
+        return {"tcp": 6, "udp": 17, "icmp": 1, "ip": 0, "ipv6": 41}[_name(name).lower()]
     except KeyError:
         raise OSError("protocol not found") from None
 
@@ -305,7 +321,7 @@ def inet_ntop(family, packed): return _net.ntop(int(family), bytes(packed))
 
 
 def inet_aton(ip):
-    parts = ip.split(".")
+    parts = _name(ip).split(".")
     try:
         nums = [int(p, 16 if p[:2] in ("0x", "0X") else 8 if p[0] == "0" and len(p) > 1 else 10) for p in parts]
         if not 1 <= len(nums) <= 4 or any(not 0 <= n < 256 for n in nums[:-1]):

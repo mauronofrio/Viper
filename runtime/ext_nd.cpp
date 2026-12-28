@@ -1,5 +1,10 @@
 // _nd: typed n-dimensional arrays. pylib/numpy builds numpy's interface on top of it.
 #include "viper_ext.hpp"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <cfenv>
 #include <charconv>
@@ -41,7 +46,7 @@ template <class F> static void by_type(int t, F f) {
 
 // ---- arrays ----
 struct Buf { int64_t rc = 0; char* p; size_t n; V owner; bool objs = false;
-    Buf(size_t bytes, bool o) : n(bytes), objs(o) { p = (char*)std::calloc(1, bytes + 64); if (!p) raise(E_MemoryError, "Unable to allocate " + std::to_string(bytes) + " bytes"); own = p; if (objs) for (size_t i = 0; i < n / sizeof(V); ++i) ((V*)p)[i] = V::Nil(); }
+    Buf(size_t bytes, bool o) : n(bytes), objs(o) { p = bytes > (size_t)INT64_MAX - 64 ? nullptr : (char*)std::calloc(1, bytes + 64); if (!p) raise(E_MemoryError, "Unable to allocate " + std::to_string(bytes) + " bytes"); own = p; if (objs) for (size_t i = 0; i < n / sizeof(V); ++i) ((V*)p)[i] = V::Nil(); }
     ~Buf() { if (objs) for (size_t i = 0; i < n / sizeof(V); ++i) ((V*)p)[i] = V(); std::free(own); }
     char* own; };
 struct Mem { Buf* b = nullptr; Mem() {} explicit Mem(Buf* x) : b(x) { ++b->rc; } Mem(const Mem& m) : b(m.b) { if (b) ++b->rc; } Mem& operator=(const Mem& m) { if (m.b) ++m.b->rc; drop(); b = m.b; return *this; } ~Mem() { drop(); } void drop() { if (b && --b->rc == 0) delete b; b = nullptr; } };
@@ -53,10 +58,19 @@ static Nd* sub_nd(const V& v) { if (Nd* n = as_nd(v)) return n; return v.is(K_IN
 static Nd& nd(const V& v) { Nd* p = sub_nd(v); if (!p) raise(E_TypeError, "an array is required"); return *p; }
 static Dims cstrides(const Dims& s, int isz) { Dims r(s.size()); int64_t k = isz; for (size_t i = s.size(); i--;) { r[i] = k; k *= s[i] ? s[i] : 1; } return r; }
 static int64_t count(const Dims& s) { int64_t n = 1; for (auto x : s) { if (x < 0) raise(E_ValueError, "negative dimensions are not allowed"); if (x && n > INT64_MAX / 64 / x) raise(E_ValueError, "array is too big; `arr.size * arr.dtype.itemsize` is larger than the maximum possible size."); n *= x; } return n; }
+static void few_dims(size_t n) { if (n > 64) raise(E_ValueError, "maximum supported dimension for an ndarray is currently 64, found " + std::to_string(n)); }
 static V make(const Dims& s, int dt, int isz = 0) {
+    few_dims(s.size()); if (int64_t z = isz ? isz : dt == US ? 4 : dt == SS ? 1 : SIZE[dt]; z < 0 || (z && count(s) > (INT64_MAX - 64) / z)) raise(E_ValueError, "array is too big; `arr.size * arr.dtype.itemsize` is larger than the maximum possible size.");
     auto n = new Nd; V r(n); n->cls = array_cls; n->dt = dt; n->isz = isz ? isz : dt == US ? 4 : dt == SS ? 1 : SIZE[dt]; n->shape = s; n->st = cstrides(s, n->isz); n->mem = Mem(new Buf((size_t)(count(s) * n->isz), dt == OB)); n->data = n->mem.b->p; return r;
 }
 static V view_of(const V& a, char* data, Dims shape, Dims st) { Nd& x = nd(a); auto n = new Nd; V r(n); n->cls = array_cls; n->dt = x.dt; n->isz = x.isz; n->mem = x.mem; n->data = data; n->shape = std::move(shape); n->st = std::move(st); n->write = x.write; n->base = x.base.set() ? x.base : a; return r; }
+// Whether every element of an array with this shape and these strides is inside the memory of `a`.
+static bool inside(const Nd& a, int64_t at, const Dims& shape, const Dims& st, int isz) {
+    if (shape.size() != st.size()) raise(E_ValueError, "strides must be the same length as shape"); few_dims(shape.size()); if (!count(shape)) return true;
+    __int128 lo = (a.data - a.mem.b->p) + (__int128)at, hi = lo + isz; int64_t unit = a.dt == OB ? (int64_t)sizeof(V) : 1; if (lo % unit) return false;
+    for (size_t i = 0; i < shape.size(); ++i) { __int128 d = (__int128)(shape[i] - 1) * st[i]; (d < 0 ? lo : hi) += d; if (shape[i] > 1 && st[i] % unit) return false; }
+    return lo >= 0 && hi <= (__int128)a.mem.b->n;
+}
 static bool contig(const Nd& n) { int64_t k = n.isz; for (int i = n.nd(); i--;) { if (n.shape[i] != 1 && n.st[i] != k) return n.size() == 0; k *= n.shape[i]; } return true; }
 static bool fcontig(const Nd& n) { int64_t k = n.isz; for (int i = 0; i < n.nd(); ++i) { if (n.shape[i] != 1 && n.st[i] != k) return n.size() == 0; k *= n.shape[i]; } return true; }
 static V dims_v(const Dims& d) { std::vector<V> r; for (auto x : d) r.push_back(V::Int(x)); return tuple(std::move(r)); }
@@ -152,6 +166,7 @@ static int dt_of(const V& v) {
 struct Found { Dims shape; int dt = -1; bool ragged = false; size_t leaf = (size_t)-1; };
 static void discover(const V& v, size_t depth, Found& f, bool objs) {
     Dims own; std::vector<V> kids; bool seq = is_seq_v(v); Nd* n = sub_nd(v);
+    if (depth >= 64 && (seq || n)) raise(E_ValueError, "setting an array element with a sequence. The requested array would exceed the maximum number of dimension of 64.");
     if (seq) kids = to_vec(v);
     if (n) own = n->shape;
     if (seq || n) {
@@ -168,9 +183,9 @@ static void discover(const V& v, size_t depth, Found& f, bool objs) {
 }
 static void fill_from(const V& v, const Nd& n, size_t depth, char* p) {
     if (depth == n.shape.size()) { store(p, n.dt, n.isz, v); return; }
-    if (Nd* s = sub_nd(v)) { Nd t; t.dt = n.dt; t.isz = n.isz; t.data = p; t.shape.assign(n.shape.begin() + depth, n.shape.end()); t.st.assign(n.st.begin() + depth, n.st.end()); assign(t, *s); return; }
-    if (v.is(K_LIST) || v.is(K_TUPLE)) { auto& x = v.is(K_LIST) ? v.as<ListObj>()->v : v.as<TupleObj>()->v; for (size_t i = 0; i < x.size(); ++i) fill_from(x[i], n, depth + 1, p + i * n.st[depth]); return; }
-    auto x = to_vec(v); for (size_t i = 0; i < x.size(); ++i) fill_from(x[i], n, depth + 1, p + i * n.st[depth]);
+    if (Nd* s = sub_nd(v)) { if (!std::equal(s->shape.begin(), s->shape.end(), n.shape.begin() + depth, n.shape.end())) raise(E_ValueError, "setting an array element with a sequence."); Nd t; t.dt = n.dt; t.isz = n.isz; t.data = p; t.shape.assign(n.shape.begin() + depth, n.shape.end()); t.st.assign(n.st.begin() + depth, n.st.end()); assign(t, *s); return; }
+    if (v.is(K_LIST) || v.is(K_TUPLE)) { auto& x = v.is(K_LIST) ? v.as<ListObj>()->v : v.as<TupleObj>()->v; for (size_t i = 0; i < x.size() && (int64_t)i < n.shape[depth]; ++i) { V e = x[i]; fill_from(e, n, depth + 1, p + i * n.st[depth]); } if ((int64_t)x.size() != n.shape[depth]) raise(E_RuntimeError, "the sequence changed size while it was read"); return; }
+    auto x = to_vec(v); if ((int64_t)x.size() != n.shape[depth]) raise(E_ValueError, "setting an array element with a sequence."); for (size_t i = 0; i < x.size(); ++i) fill_from(x[i], n, depth + 1, p + i * n.st[depth]);
 }
 static int text_size(const V& v, int dt) { if (is_seq_v(v)) { int m = 0; for (auto& x : to_vec(v)) m = std::max(m, text_size(x, dt)); return m; } if (Nd* n = sub_nd(v)) return str_size(*n, dt); V p = plain(v); return dt == US ? (int)utf32(to_str(p)).size() * 4 : (int)(p.is(K_BYTES) ? data(p) : to_str(p)).size(); }
 static V build(const V& v, int dt = -1, int isz = 0) {     // np.array
@@ -299,6 +314,12 @@ static int weak_type(const V& v, int t) {          // type of an operation betwe
 static const char* BNAME[] = {"add", "subtract", "multiply", "divide", "floor_divide", "remainder", "power", "fmod", "maximum", "minimum", "fmax", "fmin", "bitwise_and", "bitwise_or", "bitwise_xor", "left_shift", "right_shift", "equal", "not_equal", "less", "less_equal", "greater", "greater_equal", "logical_and", "logical_or", "logical_xor", "arctan2", "hypot", "copysign", "logaddexp", "logaddexp2", "nextafter", "heaviside", "gcd", "lcm", "float_power"};
 static V str_add(const V& x, const V& y) { Nd &a = nd(x), &b = nd(y); Dims sh = broadcast({&a, &b}); V r = make(sh, a.dt, a.isz + b.isz); Nd& o = nd(r); walk(sh, {a.data, b.data, o.data}, {stretch(a, sh), stretch(b, sh), o.st}, [&](char** p, const int64_t* s, int64_t n) { for (int64_t i = 0; i < n; ++i) store(p[2] + i * s[2], o.dt, o.isz, add(load(p[0] + i * s[0], a.dt, a.isz), load(p[1] + i * s[1], b.dt, b.isz))); }); return r; }
 [[noreturn]] static void type_error(const std::string& m) { static int hook = intern("_type_error"); throw PyExc(callv(getattr(array_cls, hook), str(m))); }
+static V mask_of(const V& where) { return where.set() && !where.none() ? as_type(arr(where), B1) : V(); }
+static Dims with_mask(const Dims& sh, const V& mask, const V& out) {        // the mask takes part in the broadcast
+    if (!mask.set()) return sh; Nd t; t.shape = sh; Dims f = broadcast({&t, &nd(mask)});
+    if (out.set() && !out.none() && f != sh) raise(E_ValueError, "non-broadcastable output operand with shape " + shape_s(sh) + " doesn't match the broadcast shape " + shape_s(f));
+    return f;
+}
 static V binary(int op, const V& x0, const V& y0, const V& out, const V& where, int want) {
     bool wx = weak(x0), wy = weak(y0); V x = wx && !wy ? V() : arr(x0), y = wy && !wx ? V() : arr(y0); int t;
     if (!x.set()) { t = weak_type(x0, nd(y).dt); } else if (!y.set()) t = weak_type(y0, nd(x).dt); else t = promote(nd(x).dt, nd(y).dt);
@@ -319,20 +340,30 @@ static V binary(int op, const V& x0, const V& y0, const V& out, const V& where, 
     }
     if (!x.set()) x = build(x0, text ? -1 : lt_); if (!y.set()) y = build(y0, text ? -1 : lt_);
     if (text) { int z = std::max(nd(x).isz, nd(y).isz); x = convert(x, t, z); y = convert(y, t, z); } else { x = as_type(x, lt_); y = as_type(y, lt_); }
-    Dims sh = broadcast({&nd(x), &nd(y)}); int rt = is_cmp(op) ? B1 : lt_; V r;
+    Dims sh = broadcast({&nd(x), &nd(y)}); int rt = is_cmp(op) ? B1 : lt_; V r, mask = mask_of(where); if (!out.set() || out.none()) sh = with_mask(sh, mask, V());
     if (out.set() && !out.none()) {
-        Nd& o = nd(out); writable(o); Dims f = broadcast({&nd(x), &nd(y), &o}); if (f != o.shape) raise(E_ValueError, "non-broadcastable output operand with shape " + shape_s(o.shape) + " doesn't match the broadcast shape " + shape_s(f)); sh = f;
+        Nd& o = nd(out); writable(o); Dims f = broadcast({&nd(x), &nd(y), &o}); if (f != o.shape) raise(E_ValueError, "non-broadcastable output operand with shape " + shape_s(o.shape) + " doesn't match the broadcast shape " + shape_s(f)); sh = with_mask(f, mask, out);
         if (o.dt != rt) { if (is_f(rt) && !is_f(o.dt) && o.dt != OB) type_error(std::string("Cannot cast ufunc '") + BNAME[op] + "' output from dtype('" + TNAME[rt] + "') to dtype('" + TNAME[o.dt] + "') with casting rule 'same_kind'"); if (is_i(rt) && (is_u(o.dt) || o.dt == B1)) type_error(std::string("Cannot cast ufunc '") + BNAME[op] + "' output from dtype('" + TNAME[rt] + "') to dtype('" + TNAME[o.dt] + "') with casting rule 'same_kind'"); }
         bool clash = false; for (auto* q : {&x, &y}) if (overlap(o, nd(*q)) && !(nd(*q).data == o.data && nd(*q).st == o.st && nd(*q).shape == o.shape)) clash = true;
         r = o.dt == rt && !clash && (!where.set() || where.none()) ? out : make(sh, rt);
         if (where.set() && !where.none() && r.o != out.o) { V k = convert(out, rt); r = k; }
     } else r = make(sh, rt);
-    Nd &a = nd(x), &b = nd(y), &o = nd(r); int isz = a.isz; V mask = where.set() && !where.none() ? as_type(arr(where), B1) : V();
+    Nd &a = nd(x), &b = nd(y), &o = nd(r); int isz = a.isz;
     auto go = [&](char** p, const int64_t* s, int64_t n) { if (is_cmp(op)) cmp_run(op, t, isz, p, s, n); else bin_run(op, lt_, p, s, n); };
     if (!mask.set()) walk(sh, {a.data, b.data, o.data}, {stretch(a, sh), stretch(b, sh), o.st}, go);
     else walk(sh, {a.data, b.data, o.data, nd(mask).data}, {stretch(a, sh), stretch(b, sh), o.st, stretch(nd(mask), sh)}, [&](char** p, const int64_t* s, int64_t n) { for (int64_t i = 0; i < n; ++i) if (p[3][i * s[3]]) { char* q[] = {p[0] + i * s[0], p[1] + i * s[1], p[2] + i * s[2]}; go(q, s, 1); } });
     if (out.set() && !out.none()) { if (r.o != out.o) assign(nd(out), o); return out; }
     return r;
+}
+// The sine of the C runtime is wrong by a lot for large arguments: Windows has a good one.
+namespace um {
+#ifdef _WIN32
+static void* ucrt(const char* n) { static HMODULE h = LoadLibraryExA("ucrtbase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); return h ? (void*)GetProcAddress(h, n) : nullptr; }
+#define UM(f) static double f(double x) { static auto p = (double (*)(double))ucrt(#f); return p ? p(x) : std::f(x); } static float f(float x) { return std::fabs(x) < 1000 ? std::f(x) : (float)f((double)x); }
+#else
+#define UM(f) using std::f;
+#endif
+UM(sin) UM(cos) UM(tan)
 }
 enum Un { NEG_, POS_, ABS_, SIGN_, INV_, SQRT_, SQUARE_, CBRT_, EXP_, EXP2_, EXPM1_, LOG_, LOG2_, LOG10_, LOG1P_, SIN_, COS_, TAN_, ASIN_, ACOS_, ATAN_, SINH_, COSH_, TANH_, ASINH_, ACOSH_, ATANH_, FLOOR_, CEIL_, TRUNC_, RINT_, RECIP_, D2R_, R2D_, FABS_, SPACING_, ISNAN_, ISINF_, ISFIN_, SIGNBIT_, LNOT_ };
 template <class T, class R, class F> static void run1(char** p, const int64_t* s, int64_t n, F f) {
@@ -361,7 +392,7 @@ static void un_run(int op, int dt, char** p, const int64_t* s, int64_t n) {
         }
         if constexpr (fl) switch (op) {
             case SQRT_: { bool bad = false; for (int64_t i = 0; i < n; ++i) bad |= *(const N*)(p[0] + i * s[0]) < 0; if (bad) flags_ |= 8; M1(std::sqrt); } case CBRT_: M2(std::cbrt); case EXP_: M2(std::exp); case EXP2_: M2(std::exp2); case EXPM1_: M2(std::expm1); case LOG_: M2(std::log); case LOG2_: M2(std::log2); case LOG10_: M2(std::log10); case LOG1P_: M2(std::log1p);
-            case SIN_: M2(std::sin); case COS_: M2(std::cos); case TAN_: M2(std::tan); case ASIN_: M2(std::asin); case ACOS_: M2(std::acos); case ATAN_: M2(std::atan); case SINH_: M2(std::sinh); case COSH_: M2(std::cosh); case TANH_: M2(std::tanh); case ASINH_: M2(std::asinh); case ACOSH_: M2(std::acosh); case ATANH_: M2(std::atanh);
+            case SIN_: M2(um::sin); case COS_: M2(um::cos); case TAN_: M2(um::tan); case ASIN_: M2(std::asin); case ACOS_: M2(std::acos); case ATAN_: M2(std::atan); case SINH_: M2(std::sinh); case COSH_: M2(std::cosh); case TANH_: M2(std::tanh); case ASINH_: M2(std::asinh); case ACOSH_: M2(std::acosh); case ATANH_: M2(std::atanh);
             case FLOOR_: M1(std::floor); case CEIL_: M1(std::ceil); case TRUNC_: M1(std::trunc); case RINT_: M1(std::nearbyint); case FABS_: M1(std::fabs);
             case D2R_: R1((W)x * (W)(3.14159265358979323846 / 180.0)); case R2D_: R1((W)x * (W)(180.0 / 3.14159265358979323846)); case SPACING_: R1(std::nextafter((W)x, x < 0 ? -(W)INFINITY : (W)INFINITY) - (W)x);
         }
@@ -375,7 +406,8 @@ static V unary(int op, const V& x0, const V& out, const V& where, int want) {
     bool fonly = (op >= SQRT_ && op <= ATANH_ && op != SQUARE_) || (op >= D2R_ && op <= SPACING_) || (op == RINT_ && t != OB); int lt_ = t;
     if (want >= 0 && !pred) lt_ = want; else if (t == OB) lt_ = OB; else if (fonly && !is_f(t)) lt_ = op == FABS_ ? F8 : SIZE[t] == 1 ? F2 : SIZE[t] == 2 ? F4 : F8; else if (t == B1 && (op == SQUARE_ || op == RECIP_ || op == SIGN_)) lt_ = I1;
     x = as_type(x, lt_); int rt = pred ? B1 : lt_; bool has = out.set() && !out.none(); if (has) { writable(nd(out)); if (!can_stretch(nd(x).shape, nd(out).shape)) raise(E_ValueError, "non-broadcastable output operand with shape " + shape_s(nd(out).shape) + " doesn't match the broadcast shape " + shape_s(nd(x).shape)); }
-    V r = has && nd(out).dt == rt && !overlap(nd(out), nd(x)) ? out : make(has ? nd(out).shape : nd(x).shape, rt); Nd &a = nd(x), &o = nd(r); V mask = where.set() && !where.none() ? as_type(arr(where), B1) : V();
+    V mask = mask_of(where); Dims sh = with_mask(has ? nd(out).shape : nd(x).shape, mask, has ? out : V());
+    V r = has && nd(out).dt == rt && !overlap(nd(out), nd(x)) ? out : make(sh, rt); Nd &a = nd(x), &o = nd(r);
     if (mask.set() && has && r.o != out.o) assign(o, nd(out));
     if (!mask.set()) walk(o.shape, {a.data, o.data}, {stretch(a, o.shape), o.st}, [&](char** p, const int64_t* s, int64_t n) { un_run(op, lt_, p, s, n); });
     else walk(o.shape, {a.data, o.data, nd(mask).data}, {stretch(a, o.shape), o.st, stretch(nd(mask), o.shape)}, [&](char** p, const int64_t* s, int64_t n) { for (int64_t i = 0; i < n; ++i) if (p[2][i * s[2]]) { char* q[] = {p[0] + i * s[0], p[1] + i * s[1]}; un_run(op, lt_, q, s, 1); } });
@@ -399,7 +431,7 @@ static V reduce(int op, const V& x0, const V& axis, int want, bool keep, const V
     Nd& a = nd(x); auto red = axes_of(axis, a.nd()); Dims rs, ks, os; int64_t cnt = 1;
     for (int i = 0; i < a.nd(); ++i) { if (red[i]) { cnt *= a.shape[i]; ks.push_back(1); if (keep) rs.push_back(1); } else { ks.push_back(a.shape[i]); rs.push_back(a.shape[i]); } }
     V r = make(rs, t, a.isz); Nd& o = nd(r); { Dims c = cstrides(ks, a.isz); for (int i = 0; i < a.nd(); ++i) os.push_back(red[i] ? 0 : c[i]); }
-    bool noid = op == MAX_ || op == MIN_ || op == FMAX_ || op == FMIN_; bool has = initial.set() && !initial.none(); V mask = where.set() && !where.none() ? as_type(arr(where), B1) : V();
+    bool noid = op == MAX_ || op == MIN_ || op == FMAX_ || op == FMIN_; bool has = initial.set() && !initial.none(); V mask = mask_of(where); if (mask.set() && !can_stretch(nd(mask).shape, a.shape)) { if (with_mask(a.shape, mask, V()) != a.shape) raise(E_ValueError, "non-broadcastable operand with shape " + shape_s(a.shape) + " doesn't match the broadcast shape " + shape_s(with_mask(a.shape, mask, V()))); }
     if (noid && !has) { if (!cnt && o.size()) raise(E_ValueError, std::string("zero-size array to reduction operation ") + BNAME[op] + " which has no identity"); if (mask.set()) raise(E_ValueError, std::string("reduction operation '") + BNAME[op] + "' does not have an identity, so to use a where mask one has to specify 'initial'"); }
     if (noid && !has) { if (a.size()) walk(ks, {a.data, o.data}, {a.st, os}, [&](char** p, const int64_t* s, int64_t n) { for (int64_t i = 0; i < n; ++i) { if (t == OB) *(V*)(p[1] + i * s[1]) = *(V*)(p[0] + i * s[0]); else std::memcpy(p[1] + i * s[1], p[0] + i * s[0], a.isz); } }); }
     else { V id = has ? initial : op == MUL_ || op == LAND_ || op == AND_ ? V::Int(op == AND_ ? -1 : 1) : V::Int(0); if (op == AND_ && !has && is_u(t)) id = pos(build(V::Int(0), t).set() ? load(nd(unary(INV_, build(V::Int(0), t), V(), V(), -1)).data, t, a.isz) : id); if (t == B1) id = V::Bool(truth(id)); V z = build(id, t, a.isz); Nd tmp; tmp.dt = t; tmp.isz = a.isz; tmp.data = nd(z).data; tmp.shape = o.shape; tmp.st = Dims(o.shape.size(), 0); assign(o, tmp); }
@@ -465,7 +497,9 @@ static V matmul(const V& x0, const V& y0) {
 
 // ---- indexing ----
 static V reshape(const V& x, Dims s) {
-    Nd& a = nd(x); int64_t n = a.size(), k = 1, hole = -1; Dims ask = s; for (size_t i = 0; i < s.size(); ++i) if (s[i] < 0) { if (hole >= 0) raise(E_ValueError, "can only specify one unknown dimension"); hole = (int64_t)i; } else k *= s[i];
+    Nd& a = nd(x); int64_t n = a.size(), k = 1, hole = -1; Dims ask = s; for (size_t i = 0; i < s.size(); ++i) if (s[i] < 0) { if (hole >= 0) raise(E_ValueError, "can only specify one unknown dimension"); hole = (int64_t)i; } else if (k && s[i] && k > INT64_MAX / s[i]) k = INT64_MAX; else k *= s[i];
+    for (auto x : s) if (!x) k = 0;
+    few_dims(s.size());
     if (hole >= 0) { if (!k || n % k) raise(E_ValueError, "cannot reshape array of size " + std::to_string(n) + " into shape " + shape_s(ask)); s[hole] = n / k; } else if (k != n) raise(E_ValueError, "cannot reshape array of size " + std::to_string(n) + " into shape " + shape_s(ask));
     if (contig(a)) return view_of(x, a.data, s, cstrides(s, a.isz));
     Dims os, ot; for (int i = 0; i < a.nd(); ++i) if (a.shape[i] != 1) { os.push_back(a.shape[i]); ot.push_back(a.st[i]); }       // a view is possible when the strides allow it
@@ -588,14 +622,17 @@ V mod_nd() {
     def(m, "convert", FN { return convert(a[0], (int)integer(a[1]), (int)integer(a[2])); });
     def(m, "reshape", FN { return reshape(a[0], dims_of(a[1])); });
     def(m, "set_shape", FN { V r = reshape(a[0], dims_of(a[1])); if (nd(r).mem.b != nd(a[0]).mem.b) raise(E_AttributeError, "Incompatible shape for in-place modification. Use `.reshape()` to make a copy with the desired shape."); nd(a[0]).shape = nd(r).shape; nd(a[0]).st = nd(r).st; return V::Nil(); });
-    def(m, "view", FN { return view_of(a[0], nd(a[0]).data + integer(a[3]), dims_of(a[1]), dims_of(a[2])); });
-    def(m, "retype", FN { Nd& n = nd(a[0]); int t = (int)integer(a[1]), z = (int)integer(a[2]); Dims s = n.shape, st = n.st; if (z != n.isz) { if (s.empty() || st.back() != n.isz) raise(E_ValueError, "To change to a dtype of a different size, the last axis must be contiguous"); if (s.back() * n.isz % z) raise(E_ValueError, "When changing to a larger dtype, its size must be a divisor of the total size in bytes of the last axis of the array."); s.back() = s.back() * n.isz / z; st.back() = z; } V r = view_of(a[0], n.data, s, st); nd(r).dt = t; nd(r).isz = z; return r; });
+    def(m, "view", FN {
+        Nd& n = nd(a[0]); Dims s = dims_of(a[1]), st = dims_of(a[2]); int64_t at = integer(a[3]);
+        if (!inside(n, at, s, st, n.isz)) raise(E_ValueError, "strides is incompatible with shape of requested array and size of buffer");
+        return view_of(a[0], n.data + at, s, st); });
+    def(m, "retype", FN { Nd& n = nd(a[0]); int t = (int)integer(a[1]), z = (int)integer(a[2]); Dims s = n.shape, st = n.st; if ((t == OB) != (n.dt == OB)) raise(E_TypeError, "Cannot change data-type for array of references."); if (z <= 0) raise(E_ValueError, "itemsize cannot be zero in type"); if (z != n.isz) { if (s.empty() || st.back() != n.isz) raise(E_ValueError, "To change to a dtype of a different size, the last axis must be contiguous"); if (s.back() * n.isz % z) raise(E_ValueError, "When changing to a larger dtype, its size must be a divisor of the total size in bytes of the last axis of the array."); s.back() = s.back() * n.isz / z; st.back() = z; } V r = view_of(a[0], n.data, s, st); nd(r).dt = t; nd(r).isz = z; return r; });
     def(m, "broadcast", FN { std::vector<const Nd*> v; auto k = to_vec(a[0]); for (auto& x : k) v.push_back(&nd(x)); return dims_v(broadcast(v)); });
     def(m, "stretch", FN { Dims s = dims_of(a[1]); Nd& n = nd(a[0]); if (!can_stretch(n.shape, s)) raise(E_ValueError, "operands could not be broadcast together with remapped shapes [original->remapped]: " + shape_s(n.shape) + "  and requested shape " + shape_s(s)); V r = view_of(a[0], n.data, s, stretch(n, s)); nd(r).write = false; return r; });
     def(m, "transpose", FN { Nd& n = nd(a[0]); Dims o = dims_of(a[1]), s, t; std::vector<bool> seen(n.nd()); if ((int)o.size() != n.nd()) raise(E_ValueError, "axes don't match array"); for (auto x : o) { int k = norm_axis(x, n.nd()); if (seen[k]) raise(E_ValueError, "repeated axis in transpose"); seen[k] = true; s.push_back(n.shape[k]); t.push_back(n.st[k]); } return view_of(a[0], n.data, s, t); });
     def(m, "bytes", FN { V c = contig(nd(a[0])) ? a[0] : convert(a[0], nd(a[0]).dt, nd(a[0]).isz); return bytes(std::string(nd(c).data, nd(c).size() * nd(c).isz)); });
-    def(m, "frombytes", FN { std::string s = data(a[0]); int t = (int)integer(a[1]), z = (int)integer(a[2]); V r = make({(int64_t)s.size() / z}, t, z); std::memcpy(nd(r).data, s.data(), s.size() / z * z); return r; });
-    def(m, "swap", FN { V r = convert(a[0], nd(a[0]).dt, nd(a[0]).isz); Nd& n = nd(r); for (int64_t i = 0; i < n.size(); ++i) std::reverse(n.data + i * n.isz, n.data + (i + 1) * n.isz); return r; });
+    def(m, "frombytes", FN { std::string s = data(a[0]); int t = (int)integer(a[1]), z = (int)integer(a[2]); if (t == OB) raise(E_ValueError, "cannot create an OBJECT array from memory buffer"); if (z <= 0) raise(E_ValueError, "itemsize cannot be zero in type"); V r = make({(int64_t)s.size() / z}, t, z); std::memcpy(nd(r).data, s.data(), s.size() / z * z); return r; });
+    def(m, "swap", FN { V r = convert(a[0], nd(a[0]).dt, nd(a[0]).isz); Nd& n = nd(r); int64_t z = n.dt == US ? 4 : n.dt == SS ? 1 : n.isz; if (n.dt == OB) raise(E_TypeError, "byteswap of object arrays is not supported"); for (int64_t i = 0; i < n.size() * n.isz / z; ++i) std::reverse(n.data + i * z, n.data + (i + 1) * z); return r; });
     def(m, "binary", FN { return binary((int)integer(a[0]), a[1], a[2], a[3], a[4], DT(5)); });
     def(m, "unary", FN { return unary((int)integer(a[0]), a[1], a[2], a[3], DT(4)); });
     def(m, "reduce", FN { return reduce((int)integer(a[0]), a[1], a[2], DT(3), truth(a[4]), a[5], a[6]); });

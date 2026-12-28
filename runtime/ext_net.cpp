@@ -28,7 +28,7 @@ static V addr_out(Addr& a) {
 static int lookup(const std::string& host, bool nohost, const std::string& serv, bool noserv, addrinfo h, addrinfo** r) { Unlocked u; return getaddrinfo(nohost ? nullptr : host.c_str(), noserv ? nullptr : serv.c_str(), &h, r); }
 static bool addr_in(int fam, const V& v, Addr& a, int& err) {
     auto t = to_vec(v); if (t.size() < 2) raise(E_TypeError, "address must be a pair (host, port)"); int64_t port = integer(t[1]); if (port < 0 || port > 65535) raise(E_OverflowError, "port must be 0-65535.");
-    std::string host = data(t[0]); if (host.find('\0') != std::string::npos) raise(E_ValueError, "host name must not contain null character");
+    std::string host = data(t[0]); if (host.find('\0') != std::string::npos) raise(E_TypeError, "host name must not contain null character");
     addrinfo h{}, *r = nullptr; h.ai_family = fam; h.ai_flags = host.empty() ? AI_PASSIVE : 0; h.ai_socktype = SOCK_DGRAM;
     if (host == "<broadcast>") host = "255.255.255.255";
     if ((err = lookup(host, host.empty(), "0", false, h, &r))) return false;
@@ -93,7 +93,7 @@ V mod_net() {
     def(m, "gai_strerror", FN { return str(gai_strerrorA((int)integer(a[0]))); });
     def(m, "getnameinfo", FN { Addr x; int ge; if (!addr_in(AF_UNSPEC, a[0], x, ge)) return V::Int(ge); char h[1025], s[32]; int fl = (int)integer(a[1]), e; { Unlocked u; e = getnameinfo(x.p(), x.n, h, sizeof h, s, sizeof s, fl); } if (e) return V::Int(e); return tuple({str(h), str(s)}); });
     def(m, "gethostname", FN { char b[1025] = {0}; if (gethostname(b, 1024)) os_error(sock_err()); return str(b); });
-    def(m, "pton", FN { char b[16]; int f = (int)integer(a[0]); if (inet_pton(f, data(a[1]).c_str(), b) != 1) return V::Nil(); return bytes(std::string(b, f == AF_INET ? 4 : 16)); });
+    def(m, "pton", FN { char b[16]; int f = (int)integer(a[0]); if (inet_pton(f, text(a[1]).c_str(), b) != 1) return V::Nil(); return bytes(std::string(b, f == AF_INET ? 4 : 16)); });
     def(m, "ntop", FN { char b[64]; int f = (int)integer(a[0]); std::string d = data(a[1]); if (d.size() != (f == AF_INET ? 4u : 16u)) raise(E_ValueError, "invalid length of packed IP address string"); inet_ntop(f, d.data(), b, sizeof b); return str(b); });
     def(m, "poll", FN {                                                 // ([(fd, want_read, want_write)], timeout) -> [(fd, readable, writable)]
         std::vector<pollfd> p; for (auto& e : to_vec(a[0])) { auto t = to_vec(e); pollfd x{}; x.fd = fd_of(t[0]); x.events = (truth(t[1]) ? POLLIN : 0) | (truth(t[2]) ? POLLOUT : 0); p.push_back(x); }

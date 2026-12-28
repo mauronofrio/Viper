@@ -80,7 +80,7 @@ static int on_compare(void* f, int n, const void* a, int m, const void* b) { try
 V mod_sqlite() {
     load_library(); V m = new_module("_sqlite", {});
     def(m, "version", str(q_libversion()));
-    def(m, "open", FN { sqlite3* d = nullptr; int r = q_open_v2(data(a[0]).c_str(), &d, (int)integer(a[1]), nullptr); if (r) { V e = tuple({V::Int(d ? q_extended_errcode(d) : r), str(d ? q_errmsg(d) : q_errstr(r))}); q_close_v2(d); return e; } q_extended_result_codes(d, 1); q_busy_timeout(d, (int)integer(a[2])); return handle<sqlite3*>(d, [](sqlite3* x) { q_close_v2(x); }); });
+    def(m, "open", FN { sqlite3* d = nullptr; int r = q_open_v2(text(a[0], "embedded null byte").c_str(), &d, (int)integer(a[1]), nullptr); if (r) { V e = tuple({V::Int(d ? q_extended_errcode(d) : r), str(d ? q_errmsg(d) : q_errstr(r))}); q_close_v2(d); return e; } q_extended_result_codes(d, 1); q_busy_timeout(d, (int)integer(a[2])); return handle<sqlite3*>(d, [](sqlite3* x) { q_close_v2(x); }); });
     def(m, "close", FN { sqlite3*& d = db(a[0]); q_close_v2(d); d = nullptr; return V::Nil(); });
     def(m, "error", FN { sqlite3* d = db(a[0]); return tuple({V::Int(q_extended_errcode(d)), str(q_errmsg(d))}); });
     def(m, "errstr", FN { return str(q_errstr((int)integer(a[0]))); });
@@ -100,11 +100,11 @@ V mod_sqlite() {
         return tuple(std::move(r)); });
     def(m, "raw", FN { auto s = st(a[0]); std::vector<V> r; for (int i = 0, n = q_column_count(s); i < n; ++i) if (q_column_type(s, i) == 5) r.push_back(V::Nil()); else { auto p = q_column_blob(s, i); r.push_back(blob(p, q_column_bytes(s, i))); } return list(std::move(r)); });
     def(m, "changes", FN { return V::Int(q_changes(db(a[0]))); }); def(m, "total_changes", FN { return V::Int(q_total_changes(db(a[0]))); }); def(m, "last_rowid", FN { return V::Int(q_last_insert_rowid(db(a[0]))); });
-    def(m, "autocommit", FN { return V::Bool(q_get_autocommit(db(a[0]))); }); def(m, "interrupt", FN { q_interrupt(db(a[0])); return V::Nil(); }); def(m, "complete", FN { return V::Bool(q_complete(data(a[0]).c_str())); });
+    def(m, "autocommit", FN { return V::Bool(q_get_autocommit(db(a[0]))); }); def(m, "interrupt", FN { q_interrupt(db(a[0])); return V::Nil(); }); def(m, "complete", FN { return V::Bool(q_complete(text(a[0]).c_str())); });
     def(m, "limit", FN { return V::Int(q_limit(db(a[0]), (int)integer(a[1]), (int)integer(a[2]))); });
-    def(m, "function", FN { int fl = 1 | (truth(a[3]) ? 0x800 : 0); std::string n = data(a[1]); if (a[4].none()) return V::Int(q_create_function_v2(db(a[0]), n.c_str(), (int)integer(a[2]), fl, nullptr, nullptr, nullptr, nullptr, nullptr)); auto f = new V(a[4]); bool agg = truth(a[5]); return V::Int(q_create_function_v2(db(a[0]), n.c_str(), (int)integer(a[2]), fl, f, agg ? nullptr : on_call, agg ? on_step : nullptr, agg ? on_final : nullptr, drop)); });
-    def(m, "collation", FN { if (a[2].none()) return V::Int(q_create_collation_v2(db(a[0]), data(a[1]).c_str(), 1, nullptr, nullptr, nullptr)); return V::Int(q_create_collation_v2(db(a[0]), data(a[1]).c_str(), 1, new V(a[2]), on_compare, drop)); });
-    def(m, "backup_init", FN { auto b = q_backup_init(db(a[0]), data(a[1]).c_str(), db(a[2]), data(a[3]).c_str()); if (!b) return V::Nil(); return handle<sqlite3_backup*>(b, [](sqlite3_backup* x) { q_backup_finish(x); }); });
+    def(m, "function", FN { int fl = 1 | (truth(a[3]) ? 0x800 : 0); std::string n = text(a[1]); if (a[4].none()) return V::Int(q_create_function_v2(db(a[0]), n.c_str(), (int)integer(a[2]), fl, nullptr, nullptr, nullptr, nullptr, nullptr)); auto f = new V(a[4]); bool agg = truth(a[5]); return V::Int(q_create_function_v2(db(a[0]), n.c_str(), (int)integer(a[2]), fl, f, agg ? nullptr : on_call, agg ? on_step : nullptr, agg ? on_final : nullptr, drop)); });
+    def(m, "collation", FN { if (a[2].none()) return V::Int(q_create_collation_v2(db(a[0]), text(a[1]).c_str(), 1, nullptr, nullptr, nullptr)); return V::Int(q_create_collation_v2(db(a[0]), text(a[1]).c_str(), 1, new V(a[2]), on_compare, drop)); });
+    def(m, "backup_init", FN { auto b = q_backup_init(db(a[0]), text(a[1]).c_str(), db(a[2]), text(a[3]).c_str()); if (!b) return V::Nil(); return handle<sqlite3_backup*>(b, [](sqlite3_backup* x) { q_backup_finish(x); }); });
     def(m, "backup_step", FN { auto b = get<sqlite3_backup*>(a[0]); int r = q_backup_step(b, (int)integer(a[1])); return tuple({V::Int(r), V::Int(q_backup_remaining(b)), V::Int(q_backup_pagecount(b))}); });
     def(m, "backup_finish", FN { auto& b = get<sqlite3_backup*>(a[0]); int r = q_backup_finish(b); b = nullptr; return V::Int(r); });
     return m;

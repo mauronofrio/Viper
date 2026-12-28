@@ -273,6 +273,7 @@ class _SSLContext:
     def load_verify_locations(self, cafile=None, capath=None, cadata=None):
         if cafile is None and capath is None and cadata is None:
             raise TypeError("cafile, capath and cadata cannot be all omitted")
+        _paths(cafile, capath)
         if cafile is not None and not _os.path.exists(cafile):
             raise FileNotFoundError(2, "No such file or directory")
         if cafile is not None or capath is not None:
@@ -285,6 +286,7 @@ class _SSLContext:
                                else "not enough data: cadata does not contain a certificate")
 
     def load_cert_chain(self, certfile, keyfile=None, password=None):
+        _paths(certfile, keyfile)
         for f in (certfile, keyfile):
             if f is not None and not _os.path.exists(f):
                 raise FileNotFoundError(2, "No such file or directory")
@@ -309,6 +311,8 @@ class _SSLSocket:
 
     def __init__(self, context, sock, server_side, server_hostname):
         if server_hostname is not None:
+            if ("\0" if isinstance(server_hostname, str) else b"\0") in server_hostname:
+                raise TypeError(f"argument must be encoded string without null bytes, not {type(server_hostname).__name__}")
             if isinstance(server_hostname, bytes):
                 server_hostname = server_hostname.decode("ascii")
             if not server_hostname or server_hostname.startswith("."):
@@ -370,6 +374,12 @@ def enum_crls(store_name): return []
 def get_default_verify_paths(): return _tls.default_paths()
 
 
+def _paths(*names):
+    for f in names:
+        if f is not None and "\0" in _os.fsdecode(f):
+            raise ValueError("embedded null byte")
+
+
 def txt2obj(txt, name=False):
     r = _tls.find_object(txt, name)
     if r is None:
@@ -384,6 +394,11 @@ def nid2obj(nid):
     return r
 
 
-def RAND_bytes(n): return _tls.random(n)
+def RAND_bytes(n):
+    if n < 0:
+        raise ValueError("num must be positive")
+    return _tls.random(n)
+
+
 def RAND_status(): return True
 def RAND_add(string, entropy): pass
