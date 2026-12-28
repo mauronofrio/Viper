@@ -42,7 +42,7 @@ class HASHXOF(HASH):
 
     def digest(self, length, /):
         if length < 0:
-            raise ValueError("value must be positive")
+            raise SystemError("Negative size passed to PyBytes_FromStringAndSize")
         if length >= 1 << 29:
             raise ValueError("length is too large")
         return _hash.digest(self._h, length)
@@ -52,11 +52,11 @@ class HASHXOF(HASH):
 
 def new(name, data=b"", *, usedforsecurity=True, **kwargs):
     if not isinstance(name, str):
-        raise TypeError(f"name must be a string, not {type(name).__name__}")
+        raise TypeError("name must be a string")
     if name in ("blake2b", "blake2s"):
         return (blake2b if name == "blake2b" else blake2s)(data, **kwargs)
     if kwargs:
-        raise TypeError(f"openssl_{name}() got an unexpected keyword argument '{next(iter(kwargs))}'")
+        raise TypeError(f"new() got an unexpected keyword argument '{next(iter(kwargs))}'")
     n = name if name in _SIZES else name.lower().replace("-", "_") if name.lower().startswith(("sha3", "shake")) else name.lower().replace("-", "")
     sizes = _SIZES.get(n)
     if sizes is None:

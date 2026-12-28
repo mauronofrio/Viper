@@ -632,6 +632,13 @@ class Parser:
             if self.take("="):
                 value = self.yield_expr() if self.ops[self.i] == "yield" else self.expressions()
             return self.at(AnnAssign(n, ann, value, int(isinstance(n, Name) and self.ops[i] != "(")), i)
+        if isinstance(n, Name) and n.id in ("print", "exec") and self.i == i + 1 and (op is None or op in _STARTS):
+            try:
+                self.expressions()
+            except SyntaxError:
+                self.i = i + 1
+            else:
+                self.fail(f"Missing parentheses in call to '{n.id}'. Did you mean {n.id}(...)?", i)
         return self.at(Expr(n), i)
 
     def store(self, n, first, alone=False):
@@ -691,6 +698,8 @@ class Parser:
 
     def import_stmt(self):
         names = []
+        if self.ops[self.i] in (NEWLINE, ";"):
+            self.fail("Expected one or more names after 'import'")
         while True:
             i = self.i
             name = self.dotted()
@@ -714,6 +723,8 @@ class Parser:
         i = self.i
         if self.take("*"):
             return ImportFrom(module, [self.at(alias("*", None), i)], level)
+        if self.ops[i] in (NEWLINE, ";"):
+            self.fail("Expected one or more names after 'import'")
         paren, names = self.take("("), []
         while True:
             i = self.i
@@ -1317,6 +1328,8 @@ class Parser:
         while self.ops[self.i] != ")":
             i = self.i
             if self.take("*"):
+                if keywords and keywords[-1].arg is None:
+                    self.fail("iterable argument unpacking follows keyword argument unpacking", i)
                 args.append(self.at(Starred(self.expression(), Load()), i))
             elif self.take("**"):
                 keywords.append(self.at(keyword(None, self.expression()), i))

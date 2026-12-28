@@ -553,6 +553,7 @@ void merge_dict(const V& d, const V& src);
 
 // ---------- generators ----------
 struct Inner { const V& v; V* exc; };              // a value on its way out of an inner iterator
+[[noreturn]] void throw_here(const V& e);         // as raise: what is being handled becomes its context
 [[noreturn]] void throw_in(const V& e);            // e: exception instance or class
 struct GenCo {
     struct promise_type {
@@ -569,7 +570,7 @@ struct GenCo {
             bool await_ready() noexcept { return false; }
             void await_suspend(std::coroutine_handle<>) noexcept {}
             V await_resume() {
-                if (p->thrown.set()) { V e = std::move(p->thrown); p->thrown = V(); throw_in(e); }
+                if (p->thrown.set()) { V e = std::move(p->thrown); p->thrown = V(); throw_here(e); }
                 V s = p->sent; p->sent = V::Nil(); return s;
             }
         };

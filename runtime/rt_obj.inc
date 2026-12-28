@@ -803,6 +803,7 @@ std::vector<V> unpack_star(const V& v, int b, int a) {
 }
 
 // ---------- generators ----------
+void throw_here(const V& e0) { V e = e0.is(K_CLASS) ? callv(e0) : e0; if (cur_exc.t == OBJ) throw_exc(e); throw PyExc(e); }      // only what the generator itself is handling
 void throw_in(const V& e) { throw PyExc(e.is(K_CLASS) ? callv(e) : e); }
 struct GenObj : IterObj {
     GenCo g; int kind, fn; bool started = false, done = false, running = false, awaitable, awaited = false; V result = V::Nil(), exc; const char* name;

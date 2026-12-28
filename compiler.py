@@ -478,6 +478,17 @@ REPLACED = {    # modules whose source only works with the interpreter's own imp
 }
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
     "html": [("import re as _re\n", "import re as _re\nfrom _accel import escape as _escape\n"), ('    s = s.replace("&", "&amp;")', '    if type(s) is str:\n        return _escape(s, 1 if quote else 0)\n    s = s.replace("&", "&amp;")')],
+    "pickle": [("        self.current_frame = io.BytesIO(self.file_read(frame_size))\n", "        frame = self.file_read(frame_size)\n        if len(frame) < frame_size:\n            raise UnpicklingError(\"pickle data was truncated\")\n        self.current_frame = io.BytesIO(frame)\n"),
+               ("    def find_class(self, module, name):\n        # Subclasses", "    def _exactly(self, n):\n        d = self._unframer.read(n)\n        if len(d) < n:\n            raise UnpicklingError(\"pickle data was truncated\")\n        return d\n\n"
+                "    def _line(self):\n        d = self._unframer.readline()\n        if len(d) < 2 or d[-1] != 10:\n            raise UnpicklingError(\"pickle data was truncated\")\n        return d\n\n    def find_class(self, module, name):\n        # Subclasses"),
+               ("        self.read = self._unframer.read\n", "        self.read = self._exactly\n"), ("        self.readline = self._unframer.readline\n", "        self.readline = self._line\n"),
+               ("        read = self.read\n        dispatch = self.dispatch\n", "        read = self._unframer.read\n        dispatch = self.dispatch\n"),
+               ("                    raise EOFError\n                assert isinstance(key, bytes_types)\n                dispatch[key[0]](self)\n",
+                "                    raise EOFError(\"Ran out of input\")\n                f = dispatch.get(key[0])\n                if f is None:\n                    raise UnpicklingError(f\"invalid load key, '{key.decode() if 32 <= key[0] < 127 else '\\\\x%02x' % key[0]}'.\")\n                f(self)\n"),
+               ("        except _Stop as stopinst:\n            return stopinst.value\n", "        except _Stop as stopinst:\n            return stopinst.value\n        except IndexError as e:\n            if len(self.stack) > 2 or str(e) not in (\"pop from empty list\", \"list index out of range\"):\n                raise\n"
+                "            raise UnpicklingError(\"unexpected MARK found\" if self.metastack else \"unpickling stack underflow\") from None\n"),
+               ("        items = self.stack\n        self.stack = self.metastack.pop()\n", "        items = self.stack\n        if not self.metastack:\n            raise UnpicklingError(\"could not find MARK\")\n        self.stack = self.metastack.pop()\n"),
+               ("            return getattr(sys.modules[module], name)\n\n    def load_reduce", "            try:\n                return getattr(sys.modules[module], name)\n            except AttributeError:\n                raise AttributeError(f\"Can't get attribute {name!r} on {sys.modules[module]!r}\") from None\n\n    def load_reduce")],
     "markupsafe._native": [(re.compile(r"(?s)^def _escape_inner\(.*"), "import _accel\n\n\ndef _escape_inner(s, /): return _accel.escape(s, 2)\n")],
     "collections": [(re.compile(r"    namespace = \{\n        '_tuple_new'.*?        __new__\.__defaults__ = defaults\n", re.S), """    __new__ = _nt_new(typename, field_names, defaults)
     __new__.__doc__ = f'Create new instance of {typename}({arg_list})'

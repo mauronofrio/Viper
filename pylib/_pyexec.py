@@ -70,6 +70,32 @@ def _error(msg, n, unit):
     raise SyntaxError(msg, (unit.filename, getattr(n, "lineno", 1), getattr(n, "col_offset", 0) + 1, unit.line(n), getattr(n, "end_lineno", None), (getattr(n, "end_col_offset", None) or 0) + 1))
 
 
+def _check_flow(nodes, loop, unit):
+    """break and continue outside loops, cases after one that takes everything."""
+    for n in nodes:
+        t = type(n).__name__
+        if t == "Break" or t == "Continue":
+            if not loop:
+                _error("'break' outside loop" if t == "Break" else "'continue' not properly in loop", n, unit)
+        elif t in ("For", "AsyncFor", "While"):
+            _check_flow(n.body, True, unit)
+            _check_flow(n.orelse, loop, unit)
+        elif t in ("FunctionDef", "AsyncFunctionDef", "ClassDef"):
+            _check_flow(n.body, False, unit)
+        elif t == "Match":
+            for c in n.cases:
+                p = c.pattern
+                if c is not n.cases[-1] and c.guard is None and isinstance(p, _ast.MatchAs) and p.pattern is None:
+                    _error((f"name capture {p.name!r}" if p.name else "wildcard") + " makes remaining patterns unreachable", p, unit)
+                _check_flow(c.body, loop, unit)
+        elif t in ("If", "With", "AsyncWith", "Try", "TryStar"):
+            _check_flow(n.body, loop, unit)
+            _check_flow(getattr(n, "orelse", ()), loop, unit)
+            for h in getattr(n, "handlers", ()):
+                _check_flow(h.body, loop, unit)
+            _check_flow(getattr(n, "finalbody", ()), loop, unit)
+
+
 class _Names:
     """First pass: the scopes, and what each name is in them."""
 
@@ -79,6 +105,8 @@ class _Names:
     def run(self, tree):
         top = _Scope("module", None, "<module>", tree)
         self.of[id(tree)] = top
+        if isinstance(tree.body, list):
+            _check_flow(tree.body, False, self.unit)
         for x in tree.body if isinstance(tree.body, list) else [tree.body]:
             self.visit(x, top)
         for scope, name in self.uses:
@@ -986,7 +1014,7 @@ class _Unit:
     # ---- functions ----
     def x_Lambda(self, n, s):
         c = self.names.of[id(n)]
-        v = self.expr(n.body, c)
+        v = self.value(n.body, c) if c.is_gen else self.expr(n.body, c)
         return self.function(n, s, c, "<lambda>", lambda fr: v(fr), None)
 
     def function(self, n, s, c, name, run, doc):
@@ -1517,16 +1545,16 @@ class _Unit:
         def f(fr):
             v = subject(fr)
             for p, guard, body in cases:
-                if p(fr, v) and (guard is None or guard(fr)):
+                if _match_case(p, fr, v) and (guard is None or guard(fr)):
                     return body(fr)
         return f
 
     def pattern(self, p, s):
-        """f(frame, value) -> whether it matches."""
+        """f((frame, captures), value) -> whether it matches; see _match_case."""
         t = type(p).__name__
         if t == "MatchValue":
             x = self.expr(p.value, s)
-            return lambda fr, v: v == x(fr)
+            return lambda fr, v: v == x(fr[0])
         if t == "MatchSingleton":
             k = p.value
             return lambda fr, v: v is k
@@ -1537,16 +1565,18 @@ class _Unit:
                 if inner and not inner(fr, v):
                     return False
                 if put:
-                    put(fr, v)
+                    fr[1].append((put, v))
                 return True
             return f
         if t == "MatchOr":
             parts = [self.pattern(x, s) for x in p.patterns]
 
             def f(fr, v):
+                n = len(fr[1])
                 for x in parts:
                     if x(fr, v):
                         return True
+                    del fr[1][n:]
                 return False
             return f
         if t == "MatchSequence":
@@ -1569,7 +1599,7 @@ class _Unit:
                     if not before[i](fr, v[i]):
                         return False
                 if rest:
-                    rest(fr, [v[i] for i in range(len(before), k - len(after))])
+                    fr[1].append((rest, [v[i] for i in range(len(before), k - len(after))]))
                 for i in range(len(after)):
                     if not after[i](fr, v[k - len(after) + i]):
                         return False
@@ -1587,13 +1617,13 @@ class _Unit:
                         return False
                 seen = []
                 for k, x in parts:
-                    k = k(fr)
+                    k = k(fr[0])
                     y = v.get(k, _UNSET)
                     if y is _UNSET or not x(fr, y):
                         return False
                     seen.append(k)
                 if rest:
-                    rest(fr, {k: v[k] for k in v if k not in seen})
+                    fr[1].append((rest, {k: v[k] for k in v if k not in seen}))
                 return True
             return f
         if t == "MatchClass":
@@ -1601,19 +1631,20 @@ class _Unit:
             named = [(k, self.pattern(x, s)) for k, x in zip(p.kwd_attrs, p.kwd_patterns)]
 
             def f(fr, v):
-                c = cls(fr)
+                c = cls(fr[0])
                 if not isinstance(c, type):
                     raise TypeError("called match pattern must be a class")
                 if not isinstance(v, c):
                     return False
                 if parts:
-                    if c in _SELF:
+                    names = getattr(c, "__match_args__", None)
+                    if names is None and issubclass(c, _SELF):
                         if len(parts) > 1:
                             raise TypeError(f"{c.__name__}() accepts 1 positional sub-pattern ({len(parts)} given)")
                         if not parts[0](fr, v):
                             return False
                     else:
-                        names = getattr(c, "__match_args__", ())
+                        names = names or ()
                         if len(names) < len(parts):
                             raise TypeError(f"{c.__name__}() accepts {len(names)} positional sub-pattern{'s' if len(names) != 1 else ''} ({len(parts)} given)")
                         for i in range(len(parts)):
@@ -2005,9 +2036,19 @@ class _Unit:
         def f(fr):
             v = yield from subject(fr)
             for p, guard, body in cases:
-                if p(fr, v) and (guard is None or (yield from guard(fr))):
+                if _match_case(p, fr, v) and (guard is None or (yield from guard(fr))):
                     return (yield from body(fr))
         return f
+
+
+def _match_case(p, fr, v):
+    """The names of a pattern are bound only once all of it matches."""
+    found = []
+    if not p((fr, found), v):
+        return False
+    for put, x in found:
+        put(fr, x)
+    return True
 
 
 def _clone_comp(n, names):
