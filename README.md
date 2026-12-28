@@ -98,3 +98,8 @@ python test_suite.py                       # old static engine
 `compiler.py` turns the AST into C++, `runtime/` holds the C++ runtime, `pylib/` the rewritten modules, `build.py`
 runs the compiler (`VIPER_JOBS`: parallel jobs, `VIPER_CACHE`: cache folder, `VIPER_CXXFLAGS`: extra compiler options). `core.py` is the original typed engine,
 still available with `--static` ([reference](docs/static-engine.md)).
+
+## License
+
+**AGPL v3**. If you use Viper in a network service or distribute it, you must release your source code.  
+Commercial licenses for proprietary use available upon request — contact **mauronofrio** (GitHub).
