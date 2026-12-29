@@ -2304,9 +2304,9 @@ class Compiler:
             return name
         return s.qual + (".<locals>." if s.kind == "function" else ".") + name
 
-    def fn_id(self, name):
+    def fn_id(self, name, line=1):
         """The number of a function in tracebacks, as a C++ expression."""
-        self.functions.append(name)
+        self.functions.append((name, line))
         return f"fn_ + {len(self.functions) - 1}"
 
     def function(self, s, name, params, body):
@@ -2314,7 +2314,7 @@ class Compiler:
         old, old_scope = self.f, self.scope
         s.qual = self.qualname({"lambda": "<lambda>", "genexpr": "<genexpr>"}.get(name, name))
         self.f, self.scope = Fn(s), s
-        self.f.fn = self.fn_id(s.qual)
+        self.f.fn = self.fn_id(s.qual, min([s.node.lineno] + [d.lineno for d in getattr(s.node, "decorator_list", ())]))
         cells = [self.cell_ref(d, x) for d, x in s.free]
         if s.is_gen:
             for i, c in enumerate(cells):
@@ -3083,7 +3083,7 @@ class Compiler:
                "using namespace vp; using namespace vpu;",
                "static const V Nil_ = V::Nil(), True_ = V::Bool(true), False_ = V::Bool(false), Undef_;",
                f"static const int file_ = add_file({cstr(m.path.name)}) << 20;"]
-        out.append(f"static const int fn_ = add_functions({{{', '.join(map(cstr, self.functions))}}});")
+        out.append(f"static const int fn_ = add_functions({{{', '.join(cstr(x) for x, _ in self.functions)}}}, {{{', '.join(str(x) for _, x in self.functions)}}});")
         out += [f"static const int {v} = intern({cstr(k)});" for k, v in self.name_ids.items()]
         out += [f"static V {v};" for v in self.consts.values()]
         out += [f"static V b_{b};" for b in sorted(self.builtins_used)]

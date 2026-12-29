@@ -116,7 +116,12 @@ class _Star:
         if self.rest is None:
             return None
         if self.group:
-            found, self.rest = self.rest.split(typ)
+            pair, name = self.rest.split(typ), type(self.rest).__name__
+            if type(pair) is not tuple:
+                raise TypeError(f"{name}.split must return a tuple, not {type(pair).__name__}")
+            if len(pair) < 2:
+                raise TypeError(f"{name}.split must return a 2-tuple, got tuple of size {len(pair)}")
+            found, self.rest = pair[:2]
             return found
         if isinstance(self.rest, typ):
             self.rest = None

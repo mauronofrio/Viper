@@ -1,5 +1,5 @@
 // Operators, comparison, indexing, text formatting.
-static std::string to_bytes(const V& v);
+static std::string to_bytes(const V& v, const char* what = "bytes");
 static const char* OPSYM[] = {"+", "-", "*", "/", "//", "%", "** or pow()", "<<", ">>", "&", "|", "^", "@"};
 static const char* OPN[] = {"add", "sub", "mul", "truediv", "floordiv", "mod", "pow", "lshift", "rshift", "and", "or", "xor", "matmul"};
 static Big ipow(Big b, uint64_t e) { Big r = big_i(1); while (e) { if (e & 1) r = bmul(r, b); e >>= 1; if (e) b = bmul(b, b); } return r; }
@@ -198,7 +198,8 @@ void iop(Op op, V& a, const V& b) {
 }
 V neg(const V& a) { if (a.is(K_CPLX)) return cplx_neg(a); if (a.t == INT && a.i != INT64_MIN) return V::Int(-a.i); if (a.t == FLOAT) return V::Flt(-a.f); if (is_int(a)) return from_big(bneg(to_big(a))); V r; if (user_dunder(a, "__neg__", r)) return r; if (&uw(a) != &a) return neg(uw(a)); raise(E_TypeError, "bad operand type for unary -: '" + tname(a) + "'"); }
 V pos(const V& a) { if (a.is(K_CPLX)) return a; if (a.t == BOOL) return V::Int(a.b); if (is_num(a)) return a; V r; if (user_dunder(a, "__pos__", r)) return r; if (&uw(a) != &a) return pos(uw(a)); raise(E_TypeError, "bad operand type for unary +: '" + tname(a) + "'"); }
-V invert(const V& a) { if (a.t == INT || a.t == BOOL) return V::Int(~small(a)); if (is_int(a)) return from_big(badd(bneg(to_big(a)), big_i(-1))); V r; if (user_dunder(a, "__invert__", r)) return r; if (&uw(a) != &a) return invert(uw(a)); raise(E_TypeError, "bad operand type for unary ~: '" + tname(a) + "'"); }
+static bool warn_(const char* cat, const std::string& text);
+V invert(const V& a) { if (a.t == BOOL) warn_("DeprecationWarning", "Bitwise inversion '~' on bool is deprecated and will be removed in Python 3.16. This returns the bitwise inversion of the underlying int object and is usually not what you expect from negating a bool. Use the 'not' operator for boolean negation or ~int(x) if you really want the bitwise inversion of the underlying int."); if (a.t == INT || a.t == BOOL) return V::Int(~small(a)); if (is_int(a)) return from_big(badd(bneg(to_big(a)), big_i(-1))); V r; if (user_dunder(a, "__invert__", r)) return r; if (&uw(a) != &a) return invert(uw(a)); raise(E_TypeError, "bad operand type for unary ~: '" + tname(a) + "'"); }
 
 static bool cmp_ok(Cmp op, int c) { switch (op) { case LT: return c < 0; case LE: return c <= 0; case EQ: return c == 0; case NE: return c != 0; case GT: return c > 0; default: return c >= 0; } }
 template <class C> static V seq_cmp(Cmp op, const C& a, const C& b) {
@@ -320,9 +321,10 @@ V getitem_slow(const V& c, const V& k0) {
     }
     if (is_seqk(c) || c.is(K_RANGE)) {
         auto tn = [&] { return c.is(K_STR) ? std::string("string") : c.is(K_RANGE) ? std::string("range object") : tname(c); };
-        if (!is_int(k) && !k.is(K_INST)) raise(E_TypeError, (c.is(K_STR) ? "string indices must be integers, not '" + tname(k) + "'" : c.is(K_BYTES) ? "byte indices must be integers or slices, not " + tname(k) : tname(c) + " indices must be integers or slices, not " + tname(k)));
+        if (!is_int(k) && !k.is(K_INST)) raise(E_TypeError, (c.is(K_STR) ? "string indices must be integers, not '" + tname(k) + "'" : c.is(K_BYTES) ? std::string(c.as<BytesObj>()->mut ? "bytearray" : "byte") + " indices must be integers or slices, not " + tname(k) : tname(c) + " indices must be integers or slices, not " + tname(k)));
         if (c.is(K_RANGE) && c.as<RangeObj>()->n < 0) { V x = as_int(k), N = c.as<RangeObj>()->N; if (lt(x, V::Int(0))) x = add(x, N); if (lt(x, V::Int(0)) || ge(x, N)) raise(E_IndexError, "range object index out of range"); return r_at(c.as<RangeObj>(), x); }
-        int64_t i = item_of(k), n = len(c); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, c.is(K_BYTES) ? "index out of range" : tn() + " index out of range");
+        if (c.is(K_RANGE) && as_int(k).is(K_BIG)) raise(E_IndexError, "range object index out of range");
+        int64_t i = item_of(k), n = len(c); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, c.is(K_BYTES) && !c.as<BytesObj>()->mut ? "index out of range" : tn() + " index out of range");
         switch (c.kind()) {
             case K_LIST: return L(c)[i]; case K_TUPLE: return T(c)[i]; case K_BYTES: return V::Int((unsigned char)c.as<BytesObj>()->s[i]); case K_RANGE: return r_at(c.as<RangeObj>(), V::Int(i));
             default: { auto s = c.as<StrObj>(); if (s->ascii()) return chr_v((unsigned char)s->s[i]); size_t p = s->off(i); return chr_v(get_u8(s->s, p)); }
@@ -337,7 +339,7 @@ void setitem_slow(const V& c, const V& k0, const V& v) {
     if (c.is(K_LIST)) {
         auto& l = L(c);
         if (k.is(K_SLICE)) {
-            std::vector<V> src = to_vec(v); int64_t a, st, n; slice_of(k.as<SliceObj>(), l, a, st, n);
+            int64_t a, st, n; slice_of(k.as<SliceObj>(), l, a, st, n); std::vector<V> src; try { src = to_vec(v); } catch (PyExc& e) { if (not_iterable(e, v)) raise(E_TypeError, "must assign iterable to extended slice"); throw; } slice_of(k.as<SliceObj>(), l, a, st, n);
             if (st == 1) { std::vector<V> old(l.begin() + a, l.begin() + a + n); l.erase(l.begin() + a, l.begin() + a + n); l.insert(l.begin() + a, src.begin(), src.end()); return; }
             if ((int64_t)src.size() != n) raise(E_ValueError, "attempt to assign sequence of size " + std::to_string(src.size()) + " to extended slice of size " + std::to_string(n));
             for (int64_t i = 0; i < n; ++i) l[a + i * st] = src[i];
@@ -347,16 +349,25 @@ void setitem_slow(const V& c, const V& k0, const V& v) {
         int64_t i = item_of(k), n = (int64_t)l.size(); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "list assignment index out of range"); V old = std::move(l[i]); l[i] = v; return;
     }
     if (c.is(K_MEM)) return mem_set(c, k, v); if (c.is(K_DEQUE)) return deque_set(c, k, v);
-    if (c.is(K_BYTES) && c.as<BytesObj>()->mut && k.is(K_SLICE)) { int64_t a, st, n; slice_of(k.as<SliceObj>(), c.as<BytesObj>()->s, a, st, n); if (st == 1 && uw(v).is(K_BYTES)) { std::string x = uw(v).as<BytesObj>()->s; if ((int64_t)x.size() != n) c.as<BytesObj>()->resizing(); c.as<BytesObj>()->s.replace(a, n, x); return; } if (st != 1 && uw(v).is(K_BYTES)) { std::string z = uw(v).as<BytesObj>()->s; if ((int64_t)z.size() != n) raise(E_ValueError, "attempt to assign bytes of size " + std::to_string(z.size()) + " to extended slice of size " + std::to_string(n)); auto& s = c.as<BytesObj>()->s; for (int64_t i = 0; i < n; ++i) s[a + i * st] = z[i]; return; } std::vector<V> x = to_vec(v); if (st != 1 && (int64_t)x.size() != n) raise(E_ValueError, "attempt to assign bytes of size " + std::to_string(x.size()) + " to extended slice of size " + std::to_string(n)); if (st != 1) { std::string z = to_bytes(list(x)); auto& s = c.as<BytesObj>()->s; for (int64_t i = 0; i < n; ++i) s[a + i * st] = z[i]; return; } V t = list(to_vec(c)); setitem(t, k, list(x)); c.as<BytesObj>()->s = to_bytes(t); return; }
-    if (c.is(K_BYTES) && c.as<BytesObj>()->mut) { auto& s = c.as<BytesObj>()->s; int64_t i = item_of(k); char x = byte_of(v); int64_t n = (int64_t)s.size(); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "bytearray index out of range"); s[i] = x; return; }
+    if (c.is(K_BYTES) && c.as<BytesObj>()->mut && k.is(K_SLICE)) {
+        static int ix = intern("__index__"), in = intern("__int__"), fl = intern("__float__"); const V& u = uw(v); std::string x; auto o = c.as<BytesObj>(); int64_t a, st, n;
+        if (u.is(K_BYTES)) x = u.as<BytesObj>()->s; else { if (is_num(u) || u.is(K_CPLX) || u.is(K_STR) || (v.is(K_INST) && (class_lookup(v, ix) || class_lookup(v, in) || class_lookup(v, fl)))) raise(E_TypeError, "can assign only bytes, buffers, or iterables of ints in range(0, 256)"); x = to_bytes(v, "byte"); }
+        slice_of(k.as<SliceObj>(), o->s, a, st, n);
+        if (st == 1) { if ((int64_t)x.size() != n) o->resizing(); o->s.replace(a, n, x); return; }
+        if (x.empty()) return delitem(c, k);          // as CPython does: nothing in place of some items removes them
+        if ((int64_t)x.size() != n) raise(E_ValueError, "attempt to assign bytes of size " + std::to_string(x.size()) + " to extended slice of size " + std::to_string(n));
+        for (int64_t i = 0; i < n; ++i) o->s[a + i * st] = x[i]; return;
+    }
+    if (c.is(K_BYTES) && c.as<BytesObj>()->mut) { auto& s = c.as<BytesObj>()->s; if (!is_int(k) && !k.is(K_INST)) raise(E_TypeError, "bytearray indices must be integers or slices, not " + tname(k)); int64_t i = item_of(k); char x = byte_of(v); int64_t n = (int64_t)s.size(); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "bytearray index out of range"); s[i] = x; return; }
     raise(E_TypeError, "'" + tname(c) + "' object does not support item assignment");
 }
+static void index_type(const V& c, const V& k0) { static int ix = intern("__index__"); if (!is_int(uw(k0)) && !(k0.is(K_INST) && class_lookup(k0, ix))) raise(E_TypeError, tname(c) + " indices must be integers or slices, not " + tname(k0)); }
 void delitem(const V& c, const V& k0) {
     if (c.is(K_MEM)) raise(E_TypeError, c.as<MemObj>()->ro ? "cannot modify read-only memory" : "cannot delete memory");
     if (c.is(K_BYTES) && c.as<BytesObj>()->mut) {
         auto& s = c.as<BytesObj>()->s;
         if (k0.is(K_SLICE)) { int64_t a, st, n; slice_of(k0.as<SliceObj>(), s, a, st, n); if (n <= 0) return; c.as<BytesObj>()->resizing(); if (st < 0) { a += (n - 1) * st; st = -st; } if (st == 1) { s.erase(a, n); return; } size_t w = a; for (int64_t i = a, j = 0; i < (int64_t)s.size(); ++i) if (j < n && i == a + j * st) ++j; else s[w++] = s[i]; s.resize(w); return; }
-        int64_t i = item_of(k0), n = (int64_t)s.size(); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "bytearray index out of range"); c.as<BytesObj>()->resizing(); s.erase(i, 1); return;
+        index_type(c, k0); int64_t i = item_of(k0), n = (int64_t)s.size(); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "bytearray index out of range"); c.as<BytesObj>()->resizing(); s.erase(i, 1); return;
     }
     if (has_class(c)) { static int id = intern("__delitem__"); const V* f = class_lookup(c, id); if (f) { call_unbound(*f, c, k0); return; } const V& p = uw(c); if (&p != &c) { delitem(p, k0); return; } }
     if (c.is(K_DICT)) { if (!c.as<DictObj>()->erase(k0)) raise_key(k0); return; }
@@ -364,7 +375,7 @@ void delitem(const V& c, const V& k0) {
     if (c.is(K_LIST)) {
         auto& l = L(c);
         if (k0.is(K_SLICE)) { int64_t a, st, n; slice_of(k0.as<SliceObj>(), l, a, st, n); if (n <= 0) return; if (st < 0) { a += (n - 1) * st; st = -st; } if (st == 1) { auto gone = cut(l, a, n); return; } std::vector<V> keep, gone; int64_t nx = a, j = 0; for (int64_t i = 0; i < (int64_t)l.size(); ++i) if (j < n && i == nx) { gone.push_back(l[i]); nx += st; ++j; } else keep.push_back(l[i]); l.swap(keep); return; }
-        int64_t i = item_of(k0), n = (int64_t)l.size(); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "list assignment index out of range"); V old = cut1(l, i); return;
+        index_type(c, k0); int64_t i = item_of(k0), n = (int64_t)l.size(); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "list assignment index out of range"); V old = cut1(l, i); return;
     }
     raise(E_TypeError, "'" + tname(c) + "' object doesn't support item deletion");
 }
@@ -372,7 +383,7 @@ bool contains(const V& c, const V& x) {
     if (c.is(K_MEM)) return contains(mem_values(c), x);
     switch (c.kind()) {
         case K_STR: if (!uw(x).is(K_STR)) raise(E_TypeError, "'in <string>' requires string as left operand, not " + tname(x)); return S(c).find(S(uw(x))) != std::string::npos;
-        case K_BYTES: { const V& y = uw(x); if (y.is(K_BYTES)) return c.as<BytesObj>()->s.find(y.as<BytesObj>()->s) != std::string::npos; static int ix = intern("__index__"); if (!is_int(y) && !(x.is(K_INST) && class_lookup(x, ix))) raise(E_TypeError, "a bytes-like object is required, not '" + tname(x) + "'"); char b = byte_of(x); return c.as<BytesObj>()->s.find(b) != std::string::npos; }
+        case K_BYTES: { const V& y = uw(x); if (y.is(K_BYTES)) return c.as<BytesObj>()->s.find(y.as<BytesObj>()->s) != std::string::npos; static int ix = intern("__index__"); if (!is_int(y) && !(x.is(K_INST) && class_lookup(x, ix))) raise(E_TypeError, "a bytes-like object is required, not '" + tname(x) + "'"); V bn; try { bn = as_int(x); } catch (PyExc&) { raise(E_TypeError, "a bytes-like object is required, not '" + tname(x) + "'"); } char b = byte_of(bn); return c.as<BytesObj>()->s.find(b) != std::string::npos; }
         case K_LIST: { for (size_t i = 0; i < L(c).size(); ++i) { V y = L(c)[i]; if (is_same(y, x) || eq(y, x)) return true; } return false; }
         case K_TUPLE: for (auto& y : T(c)) if (is_same(y, x) || eq(y, x)) return true; return false;
         case K_DICT: return c.as<DictObj>()->get(x) != nullptr; case K_SET: return c.as<SetObj>()->has(x);
@@ -423,6 +434,7 @@ std::string repr(const V& v) {
     }
 }
 static std::string exc_str(const V& v);
+static bool not_iterable(const PyExc& e, const V& v) { return exc_match(e.v, E_TypeError) && exc_str(e.v) == "'" + tname(v) + "' object is not iterable"; }      // the value itself, not something its iterator does
 std::string to_str(const V& v) {
     if (v.is(K_STR)) return S(v);
     if (v.is(K_INST)) {
@@ -444,6 +456,7 @@ std::string format(const V& v0, const std::string& spec) {
     if (spec.empty()) return to_str(v0);
     const V& v = uw(v0); static int sid = intern("__str__"); bool as_str = v0.is(K_INST) && (&v == &v0);
     if (as_str) { (void)sid; raise(E_TypeError, "unsupported format string passed to " + tname(v0) + ".__format__"); }
+    if (!is_num(v) && !v.is(K_STR) && !v.is(K_CPLX)) raise(E_TypeError, "unsupported format string passed to " + tname(v0) + ".__format__");
     auto u = cps(spec); size_t p = 0; uint32_t fill = ' '; char al = 0, sign = '-', sep = 0, ty = 0; bool alt = false, zero = false, filled = false, coerce = false, signs = false; int64_t width = 0; int prec = -1;
     auto isal = [](uint32_t c) { return c == '<' || c == '>' || c == '^' || c == '='; };
     if (u.size() > 1 && isal(u[1])) { fill = u[0]; filled = true; al = (char)u[1]; p = 2; } else if (!u.empty() && isal(u[0])) { al = (char)u[0]; p = 1; }
@@ -532,7 +545,7 @@ static V pct_format(const std::string& f, const V& args, bool by) {
         int64_t pad = w - u8len(b); if (pad > INT64_MAX / 32) raise(E_MemoryError); if (pad > 0) { if (left) b += std::string(pad, ' '); else if (zero) b.insert(b[0] == '-' || b[0] == '+' ? 1 : 0, pad, '0'); else b.insert(0, pad, ' '); }
         o += b;
     }
-    static int gi = intern("__getitem__"); const V& ua = uw(args); bool map = !args.is(K_TUPLE) && (ua.is(K_DICT) || ua.is(K_LIST) || ua.is(K_RANGE) || (ua.is(K_BYTES) && !by) || (args.is(K_INST) && class_lookup(args, gi)));
+    static int gi = intern("__getitem__"); const V& ua = uw(args); bool map = !args.is(K_TUPLE) && (ua.is(K_DICT) || ua.is(K_LIST) || ua.is(K_RANGE) || args.is(K_MEM) || (ua.is(K_BYTES) && !by) || (args.is(K_INST) && class_lookup(args, gi)));
     if (!mapped && !map && ai < (args.is(K_TUPLE) ? T(args).size() : 1)) raise(E_TypeError, by ? "not all arguments converted during bytes formatting" : "not all arguments converted during string formatting");
     return str(o);
 }

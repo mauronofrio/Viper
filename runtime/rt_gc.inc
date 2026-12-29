@@ -53,10 +53,10 @@ static int64_t collect(bool all = true) {
             for (auto o : dead) { if (!(o->state & 4)) continue; auto r = weaks().equal_range(o); if (r.first == r.second) continue;
                 for (auto i = r.first; i != r.second; ++i) { auto w = i->second; w->target = nullptr; --weak_n; if (w->cb.set() && !w->cb.none() && !(w->state & GC_HELD)) cbs.push_back({w->cb, w->owner ? V(w->owner) : V::Nil()}); }
                 weaks().erase(o); }
-            for (auto& c : cbs) { ran = true; try { callv(c.first, c.second); } catch (PyExc&) { tb_on = false; } }
+            for (auto& c : cbs) { ran = true; try { callv(c.first, c.second); } catch (PyExc& e) { unraisable(caught(e, 0), c.first); } }
         }
         for (auto o : dead) if (o->kind == K_INST && !(o->state & GC_FINAL)) if (const V* f = static_cast<InstObj*>(o)->c()->core().del) {
-            o->state |= GC_FINAL; ran = true; V g = *f, self(o); try { call_unbound(g, self); } catch (PyExc&) { tb_on = false; }
+            o->state |= GC_FINAL; ran = true; V g = *f, self(o); try { call_unbound(g, self); } catch (PyExc& e) { unraisable(caught(e, 0), g); }
         }
         std::vector<Obj*> still; std::vector<CellBox*> boxes2;
         if (ran) { std::vector<Obj*> d; std::vector<CellBox*> c; find(d, c, depth); for (auto o : d) if (o->state & GC_HELD) still.push_back(o); for (auto b : c) if (b->held) boxes2.push_back(b); }      // some may be in use again

@@ -32,11 +32,11 @@ static int64_t mem_len(const V& v) { auto m = mem_open(v); if (!m->flat && m->di
 static V mem_list(MemObj* m, size_t dim, int64_t& at) { std::vector<V> r; int64_t k = m->flat ? m->n : m->dims[dim]; r.reserve((size_t)k); for (int64_t i = 0; i < k; ++i) r.push_back(m->flat || dim + 1 == m->dims.size() ? mem_value(m->fmt, m->item(at++)) : mem_list(m, dim + 1, at)); return list(std::move(r)); }
 static V mem_values(const V& v) { auto m = mem_open(v); int64_t at = 0; if (!m->flat && m->dims.empty()) return mem_value(m->fmt, m->item(0)); return mem_list(m, 0, at); }
 static int64_t mem_place(MemObj* m, const V& k) {               // number of the item that an index or a tuple of indexes names
-    if (m->flat) { int64_t i = index_of(k.is(K_TUPLE) && T(k).size() == 1 ? T(k)[0] : k); if (i < 0) i += m->n; if (i < 0 || i >= m->n) raise(E_IndexError, "index out of bounds on dimension 1"); return i; }
+    if (m->flat) { if (k.is(K_TUPLE) && T(k).size() > 1) raise(E_TypeError, "cannot index 1-dimension view with " + std::to_string(T(k).size()) + "-element tuple"); int64_t i = item_of(k.is(K_TUPLE) && T(k).size() == 1 ? T(k)[0] : k); if (i < 0) i += m->n; if (i < 0 || i >= m->n) raise(E_IndexError, "index out of bounds on dimension 1"); return i; }
     if (!k.is(K_TUPLE)) { if (m->dims.empty()) raise(E_TypeError, "invalid indexing of 0-dim memory"); raise(E_NotImplementedError, "multi-dimensional sub-views are not implemented"); }
     auto& t = T(k); for (auto& x : t) if (!is_int(x) && !is_int(uw(x))) { bool slices = true; for (auto& y : t) slices &= y.is(K_SLICE); if (slices) raise(E_NotImplementedError, "multi-dimensional slicing is not implemented"); raise(E_TypeError, "memoryview: invalid slice key"); }
     if (t.size() < m->dims.size()) raise(E_NotImplementedError, "sub-views are not implemented"); if (t.size() > m->dims.size()) raise(E_TypeError, "cannot index " + std::to_string(m->dims.size()) + "-dimension view with " + std::to_string(t.size()) + "-element tuple");
-    int64_t at = 0; for (size_t d = 0; d < t.size(); ++d) { int64_t i = index_of(t[d]), n = m->dims[d]; if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "index out of bounds on dimension " + std::to_string(d + 1)); at = at * n + i; } return at;
+    int64_t at = 0; for (size_t d = 0; d < t.size(); ++d) { int64_t i = item_of(t[d]), n = m->dims[d]; if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "index out of bounds on dimension " + std::to_string(d + 1)); at = at * n + i; } return at;
 }
 static void mem_key(const V& k) { static int ix = intern("__index__"); if (!is_int(k) && !k.is(K_SLICE) && !k.is(K_TUPLE) && !is_int(uw(k)) && !(k.is(K_INST) && class_lookup(k, ix))) raise(E_TypeError, "memoryview: invalid slice key"); }
 static V mem_get(const V& c, const V& k) {
@@ -81,7 +81,7 @@ static V mem_new(const Args& a0) {
     auto r = new MemObj(b, 0, len(b), 1, !b.as<BytesObj>()->mut); if (given.o != b.o) r->owner = given; return V(r);
 }
 static V mem_cast(const Args& a) {
-    a.need(2, 3, "cast"); auto m = mem_open(a[0]); if (!a[1].is(K_STR)) raise(E_TypeError, "cast() argument 'format' must be str, not " + tname(a[1])); V shape = a.opt(2, "shape"); if (shape.set() && !shape.is(K_LIST) && !shape.is(K_TUPLE)) raise(E_TypeError, "shape must be a list or a tuple");
+    V fm = a.opt(1, "format"); if (!fm.set()) raise(E_TypeError, "cast() missing required argument 'format' (pos 1)"); if (!uw(fm).is(K_STR)) raise(E_TypeError, "cast() argument 'format' must be str, not " + tname_none(fm)); auto m = mem_open(a[0]); V shape = a.opt(2, "shape"); if (shape.set() && !shape.is(K_LIST) && !shape.is(K_TUPLE)) raise(E_TypeError, "shape must be a list or a tuple");
     if (m->n > 1 && m->step != m->size1) raise(E_TypeError, "memoryview: casts are restricted to C-contiguous views"); if (shape.set() && !m->flat && !(m->dims.size() == 1)) raise(E_TypeError, "memoryview: cast must be 1D -> ND or ND -> 1D"); if (!m->flat) for (auto x : m->dims) if (!x) raise(E_TypeError, "memoryview: cannot cast view with zeros in shape or strides");
     std::string f = S(a[1]); bool at = f.size() == 2 && f[0] == '@'; if (at) f = f.substr(1); int64_t size = f.size() == 1 && f != "u" && f != "w" ? mem_size(f[0]) : 0; if (f == "e") size = 0; if (!size) raise(E_ValueError, "memoryview: destination format must be a native single character format prefixed with an optional '@'");
     auto bytewise = [](char c) { return c == 'B' || c == 'b' || c == 'c'; }; if (!bytewise(m->fmt) && !bytewise(f[0])) raise(E_TypeError, "memoryview: cannot cast between two non-byte formats"); int64_t total = m->n * m->size1; if (total % size) raise(E_TypeError, "memoryview: length is not a multiple of itemsize");
@@ -93,12 +93,12 @@ static V mem_cast(const Args& a) {
     return out;
 }
 static void init_mem() {
-    reg(K_MEM, "tobytes", FN { a[0].is(K_MEM); V o = a.opt(1, "order"); if (o.set() && !o.none()) { std::string s = S(o); if (s != "C" && s != "F" && s != "A") raise(E_ValueError, "order must be 'C', 'F' or 'A'"); auto m = mem_open(a[0]); if (s == "F" && !m->flat && m->dims.size() > 1) { std::string t = m->copy(), r; auto& d = m->dims; std::vector<int64_t> at(d.size()); for (int64_t i = 0; i < m->n; ++i) { int64_t p = 0; for (size_t k = 0; k < d.size(); ++k) p = p * d[k] + at[k]; r.append(t, p * m->size1, m->size1); for (size_t k = 0; k < d.size() && ++at[k] == d[k]; ++k) at[k] = 0; } return bytes(r); } } return bytes(mem_open(a[0])->copy()); });
-    reg(K_MEM, "tolist", FN { a.need(1, 1, "tolist"); return mem_values(a[0]); });
-    reg(K_MEM, "hex", FN { static int id = intern("hex"); V f = getattr(mem_snap(a[0]), id); return call(f, Args{a.a + 1, a.n - 1, a.kw}); });
-    reg(K_MEM, "release", FN { a[0].as<MemObj>()->release(); return V::Nil(); }); reg(K_MEM, "__enter__", FN { mem_open(a[0]); return a[0]; }); reg(K_MEM, "__exit__", FN { a[0].as<MemObj>()->release(); return V::Nil(); });
-    reg(K_MEM, "toreadonly", FN { auto m = mem_open(a[0]); return V(new MemObj(*m, m->off, m->n, m->step, true)); });
-    reg(K_MEM, "cast", FN { return mem_cast(a); });
+    reg(K_MEM, "tobytes", FN { args_kw(a, 0, 1, "tobytes"); a[0].is(K_MEM); V o = a.opt(1, "order"); if (o.set() && !o.none()) { if (!uw(o).is(K_STR)) raise(E_TypeError, "tobytes() argument 'order' must be str or None, not " + tname(o)); std::string s = S(uw(o)); if (s != "C" && s != "F" && s != "A") raise(E_ValueError, "order must be 'C', 'F' or 'A'"); auto m = mem_open(a[0]); if (s == "F" && !m->flat && m->dims.size() > 1) { std::string t = m->copy(), r; auto& d = m->dims; std::vector<int64_t> at(d.size()); for (int64_t i = 0; i < m->n; ++i) { int64_t p = 0; for (size_t k = 0; k < d.size(); ++k) p = p * d[k] + at[k]; r.append(t, p * m->size1, m->size1); for (size_t k = 0; k < d.size() && ++at[k] == d[k]; ++k) at[k] = 0; } return bytes(r); } } return bytes(mem_open(a[0])->copy()); });
+    reg(K_MEM, "tolist", FN { args_none(a, "tolist"); return mem_values(a[0]); });
+    reg(K_MEM, "hex", FN { args_kw(a, 0, 2, "hex"); static int id = intern("hex"); V f = getattr(mem_snap(a[0]), id); return call(f, Args{a.a + 1, a.n - 1, a.kw}); });
+    reg(K_MEM, "release", FN { args_none(a, "release"); a[0].as<MemObj>()->release(); return V::Nil(); }); reg(K_MEM, "__enter__", FN { args_none(a, "__enter__"); mem_open(a[0]); return a[0]; }); reg(K_MEM, "__exit__", FN { a[0].as<MemObj>()->release(); return V::Nil(); });
+    reg(K_MEM, "toreadonly", FN { args_none(a, "toreadonly"); auto m = mem_open(a[0]); return V(new MemObj(*m, m->off, m->n, m->step, true)); });
+    reg(K_MEM, "cast", FN { args_kw(a, 0, 2, "cast"); return mem_cast(a); });
 }
 
 // ---------- codecs ----------
@@ -148,7 +148,7 @@ static std::string enc_key(const std::string& n) { std::string s; for (char c : 
 static const Charmap* charmap(const std::string& key) { auto lo = std::lower_bound(std::begin(CHARMAP_NAMES), std::end(CHARMAP_NAMES), key, [](const CharmapName& a, const std::string& k) { return k.compare(a.name) > 0; }); return lo != std::end(CHARMAP_NAMES) && key == lo->name ? &CHARMAPS[lo->index] : nullptr; }
 // Canonical names of the native encodings; "" if `n` is not one of them.
 static std::string enc_native(const std::string& k) {
-    static const std::unordered_map<std::string, std::string> M = {{"", "utf-8"}, {"unicodeescape", "unicode-escape"}, {"rawunicodeescape", "raw-unicode-escape"}, {"utf8", "utf-8"}, {"u8", "utf-8"}, {"utf", "utf-8"}, {"cp65001", "utf-8"}, {"ascii", "ascii"}, {"usascii", "ascii"}, {"us", "ascii"}, {"646", "ascii"}, {"ansix3.41968", "ascii"}, {"iso646us", "ascii"}, {"latin1", "latin-1"}, {"latin", "latin-1"}, {"l1", "latin-1"}, {"iso88591", "latin-1"}, {"88591", "latin-1"}, {"8859", "latin-1"}, {"cp819", "latin-1"}, {"utf8sig", "utf-8-sig"},
+    static const std::unordered_map<std::string, std::string> M = {{"unicodeescape", "unicode-escape"}, {"rawunicodeescape", "raw-unicode-escape"}, {"utf8", "utf-8"}, {"u8", "utf-8"}, {"utf", "utf-8"}, {"cp65001", "utf-8"}, {"ascii", "ascii"}, {"usascii", "ascii"}, {"us", "ascii"}, {"646", "ascii"}, {"ansix3.41968", "ascii"}, {"iso646us", "ascii"}, {"latin1", "latin-1"}, {"latin", "latin-1"}, {"l1", "latin-1"}, {"iso88591", "latin-1"}, {"88591", "latin-1"}, {"8859", "latin-1"}, {"cp819", "latin-1"}, {"utf8sig", "utf-8-sig"},
         {"utf16", "utf-16"}, {"u16", "utf-16"}, {"utf16le", "utf-16-le"}, {"utf16be", "utf-16-be"}, {"unicodelittleunmarked", "utf-16-le"}, {"unicodebigunmarked", "utf-16-be"}, {"utf32", "utf-32"}, {"u32", "utf-32"}, {"utf32le", "utf-32-le"}, {"utf32be", "utf-32-be"}};
     auto i = M.find(k); return i == M.end() ? "" : i->second;
 }
@@ -242,7 +242,8 @@ static V codec_encode(const V& v, const std::string& enc, const std::string& er)
     }
     return bytes(out);
 }
-static std::string enc_arg(const Args& a, int i) { V e = a.opt(i, "encoding"); return !e.set() || e.none() ? "utf-8" : S(e); }
+static const std::string& str_arg(const V& x, const char* fn, int i);
+static std::string enc_arg(const Args& a, int i) { V e = a.opt(i, "encoding"); return !e.set() || e.none() ? "utf-8" : S(uw(e)); }
 static std::string err_arg(const Args& a, int i) { V e = a.opt(i, "errors"); return !e.set() || e.none() ? "strict" : S(e); }
 static std::string enc_canon(const std::string& e) {                   // as codecs.lookup(e).name; "" if unknown
     std::string k = enc_key(e), n = enc_native(k); if (n == "latin-1") return "iso8859-1"; if (!n.empty()) return n; if (auto m = charmap(k)) return m->name; auto h = find_hook(k); return h ? h->name : "";

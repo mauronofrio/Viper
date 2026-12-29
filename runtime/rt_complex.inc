@@ -17,7 +17,7 @@ static Cx cpow(const Cx& a, const Cx& b) {
     if (b.im == 0 && b.re == std::floor(b.re) && std::fabs(b.re) <= 100) { long n = (long)b.re; if (n < 0 && a.re == 0 && a.im == 0) raise(E_ZeroDivisionError, "0.0 to a negative or complex power"); r = n > 0 ? cpowu(a, n) : cdiv({1, 0}, cpowu(a, -n)); }
     else if (b.re == 0 && b.im == 0) r = {1, 0};
     else if (a.re == 0 && a.im == 0) { if (b.im != 0 || b.re < 0) raise(E_ZeroDivisionError, "0.0 to a negative or complex power"); r = {0, 0}; }
-    else { double v = cm::hypot(a.re, a.im), l = cm::pow(v, b.re), at = cm::atan2(a.im, a.re), ph = at * b.re; if (b.im != 0) { l *= cm::exp(-at * b.im); ph += b.im * cm::log(v); } r = {l * cm::cos(ph), l * cm::sin(ph)}; }
+    else { double v = cm::hypot(a.re, a.im), l = cm::pow(v, b.re), at = cm::atan2(a.im, a.re), ph = at * b.re; if (b.im != 0) { l *= cm::exp(-at * b.im); ph += b.im * cm::log(v); } if (std::isinf(ph)) raise(E_ZeroDivisionError, "0.0 to a negative or complex power"); r = {l * cm::cos(ph), l * cm::sin(ph)}; }
     if (std::isinf(r.re) || std::isinf(r.im)) raise(E_OverflowError, "complex exponentiation"); return r;
 }
 static V cplx_op(Op op, const V& a, const V& b) {       // unset: not a complex operation

@@ -309,7 +309,7 @@ void tb_add(int fn);
 struct PyExc { V v; int line; explicit PyExc(const V& x) : v(x), line(cur_line) { tb_start(x, false); } PyExc(const V& x, int l) : v(x), line(l) { tb_start(x, true); } };
 const V& caught(const PyExc& e, int fn);           // the exception, now that function fn has caught it
 V traceback_of(const V& e);                        // e.__traceback__
-int add_functions(std::initializer_list<const char*> names);   // index of the first one
+int add_functions(std::initializer_list<const char*> names, std::initializer_list<int> lines);   // index of the first one; lines: where each begins
 #define VP_EXC(X) \
     X(BaseException, "") X(Exception, BaseException) X(SystemExit, BaseException) \
     X(KeyboardInterrupt, BaseException) X(GeneratorExit, BaseException) \
@@ -396,7 +396,7 @@ void lock_yield();
 void run_signals(); bool signals_pending(); bool main_waits(); void wait_seconds(double s);
 inline void tick() { if (__builtin_expect(lock_wanted.load(std::memory_order_relaxed), 0)) lock_yield(); }
 struct Unlocked {                                  // no V may be created, copied or destroyed while one is alive
-    bool on; int line; int64_t depth; ExcBase* top; Frame* frame; V exc;
+    bool on; int line; int64_t depth; ExcBase* top; Frame* frame; V exc; void* gen;
     Unlocked(); ~Unlocked();                       // keeps errno and GetLastError()
 };
 struct Locked { explicit Locked(int64_t depth); ~Locked(); };   // native code calling back: takes the lock on any thread

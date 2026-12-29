@@ -118,3 +118,17 @@ class Dir:
 print([n for n in dir(Dir()) if n[0] != "_"], "__annotations__" in dir(Dir()))
 print([pickle._loads(pickle._dumps(("", ""), p)) for p in range(6)])
 print(list.__new__.__reduce__(), pickle.loads(pickle.dumps(complex.__new__))(complex, 1))
+
+
+# the name of a class is not what its body calls __name__
+class Named:
+    __name__ = "for the instances"
+    def __init__(self): pass
+class Named2(Named):
+    @property
+    def __name__(self): return "computed"
+class Meta(type):
+    @property
+    def __name__(cls): return "from the metaclass"
+class Named3(metaclass=Meta): __qualname__ = "other"
+print(Named.__name__, Named().__name__, Named2.__name__, Named2().__name__, Named3.__name__, Named3.__qualname__)

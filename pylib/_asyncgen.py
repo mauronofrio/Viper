@@ -9,8 +9,10 @@ import _viper
 
 
 class async_generator:
+    __slots__ = ("_g", "ag_running", "_closed", "_hooked", "_finalizer", "__weakref__")
+
     def __init__(self, g, name):
-        self._g, self.__name__, self.__qualname__ = g, name, name
+        self._g = g
         self.ag_running = self._closed = self._hooked = False
         self._finalizer = None
 
@@ -31,9 +33,16 @@ class async_generator:
         self._start()
         return async_generator_asend(self, value)
 
-    def athrow(self, typ, val=None, tb=None, /):
+    def athrow(self, typ, *rest):
+        if rest:
+            if len(rest) > 2:
+                raise TypeError(f"athrow expected at most 3 arguments, got {len(rest) + 1}")
+            _viper.warn("DeprecationWarning", "the (type, exc, tb) signature of athrow() is deprecated, use the single-arg signature instead.")
+            val = rest[0]
+            if val is not None:
+                typ = val if isinstance(val, BaseException) else typ(val)
         self._start()
-        return async_generator_athrow(self, typ if val is None else val if isinstance(val, BaseException) else typ(val))
+        return async_generator_athrow(self, typ)
 
     def aclose(self):
         self._start()
@@ -45,6 +54,15 @@ class async_generator:
             f(self)
 
     @property
+    def __name__(self): return self._g.__name__
+
+    @__name__.setter
+    def __name__(self, x): self._g.__name__ = x
+
+    @__name__.deleter
+    def __name__(self): del self._g.__name__
+
+    @property
     def ag_frame(self): return None if self._closed else self._g.gi_frame
 
     @property
@@ -54,13 +72,18 @@ class async_generator:
     def ag_suspended(self): return not self._closed and not self.ag_running and self._g.gi_suspended
 
     @property
-    def ag_await(self): return None
+    def ag_await(self): return self._g.gi_yieldfrom
 
     def __class_getitem__(cls, x): return cls
-    def __repr__(self): return f"<async_generator object {self.__name__} at 0x{id(self):016X}>"
+    def __repr__(self): return f"<async_generator object {self.__qualname__} at 0x{id(self):016X}>"
+
+
+def _set_qualname(self, x): self._g.__qualname__ = x
+def _del_qualname(self): del self._g.__qualname__
 
 
 async_generator.__module__ = "builtins"
+_viper.class_put(async_generator, "__qualname__", property(lambda self: self._g.__qualname__, _set_qualname, _del_qualname))      # in the class body it would be the name of the class
 
 
 class _Step:

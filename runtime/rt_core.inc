@@ -266,11 +266,13 @@ static double num(const V& v) {
 static V as_int(const V& v0, const char* what = nullptr) {               // operator.index()
     const V& v = uw(v0); if (v.t == INT || v.is(K_BIG)) return v; if (v.t == BOOL) return V::Int(v.b);
     V r; if (v.is(K_INST) && user_dunder(v, "__index__", r)) { if (!is_int(uw(r))) raise(E_TypeError, "__index__ returned non-int (type " + tname(r) + ")"); return as_int(r); }
-    raise(E_TypeError, what ? std::string(what) : "'" + tname(v) + "' object cannot be interpreted as an integer");
+    raise(E_TypeError, what ? std::string(what) : "'" + tname(v0) + "' object cannot be interpreted as an integer");
 }
 [[noreturn]] static void too_large() { raise(E_OverflowError, "Python int too large to convert to C ssize_t"); }
 static int64_t index_of(const V& v0, const char* what = nullptr) { if (v0.t == INT) return v0.i; V v = as_int(v0, what); if (v.t != INT) too_large(); return v.i; }
 static int64_t clamp_of(const V& v0, const char* what = nullptr) { if (v0.t == INT) return v0.i; V v = as_int(v0, what); return v.t == INT ? v.i : v.as<BigObj>()->neg ? INT64_MIN : INT64_MAX; }      // the ends of slices: any number beyond the end will do
+static std::string tname_none(const V& v) { return v.none() ? "None" : tname(v); }        // as argument clinic names it
+static bool not_iterable(const PyExc& e, const V& v);
 static int64_t item_of(const V& v0) { if (v0.t == INT) return v0.i; V v = as_int(v0); if (v.t != INT) raise(E_IndexError, "cannot fit 'int' into an index-sized integer"); return v.i; }
 static char byte_of(const V& v0) { V v = as_int(v0); if (v.t != INT || v.i < 0 || v.i > 255) raise(E_ValueError, "byte must be in range(0, 256)"); return (char)v.i; }
 static bool parse_int(std::string s, int base, V& out) {
