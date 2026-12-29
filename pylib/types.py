@@ -44,19 +44,43 @@ CellType = _viper.cell_type
 
 
 class SimpleNamespace:
-    def __init__(self, mapping=(), /, **kw):
-        for k, v in dict(mapping).items():
-            setattr(self, k, v)
-        for k, v in kw.items():
-            setattr(self, k, v)
+    def __init__(self, /, *args, **kwargs):
+        if len(args) > 1:
+            raise TypeError(f"{type(self).__name__} expected at most 1 argument, got {len(args)}")
+        if args:
+            given = args[0] if type(args[0]) is dict else dict(args[0])
+            for k in given:
+                if not isinstance(k, str):
+                    raise TypeError("keywords must be strings")
+            self.__dict__.update(given)
+        self.__dict__.update(kwargs)
 
     def __repr__(self):
-        return "namespace(" + ", ".join([f"{k}={v!r}" for k, v in self.__dict__.items()]) + ")"
+        name = "namespace" if type(self) is SimpleNamespace else type(self).__name__
+        if id(self) in _shown:
+            return name + "(...)"
+        _shown.append(id(self))
+        try:
+            return name + "(" + ", ".join([f"{k}={v!r}" for k, v in self.__dict__.items() if isinstance(k, str) and k]) + ")"
+        finally:
+            _shown.pop()
 
-    def __eq__(self, o):
-        return isinstance(o, SimpleNamespace) and self.__dict__ == o.__dict__
+    def __eq__(self, o): return self.__dict__ == o.__dict__ if issubclass(type(o), SimpleNamespace) else NotImplemented
+    def __ne__(self, o): return self.__dict__ != o.__dict__ if issubclass(type(o), SimpleNamespace) else NotImplemented
+    def __lt__(self, o): return self.__dict__ < o.__dict__ if issubclass(type(o), SimpleNamespace) else NotImplemented
+    def __le__(self, o): return self.__dict__ <= o.__dict__ if issubclass(type(o), SimpleNamespace) else NotImplemented
+    def __gt__(self, o): return self.__dict__ > o.__dict__ if issubclass(type(o), SimpleNamespace) else NotImplemented
+    def __ge__(self, o): return self.__dict__ >= o.__dict__ if issubclass(type(o), SimpleNamespace) else NotImplemented
+    def __reduce__(self): return type(self), (), self.__dict__
+
+    def __replace__(self, /, **changes):
+        new = type(self)()
+        new.__dict__.update(self.__dict__)
+        new.__dict__.update(changes)
+        return new
 
 
+_shown = []
 MappingProxyType = type(object.__dict__)
 
 
@@ -214,17 +238,39 @@ def get_original_bases(cls, /):
         ) from None
 
 
+def _update(new, old):       # functools.wraps
+    for x in "__module__", "__name__", "__qualname__", "__doc__":
+        try:
+            setattr(new, x, getattr(old, x))
+        except AttributeError:
+            pass
+    new.__dict__.update(getattr(old, "__dict__", {}))
+    new.__wrapped__ = old
+
+
+_cpython_ = """_GeneratorWrapper"""
+
+
 def coroutine(func):
     """Make a generator function usable in `await`."""
     if not callable(func):
         raise TypeError("types.coroutine() expects a callable")
-    if isinstance(func, FunctionType) and _viper.func_info(func)[6] == 2:
+    kind = _viper.func_info(func)[6] if isinstance(func, FunctionType) else 0
+    if kind == 2:
         return func
 
     def wrapped(*args, **kwargs):
         r = func(*args, **kwargs)
-        return _viper.mark_awaitable(r) if isinstance(r, GeneratorType) else r
-    wrapped.__name__, wrapped.__qualname__, wrapped.__wrapped__ = func.__name__, func.__qualname__, func
+        if kind == 1:
+            return _viper.mark_awaitable(r)
+        if type(r) is CoroutineType or type(r) is GeneratorType and _viper.is_awaitable(r):
+            return r
+        if type(r) is not GeneratorType:
+            import _collections_abc
+            if not isinstance(r, _collections_abc.Generator) or isinstance(r, _collections_abc.Coroutine):
+                return r
+        return _GeneratorWrapper(r)
+    _update(wrapped, func)
     if isinstance(func, FunctionType) and _viper.func_info(func)[6] == 1:
         _viper.coroutine_code(wrapped, func.__code__)
     return wrapped

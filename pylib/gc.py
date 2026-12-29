@@ -55,5 +55,11 @@ def get_referrers(*objs): return _viper.gc_referrers(objs)
 def get_referents(*objs):
     out = []
     for o in objs:
-        out += _viper.gc_inside(o)
+        if type(o) in (list, tuple):               # numbers are not objects of their own here
+            out += reversed(o)
+        elif type(o) is dict:
+            for pair in o.items():
+                out += pair
+        else:
+            out += _viper.gc_inside(o)
     return out

@@ -128,7 +128,7 @@ bool parse_time(const std::string& s, const std::string& f, int64_t* o) {      /
             case 'f': { int n = 0; int64_t v = 0; for (; n < 6 && dig(p) >= 0; ++n) v = v * 10 + dig(p++); for (; n < 6; ++n) v *= 10; o[6] = v; }
         }
     }
-    return p == s.size() && o[0] >= 1 && o[2] <= month_days(o[0], o[1]);
+    return p == s.size() && !((seen & 1 << 3) && !(seen & 1)) && o[0] >= 1 && o[2] <= month_days(o[0], o[1]);
 }
 }
 V mod_dt() {

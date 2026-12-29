@@ -525,13 +525,24 @@ def host_definitions(src, names, edits):
     assert not names, names
     out = "\n\n".join(out)
     for old, new in edits:
-        assert old in out, old
-        out = out.replace(old, new)
+        done = old.sub(lambda m: new, out) if isinstance(old, re.Pattern) else out.replace(old, new)
+        assert done != out, old
+        out = done
     return out
 
 
 HOST_EDITS = {
     "inspect": [("eval(value, globals, locals)", "_annoteval.run(_annoteval.parse(value), globals, locals)")],
+    "traceback": [       # no source lines, so no carets under them
+        ("linecache.getline(", "_getline("), ("            linecache.lazycache(filename, f.f_globals)\n", ""), ("            linecache.checkcache(filename)\n", "            pass\n"),
+        ("textwrap.indent(text_gen, indent_str, lambda line: True)", "_indent(text_gen, indent_str)"), ("textwrap.indent(text, indent_str, lambda line: True)", "_indent(text, indent_str)"),
+        (re.compile(r"    @property\n    def _dedented_lines.*?(?=    @property\n    def line)", re.S), ""), (re.compile(r"    def _should_show_carets.*?(?=    def format\()", re.S), ""),
+        (re.compile(r"        if frame_summary._dedented_lines and.*?(?=        if frame_summary.locals:)", re.S), "        if frame_summary.line:\n            row.append('    ' + frame_summary.line + '\\n')\n"),
+        ("isinstance(self.__notes__, collections.abc.Sequence)", "_is_sequence(self.__notes__)"), ("collections.deque(frame_gen, maxlen=-limit)", "tuple(frame_gen)[limit:]"),
+        ("""warnings.warn('Deprecated in 3.13. Use exc_type_str instead.',
+                      DeprecationWarning, stacklevel=2)""", "_warn('Deprecated in 3.13. Use exc_type_str instead.')"),
+        ("list(frame.f_builtins)", "list(vars(builtins))"), (re.compile(r"    try:\n        import _suggestions\n.*?(?=    # Compute closest)", re.S), ""),
+    ],
 }
 
 
@@ -802,7 +813,7 @@ def _frozen_get_del_attr(cls, fields, func_builder):
                    (re.compile(r"\bstr\("), "_str("), (re.compile(r"\bint\("), "_int(")],
     "zoneinfo._zoneinfo": [('f"{self.__class__.__name__}(', 'f"{self.__class__.__module__}.{self.__class__.__name__}('), ("class ZoneInfo(tzinfo):\n", "class ZoneInfo(tzinfo):\n    __module__ = 'zoneinfo'\n")],
     "gettext": [(re.compile(r"        ns = \{'_as_int'.*?        return ns\['func'\]\n", re.S), "        from _plural import compile_rule\n        return compile_rule(result, _as_int)\n")],
-    "_strptime": [("import calendar\n", "import calendar\nimport _dt\n"), ("    for index, arg in enumerate([data_string, format]):\n", "    r = _dt.strptime(None, data_string, format)\n    if r is not None:\n        return r\n    for index, arg in enumerate([data_string, format]):\n")],
+    "_strptime": [("skip_file_prefixes=(os.path.dirname(__file__),)", "skip_file_prefixes=tuple([os.path.join(os.path.dirname(__file__), x) for x in ('_strptime.py', 'time.py', 'datetime.py', '_pydatetime.py')])"), ("import calendar\n", "import calendar\nimport _dt\n"), ("    for index, arg in enumerate([data_string, format]):\n", "    r = _dt.strptime(None, data_string, format)\n    if r is not None:\n        return r\n    for index, arg in enumerate([data_string, format]):\n")],
     "_pydatetime": [("from operator import index as _index\n", "from operator import index as _to_int\n\n_same = object()\n\ndef _index(v):\n    v = _to_int(v)\n    if -2**31 <= v < 2**31:\n        return v\n    if sys.platform != 'win32' and -2**63 <= v < 2**63:      # a C long has 64 bits there\n        raise OverflowError('signed integer is greater than maximum' if v > 0 else 'signed integer is less than minimum')\n    raise OverflowError('Python int too large to convert to C long')\n"),
                     (re.compile(r"    def replace\(self.*?(?=\n    __replace__)", re.S), lambda m: m[0].replace("=None", "=_same").replace(" is None", " is _same")),
                     ("        y, m, d = _ord2ymd(n)\n        return cls(y, m, d)\n", "        n = _index(n)\n        if n < 1:\n            raise ValueError('ordinal must be >= 1')\n        y, m, d = _ord2ymd(n)\n        return cls(y, m, d)\n"),
@@ -3072,7 +3083,16 @@ class Compiler:
     def missing(self, n):
         name = getattr(n, "viper_missing", None)
         if name:
-            self.emit(f"no_module({cstr(name)});")
+            why, parts = "", name.split(".")
+            for i in range(1, len(parts) + 1):          # the first part that is not there
+                part = ".".join(parts[:i])
+                if not (self.installed(part) if i == 1 else self.find(part)):
+                    above = ".".join(parts[:i - 1])
+                    if above in self.modules and not self.modules[above].is_pkg or above in NATIVE_MODULES or above in sys.stdlib_module_names and importlib.util.find_spec(above).submodule_search_locations is None:
+                        why = f"; '{above}' is not a package"
+                    name = part
+                    break
+            self.emit(f"no_module({cstr(name)}{', ' + cstr(why) if why else ''});")
         return name
 
     def s_Import(self, n):
@@ -3121,8 +3141,7 @@ class Compiler:
                 self.emit(f"{{ V o; if (!try_getattr({m}, {self.nid(src)}, o)) {self.modref(sub)}; }}")
             t = f"t{self.uid()}"
             self.emit(f"V {t};")
-            msg = cstr(f"cannot import name {src!r} from {name!r}")
-            fail = f"raise(E_ImportError, {msg});"
+            fail = f"no_name({m}, {self.nid(src)});"
             if sub in self.modules:                     # being imported right now: not an attribute yet
                 fail = f"{t} = {self.modref(sub)};"
             self.emit(f"if (!try_getattr({m}, {self.nid(src)}, {t}) && !from_replaced({m}, {self.nid(src)}, {t})) {fail}")
@@ -3254,7 +3273,8 @@ class Compiler:
             self.emit(f"{self.gvar('__spec__')} = V::Nil();")
         self.emit(f"{self.gvar('__package__')} = {self.const(None if m is self.main else m.package)};")
         where = m.name.replace(".", "/") + ("/__init__.py" if m.is_pkg else ".py") if m is not self.main else m.path.name
-        self.emit(f"{self.gvar('__file__')} = {'V::Nil()' if m.is_pkg and not m.path.is_file() else f'virtual_path({cstr(where)})'};")
+        if not (m.path.is_relative_to(PYLIB) and m.name in sys.builtin_module_names):
+            self.emit(f"{self.gvar('__file__')} = {'V::Nil()' if m.is_pkg and not m.path.is_file() else f'virtual_path({cstr(where)})'};")
         if m.is_pkg:
             self.emit(f"{self.gvar('__path__')} = list({{virtual_path({cstr(where.rpartition('/')[0])})}});")
         shown = self.uses_doc or any(isinstance(x, ast.Name) and x.id == "__doc__" for x in ast.walk(m.tree))
@@ -3284,7 +3304,7 @@ class Compiler:
         out += self.protos + [body, "static void init() {", *self.const_lines]
         out += [f"    b_{b} = bi(\"{b}\", &b_{b});" for b in sorted(self.builtins_used)]
         out += ["}", "static const V& imp() {", "    static V m;", "    if (!m.set()) {",
-                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m, file_, {str(m.path.is_relative_to(PYLIB) and self.written_in_c(m.name) is None).lower()});", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im;") + (" run();" if m is self.main else " try { run(); } catch (...) { forget_module(m); m = V(); throw; }") + ("" if m is self.main or "." not in m.name else " bind_submodule(m);"), "    }", "    return m;", "}", "}",
+                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m, file_, {str(m.path.is_relative_to(PYLIB) and self.written_in_c(m.name) is None).lower()});", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im(m);") + (" run();" if m is self.main else " try { run(); } catch (...) { forget_module(m); m = V(); throw; }") + ("" if m is self.main or "." not in m.name else " bind_submodule(m);"), "    }", "    return m;", "}", "}",
                 f"const vp::V& vpu::{me}() {{ return m_{me[4:]}::imp(); }}", ""]
         return Unit(m.name, "\n".join(out), self.external_module(m) and not self.full_opt)
 

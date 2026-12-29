@@ -32,7 +32,7 @@ static std::string fmt_float(double d, char ty, int prec, bool alt); static void
 static std::string cplx_text(const V& v, char ty, int prec, bool alt, char sep, char sign) {     // for format(), before the padding
     auto c = v.as<ComplexObj>(); bool plain = !ty, only_im = plain && c->re == 0 && !std::signbit(c->re); if (ty && !std::strchr("eEfFgGn", ty)) raise(E_ValueError, std::string("Unknown format code '") + ty + "' for object of type 'complex'");
     auto one = [&](double d, char sg) { bool neg = std::signbit(d) && !std::isnan(d); d = std::fabs(d); std::string s = plain && prec < 0 ? cplx_num(d) : fmt_float(d, plain || ty == 'n' ? 'g' : ty, prec < 0 ? 6 : prec, alt);
-        if (sep && std::isfinite(d)) { size_t e = s.find_first_not_of("0123456789"); std::string ip = s.substr(0, e), rest = e == std::string::npos ? "" : s.substr(e); group(ip, sep, 3); s = ip + rest; } return (neg ? "-" : sg == '-' ? "" : std::string(1, sg)) + s; };
+        if (sep && std::isfinite(d)) { size_t e = s.find_first_not_of("0123456789"); std::string ip = s.substr(0, e), rest = e == std::string::npos ? "" : s.substr(e); group(ip, sep, 3); s = ip + rest; } if (ty == 'n' && !num_locale().plain()) s = localized(s, num_locale(), 0); return (neg ? "-" : sg == '-' ? "" : std::string(1, sg)) + s; };
     if (only_im) return one(c->im, sign) + "j"; std::string s = one(c->re, sign) + one(c->im, '+') + "j"; return plain ? "(" + s + ")" : s;
 }
 static bool parse_complex(const std::string& s0, Cx& out) {

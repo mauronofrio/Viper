@@ -1550,7 +1550,8 @@ class _Unit:
                 try:
                     v = getattr(m, name)
                 except AttributeError:
-                    raise ImportError(f"cannot import name {name!r} from {getattr(m, '__name__', '<unknown module name>')!r}", name=getattr(m, "__name__", None)) from None
+                    at = getattr(m, "__file__", None)
+                    raise ImportError(f"cannot import name {name!r} from {getattr(m, '__name__', '<unknown module name>')!r} ({at or 'unknown location'})", name=getattr(m, "__name__", None), path=at, name_from=name) from None
                 put(fr, v)
         return f
 

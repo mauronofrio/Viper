@@ -1,6 +1,7 @@
 // Exceptions: what CPython keeps in the struct of each kind is kept in fields here too, and not in the __dict__ of the instance.
 enum ExcKind : int8_t { X_ASK = -1, X_PLAIN, X_OS, X_SYNTAX, X_IMPORT, X_NAME, X_ATTR, X_EXIT, X_STOP, X_GROUP, X_ENC, X_DEC, X_TRANS };
 struct ExcObj : InstObj {
+    bool bare = false;                             // thrown last by a bare `raise`
     std::vector<TbEntry> tb; V tbv; size_t tbn = 0;                      // tbv: the traceback object for the first tbn entries of tb
     V cause, ctx; bool hide = false; std::vector<V> f;                   // hide: __suppress_context__; f: the fields of its kind
     std::vector<TbEntry>* trace() override { return &tb; }
@@ -156,6 +157,7 @@ static std::string exc_str(const V& v) {              // BaseException.__str__ a
 
 // ---- raising
 [[noreturn]] static void throw_exc(const V& e) {
+    ex(e)->bare = false;
     const V& h = handled();
     if (h.t == OBJ && h.o != e.o) {      // the chain of contexts must not become a ring
         ExcObj *x = ex(h), *slow = x; bool odd = false;

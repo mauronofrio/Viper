@@ -91,7 +91,7 @@ static void init_generic() {
     find_own_get(C_alias);
     d(C_union, "__repr__", FN { std::string s; for (auto& x : to_vec(getattr(a[0], ID_targs))) s += (s.empty() ? "" : " | ") + type_text(x); return str(s); });
     d(C_union, "__eq__", FN { if (!is_union(a[1])) return NotImplemented; auto x = to_vec(getattr(a[0], ID_targs)), y = to_vec(getattr(a[1], ID_targs)); if (x.size() != y.size()) return V::Bool(false); for (auto& p : x) { bool ok = false; for (auto& q : y) ok = ok || eq(p, q); if (!ok) return V::Bool(false); } return V::Bool(true); });
-    d(C_union, "__hash__", FN { int64_t h = 0x3c6ef372; for (auto& x : to_vec(getattr(a[0], ID_targs))) h ^= hash(x); return V::Int(h); });
+    d(C_union, "__hash__", FN { return V::Int(hash(callv(V(C_frozenset), getattr(a[0], ID_targs)))); });
     d(C_type, "__or__", FN { a.need(2, 2, "__or__"); return unionable(a[0]) && unionable(a[1]) ? union_of(a[0], a[1]) : bi("NotImplemented"); }); d(C_type, "__ror__", FN { a.need(2, 2, "__ror__"); return unionable(a[0]) && unionable(a[1]) ? union_of(a[1], a[0]) : bi("NotImplemented"); });
     d(C_union, "__getitem__", FN { V r; for (auto& x : to_vec(substitute(a[0], a[1]))) r = r.set() ? binop(OR, r, x) : x; return r; });
     d(C_union, "__instancecheck__", FN { for (auto& x : to_vec(getattr(a[0], ID_targs))) { if (is_alias(x)) raise(E_TypeError, "isinstance() argument 2 cannot be a parameterized generic"); if (isinstance(a[1], x)) return V::Bool(true); } return V::Bool(false); });

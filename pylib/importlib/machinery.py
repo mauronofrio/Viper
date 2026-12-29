@@ -96,3 +96,4 @@ class SourceFileLoader:
 class SourcelessFileLoader: pass
 class ExtensionFileLoader: pass
 class NamespaceLoader: pass
+class AppleFrameworkLoader(ExtensionFileLoader): pass

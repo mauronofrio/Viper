@@ -217,6 +217,16 @@ static bool subset(const SetObj* a, const SetObj* b) { if (a->used > b->used) re
 // How deep values are inside each other, for what walks them without calling functions of the program. As much as CPython allows.
 struct Nested { static int depth; explicit Nested(const char* what) { if (++depth > 3000) { --depth; raise(E_RecursionError, std::string("maximum recursion depth exceeded") + what); } } ~Nested() { --depth; } Nested(const Nested&) = delete; }; int Nested::depth = 0;
 static int descriptor(const NativeObj* f); static bool slot_method(const V& v);     // rt_obj.inc
+// The modules that are part of the interpreter in CPython; those that are extensions there, as on other systems, have a file.
+static const std::unordered_set<std::string>& builtin_modules() {
+    static const auto* N = new std::unordered_set<std::string>{
+        "_abc", "_ast", "_bisect", "_blake2", "_codecs", "_codecs_cn", "_codecs_hk", "_codecs_iso2022", "_codecs_jp", "_codecs_kr", "_codecs_tw", "_collections", "_contextvars",
+        "_csv", "_datetime", "_functools", "_heapq", "_imp", "_interpchannels", "_interpqueues", "_interpreters", "_io", "_json", "_locale", "_lsprof", "_md5", "_multibytecodec",
+        "_opcode", "_operator", "_pickle", "_posixsubprocess", "_random", "_sha1", "_sha2", "_sha3", "_signal", "_sre", "_stat", "_statistics", "_string", "_struct", "_symtable",
+        "_sysconfig", "_thread", "_tokenize", "_tracemalloc", "_typing", "_warnings", "_weakref", "_winapi", "array", "atexit", "binascii", "builtins", "cmath", "errno",
+        "faulthandler", "gc", "itertools", "marshal", "math", "mmap", "msvcrt", "nt", "posix", "sys", "time", "winreg", "xxsubtype", "zlib"};
+    return *N;
+}
 static bool same_fn(const V& a, const V& b) { return eq(a, b) || (a.is(K_NATIVE) && b.is(K_NATIVE) && a.as<NativeObj>()->fn == b.as<NativeObj>()->fn && !std::strcmp(a.as<NativeObj>()->name, b.as<NativeObj>()->name)); }     // C functions made at each look up
 static V builtin_cmp(Cmp op, const V& a, const V& b) {
     if (is_num(a) && is_num(b)) { bool nan; int c = num_cmp(a, b, nan); if (nan) return V::Bool(op == NE); return V::Bool(cmp_ok(op, c)); }
@@ -426,7 +436,7 @@ std::string repr(const V& v) {
         case K_BOUND: { auto b = v.as<BoundObj>(); if (slot_method(v)) return "<method-wrapper '" + std::string(b->fn.as<NativeObj>()->name) + "' of " + tname(b->self) + " object at " + addr(b->self) + ">"; if (b->fn.is(K_NATIVE)) return "<built-in method " + std::string(b->fn.as<NativeObj>()->name) + " of " + tname(b->self) + " object at " + addr(b->self) + ">"; static int id = intern("__qualname__"); V q; return "<bound method " + (try_getattr(b->fn, id, q) ? to_str(q) : std::string("?")) + " of " + repr(b->self) + ">"; }
         case K_SUPER: { auto s = v.as<SuperObj>(); std::string n; if (!s->self.none()) { auto c = super_kind(s->cls.as<ClassObj>(), s->self); n = c ? c->name : tname(s->self); } return "<super: <class '" + s->cls.as<ClassObj>()->name + "'>, " + (s->self.none() ? "NULL>" : "<" + n + " object>>"); }
         case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); return class_text(v.as<ClassObj>()); }
-        case K_NOTIMPL: return "NotImplemented"; case K_ELLIPSIS: return "Ellipsis"; case K_MODULE: { static int fi = intern("__file__"); V f; std::string s = "<module '" + v.as<ModuleObj>()->name + "'"; if (try_getattr(v, fi, f) && f.is(K_STR)) return s + " from " + repr(f) + ">"; const auto& n = v.as<ModuleObj>()->name; return s + (n == "sys" || n == "math" || n == "builtins" || n == "time" ? " (built-in)>" : ">"); }
+        case K_NOTIMPL: return "NotImplemented"; case K_ELLIPSIS: return "Ellipsis"; case K_MODULE: { static int fi = intern("__file__"); V f; std::string s = "<module '" + v.as<ModuleObj>()->name + "'"; if (try_getattr(v, fi, f) && f.is(K_STR)) return s + " from " + repr(f) + ">"; const auto& n = v.as<ModuleObj>()->name; return s + (builtin_modules().count(n) ? " (built-in)>" : ">"); }
         case K_VIEW: { static const char* N[] = {"dict_keys([", "dict_values([", "dict_items(["}; return g.again ? "..." : (v.as<ViewObj>()->od ? "o" : "") + std::string(N[v.as<ViewObj>()->what]) + join_repr(to_vec(v)) + "])"; }
         case K_INST: {
             V r; if (user_dunder(v, "__repr__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__repr__ returned non-string (type " + tname(r) + ")"); return S(uw(r)); }
@@ -449,6 +459,17 @@ std::string to_str(const V& v) {
         static int rid = intern("__repr__"); if (o->payload.set() && !class_lookup(v, rid)) return o->payload.is(K_SET) || o->payload.is(K_DEQUE) || (o->payload.is(K_BYTES) && o->payload.as<BytesObj>()->mut) ? repr(v) : to_str(o->payload);
     }
     return repr(v);
+}
+struct NumLocale { std::string point = ".", sep, every; bool plain() const { return point == "." && (sep.empty() || every.empty()); } };
+static const NumLocale& num_locale();                // rt_lib.inc: how the program's locale writes numbers
+static std::string grouped(const std::string& d, const NumLocale& l) {      // every: the sizes of the groups from the right, the last one goes on
+    if (l.sep.empty() || l.every.empty()) return d;
+    std::vector<std::string> v; size_t e = d.size(), g = 0; while (e) { int n = (unsigned char)l.every[g]; if (n >= CHAR_MAX || !n || (size_t)n >= e) break; v.push_back(d.substr(e - n, n)); e -= n; if (g + 1 < l.every.size()) ++g; }
+    std::string o = d.substr(0, e); for (size_t i = v.size(); i--;) o += l.sep + v[i]; return o;
+}
+static std::string localized(const std::string& s, const NumLocale& l, int64_t width) {     // digits with maybe a point; zeros in front up to width
+    size_t e = s.find_first_not_of("0123456789"); std::string ip = s.substr(0, e), rest = e == std::string::npos ? "" : s.substr(e), t; if (ip.empty()) return s; if (rest[0] == '.') rest = l.point + rest.substr(1);
+    for (;;) { t = grouped(ip, l) + rest; if ((int64_t)u8len(t) >= width) return t; ip = "0" + ip; }
 }
 static void group(std::string& digits, char sep, int every) { for (int64_t i = (int64_t)digits.size() - every; i > 0; i -= every) digits.insert(i, 1, sep); }
 static std::string fmt_float(double d, char ty, int prec, bool alt) {
@@ -505,6 +526,7 @@ std::string format(const V& v0, const std::string& spec) {
         }
         if (sg.empty() && sign != '-') sg = std::string(1, sign);
         if (!al) al = '>';
+        if (ty == 'n' && !num_locale().plain()) body = localized(body, num_locale(), al == '=' && fill == '0' ? width - (int64_t)sg.size() : 0);
         int64_t tot = (int64_t)sg.size() + (int64_t)pre.size() + u8len(body);
         if (al == '=') {
             bool hex = ty == 'x' || ty == 'X'; int every = hex || ty == 'b' || ty == 'o' ? 4 : 3;

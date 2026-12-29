@@ -713,12 +713,35 @@ static V record(const char* name, std::vector<std::pair<const char*, V>> fields)
     auto o = new InstObj; V r(o); o->cls = cls; std::vector<V> v; for (auto& f : fields) { o->attrs.put(intern(f.first), f.second); v.push_back(f.second); }
     o->payload = tuple(std::move(v)); return r;
 }
+static V builtin_names_of() {      // sorted; the set also has those of the other system
+    std::vector<std::string> n; for (auto& x : builtin_modules()) if (x.find("posix") == std::string::npos || !WINERR) n.push_back(x);
+    std::sort(n.begin(), n.end()); std::vector<V> v; for (auto& x : n) v.push_back(str(x)); return tuple(v);
+}
+static V stdlib_names() {
+    std::vector<V> v; std::istringstream in(
+        "__future__ _abc _aix_support _android_support _apple_support _ast _asyncio _bisect _blake2 _bz2 _codecs _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr "
+        "_codecs_tw _collections _collections_abc _colorize _compat_pickle _compression _contextvars _csv _ctypes _curses _curses_panel _datetime _dbm _decimal _elementtree "
+        "_frozen_importlib _frozen_importlib_external _functools _gdbm _hashlib _heapq _imp _interpchannels _interpqueues _interpreters _io _ios_support _json _locale _lsprof "
+        "_lzma _markupbase _md5 _multibytecodec _multiprocessing _opcode _opcode_metadata _operator _osx_support _overlapped _pickle _posixshmem _posixsubprocess _py_abc "
+        "_pydatetime _pydecimal _pyio _pylong _pyrepl _queue _random _scproxy _sha1 _sha2 _sha3 _signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat _statistics _string "
+        "_strptime _struct _suggestions _symtable _sysconfig _thread _threading_local _tkinter _tokenize _tracemalloc _typing _uuid _warnings _weakref _weakrefset _winapi _wmi "
+        "_zoneinfo abc antigravity argparse array ast asyncio atexit base64 bdb binascii bisect builtins bz2 cProfile calendar cmath cmd code codecs codeop collections colorsys "
+        "compileall concurrent configparser contextlib contextvars copy copyreg csv ctypes curses dataclasses datetime dbm decimal difflib dis doctest email encodings ensurepip "
+        "enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html "
+        "http idlelib imaplib importlib inspect io ipaddress itertools json keyword linecache locale logging lzma mailbox marshal math mimetypes mmap modulefinder msvcrt "
+        "multiprocessing netrc nt ntpath nturl2path numbers opcode operator optparse os pathlib pdb pickle pickletools pkgutil platform plistlib poplib posix posixpath pprint "
+        "profile pstats pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re readline reprlib resource rlcompleter runpy sched secrets select selectors shelve "
+        "shlex shutil signal site smtplib socket socketserver sqlite3 sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct subprocess symtable sys "
+        "sysconfig syslog tabnanny tarfile tempfile termios textwrap this threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle turtledemo "
+        "types typing unicodedata unittest urllib uuid venv warnings wave weakref webbrowser winreg winsound wsgiref xml xmlrpc zipapp zipfile zipimport zlib zoneinfo ");
+    for (std::string x; in >> x;) v.push_back(str(x)); V s = callv(V(C_frozenset), list(v)); return s;
+}
 static V mod_sys() {
     V m = new_module("sys", {});
     { mset(m, "hash_info", record("hash_info", {{"width", V::Int(64)}, {"modulus", V::Int(((int64_t)1 << 61) - 1)}, {"inf", V::Int(314159)}, {"nan", V::Int(0)}, {"imag", V::Int(1000003)}, {"algorithm", str("siphash13")}, {"hash_bits", V::Int(64)}, {"seed_bits", V::Int(128)}, {"cutoff", V::Int(0)}}));
       mset(m, "float_info", record("float_info", {{"max", V::Flt(DBL_MAX)}, {"max_exp", V::Int(1024)}, {"max_10_exp", V::Int(308)}, {"min", V::Flt(DBL_MIN)}, {"min_exp", V::Int(-1021)}, {"min_10_exp", V::Int(-307)}, {"dig", V::Int(15)}, {"mant_dig", V::Int(53)}, {"epsilon", V::Flt(DBL_EPSILON)}, {"radix", V::Int(2)}, {"rounds", V::Int(1)}}));
       { V z = V::Int(0), no = V::Bool(false); mset(m, "flags", record("flags", {{"debug", z}, {"inspect", z}, {"interactive", z}, {"optimize", z}, {"dont_write_bytecode", z}, {"no_user_site", z}, {"no_site", z}, {"ignore_environment", z}, {"verbose", z}, {"bytes_warning", z}, {"quiet", z}, {"hash_randomization", V::Int(1)}, {"isolated", z}, {"dev_mode", no}, {"utf8_mode", z}, {"warn_default_encoding", z}, {"safe_path", no}, {"int_max_str_digits", V::Int(4300)}})); }
-      V i = new_module("implementation", {}); mset(i, "name", str("viper")); mset(i, "cache_tag", V::Nil()); mset(m, "implementation", i); mset(m, "warnoptions", list({})); mfn(m, "excepthook", FN { if (a.n != 3) raise(E_TypeError, "excepthook expected 3 arguments, got " + std::to_string(a.n)); std::fflush(stdout); if (!is_exc_inst(a[1])) { err_write("TypeError: print_exception(): Exception expected for value, " + tname(a[1]) + " found\n"); return V::Nil(); } if (is_exc_inst(a[1]) && ex(a[1])->tb.empty() && !a[2].none()) exc_set(a[1], exc_ids().tb, a[2]); show_error(a[1]); return V::Nil(); }); { V h = getattr(m, intern("excepthook")); mset(m, "__excepthook__", h); } mset(m, "executable", str(exe_path())); mset(m, "_xoptions", dict()); mset(m, "maxunicode", V::Int(0x10ffff)); mset(m, "prefix", str("")); mset(m, "stdlib_module_names", tuple({}));
+      V i = new_module("implementation", {}); mset(i, "name", str("viper")); mset(i, "cache_tag", V::Nil()); mset(m, "implementation", i); mset(m, "warnoptions", list({})); mfn(m, "excepthook", FN { if (a.n != 3) raise(E_TypeError, "excepthook expected 3 arguments, got " + std::to_string(a.n)); std::fflush(stdout); if (!is_exc_inst(a[1])) { err_write("TypeError: print_exception(): Exception expected for value, " + tname(a[1]) + " found\n"); return V::Nil(); } if (is_exc_inst(a[1]) && ex(a[1])->tb.empty() && !a[2].none()) exc_set(a[1], exc_ids().tb, a[2]); show_error(a[1]); return V::Nil(); }); { V h = getattr(m, intern("excepthook")); mset(m, "__excepthook__", h); } mset(m, "executable", str(exe_path())); mset(m, "_xoptions", dict()); mset(m, "maxunicode", V::Int(0x10ffff)); mset(m, "prefix", str("")); mset(m, "stdlib_module_names", stdlib_names());
       NF u = FN { return str("utf-8"); }; mfn(m, "getfilesystemencoding", u); mfn(m, "getdefaultencoding", u); mfn(m, "getfilesystemencodeerrors", FN { return str("strict"); }); static auto* hooks = new std::vector<V>;             // called for the events that translated code raises, not for those of the runtime
       mfn(m, "audit", FN { if (!a.n) raise(E_TypeError, "audit() missing 1 required positional argument: 'event'"); if (!uw(a[0]).is(K_STR)) raise(E_TypeError, "expected str for argument 'event', not " + tname(a[0])); if (hooks->empty()) return V::Nil();
         std::vector<V> x; for (int i = 1; i < a.n; ++i) x.push_back(a[i]); V t = tuple(std::move(x)); for (size_t i = 0; i < hooks->size(); ++i) { V h = (*hooks)[i]; callv(h, a[0], t); } return V::Nil(); });
@@ -739,7 +762,7 @@ static V mod_sys() {
     mfn(m, "_getframemodulename", FN { return V::Nil(); }); mfn(m, "displayhook", FN { a.need(1, 1, "displayhook"); if (a[0].none()) return V::Nil(); static int us = intern("_"); V b = native_module("builtins"); setattr(b, us, V::Nil()); callv(bi("print"), str(repr(a[0]))); setattr(b, us, a[0]); return V::Nil(); }); mset(m, "__displayhook__", getattr(m, intern("displayhook")));
     mfn(m, "unraisablehook", FN { a.need(1, 1, "unraisablehook"); std::fflush(stdout); static int et = intern("exc_type"), ev = intern("exc_value"), em = intern("err_msg"), ob = intern("object"); V m = getattr(a[0], em), o = getattr(a[0], ob), e = getattr(a[0], ev); std::string head = m.none() ? "Exception ignored in" : to_str(m);
         if (!o.none()) { std::string r; try { r = repr(o); } catch (PyExc&) { r = "<object repr() failed>"; } err_write(head + ": " + r + "\n"); } else if (!m.none()) err_write(head + ":\n"); if (is_exc_inst(e)) { V t = V::Nil(), c = ex(e)->cause, x = ex(e)->ctx; ex(e)->cause = ex(e)->ctx = V(); show_error(e); ex(e)->cause = c; ex(e)->ctx = x; } else err_write(exc_name(getattr(a[0], et).as<ClassObj>()) + "\n"); return V::Nil(); }); mset(m, "__unraisablehook__", getattr(m, intern("unraisablehook")));
-    mset(m, "pycache_prefix", V::Nil()); mset(m, "orig_argv", py_argv); mset(m, "builtin_module_names", tuple({})); mset(m, "_git", tuple({str("CPython"), str(""), str("")})); mset(m, "_framework", str("")); mset(m, "_home", V::Nil()); mset(m, "_base_executable", str(""));
+    mset(m, "pycache_prefix", V::Nil()); mset(m, "orig_argv", py_argv); mset(m, "builtin_module_names", builtin_names_of()); mset(m, "_git", tuple({str("CPython"), str(""), str("")})); mset(m, "_framework", str("")); mset(m, "_home", V::Nil()); mset(m, "_base_executable", str(""));
 #ifndef _WIN32
     mset(m, "platlibdir", str("lib")); mset(m, "abiflags", str(""));
 #else
@@ -793,6 +816,11 @@ static std::wstring to_wide(const std::string& s) {
 #endif
 }
 static std::string from_wide(const std::wstring& w) { std::string r; for (size_t i = 0; i < w.size(); ++i) { uint32_t c = (uint32_t)w[i]; if (c >= 0xD800 && c < 0xDC00 && i + 1 < w.size() && ((uint32_t)w[i + 1] & 0xFC00) == 0xDC00) c = 0x10000 + ((c - 0xD800) << 10) + ((uint32_t)w[++i] - 0xDC00); put_u8(r, c); } return r; }
+static std::string from_locale(const char* s);
+static const NumLocale& num_locale() {
+    static std::string of = "C"; static NumLocale n; if (of == locale_name()) return n;
+    LocaleOn on; auto l = std::localeconv(); n.point = from_locale(l->decimal_point); n.sep = from_locale(l->thousands_sep); n.every = l->grouping; of = locale_name(); return n;
+}
 static std::string from_locale(const char* s) { std::wstring w(std::strlen(s) + 1, 0); size_t n = std::mbstowcs(&w[0], s, w.size()); if (n == (size_t)-1) return latin(s); w.resize(n); return from_wide(w); }
 static std::tm tm_of(const V& v0, const char* fn) {      // a time tuple; the month, the day of the week and that of the year as C counts them
     const V& v = uw(v0); if (!v.is(K_TUPLE)) raise(E_TypeError, "Tuple or struct_time argument required"); auto& x = T(v); if (x.size() < 9 || (x.size() > 9 && !v0.is(K_INST))) raise(E_TypeError, std::string(fn) + "(): illegal time tuple argument");
@@ -1529,6 +1557,7 @@ static V new_frame(std::shared_ptr<std::vector<TbEntry>> calls, size_t k, bool r
         prop("f_globals", globals); prop("f_builtins", FN { static int d = intern("__dict__"); return getattr(native_module("builtins"), d); });
         prop("f_locals", FN { FRAME; static int d = intern("__dict__"); V m = module_of(e.line); return m.set() && !std::strcmp(function_names()[e.fn], "<module>") ? getattr(m, d) : dict(); });      // those of functions are not known
         prop("f_lasti", FN { return V::Int(-1); }); prop("f_trace", FN { return V::Nil(); });
+        { static NativeObj* cl = new NativeObj("clear", FN { FRAME; if (f->running) raise(E_RuntimeError, "cannot clear an executing frame"); return V::Nil(); }); cl->meth = true; FR.as<ClassObj>()->attrs.put(intern("clear"), V(cl)); }      // it holds no variables
 #undef FRAME
     }
     auto o = new FrameInst; V r(o); o->cls = FR; o->calls = std::move(calls); o->k = k; o->running = running; return r;

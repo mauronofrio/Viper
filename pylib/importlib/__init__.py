@@ -1,5 +1,6 @@
 import _viper
 import sys
+from builtins import __import__
 
 
 def import_module(name, package=None):

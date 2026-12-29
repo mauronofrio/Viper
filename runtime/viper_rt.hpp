@@ -299,7 +299,7 @@ struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) 
 void InstObj::gc_clear() { attrs.drop(); if (cls.set() && c()->is_exc) { V old = std::move(payload); payload = V(TupleObj::make(0)); } }
 struct IterObj : Obj { const char* tname = "iterator"; uint8_t role = 0; /* 1 generator, 2 coroutine_wrapper, 3 coroutine */ IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; virtual std::string show() { return {}; }
     virtual V hint() { return V(); } virtual V reduce() { return V(); } virtual void seek(const V&) {} };      // show: repr(), if it is not the usual one; __length_hint__, __reduce__ and __setstate__
-struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false; ModuleObj() : Obj(K_MODULE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(attrs); g(vars); } void gc_clear() override { attrs.drop(); V x = std::move(vars); vars = V(); } };
+struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false, loading = false; ModuleObj() : Obj(K_MODULE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(attrs); g(vars); } void gc_clear() override { attrs.drop(); V x = std::move(vars); vars = V(); } };
 struct MemberObj : Obj { V cls; int id; MemberObj(const V& c, int i) : Obj(K_MEMBER), cls(c), id(i) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); } };      // what a class has for a name in its __slots__
 struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) { gc_track(this); } void gc_visit(const Visitor& g) override { g(get); g(set); g(del); g(doc); g(name); } };
 struct WrapObj : Obj { V fn, dict; WrapObj(Kind k, const V& f) : Obj(k), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(fn); g(dict); } };       // dict: attributes of its own, once it has some
@@ -346,7 +346,7 @@ int add_functions(std::initializer_list<const char*> names, std::initializer_lis
 VP_EXC(X)
 #undef X
 [[noreturn]] void raise(const V& cls, const std::string& msg); [[noreturn]] void raise(const V& cls);
-[[noreturn]] void no_module(const char* name);      // failed import
+[[noreturn]] void no_module(const char* name, const char* why = ""); [[noreturn]] void no_name(const V& m, int id);      // failed import
 [[noreturn]] void raise_key(const V& key);
 [[noreturn]] void raise_stmt(const V& exc);
 [[noreturn]] void raise_from(const V& exc, const V& cause);
@@ -408,7 +408,7 @@ struct Unlocked {                                  // no V may be created, copie
 struct Locked { explicit Locked(int64_t depth); ~Locked(); };   // native code calling back: takes the lock on any thread
 void use_threads();                                // from now on Unlocked really gives the lock away
 extern void (*on_fault)();                         // called first on a memory fault; may jump away
-struct Importing { Importing(); ~Importing(); };   // no switch in tick(): others would see half a module
+struct Importing { V m; Importing(const V& m); ~Importing(); };   // no switch in tick(): others would see half a module
 inline char main_name[12] = "__main__";                 // __mp_main__ in a process of multiprocessing
 extern const V& (*main_entry)();                    // runs the program from the top
 bool mp_child();                                    // whether this process belongs to multiprocessing

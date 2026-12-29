@@ -128,16 +128,14 @@ void raise(const V& cls, const std::string& msg) { throw_exc(mkexc(cls, {str(msg
 void raise(const V& cls) { throw_exc(mkexc(cls, {})); }
 void raise_key(const V& k) { throw_exc(mkexc(E_KeyError, {k})); }
 static V new_exc(const V& cls) { V e = callv(cls); if (!is_exc_inst(e)) raise(E_TypeError, "calling " + repr(cls) + " should have returned an instance of BaseException, not " + repr(type_of(e))); return e; }
-static V bare_exc;                                 // what the last bare `raise` threw
 void raise_stmt(const V& e) {
-    bare_exc = V();
     if (e.is(K_CLASS) && e.as<ClassObj>()->is_exc) throw_exc(new_exc(e));
     if (!is_exc_inst(e)) raise(E_TypeError, "exceptions must derive from BaseException");
     throw_exc(e);
 }
 void raise_from(const V& e0, const V& cause) { V e = e0.is(K_CLASS) && e0.as<ClassObj>()->is_exc ? new_exc(e0) : e0; if (!is_exc_inst(e)) raise(E_TypeError, "exceptions must derive from BaseException"); V c = cause.is(K_CLASS) && cause.as<ClassObj>()->is_exc ? new_exc(cause) : cause; if (!c.none() && !is_exc_inst(c)) raise(E_TypeError, "exception causes must derive from BaseException"); ex(e)->cause = c; ex(e)->hide = true; throw_exc(e); }
-bool bare_raise(const V& e) { return bare_exc.t == OBJ && bare_exc.o == e.o; }
-void reraise() { V h = handled(); bare_exc = h; if (h.t != OBJ) raise(E_RuntimeError, "No active exception to reraise"); throw PyExc(h, cur_line); }
+bool bare_raise(const V& e) { return is_exc_inst(e) && ex(e)->bare; }
+void reraise() { V h = handled(); if (h.t != OBJ) raise(E_RuntimeError, "No active exception to reraise"); ex(h)->bare = true; throw PyExc(h, cur_line); }
 bool exc_match(const V& e, const V& s) {
     if (s.is(K_TUPLE)) {
         for (auto& x : T(s)) if (!x.is(K_CLASS) || !x.as<ClassObj>()->is_exc) raise(E_TypeError, "catching classes that do not inherit from BaseException is not allowed");
@@ -269,7 +267,7 @@ static V obj_new(ClassObj* c, const Args& a) {                       // object._
     else if (c->native == K_PROP) o->payload = V(new PropObj); else if (c->native == K_DEQUE) o->payload = V(new DequeObj); else if (c->native == K_LIST) o->payload = list({}); else if (c->native == K_DICT) o->payload = dict(); else if (c->native == K_SET) { for (auto k : c->mro) if (k == C_frozenset) { b.take(0, 1, c->name.c_str()); o->payload = C_frozenset->ctor(b); return r; } o->payload = set_(); }
     return r;
 }
-void no_module(const char* name) { static int nm = intern("name"); V e = mkexc(E_ModuleNotFoundError, {str("No module named " + str_repr(name))}); exc_put(e, nm, str(name)); throw_exc(e); }
+void no_module(const char* name, const char* why) { static int nm = intern("name"); V e = mkexc(E_ModuleNotFoundError, {str("No module named " + str_repr(name) + why)}); exc_put(e, nm, str(name)); throw_exc(e); }
 static void obj_init(const V& self, const Args& a) {                 // object.__init__ and friends; a excludes self
     auto o = self.as<InstObj>(); auto c = o->c();
     if (c->is_exc) return exc_init(self, a);
@@ -671,15 +669,27 @@ bool try_getattr(const V& o, int id, V& out) {
 [[noreturn]] static void raise_attr(const V& o, int id, const std::string& msg) {
     static int nm = intern("name"), ob = intern("obj"); V e = mkexc(E_AttributeError, {str(msg)}); exc_put(e, nm, name_val(id)); exc_put(e, ob, o); throw_exc(e);
 }
-V getattr(const V& o, int id) {
+static const char* const CIRCULAR = " (most likely due to a circular import)";
+void no_name(const V& m, int id) {                 // from m import id
+    static int fi = intern("__file__"), nm = intern("name"), pa = intern("path"), nf = intern("name_from"), dn = intern("__name__"); V f, n; bool part = m.is(K_MODULE) && m.as<ModuleObj>()->loading;
+    const bool at = try_getattr(m, fi, f) && f.is(K_STR), named = try_getattr(m, dn, n) && n.is(K_STR);
+    V e = mkexc(E_ImportError, {str("cannot import name " + str_repr(name_str(id)) + " from " + (part ? "partially initialized module " : "") + str_repr(named ? S(n) : "<unknown module name>") + (part ? CIRCULAR : "") + " (" + (at ? S(f) : "unknown location") + ")")});
+    if (named) exc_put(e, nm, n); if (at) exc_put(e, pa, f); exc_put(e, nf, name_val(id)); throw_exc(e);
+}
+// An AttributeError raised by the program's own code learns which attribute of what was asked, unless it says so itself.
+static void attr_context(const V& e, const V& o, int id) {
+    if (exc_kind(ex(e)->c()) != X_ATTR) return; auto& f = ex(e)->f; for (auto& v : f) if (v.set() && !v.none()) return;
+    static int nm = intern("name"), ob = intern("obj"); exc_put(e, nm, name_val(id)); exc_put(e, ob, o);
+}
+V getattr(const V& o, int id) try {
     if (o.is(K_INST)) { auto i = o.as<InstObj>(); if (i->c()->own_get && !plain_get) return own_getattr(o, id); const V* p = i->c()->lookup(id); if (p && p->is(K_PROP)) { plain_get = false; V f = *p; return described(f, o, id); } if (!p || !p->is(K_INST)) if (V* x = i->attrs.get(id)) { plain_get = false; return *x; } }
     V r; if (try_getattr(o, id, r)) return r;
     if (o.is(K_CLASS)) raise_attr(o, id, "type object '" + o.as<ClassObj>()->name + "' has no attribute '" + name_str(id) + "'");
     if (o.is(K_MODULE) && o.as<ModuleObj>()->absent && name_str(id).rfind("__", 0) != 0) return absent((o.as<ModuleObj>()->name + "." + name_str(id)).c_str());   // stops when called
     if (o.is(K_MODULE)) if (const V* f = module_getattr(o, id)) return callv(*f, str(name_str(id)));      // raises its own message
-    if (o.is(K_MODULE)) raise_attr(o, id, "module '" + o.as<ModuleObj>()->name + "' has no attribute '" + name_str(id) + "'");
+    if (o.is(K_MODULE)) { bool part = o.as<ModuleObj>()->loading; raise_attr(o, id, std::string(part ? "partially initialized " : "") + "module '" + o.as<ModuleObj>()->name + "' has no attribute '" + name_str(id) + "'" + (part ? CIRCULAR : "")); }
     raise_attr(o, id, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
-}
+} catch (PyExc& e) { attr_context(e.v, o, id); throw; }
 static void find_own_get(ClassObj* c) { static int gt = intern("__getattribute__"); c->own_get = false; for (auto k : c->mro) if ((!k->builtin || k->name == "GenericAlias") && k->attrs.get(gt)) c->own_get = true; }
 static void class_changed(ClassObj* c, int id) {      // attribute `id` of c was set or deleted
     static int gt = intern("__getattribute__"); ++class_ver; for (auto& f : c->fast) f.id = -1; std::unordered_map<int, V> old; old.swap(c->cache); if (id == gt) for (auto k : ClassObj::all()) if (k->subof(c)) find_own_get(k);
@@ -868,6 +878,10 @@ static V type_new(const std::string& name, std::vector<V> bases, const AttrMap& 
 void prepare_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const KW& kw0) {
     static int mk = intern("metaclass"), pr = intern("__prepare__"); V meta; for (auto& p : kw0.v) if (p.first == mk) meta = p.second;
     for (auto& b : bases) if (b.is(K_CLASS)) { auto& m = b.as<ClassObj>()->meta; if (m.set() && (!meta.set() || (meta.is(K_CLASS) && m.as<ClassObj>()->subof(meta.as<ClassObj>())))) meta = m; }
+    if (meta.set() && !meta.is(K_CLASS)) {             // something else that is called to make the class
+        V f; if (!try_getattr(meta, pr, f)) return; KW kw; for (auto& p : kw0.v) if (p.first != mk) kw.v.push_back(p); std::vector<V> a{str(name), tuple(bases)}; V d = call(f, Args{a.data(), 2, &kw});
+        if (!uw(d).is(K_DICT)) raise(E_TypeError, "<metaclass>.__prepare__() must return a mapping, not " + tname(d)); ns.set_dict(d); return;
+    }
     if (!meta.is(K_CLASS)) return; bool own = false; for (auto k : meta.as<ClassObj>()->mro) if (!k->builtin && k->attrs.get(pr)) own = true; if (!own) return;
     KW kw; for (auto& p : kw0.v) if (p.first != mk) kw.v.push_back(p); std::vector<V> a{str(name), tuple(bases)}; V f = getattr(meta, pr), d = call(f, Args{a.data(), 2, &kw}); if (!uw(d).is(K_DICT)) raise(E_TypeError, meta.as<ClassObj>()->name + ".__prepare__() must return a mapping, not " + tname(d)); ns.set_dict(d);
 }

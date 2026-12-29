@@ -45,7 +45,7 @@ Locked::Locked(int64_t depth) { lock_take(); cur_line = 0; Frame::top = nullptr;
 Locked::~Locked() { cur_exc = V(); lock_drop(false); }
 void use_threads() { gl_used = true; THREADS(); }
 void (*on_fault)() = nullptr;
-Importing::Importing() { ++importing; } Importing::~Importing() { --importing; }
+Importing::Importing(const V& x) : m(x) { ++importing; m.as<ModuleObj>()->loading = true; } Importing::~Importing() { --importing; m.as<ModuleObj>()->loading = false; }
 static void thread_main(V* f) {
     lock_take(); cur_line = 0; Frame::top = nullptr; rec_depth = 0; exc_base = nullptr; cur_exc = V();
     try { callv(*f); } catch (PyExc&) {}
