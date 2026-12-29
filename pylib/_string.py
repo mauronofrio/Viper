@@ -5,6 +5,10 @@ def formatter_parser(s, /):
     """Yields (literal text, field name, format spec, conversion)."""
     if not isinstance(s, str):
         raise TypeError(f"expected str, got {type(s).__name__}")
+    return _parse(s)
+
+
+def _parse(s):
     i, n, text = 0, len(s), []
     while i < n:
         c = s[i]

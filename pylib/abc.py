@@ -37,10 +37,11 @@ class ABCMeta(type):
         _viper.register(cls, subclass)
         return subclass
 
-    def __instancecheck__(cls, o): return _viper.abc_check(cls, type(o))
+    def __instancecheck__(cls, o): return _viper.abc_inst(cls, o, _own_check)
     def __subclasscheck__(cls, c): return _viper.abc_check(cls, c)
 
 
+_own_check = ABCMeta.__subclasscheck__
 _viper.abc_meta(ABCMeta)
 
 

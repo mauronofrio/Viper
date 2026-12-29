@@ -70,7 +70,7 @@ def reduce(o, proto, plain):
         return t, (list(o),), _state(o)
     if isinstance(o, bytearray):
         return t, (bytes(o),), _state(o)
-    if not plain:
+    if not plain or t.__name__ == "mappingproxy" and t.__module__ == "builtins":
         raise TypeError(f"cannot pickle '{t.__name__}' object")
     if proto < 2:
         return copyreg._reduce_ex(o, proto)

@@ -22,7 +22,7 @@ enum Tag : uint8_t { UNDEF, NONE, BOOL, INT, FLOAT, OBJ };
 enum Kind : uint8_t {
     K_NONOBJ, K_STR, K_BIG, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_SLICE,
     K_FUNC, K_NATIVE, K_BOUND, K_CLASS, K_INST, K_ITER, K_MODULE, K_PROP, K_STATICM,
-    K_CLASSM, K_SUPER, K_NOTIMPL, K_ELLIPSIS, K_FILE, K_VIEW, K_MEM, K_CPLX, K_DEQUE, K_COUNT
+    K_CLASSM, K_SUPER, K_NOTIMPL, K_ELLIPSIS, K_FILE, K_VIEW, K_MEM, K_CPLX, K_DEQUE, K_MEMBER, K_COUNT
 };
 
 extern int64_t class_ver;                          // grows whenever a class is created or changed
@@ -170,7 +170,7 @@ struct DictObj : Obj {
     void gc_clear() override { clear(); }
     int64_t find(const V& k, int64_t h) const;     // entry index or -1
     V* get(const V& k) const;
-    void put(const V& k, const V& v);
+    void put(const V& k, const V& v); void put(const V& k, const V& v, int64_t h); void add(const V& k, const V& v, int64_t h);      // add: a key that is not there
     bool erase(const V& k, V* old = nullptr);
     bool full() const;                             // no room for one more entry
     void rebuild(size_t gap = 0);                  // gap: free entries to leave at the beginning
@@ -189,7 +189,7 @@ struct SetObj : Obj {                              // same probing as CPython: s
     int64_t find(const V& k, int64_t h) const;
     bool has(const V& k) const;
     void add(const V& k); void add(const V& k, int64_t h);
-    bool erase(const V& k);
+    bool erase(const V& k); bool erase(const V& k, int64_t h);
     void resize(int64_t minused);
     void merge(const SetObj& o);
     void clear() { std::vector<E> old(8); old.swap(tab); used = fill = finger = 0; }
@@ -298,6 +298,7 @@ void InstObj::gc_clear() { attrs.drop(); if (cls.set() && c()->is_exc) { V old =
 struct IterObj : Obj { const char* tname = "iterator"; uint8_t role = 0; /* 1 generator, 2 coroutine_wrapper, 3 coroutine */ IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; virtual std::string show() { return {}; }
     virtual V hint() { return V(); } virtual V reduce() { return V(); } virtual void seek(const V&) {} };      // show: repr(), if it is not the usual one; __length_hint__, __reduce__ and __setstate__
 struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false; ModuleObj() : Obj(K_MODULE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(attrs); g(vars); } void gc_clear() override { attrs.drop(); V x = std::move(vars); vars = V(); } };
+struct MemberObj : Obj { V cls; int id; MemberObj(const V& c, int i) : Obj(K_MEMBER), cls(c), id(i) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); } };      // what a class has for a name in its __slots__
 struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) { gc_track(this); } void gc_visit(const Visitor& g) override { g(get); g(set); g(del); g(doc); g(name); } };
 struct WrapObj : Obj { V fn, dict; WrapObj(Kind k, const V& f) : Obj(k), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(fn); g(dict); } };       // dict: attributes of its own, once it has some
 struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); g(self); } };

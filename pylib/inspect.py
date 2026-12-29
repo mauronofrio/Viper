@@ -44,7 +44,7 @@ def istraceback(object): return isinstance(object, types.TracebackType)
 def isframe(object): return isinstance(object, types.FrameType)
 def iscode(object): return isinstance(object, types.CodeType)
 def isgetsetdescriptor(object): return False
-def ismemberdescriptor(object): return False
+def ismemberdescriptor(object): return isinstance(object, types.MemberDescriptorType)
 def ismethodwrapper(object): return isinstance(object, types.MethodWrapperType)
 
 
@@ -72,10 +72,51 @@ def getcoroutinestate(coroutine):
     return CORO_CLOSED if coroutine.cr_frame is None else CORO_CREATED
 
 
+def _missing(f, names, positional, values):
+    names = [repr(n) for n in names if n not in values]
+    n, kind = len(names), "positional" if positional else "keyword-only"
+    text = names[0] if n == 1 else " and ".join(names) if n == 2 else ", ".join(names[:-1]) + " and " + names[-1]
+    raise TypeError(f"{f}() missing {n} required {kind} argument{'s' * (n != 1)}: {text}")
+
+
 def getcallargs(func, /, *positional, **named):
-    b = _signature(func, False).bind(*positional, **named)
-    b.apply_defaults()
-    return b.arguments
+    """The value of each parameter in the call func(*positional, **named), or the error of that call."""
+    args, var, kw, defaults, only, only_defaults, _ = getfullargspec(func)
+    f, defaults, values = func.__name__, defaults or (), {}
+    if ismethod(func) and func.__self__ is not None:
+        positional = (func.__self__,) + positional
+    for name, v in zip(args, positional):
+        values[name] = v
+    if var:
+        values[var] = tuple(positional[len(args):])
+    if kw:
+        values[kw] = {}
+    for k, v in named.items():
+        if k not in args and k not in only:
+            if not kw:
+                raise TypeError(f"{f}() got an unexpected keyword argument {k!r}")
+            values[kw][k] = v
+        elif k in values:
+            raise TypeError(f"{f}() got multiple values for argument {k!r}")
+        else:
+            values[k] = v
+    given, least = len(positional), len(args) - len(defaults)
+    if given > len(args) and not var:
+        more = len([k for k in only if k in values])
+        many = f"from {least} to {len(args)}" if defaults else str(len(args))
+        extra = f" positional argument{'s' * (given != 1)} (and {more} keyword-only argument{'s' * (more != 1)})" if more else ""
+        raise TypeError(f"{f}() takes {many} positional argument{'s' * (bool(defaults) or len(args) != 1)} but {given}{extra} {'was' if given == 1 and not more else 'were'} given")
+    if given < len(args):
+        if any(k not in values for k in args[:least]):
+            _missing(f, args[:least], True, values)
+        for k, v in zip(args[least:], defaults):
+            values.setdefault(k, v)
+    for k in only:
+        if k not in values and only_defaults and k in only_defaults:
+            values[k] = only_defaults[k]
+    if any(k not in values for k in only):
+        _missing(f, only, False, values)
+    return values
 
 
 def isdatadescriptor(object):
@@ -94,34 +135,34 @@ def _kind(obj):
 def isgeneratorfunction(obj): return _kind(obj) == 1
 
 
-def isabstract(object): return isclass(object) and bool(_abstract(object))
+def isabstract(object): return isclass(object) and bool(getattr(object, "__abstractmethods__", ()))
 
 
-def _abstract(cls):
-    names = {}
-    for c in reversed(cls.__mro__):
-        for k, v in c.__dict__.items():
-            f = v.fget if isinstance(v, property) else getattr(v, "__func__", v)
-            names[k] = getattr(f, "__isabstractmethod__", False)
-    return [k for k, v in names.items() if v]
-
-
-def getmembers(object, predicate=None):
-    out = []
-    for name in dir(object):
+def _members(object, predicate, getter):
+    out, done, names = [], set(), dir(object)
+    mro = getmro(object) if isclass(object) else ()
+    names += [k for c in (object.__bases__ if isclass(object) else ()) for k, v in c.__dict__.items() if isinstance(v, types.DynamicClassAttribute)]
+    for name in names:
         try:
-            v = getattr(object, name)
+            v = getter(object, name)
+            if name in done:                # a DynamicClassAttribute: the class has another value for the name
+                raise AttributeError
         except AttributeError:
-            continue
-        if predicate is None or predicate(v):
+            for c in mro:
+                if name in c.__dict__:
+                    v = c.__dict__[name]
+                    break
+            else:
+                continue
+        if not predicate or predicate(v):
             out.append((name, v))
+        done.add(name)
     out.sort(key=lambda p: p[0])
     return out
 
 
-def getmembers_static(object, predicate=None):
-    out = [(name, getattr_static(object, name)) for name in dir(object) if getattr_static(object, name, _void) is not _void]
-    return sorted([p for p in out if predicate is None or predicate(p[1])], key=lambda p: p[0])
+def getmembers(object, predicate=None): return _members(object, predicate, getattr)
+def getmembers_static(object, predicate=None): return _members(object, predicate, getattr_static)
 
 
 def getmro(cls): return cls.__mro__
@@ -174,13 +215,54 @@ def getmodule(object, _filename=None):
     return sys.modules.get(getattr(object, "__module__", None))
 
 
-def getattr_static(obj, attr, default=_void):
-    places = [obj.__dict__] if hasattr(obj, "__dict__") and not isclass(obj) else []
-    for c in (obj if isclass(obj) else type(obj)).__mro__:
-        places.append(c.__dict__)
-    for d in places:
-        if attr in d:
+def _raw_mro(c): return type.__getattribute__(c, "__mro__")
+def _raw_dict(c): return type.__getattribute__(c, "__dict__")
+
+
+def _in_class(c, attr):
+    for k in _raw_mro(c):
+        d = _raw_dict(k)
+        if attr in d and _shadowed_dict(type(k)) is _void:
             return d[attr]
+    return _void
+
+
+def _shadowed_dict(c):
+    """What a class of the program has under the name __dict__, instead of the real one."""
+    for k in _raw_mro(c):
+        d = _raw_dict(k)
+        if "__dict__" in d and k is not type and k is not object:
+            return d["__dict__"]
+    return _void
+
+
+def getattr_static(obj, attr, default=_void):
+    """An attribute without the code that looking it up could run: descriptors, __getattr__ and __getattribute__."""
+    found, kind = _void, type(obj)
+    if type not in _raw_mro(kind):
+        cls = kind
+        if _shadowed_dict(cls) is _void:
+            try:
+                found = dict.get(object.__getattribute__(obj, "__dict__"), attr, _void)
+            except AttributeError:
+                pass
+            if found is not _void and isinstance(_in_class(cls, attr), types.MemberDescriptorType):
+                found = _void               # Viper keeps the values of __slots__ there too
+    else:
+        cls = obj
+    of_class = _in_class(cls, attr)
+    if found is not _void and of_class is not _void:
+        t = type(of_class)
+        if _in_class(t, "__get__") is not _void and (_in_class(t, "__set__") is not _void or _in_class(t, "__delete__") is not _void) or isinstance(of_class, property):
+            return of_class
+    for r in (found, of_class):
+        if r is not _void:
+            return r
+    if obj is cls:
+        for k in _raw_mro(type(cls)):
+            d = _raw_dict(k)
+            if attr in d and _shadowed_dict(type(k)) is _void:
+                return d[attr]
     if default is not _void:
         return default
     raise AttributeError(attr)
@@ -739,3 +821,6 @@ def classify_class_attrs(cls):
         out.append(Attribute(name, kind, home, obj))
         done.add(name)
     return out
+
+
+__all__ = [n for n in globals() if n[0] != "_" and n not in ("sys", "enum", "types", "functools", "collections", "builtins", "namedtuple", "re", "os")]

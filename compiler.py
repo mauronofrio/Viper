@@ -635,6 +635,7 @@ IO_LAYERS = [       # (pattern, text) for io_layers
 
 
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
+    "_collections_abc": [(re.compile(r"\Z"), "\nimport _viper\n_viper.match_abc(Sequence, Mapping)\nif \"array\" in sys.modules:\n    MutableSequence.register(sys.modules[\"array\"].array)\n")],
     "timeit": [("_globals = globals\n", "_globals = lambda: globals()\n")],
     "py_compile": [("import importlib._bootstrap_external\n", "")],
     "genericpath": [("import os\nimport stat\n", "import stat\n"), (re.compile(r"\Z"), "\nimport os\n")],      # os imports it back: in CPython os is always there already
@@ -771,7 +772,7 @@ def _frozen_get_del_attr(cls, fields, func_builder):
     "zoneinfo._zoneinfo": [('f"{self.__class__.__name__}(', 'f"{self.__class__.__module__}.{self.__class__.__name__}('), ("class ZoneInfo(tzinfo):\n", "class ZoneInfo(tzinfo):\n    __module__ = 'zoneinfo'\n")],
     "gettext": [(re.compile(r"        ns = \{'_as_int'.*?        return ns\['func'\]\n", re.S), "        from _plural import compile_rule\n        return compile_rule(result, _as_int)\n")],
     "_strptime": [("import calendar\n", "import calendar\nimport _dt\n"), ("    for index, arg in enumerate([data_string, format]):\n", "    r = _dt.strptime(None, data_string, format)\n    if r is not None:\n        return r\n    for index, arg in enumerate([data_string, format]):\n")],
-    "_pydatetime": [("from operator import index as _index\n", "from operator import index as _to_int\n\n_same = object()\n\ndef _index(v):\n    v = _to_int(v)\n    if -2**31 <= v < 2**31:\n        return v\n    raise OverflowError('Python int too large to convert to C long')\n"),
+    "_pydatetime": [("from operator import index as _index\n", "from operator import index as _to_int\n\n_same = object()\n\ndef _index(v):\n    v = _to_int(v)\n    if -2**31 <= v < 2**31:\n        return v\n    if sys.platform != 'win32' and -2**63 <= v < 2**63:      # a C long has 64 bits there\n        raise OverflowError('signed integer is greater than maximum' if v > 0 else 'signed integer is less than minimum')\n    raise OverflowError('Python int too large to convert to C long')\n"),
                     (re.compile(r"    def replace\(self.*?(?=\n    __replace__)", re.S), lambda m: m[0].replace("=None", "=_same").replace(" is None", " is _same")),
                     ("        y, m, d = _ord2ymd(n)\n        return cls(y, m, d)\n", "        n = _index(n)\n        if n < 1:\n            raise ValueError('ordinal must be >= 1')\n        y, m, d = _ord2ymd(n)\n        return cls(y, m, d)\n"),
                     ("    # Year is bounded this way because 9999-12-31 is (9999, 52, 5)\n", "    try:\n        year, week, day = _index(year), _index(week), _index(day)\n    except OverflowError:\n        raise ValueError('ISO calendar component out of range') from None\n"),

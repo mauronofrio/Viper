@@ -1,6 +1,7 @@
 """Type variables and Generic, which CPython implements in C. The rest of typing is the standard module."""
 
 
+import sys
 import _viper
 
 
@@ -10,12 +11,21 @@ def _idfunc(x): return x
 _viper.nobind(_idfunc)
 
 
-class _NoDefault:
+class NoDefaultType:
+    __slots__ = ()
+    __module__ = "typing"
+
+    def __new__(cls, *args, **kwargs):
+        if args or kwargs:
+            raise TypeError("NoDefaultType takes no arguments")
+        return NoDefault
+
+    def __init_subclass__(cls): raise TypeError("type 'typing.NoDefaultType' is not an acceptable base type")
     def __repr__(self): return "typing.NoDefault"
     def __reduce__(self): return "NoDefault"
 
 
-NoDefault = _NoDefault()
+NoDefault = object.__new__(NoDefaultType)
 
 
 def _typing():
@@ -46,12 +56,23 @@ class _Param:
         return ("+" if self.__covariant__ else "-" if self.__contravariant__ else "~") + self.__name__
 
 
+def _made_by(p):
+    m = sys._getframemodulename(0)          # this module, written in C in CPython, has no frames
+    if m is not None:
+        p.__module__ = m
+
+
 def _checked(value, message):
     return None if value is None else _typing()._type_check(value, message)
 
 
 class TypeVar(_Param):
+    __module__ = "typing"
+
+    def __init_subclass__(cls): raise TypeError("type 'typing.TypeVar' is not an acceptable base type")
+
     def __init__(self, name, *constraints, bound=None, default=NoDefault, covariant=False, contravariant=False, infer_variance=False):
+        _made_by(self)
         self._variance(covariant, contravariant, infer_variance)
         if len(constraints) == 1:
             raise TypeError("A single constraint is not allowed")
@@ -69,7 +90,7 @@ class TypeVar(_Param):
             return args
         if i == len(args) and self.has_default():
             return (*args, self.__default__)
-        raise TypeError(f"Too few arguments for {alias}")
+        raise TypeError(f"Too few arguments for {alias}; actual {len(args)}, expected at least {i + 1}")
 
 
 class ParamSpecArgs:
@@ -91,7 +112,12 @@ class ParamSpecKwargs:
 
 
 class ParamSpec(_Param):
+    __module__ = "typing"
+
+    def __init_subclass__(cls): raise TypeError("type 'typing.ParamSpec' is not an acceptable base type")
+
     def __init__(self, name, *, bound=None, default=NoDefault, covariant=False, contravariant=False, infer_variance=False):
+        _made_by(self)
         self._variance(covariant, contravariant, infer_variance)
         self.__name__, self.__bound__, self.__default__ = name, _checked(bound, "Bound must be a type."), default
 
@@ -106,7 +132,14 @@ class ParamSpec(_Param):
 
 
 class TypeVarTuple(_Param):
-    def __init__(self, name, *, default=NoDefault): self.__name__, self.__default__ = name, default
+    __module__ = "typing"
+
+    def __init_subclass__(cls): raise TypeError("type 'typing.TypeVarTuple' is not an acceptable base type")
+
+    def __init__(self, name, *, default=NoDefault):
+        _made_by(self)
+        self.__name__, self.__default__ = name, default
+
     def __repr__(self): return self.__name__
     def __iter__(self): return iter((_typing().Unpack[self],))
     def __typing_subst__(self, arg): raise TypeError("Substitution of bare TypeVarTuple is not supported")
@@ -152,6 +185,7 @@ def _param(kind, name, bound, constrained, default):
     """A type parameter in the syntax of PEP 695; `bound` and `default` are functions."""
     p = {"TypeVar": TypeVar, "ParamSpec": ParamSpec, "TypeVarTuple": TypeVarTuple}[kind](name)
     p.__infer_variance__ = True
+    p.__dict__.pop("__module__", None)
     if bound is not None:
         p._constraints, p._bound = (_Lazy(bound), None) if constrained else ((), _Lazy(bound))
     if default is not None:

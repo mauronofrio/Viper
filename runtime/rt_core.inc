@@ -25,11 +25,12 @@ static size_t find_in(std::string_view s, std::string_view d, size_t p = 0) {
     for (size_t k = 0; p < N; ++p) { while (k && s[p] != d[k]) k = back[k]; if (s[p] == d[k]) ++k; if (k == M) return p + 1 - M; }
     return none;
 }
-static int id_of(const V& s) {
-    if (!s.is(K_STR)) raise(E_TypeError, "attribute name must be string, not '" + tname(s) + "'");
+static int id_of(const V& v) {
+    const V& s = v.is(K_INST) ? uw(v) : v;
+    if (!s.is(K_STR)) raise(E_TypeError, "attribute name must be string, not '" + tname(v) + "'");
     return s.as<StrObj>()->id();
 }
-int name_id(const V& s) { return id_of(s.is(K_INST) ? uw(s) : s); }
+int name_id(const V& s) { return id_of(s); }
 
 static int64_t u8len(const std::string& s) {
     const char* p = s.data(); size_t n = s.size(), i = 0; uint64_t w;
@@ -503,12 +504,13 @@ void DictObj::rebuild(size_t gap) {
 bool DictObj::full() const { return idx.empty() ? fill >= (int32_t)FEW : (size_t)(fill + 1) * 3 > idx.size() * 2; }      // always leaves free slots, or find() would never stop
 void DictObj::name(size_t j) { ++fill; if (idx.empty()) return; size_t m = idx.size() - 1, i = slot(es[j].h(), m); while (idx[i] != -1) i = (i + 1) & m; idx[i] = (int32_t)j; }
 void DictObj::unname(size_t j) { if (idx.empty()) return; size_t m = idx.size() - 1, i = slot(es[j].h(), m); while (idx[i] != (int32_t)j) i = (i + 1) & m; idx[i] = -2; }
-void DictObj::put(const V& k, const V& v) {
-    int64_t h = hash(k), j = find(k, h);
+void DictObj::put(const V& k, const V& v) { put(k, v, hash(k)); }
+void DictObj::put(const V& k, const V& v, int64_t h) {
+    int64_t j = find(k, h);
     if (j >= 0) { V keep = v; std::swap(es[j].v, keep); return; }
-    if (full()) rebuild();
-    es.emplace_back(k, v, h); ++live; name(es.size() - 1);
+    add(k, v, h);
 }
+void DictObj::add(const V& k, const V& v, int64_t h) { if (full()) rebuild(); es.emplace_back(k, v, h); ++live; name(es.size() - 1); }
 bool DictObj::erase(const V& k, V* old) {
     int64_t h = hash(k), j = find(k, h); if (j < 0) return false;
     V kk = es[j].k, vv = es[j].v; es[j].k = V(); es[j].v = V(); --live; if (old) *old = vv;
@@ -545,7 +547,7 @@ int64_t SetObj::find(const V& k, int64_t h) const {
         pt >>= 5; i = (i * 5 + 1 + pt) & m;
     }
 }
-static const V& set_key(const V& k, V& tmp) { if (k.is(K_SET) && !k.as<SetObj>()->frozen) { tmp = set_(true); tmp.as<SetObj>()->merge(*k.as<SetObj>()); return tmp; } return k; }
+static const V& set_key(const V& k0, V& tmp) { const V& k = uw(k0); if (k.is(K_SET) && !k.as<SetObj>()->frozen) { static int hs = intern("__hash__"); if (&k != &k0) if (const V* h = class_lookup(k0, hs); h && !h->none()) return k0; tmp = set_(true); tmp.as<SetObj>()->merge(*k.as<SetObj>()); return tmp; } return k0; }
 bool SetObj::has(const V& k0) const { V t; const V& k = set_key(k0, t); return find(k, hash(k)) >= 0; }
 static void set_clean(std::vector<SetObj::E>& tab, const V& k, int64_t h) {
     size_t m = tab.size() - 1, i = (size_t)h & m; uint64_t pt = (uint64_t)h;
@@ -570,7 +572,8 @@ void SetObj::add(const V& k, int64_t h) {
         pt >>= 5; i = (i * 5 + 1 + pt) & m;
     }
 }
-bool SetObj::erase(const V& k0) { V t; const V& k = set_key(k0, t); int64_t j = find(k, hash(k)); if (j < 0) return false; V keep = std::move(tab[j].k); tab[j].k = V(); tab[j].h = -1; --used; return true; }
+bool SetObj::erase(const V& k0) { V t; const V& k = set_key(k0, t); return erase(k, hash(k)); }
+bool SetObj::erase(const V& k, int64_t h) { int64_t j = find(k, h); if (j < 0) return false; V keep = std::move(tab[j].k); tab[j].k = V(); tab[j].h = -1; --used; return true; }
 void SetObj::merge(const SetObj& o) {
     if (&o == this || !o.used) return;
     if ((fill + o.used) * 5 >= (int64_t)(tab.size() - 1) * 3) resize((used + o.used) * 2);
@@ -579,15 +582,16 @@ void SetObj::merge(const SetObj& o) {
     std::vector<E> src = o.tab; for (auto& e : src) if (e.k.set()) add(e.k, e.h);
 }
 static V copy_set(const V& s, bool frozen) { V r = set_(frozen); r.as<SetObj>()->merge(*s.as<SetObj>()); return r; }
-static V mkset(const V& it, bool frozen) { if (it.is(K_SET)) return copy_set(it, frozen); V r = set_(frozen); ForIter f(it); V x; while (f.next(x)) r.as<SetObj>()->add(x); return r; }
-static void set_update(const V& s, const V& it) { if (it.is(K_SET)) { s.as<SetObj>()->merge(*it.as<SetObj>()); return; } ForIter f(it); V x; while (f.next(x)) s.as<SetObj>()->add(x); }
+static void set_keys(const V& s, const V& d) { for (auto& e : std::vector<DictObj::E>(d.as<DictObj>()->es)) if (e.k.set()) s.as<SetObj>()->add(e.k, e.h()); }      // of a dictionary, with the hashes that it has
+static V mkset(const V& it, bool frozen) { if (it.is(K_SET)) return copy_set(it, frozen); V r = set_(frozen); if (it.is(K_DICT)) { set_keys(r, it); return r; } ForIter f(it); V x; while (f.next(x)) r.as<SetObj>()->add(x); return r; }
+static void set_update(const V& s, const V& it) { if (it.is(K_SET)) { s.as<SetObj>()->merge(*it.as<SetObj>()); return; } if (it.is(K_DICT)) { set_keys(s, it); return; } ForIter f(it); V x; while (f.next(x)) s.as<SetObj>()->add(x); }
 static V set_op(Op op, const V& a, const V& b0) {
     bool fz = a.as<SetObj>()->frozen; V b = b0.is(K_SET) ? b0 : mkset(b0, false); auto A = a.as<SetObj>(), B = b.as<SetObj>();
     if (op == OR) { V r = copy_set(a, fz); r.as<SetObj>()->merge(*B); return r; }
     if (op == AND) { if (b0.is(K_SET) && B->used > A->used) std::swap(A, B); V r = set_(fz); EACH_ENTRY(e, B) if (A->find(e.k, e.h) >= 0) r.as<SetObj>()->add(e.k, e.h); return r; }
     if (op == SUB) {
-        if ((A->used >> 2) > B->used) { V r = copy_set(a, fz); EACH_ENTRY(e, B) r.as<SetObj>()->erase(e.k); return r; }
+        if ((A->used >> 2) > B->used) { V r = copy_set(a, fz); EACH_ENTRY(e, B) r.as<SetObj>()->erase(e.k, e.h); return r; }
         V r = set_(fz); EACH_ENTRY(e, A) if (B->find(e.k, e.h) < 0) r.as<SetObj>()->add(e.k, e.h); return r;
     }
-    V r = copy_set(b, fz); EACH_ENTRY(e, A) if (!r.as<SetObj>()->erase(e.k)) r.as<SetObj>()->add(e.k, e.h); return r;
+    V r = copy_set(b, fz); EACH_ENTRY(e, A) if (!r.as<SetObj>()->erase(e.k, e.h)) r.as<SetObj>()->add(e.k, e.h); return r;
 }

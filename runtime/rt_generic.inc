@@ -60,33 +60,39 @@ static V substitute(const V& self, const V& item0) {       // list[T][int]
     return tuple(walk_args(getattr(self, ID_targs)));
 }
 static bool subscriptable(ClassObj* c) {            // of the classes without __class_getitem__
-    if (c->builtin) return c == C_list || c == C_dict || c == C_tuple || c == C_set || c == C_frozenset || c == C_type || c == C_deque || c == C_gen || c == C_coro || c->name == "Pattern" || c->name == "Match";
-    for (auto k : c->mro) if (k != C_object && (k->builtin ? subscriptable(k) : k->module.is(K_STR) && S(k->module) != main_name)) return true; return false;   // the library's own classes accept them
+    if (c->builtin) return c == C_list || c == C_dict || c == C_tuple || c == C_set || c == C_frozenset || c == C_type || c == C_deque || c == C_proxy || c == C_gen || c == C_coro || c->name == "enumerate" || c->name == "chain" || c->name == "ContextVar" || c->name == "Pattern" || c->name == "Match";
+    for (auto k : c->mro) if (k != C_object && k != C_type && (k->builtin ? subscriptable(k) : k->module.is(K_STR) && S(k->module) != main_name && S(k->module) != "collections.abc")) return true; return false;   // the library's own classes accept them
 }
+struct AliasIter : IterObj {                        // iter(tuple[int]): only *tuple[int]
+    V a; explicit AliasIter(const V& x) : a(x) { tname = "generic_alias_iterator"; gc_track(this); } void gc_visit(const Visitor& g) override { g(a); }
+    bool next(V& o) override { if (!a.set()) return false; auto i = a.as<InstObj>(); o = make_alias(i->c(), *i->attrs.get(ID_origin), *i->attrs.get(ID_targs), true); a = V(); return true; }
+    V reduce() override { return again("iter", {a.set() ? a : tuple({})}); }
+};
 static void init_generic() {
     static V O(C_object); C_alias = mkcls("GenericAlias", {O}, K_NONOBJ, FN { a.need(2, 2, "GenericAlias"); return make_alias(C_alias, a[0], a[1]); }); C_union = mkcls("UnionType", {O}, K_NONOBJ, FN { raise(E_TypeError, "cannot create 'types.UnionType' instances"); return V(); });
     C_alias->module = C_union->module = str("types"); ++class_ver;
     auto d = [](ClassObj* c, const char* n, NF f) { auto x = new NativeObj(n, f); x->meth = true; c->attrs.put(intern(n), V(x)); };
     { auto x = new NativeObj("__new__", FN { a.need(3, 3, "GenericAlias.__new__"); return make_alias(a[0].as<ClassObj>(), a[1], a[2]); }); C_alias->attrs.put(intern("__new__"), V(new WrapObj(K_STATICM, V(x)))); }
     d(C_alias, "__init__", FN { return V::Nil(); });
-    NF rd = FN { if (truth(getattr(a[0], ID_unpacked))) return tuple({bi("next"), tuple({iter(make_alias(a[0].as<InstObj>()->c(), getattr(a[0], ID_origin), getattr(a[0], ID_targs)))})}); return tuple({class_of(a[0]) == C_alias ? V(C_alias) : type_of(a[0]), tuple({getattr(a[0], ID_origin), getattr(a[0], ID_targs)})}); }; d(C_alias, "__reduce__", rd); d(C_alias, "__reduce_ex__", rd);
+    NF rd = FN { if (truth(getattr(a[0], ID_unpacked))) return tuple({bi("next"), tuple({iter(make_alias(a[0].as<InstObj>()->c(), getattr(a[0], ID_origin), getattr(a[0], ID_targs)))})}); return tuple({class_of(a[0]) == C_alias ? V(C_alias) : type_of(a[0]), tuple({getattr(a[0], ID_origin), getattr(a[0], ID_targs)})}); }; d(C_alias, "__reduce__", rd); d(C_alias, "__reduce_ex__", FN { static int id = intern("__reduce__"); return call_unbound(*class_lookup(a[0], id), a[0]); });
     d(C_alias, "__repr__", FN { V g = getattr(a[0], ID_targs); std::string s; for (auto& x : to_vec(g)) s += (s.empty() ? "" : ", ") + type_text(x); if (s.empty()) s = "()"; return str((truth(getattr(a[0], ID_unpacked)) ? "*" : "") + type_text(getattr(a[0], ID_origin)) + "[" + s + "]"); });
     d(C_alias, "__call__", FN { static int oc = intern("__orig_class__"); V r = call(getattr(a[0], ID_origin), Args{a.a + 1, a.n - 1, a.kw}); if (r.is(K_INST)) try { setattr(r, oc, a[0]); } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError) && !exc_match(e.v, E_TypeError)) throw; } return r; });
     d(C_alias, "__eq__", FN { if (!is_alias(a[1])) return NotImplemented; return V::Bool(eq(getattr(a[0], ID_origin), getattr(a[1], ID_origin)) && eq(getattr(a[0], ID_targs), getattr(a[1], ID_targs)) && eq(getattr(a[0], ID_unpacked), getattr(a[1], ID_unpacked))); });
     d(C_alias, "__hash__", FN { return V::Int(hash(getattr(a[0], ID_origin)) ^ hash(getattr(a[0], ID_targs))); });
-    d(C_alias, "__getitem__", FN { return make_alias(a[0].as<InstObj>()->c(), getattr(a[0], ID_origin), substitute(a[0], a[1])); });
+    d(C_alias, "__getitem__", FN { return make_alias(a[0].as<InstObj>()->c(), getattr(a[0], ID_origin), substitute(a[0], a[1]), truth(getattr(a[0], ID_unpacked))); });
     d(C_alias, "__mro_entries__", FN { return tuple({getattr(a[0], ID_origin)}); });
     d(C_alias, "__instancecheck__", FN { raise(E_TypeError, "isinstance() argument 2 cannot be a parameterized generic"); return V(); });
     d(C_alias, "__subclasscheck__", FN { raise(E_TypeError, "issubclass() argument 2 cannot be a parameterized generic"); return V(); });
-    d(C_alias, "__iter__", FN { V o = getattr(a[0], ID_origin), g = getattr(a[0], ID_targs); return iter(tuple({make_alias(a[0].as<InstObj>()->c(), o, g, true)})); });
-    d(C_alias, "__getattr__", FN {
-        const std::string& n = S(a[1]); static const std::set<std::string> own{"__copy__", "__deepcopy__", "__typing_is_unpacked_typevartuple__", "__bases__", "__orig_class__"};
-        if (n == "__typing_unpacked_tuple_args__") { V o = getattr(a[0], ID_origin); return truth(getattr(a[0], ID_unpacked)) && o.is(K_CLASS) && o.as<ClassObj>() == C_tuple ? getattr(a[0], ID_targs) : V::Nil(); }
-        if (own.count(n)) raise(E_AttributeError, "'types.GenericAlias' object has no attribute '" + n + "'"); return getattr(getattr(a[0], ID_origin), intern(n)); });
+    d(C_alias, "__iter__", FN { return V(new AliasIter(a[0])); });
+    d(C_alias, "__getattribute__", FN {                 // nearly all the names are those of the class it stands for
+        static const std::unordered_set<int> own{intern("__class__"), ID_origin, ID_targs, ID_unpacked, ID_tparams, intern("__mro_entries__"), intern("__reduce_ex__"), intern("__reduce__")}, blocked{intern("__bases__"), intern("__copy__"), intern("__deepcopy__")}; static int ua = intern("__typing_unpacked_tuple_args__");
+        int id = name_id(a[1]); auto i = a[0].as<InstObj>(); const V o = *i->attrs.get(ID_origin); if (id == ua) return truth(*i->attrs.get(ID_unpacked)) && o.is(K_CLASS) && o.as<ClassObj>() == C_tuple ? *i->attrs.get(ID_targs) : V::Nil();
+        if (own.count(id)) { plain_get = true; return getattr(a[0], id); } if (blocked.count(id)) raise(E_AttributeError, "'" + type_text(a[0].is(K_INST) ? V(i->c()) : a[0]) + "' object has no attribute '" + name_str(id) + "'"); return getattr(o, id); });
+    find_own_get(C_alias);
     d(C_union, "__repr__", FN { std::string s; for (auto& x : to_vec(getattr(a[0], ID_targs))) s += (s.empty() ? "" : " | ") + type_text(x); return str(s); });
     d(C_union, "__eq__", FN { if (!is_union(a[1])) return NotImplemented; auto x = to_vec(getattr(a[0], ID_targs)), y = to_vec(getattr(a[1], ID_targs)); if (x.size() != y.size()) return V::Bool(false); for (auto& p : x) { bool ok = false; for (auto& q : y) ok = ok || eq(p, q); if (!ok) return V::Bool(false); } return V::Bool(true); });
     d(C_union, "__hash__", FN { int64_t h = 0x3c6ef372; for (auto& x : to_vec(getattr(a[0], ID_targs))) h ^= hash(x); return V::Int(h); });
-    d(C_type, "__or__", FN { a.need(2, 2, "__or__"); return binop(OR, a[0], a[1]); }); d(C_type, "__ror__", FN { a.need(2, 2, "__ror__"); return binop(OR, a[1], a[0]); });
+    d(C_type, "__or__", FN { a.need(2, 2, "__or__"); return unionable(a[0]) && unionable(a[1]) ? union_of(a[0], a[1]) : bi("NotImplemented"); }); d(C_type, "__ror__", FN { a.need(2, 2, "__ror__"); return unionable(a[0]) && unionable(a[1]) ? union_of(a[1], a[0]) : bi("NotImplemented"); });
     d(C_union, "__getitem__", FN { V r; for (auto& x : to_vec(substitute(a[0], a[1]))) r = r.set() ? binop(OR, r, x) : x; return r; });
     d(C_union, "__instancecheck__", FN { for (auto& x : to_vec(getattr(a[0], ID_targs))) { if (is_alias(x)) raise(E_TypeError, "isinstance() argument 2 cannot be a parameterized generic"); if (isinstance(a[1], x)) return V::Bool(true); } return V::Bool(false); });
     d(C_union, "__subclasscheck__", FN { a.need(2, 2, "__subclasscheck__"); if (!a[1].is(K_CLASS)) raise(E_TypeError, "issubclass() arg 1 must be a class"); for (auto& x : to_vec(getattr(a[0], ID_targs))) { if (is_alias(x)) raise(E_TypeError, "issubclass() argument 2 cannot be a parameterized generic"); if (issubclass(a[1], x)) return V::Bool(true); } return V::Bool(false); });
@@ -131,4 +137,32 @@ static void init_modict() {
     d("pop", FN { a.need(2, 3, "pop"); V r; if (mod_find(a[0], a[1], r)) { mod_erase(mod_of(a[0]), a[1]); return r; } if (a.n > 2) return a[2]; raise_key(a[1]); return V(); });
     d("setdefault", FN { a.need(2, 3, "setdefault"); V r; if (mod_find(a[0], a[1], r)) return r; r = a.n > 2 ? a[2] : V::Nil(); setattr(mod_of(a[0]), id_of(a[1]), r); return r; });
     d("update", FN { static int up = intern("update"); V n = dict(); V f = getattr(n, up); call(f, Args{a.a + 1, a.n - 1, a.kw}); V m = mod_of(a[0]); for (auto& e : n.as<DictObj>()->es) if (e.k.set()) setattr(m, id_of(e.k), e.v); return V::Nil(); });
+}
+
+// ---------- mappingproxy: the read-only view of a mapping ----------
+static V proxy_other(const V& v) { return is_proxy(v) ? proxy_map(v) : v; }
+// A name of a class of the program, without making a dictionary of all its names: 1 found, 0 not there, -1 not such a case.
+static int proxy_name(const V& p, const V& k, V& out) {
+    const V& c = *p.as<InstObj>()->attrs.get(proxied()); if (!c.is(K_CLASS) || c.as<ClassObj>()->builtin || !k.is(K_STR) || c.as<ClassObj>()->attrs.has_dict()) return -1;
+    const V* f = c.as<ClassObj>()->attrs.get(name_id(k)); if (!f) return 0; out = *f; return 1;
+}
+static void init_proxy() {
+    static V O(C_object); C_proxy = mkcls("mappingproxy", {O}, K_NONOBJ, FN {
+        V m; clinic(a, "mappingproxy", {"mapping"}, 1, &m); static int gi = intern("__getitem__"); V g; const V& u = uw(m);
+        if (u.is(K_LIST) || u.is(K_TUPLE) || !try_getattr(type_of(m), gi, g)) raise(E_TypeError, "mappingproxy() argument must be a mapping, not " + tname_none(m)); return proxy(m); });
+    ++class_ver; C_proxy->slotted = true;
+    auto d = [](const char* n, NF f) { auto x = new NativeObj(n, f); x->meth = true; C_proxy->attrs.put(intern(n), V(x)); };
+    d("__getitem__", FN { V r; int f = proxy_name(a[0], a[1], r); if (!f) raise_key(a[1]); return f > 0 ? r : getitem(proxy_map(a[0]), a[1]); }); d("__contains__", FN { V r; int f = proxy_name(a[0], a[1], r); return V::Bool(f < 0 ? contains(proxy_map(a[0]), a[1]) : f > 0); });
+    d("__iter__", FN { return iter(proxy_map(a[0])); }); d("__len__", FN { return V::Int(len(proxy_map(a[0]))); });
+    d("__reversed__", FN { static int id = intern("__reversed__"); return callm(proxy_map(a[0]), id); }); d("__hash__", FN { return V::Int(hash(proxy_map(a[0]))); });
+    d("__repr__", FN { return str("mappingproxy(" + repr(proxy_map(a[0])) + ")"); }); d("__str__", FN { return str(to_str(proxy_map(a[0]))); });
+#define CMP(n, op) d(n, FN { return compare(op, proxy_map(a[0]), a[1]); });
+    CMP("__eq__", EQ) CMP("__ne__", NE) CMP("__lt__", LT) CMP("__le__", LE) CMP("__gt__", GT) CMP("__ge__", GE)
+#undef CMP
+    d("__or__", FN { return binop(OR, proxy_other(a[0]), proxy_other(a[1])); }); d("__ror__", FN { return binop(OR, proxy_other(a[1]), proxy_other(a[0])); });
+    d("__ior__", FN { raise(E_TypeError, "'|=' is not supported by mappingproxy; use '|' instead"); return V(); });
+    d("get", FN { Args{a.a + 1, a.n - 1, a.kw}.take(1, 2, "get"); V r; if (int f = proxy_name(a[0], a[1], r); f >= 0) return f ? r : a.n > 2 ? a[2] : V::Nil(); static int id = intern("get"); return callm(proxy_map(a[0]), id, a[1], a.n > 2 ? a[2] : V::Nil()); });
+#define PASS(n) d(n, FN { args_none(a, n); static int id = intern(n); return callm(proxy_map(a[0]), id); });
+    PASS("keys") PASS("values") PASS("items") PASS("copy")
+#undef PASS
 }
