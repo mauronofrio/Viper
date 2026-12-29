@@ -212,8 +212,15 @@ def header_dir(cxx, flags):
     return in_use(d)
 
 
+def flags_for(cxx, unit):
+    """Libraries are compiled for size. The first releases of GCC 16.2 of MSYS2 then call constructors that are nowhere, unless told not to merge them."""
+    if not unit.library:
+        return FLAGS
+    return [f if f != "-O2" else "-Os" for f in FLAGS] + ([] if b"clang" in compiler_id(cxx) else ["-fno-declone-ctor-dtor"])
+
+
 def unit_object(cxx, unit, tmp):
-    flags = [f if f != "-O2" else "-Os" for f in FLAGS] if unit.library else FLAGS
+    flags = flags_for(cxx, unit)
     code = '#include "viper_rt.hpp"\n' + unit.code
     name = re.sub(r"\W", "_", unit.name, flags=re.A)
 
@@ -293,7 +300,7 @@ def build(units, exe_path):
 def link(units, exe_path):
     cxx = find_compiler()
     names = used_extensions(units[-1].code)
-    for flags in {tuple(f if f != "-O2" or not u.library else "-Os" for f in FLAGS) for u in units}:
+    for flags in {tuple(flags_for(cxx, u)) for u in units}:
         header_dir(cxx, flags)
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(jobs()) as pool:
         tasks = [pool.submit(runtime_object, cxx)]

@@ -139,6 +139,22 @@ def annotations(fn):
     return [(p.arg, p.annotation) for p in ps if p.annotation] + ([("return", fn.returns)] if fn.returns else [])
 
 
+def top_names(tree):
+    """What a module binds at its top level, when it is still being loaded: it imports, further on, the module that asks."""
+    names, todo = {}, list(tree.body)
+    while todo:
+        n = todo.pop(0)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names[n.name] = None
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            names.update((a.asname or a.name.split(".")[0], None) for a in n.names if a.name != "*")
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            names[n.id] = None
+        elif not isinstance(n, (ast.Lambda, *COMPS, ast.GeneratorExp)):
+            todo += ast.iter_child_nodes(n)
+    return names
+
+
 class Analyzer(ast.NodeVisitor):
     """Builds the scope tree of a module and finds captured variables."""
 
@@ -1446,8 +1462,10 @@ class Compiler:
             if isinstance(st, ast.Assign) and isinstance(st.targets[0], ast.Name) and st.targets[0].id == "__all__" \
                     and isinstance(st.value, (ast.List, ast.Tuple)):
                 return [e.value for e in st.value.elts if isinstance(e, ast.Constant)]
-        scope = self.modules[name].scope
-        return [x for x in (scope.bound if scope else ()) if not x.startswith("_")]
+        if not hasattr(n, "viper_names"):           # the answer must not change between the analysis and the code
+            scope = self.modules[name].scope
+            n.viper_names = [x for x in (scope.bound if scope else top_names(tree)) if not x.startswith("_")]
+        return n.viper_names
 
     # ---- constants ----
     def nid(self, name):

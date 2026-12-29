@@ -78,7 +78,7 @@ def main():
         causes = {}
         for p in problems:                                 # the same error of the compiler or the linker only once
             name, _, text = p.partition(": ")
-            errors = [x.split("ld.exe: ")[-1] for x in text.splitlines() if re.search(r"error:|undefined reference|multiple definition", x)] if text.startswith("build failed") else []
+            errors = [re.sub(r"\S*[/\\](?=[\w.-]+:)|(?<=[_-])[0-9a-f]{12,20}(?=\.)|(?<=:)\d+:\d+: |\(\.text\+\w+\): ", "", x.split("ld.exe: ")[-1]) for x in text.splitlines() if re.search(r"error:|undefined reference|multiple definition", x)] if text.startswith("build failed") else []
             causes.setdefault("\n".join(errors[:3])[:900] or text[:900], []).append(name)
         text = "\n".join(f"== {', '.join(names)}\n{cause}" for cause, names in causes.items())[:34000]
         for i in range(0, len(text), 3800):
