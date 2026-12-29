@@ -33,6 +33,8 @@ def _standard(key):
 def lookup(encoding, /):
     if not isinstance(encoding, str):
         raise TypeError(f"lookup() argument must be str, not {type(encoding).__name__}")
+    if not encoding.isascii():
+        encoding.encode()
     if "\0" in encoding:
         raise ValueError("embedded null character")
     key = _key(encoding)
@@ -211,6 +213,10 @@ def _unregister_error(errors, /):
 def lookup_error(name, /):
     if not isinstance(name, str):
         raise TypeError(f"lookup_error() argument must be str, not {type(name).__name__}")
+    if not name.isascii():
+        name.encode()
+    if "\0" in name:
+        raise ValueError("embedded null character")
     if name not in _errors:
         raise LookupError(f"unknown error handler name '{name}'")
     return _errors[name]

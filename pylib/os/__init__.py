@@ -46,17 +46,23 @@ def fspath(p):
     f = getattr(type(p), "__fspath__", None)
     if f is None:
         raise TypeError("expected str, bytes or os.PathLike object, not " + type(p).__name__)
-    return f(p)
+    r = f(p)
+    if not isinstance(r, (str, bytes)):
+        raise TypeError(f"expected {type(p).__name__}.__fspath__() to return str or bytes, not {type(r).__name__}")
+    return r
+
+
+_fserrors = "surrogatepass" if sys.platform == "win32" else "surrogateescape"
 
 
 def fsdecode(p):
     p = fspath(p)
-    return p.decode("utf-8") if isinstance(p, bytes) else p
+    return p.decode("utf-8", _fserrors) if isinstance(p, bytes) else p
 
 
 def fsencode(p):
     p = fspath(p)
-    return p if isinstance(p, bytes) else p.encode("utf-8")
+    return p if isinstance(p, bytes) else p.encode("utf-8", _fserrors)
 
 
 stat_result = _structseq.make("stat_result", "os", "st_mode st_ino st_dev st_nlink st_uid st_gid st_size st_atime st_mtime st_ctime",

@@ -5,15 +5,32 @@
 #endif
 static V E_Unsupported; static ClassObj *C_raw, *C_reader, *C_writer, *C_random;
 [[noreturn]] static void no_op(const char* m) { throw_exc(mkexc(E_Unsupported, {str(m)})); }
+namespace ext { [[noreturn]] void win_error(int code); }      // rt_lib.inc
 [[noreturn]] static void fd_err() { int e = errno; throw_exc(callv(E_OSError, V::Int(e), str(std::strerror(e)))); }
 
+// One write(). A pipe that does not wait and has no room for all of it says ENOSPC on Windows: less is tried, then it is EAGAIN as elsewhere.
+static int64_t os_write(int fd, const char* p, size_t n) {
+#ifdef _WIN32
+    if (n > 32767 && isatty(fd)) n = 32767;
+    for (unsigned c = (unsigned)std::min<size_t>(n, INT32_MAX);;) { _doserrno = 0; int64_t r = ::write(fd, p, c); if (r >= 0 || errno != ENOSPC || _doserrno != 0) return r; errno = EAGAIN; if (!(c /= 2)) return r; }
+#else
+    return ::write(fd, p, n);
+#endif
+}
+static void no_data(int64_t r) {                      // an empty pipe that does not wait: Windows calls it an invalid argument
+#ifdef _WIN32
+    if (r < 0 && errno == EINVAL && _doserrno == ERROR_NO_DATA) errno = EAGAIN;
+#else
+    (void)r;
+#endif
+}
 static int64_t os_read(int fd, char* b, size_t n) {
     if (fd == 0) std::fflush(stdout);
     for (;;) {
         int64_t r; int e; bool cut = false;
         { Unlocked u; errno = 0;
 #ifdef _WIN32
-          SetLastError(0); r = _read(fd, b, (unsigned)std::min<size_t>(n, 1 << 30)); e = errno; cut = r == 0 && GetLastError() == ERROR_OPERATION_ABORTED; if (cut) Sleep(20);   // Ctrl+C: the handler runs on another thread
+          SetLastError(0); r = _read(fd, b, (unsigned)std::min<size_t>(n, 1 << 30)); e = errno; if (r < 0 && e == EINVAL && GetLastError() == ERROR_NO_DATA) e = EAGAIN; cut = r == 0 && GetLastError() == ERROR_OPERATION_ABORTED; if (cut) Sleep(20);   // Ctrl+C: the handler runs on another thread
 #else
           r = ::read(fd, b, n); e = errno; cut = r < 0 && e == EINTR;
 #endif
@@ -27,7 +44,7 @@ struct FileCore; static thread_local char this_thread;
 static std::unordered_set<FileCore*>& open_files() { static auto s = new std::unordered_set<FileCore*>; return *s; }
 struct FileCore {
     int fd; FILE* fp = nullptr;                       // fp: stdout and stderr, written through the C library
-    bool own = true, rd = false, wr = false, app = false, created = false, closed = false; int can_seek = -1; V name; size_t size = 8192;
+    bool waiting = false /* nothing yet, on a descriptor that does not wait */, own = true, rd = false, wr = false, app = false, created = false, closed = false; int can_seek = -1; V name; size_t size = 8192;
     std::string rb, wb; size_t rp = 0;                // bytes read ahead (from rp), bytes not written yet: never both
     const std::string* mem = nullptr; size_t mp = 0;  // an embedded file, instead of a descriptor
     const char* turn = nullptr;                       // the thread that is reading or writing: the global lock is given away meanwhile
@@ -35,23 +52,30 @@ struct FileCore {
     FileCore(const FileCore&) = delete;
     ~FileCore() { open_files().erase(this); try { close(); } catch (PyExc&) {} }
     size_t ahead() const { return rb.size() - rp; }
-    void drain(const char* p, size_t n) {             // straight to the system
-        while (n) {
-            int64_t r; int e; { Unlocked u; r = ::write(fd, p, (unsigned)std::min<size_t>(n, 1 << 30)); e = errno; }
-            if (r < 0) { if (e == EINTR) { run_signals(); continue; } errno = e; fd_err(); }
-            p += r; n -= r;
+    int64_t write_some(const char* p, size_t n) {     // -1: it would have to wait
+        for (;;) {
+            int64_t r; int e; { Unlocked u; r = os_write(fd, p, n); e = errno; }
+            if (r >= 0) return r; if (e == EAGAIN || e == EWOULDBLOCK) return -1; if (e == EINTR) { run_signals(); continue; } errno = e; fd_err();
         }
     }
+    size_t drain(const char* p, size_t n) {           // straight to the system: how much of it went
+        size_t k = 0; while (k < n) { int64_t r = write_some(p + k, n - k); if (r < 0) break; k += (size_t)r; } return k;
+    }
+    [[noreturn]] static void would_block(size_t written) { throw_exc(callv(E_BlockingIOError, V::Int(EAGAIN), str("write could not complete without blocking"), V::Int((int64_t)written))); }
     void flush() {
         if (fp) { if (std::fflush(fp)) { int e = errno; std::clearerr(fp); errno = e; fd_err(); } return; }
-        if (wb.empty()) return; std::string t; t.swap(wb); drain(t.data(), t.size());
+        if (wb.empty()) return; std::string t; t.swap(wb); size_t k = drain(t.data(), t.size()); if (k < t.size()) { wb.insert(0, t, k, std::string::npos); would_block(0); }
     }
     void drop_ahead() { if (ahead() && seekable()) lseek64_(-(int64_t)ahead(), SEEK_CUR); rb.clear(); rp = 0; }
     void put(const char* p, size_t n) {
         if (fp) { std::fwrite(p, 1, n, fp); return; }
         if (ahead()) drop_ahead();
-        if (wb.size() + n > size) flush();
-        if (n >= size) drain(p, n); else wb.append(p, n);
+        if (wb.size() + n > size && !wb.empty()) {
+            std::string t; t.swap(wb); size_t k = drain(t.data(), t.size());
+            if (k < t.size()) { wb.insert(0, t, k, std::string::npos); size_t room = size > wb.size() ? size - wb.size() : 0; if (n > room) { wb.append(p, room); would_block(room); } wb.append(p, n); return; }
+        }
+        if (n < size) { wb.append(p, n); return; }
+        size_t k = drain(p, n); if (k < n) { size_t rest = std::min(n - k, size); wb.append(p + k, rest); if (k + rest < n) would_block(k + rest); }
     }
     int64_t lseek64_(int64_t o, int w) {
         if (mem) { int64_t p = o + (w == SEEK_SET ? 0 : w == SEEK_CUR ? (int64_t)mp : (int64_t)mem->size()); if (p < 0) { errno = EINVAL; return -1; } mp = (size_t)p; return p; }
@@ -82,7 +106,7 @@ struct FileCore {
     }
     bool more(size_t want) {                          // reads once more; false at the end
         if (!wb.empty()) flush(); if (rp) { rb.erase(0, rp); rp = 0; }
-        size_t k = rb.size(); rb.resize(k + std::max(want, size)); int64_t r; try { r = get(&rb[k], rb.size() - k); } catch (PyExc&) { rb.resize(k); throw; } rb.resize(k + std::max<int64_t>(r, 0)); return r > 0;
+        size_t k = rb.size(); rb.resize(k + std::max(want, size)); int64_t r; try { r = get(&rb[k], rb.size() - k); } catch (PyExc&) { rb.resize(k); throw; } rb.resize(k + std::max<int64_t>(r, 0)); waiting = r < 0; return r > 0;
     }
     std::string take(size_t n) { n = std::min(n, ahead()); if (!rp && n == rb.size()) { std::string s; s.swap(rb); return s; } std::string s = rb.substr(rp, n); rp += n; if (rp == rb.size()) { rb.clear(); rp = 0; } return s; }
     std::string read(size_t n) { while (ahead() < n && more(n == std::string::npos ? std::max<size_t>(65536, ahead()) : n - ahead())) {} return take(n); }
@@ -115,11 +139,11 @@ struct FileObj : Obj {
     enum Step { UTF8, SINGLE, WHOLE } step = UTF8; bool sig = false, mark = false;  // sig: a byte order mark may come; mark: one is still to be written
     std::string wnl;                                                                // what "\n" becomes when written, if not itself
     std::string text, chunk, tail; size_t tp = 0; bool clean = true; int seen = 0;  // `chunk`: the bytes `text` comes from; `tail`: read but not decoded
-    FileObj(std::shared_ptr<FileCore> k, int l) : Obj(K_FILE), c(std::move(k)), level(l) {}
+    FileObj(std::shared_ptr<FileCore> k, int l) : Obj(K_FILE), c(std::move(k)), level(l) { gc_track(this); }
+    void gc_visit(const Visitor& g) override { g(child); g(attrs); } void gc_clear() override { attrs.drop(); }
     bool closed() const { return c->closed; }
-    ~FileObj() override {                              // the last to have a file that nobody closed says so
-        if (!c || c->closed || !c->own || c->fp || c->mem || gone) return; long n = 1; for (V* p = &child; p->set() && p->o->rc == 1; p = &static_cast<FileObj*>(p->o)->child) ++n;
-        if (c.use_count() == n) unclosed(this);
+    ~FileObj() override {                              // whoever has a layer closes all those below, and says so if nobody did
+        if (!c || c->closed || c->fp || c->mem || gone) return; if (c->own) unclosed(this); try { c->close(); } catch (PyExc&) {}
     }
     void set_encoding(const std::string& e) {
         std::string k = enc_canon(e); if (k.empty()) raise(E_LookupError, "unknown encoding: " + e); enc = e; sig = k == "utf-8-sig"; mark = sig || k == "utf-16" || k == "utf-32";
@@ -231,26 +255,35 @@ static std::string core_mode(FileCore& c) { std::string p = c.rd && c.wr ? "+" :
 static V py_open(const Args& a) {
     static const char* N[] = {"file", "mode", "buffering", "encoding", "errors", "newline", "closefd", "opener"}; if (a.n > 8) raise(E_TypeError, "open() takes at most 8 arguments (" + std::to_string(a.n) + " given)");
     V q[8]; for (int i = 0; i < 8; ++i) q[i] = a.opt(i, N[i]); if (!q[0].set()) raise(E_TypeError, "open() missing required argument 'file' (pos 1)");
-    if (a.kw) for (auto& k : a.kw->v) { bool ok = false; for (auto n : N) ok = ok || name_str(k.first) == n; if (!ok) raise(E_TypeError, "open() got an unexpected keyword argument '" + name_str(k.first) + "'"); }
+    if (a.kw) for (auto& k : a.kw->v) { bool ok = false; for (auto n : N) ok = ok || name_str(k.first) == n; if (!ok) odd_keyword("open()", name_str(k.first), Names(std::begin(N), std::end(N))); }
     auto given = [&](int i) { return q[i].set() && !q[i].none(); };
     if (q[1].set() && !uw(q[1]).is(K_STR)) raise(E_TypeError, "open() argument 'mode' must be str, not " + tname(q[1]));
     for (int i : {3, 4}) if (given(i) && !uw(q[i]).is(K_STR)) raise(E_TypeError, std::string("open() argument '") + N[i] + "' must be str or None, not " + tname(q[i]));
-    V name = q[0]; bool by_fd = is_int(name); if (!by_fd) { V r; if (!uw(name).is(K_STR) && !uw(name).is(K_BYTES)) { if (!user_dunder(name, "__fspath__", r)) raise(E_TypeError, "expected str, bytes or os.PathLike object, not " + tname(name)); fs_path(name); name = r; } }
+    V name = q[0]; bool by_fd = is_int(name); if (name.t == BOOL) warn_("RuntimeWarning", "bool is used as a file descriptor"); if (!by_fd) { V r; if (!uw(name).is(K_STR) && !uw(name).is(K_BYTES)) { if (!user_dunder(name, "__fspath__", r)) raise(E_TypeError, "expected str, bytes or os.PathLike object, not " + tname(name)); fs_path(name); name = r; } }
     std::string m = q[1].set() ? S(uw(q[1])) : "r"; int plus = 0, bin = 0, txt = 0, kind = 0; char how = 0;
     for (size_t i = 0; i < m.size(); ++i) { char ch = m[i]; if (m.find(ch, i + 1) != std::string::npos || !std::strchr("rwxab+t", ch)) raise(E_ValueError, "invalid mode: '" + m + "'"); if (ch == '+') plus = 1; else if (ch == 'b') bin = 1; else if (ch == 't') txt = 1; else { how = ch; ++kind; } }
     if (bin && txt) raise(E_ValueError, "can't have text and binary mode at once"); if (kind > 1) raise(E_ValueError, "must have exactly one of create/read/write/append mode"); if (!kind) raise(E_ValueError, "Must have exactly one of create/read/write/append mode and at most one plus");
     for (int i : {3, 4, 5}) if (bin && given(i)) raise(E_ValueError, std::string("binary mode doesn't take ") + (i == 3 ? "an encoding" : i == 4 ? "an errors" : "a newline") + " argument");
     int64_t buffering = q[2].set() ? index_of(q[2]) : -1; if (buffering < -1) raise(E_ValueError, "invalid buffering size");
+    if (!bin && given(3) && S(uw(q[3])) != "locale" && enc_canon(S(uw(q[3]))).empty() && !C_file->builtin && buffering != 0) {      // a codec of the program: the text layer in Python, over a buffered file
+        KW k; auto add = [&](int i, const V& v) { if (v.set()) k.v.emplace_back(intern(N[i]), v); }; add(6, q[6]); add(7, q[7]); std::string bm; for (char ch : m) if (ch != 't') bm += ch; V x[] = {q[0], str(bm + "b"), V::Int(buffering == 1 ? -1 : buffering)}; V raw = py_open(Args{x, 3, &k});
+        try { KW t; static int lb = intern("line_buffering"), md = intern("mode"); for (int i : {3, 4, 5}) if (q[i].set()) t.v.emplace_back(intern(N[i]), q[i]); t.v.emplace_back(lb, V::Bool(buffering == 1)); V f = call(V(C_file), Args{&raw, 1, &t}); setattr(f, md, str(m)); return f; }
+        catch (PyExc&) { raw.as<FileObj>()->c->close(); throw; }
+    }
     auto o = new FileObj(nullptr, bin ? L_BUF : L_TEXT); V hold(o); if (!bin) { o->set_newline(q[5]); if (given(3) && S(uw(q[3])) != "locale") o->set_encoding(S(uw(q[3]))); if (given(4)) o->errs = S(uw(q[4])); }
     bool own = !q[6].set() || truth(q[6]); int fd; const std::string* res = nullptr; if (!own && !by_fd) raise(E_ValueError, "Cannot use closefd=False with file name");
     if (by_fd) {
-        fd = (int)index_of(name); if (fd < 0) raise(E_ValueError, "negative file descriptor"); struct stat st; if (fstat(fd, &st)) fd_err();
+        fd = (int)index_of(name); if (fd < 0) raise(E_ValueError, "negative file descriptor"); struct stat st; if (fstat(fd, &st)) {
+#ifdef _WIN32
+            if (errno == EBADF) ext::win_error(ERROR_INVALID_HANDLE);
+#endif
+            fd_err(); }
 #ifdef _WIN32
         if (fd > 2 || own) _setmode(fd, _O_BINARY);
 #endif
     } else {
         int fl = _O_BINARY | _O_NOINHERIT | (plus ? O_RDWR : how == 'r' ? O_RDONLY : O_WRONLY) | (how == 'w' ? O_CREAT | O_TRUNC : how == 'x' ? O_CREAT | O_EXCL : how == 'a' ? O_CREAT | O_APPEND : 0); std::string p = fs_path(name);
-        if (given(7)) { V r = callv(q[7], name, V::Int(fl)); if (!is_int(r)) raise(E_TypeError, "expected integer from opener"); fd = (int)index_of(r); if (fd < 0) raise(E_ValueError, "opener returned " + std::to_string(fd));
+        if (given(7)) { V r = callv(q[7], name, V::Int(fl)); if (!is_int(r)) raise(E_TypeError, "expected integer from opener"); fd = (int)index_of(r); if (fd < 0) raise(E_ValueError, "opener returned " + std::to_string(fd)); struct stat st; if (fstat(fd, &st) && errno == EBADF) { errno = EBADF; fd_err(); }
 #ifdef _WIN32
             _setmode(fd, _O_BINARY);
 #endif
@@ -270,7 +303,7 @@ static V py_open(const Args& a) {
         }
     }
     o->c = std::make_shared<FileCore>(fd); auto c = o->c.get(); c->mem = res; c->own = own; c->name = name; c->rd = how == 'r' || plus; c->wr = how != 'r' || plus; c->app = how == 'a'; c->created = how == 'x'; if (c->app && c->seekable()) c->lseek64_(0, SEEK_END);
-    if (buffering == 0) { if (!bin) { V n = V(new BoundObj(hold, V::Nil())); (void)n; raise(E_ValueError, "can't have unbuffered text I/O"); } o->level = L_RAW; } else if (buffering > 1) c->size = (size_t)buffering;
+    if (buffering == 0) { if (!bin) { if (own && fd >= 0) c->close(); raise(E_ValueError, "can't have unbuffered text I/O"); } o->level = L_RAW; } else if (buffering > 1) c->size = (size_t)buffering;
     if (!bin) { o->mode = str(m); o->line_buf = buffering == 1 || (buffering < 0 && fd >= 0 && isatty(fd)); }
     return hold;
 }
@@ -299,13 +332,14 @@ static bool file_set(const V& f, int id, const V& v) {  // the attributes that c
     if (auto x = FIXED.find(id); x != FIXED.end() && (x->second & F->level)) raise(E_AttributeError, "attribute '" + name_str(id) + "' of '_io." + file_class(f)->name + "' objects is not writable");
     if (id == nm) { F->c->name = v; return true; } if (id == md && F->level == L_TEXT) { F->mode = v; return true; } return false;
 }
+static bool file_unname(const V& f, int id) { static int nm = intern("name"); auto F = f.as<FileObj>(); if (id != nm || F->level != L_RAW || !F->c->name.set()) return false; F->c->name = V(); return true; }
 static bool file_method(const V& f, int id) {           // which layers have a method that not all have
     static const std::unordered_map<int, int> M = {{intern("read1"), L_BUF}, {intern("peek"), L_BUF}, {intern("readinto1"), L_BUF}, {intern("readinto"), L_RAW | L_BUF}, {intern("readall"), L_RAW}, {intern("detach"), L_BUF | L_TEXT}, {intern("reconfigure"), L_TEXT}};
     static int pk = intern("peek"); if (id == pk && !f.as<FileObj>()->c->rd) return false; auto it = M.find(id); return it == M.end() || (it->second & f.as<FileObj>()->level);
 }
 static std::string file_repr(const V& f) {
     auto F = f.as<FileObj>(); std::string s = "<_io." + file_class(f)->name; if (F->level == L_RAW && F->closed()) return s + " [closed]>"; if (F->c->name.set()) s += " name=" + repr(F->c->name); if (F->level == L_TEXT && F->mode.set()) s += " mode=" + repr(F->mode); if (F->level == L_TEXT) s += " encoding='" + F->enc + "'";
-    if (F->level == L_RAW) s += " mode='" + core_mode(*F->c) + "' closefd=" + (F->c->own ? "True" : "False"); return s + ">";
+    if (F->level == L_RAW && !F->c->name.set()) s += " fd=" + std::to_string(F->c->fd); if (F->level == L_RAW) s += " mode='" + core_mode(*F->c) + "' closefd=" + (F->c->own ? "True" : "False"); return s + ">";
 }
 static void unclosed(FileObj* f) {                      // f is on its way out: its count is kept away from zero meanwhile
     f->rc += 1 << 20; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); V keep = std::move(cur_exc); cur_exc = V();
@@ -320,13 +354,13 @@ static void init_files() {
     #define FT FO; auto own_ = f->c; Turn turn(own_.get())
     auto size = [](const Args& a, int i) -> int64_t { if (a.n <= i || a[i].none()) return -1; if (!is_int(a[i])) raise(E_TypeError, "argument should be integer or None, not '" + tname(a[i]) + "'"); return index_of(a[i]); }; static auto size_ = size;
     reg(K_FILE, "write", FN {
-        FT; a.need(2, 2, "write"); if (f->level != L_TEXT) { V b = uw(a[1]); std::string d = b.is(K_BYTES) ? std::string() : buffer_of(a[1]); f->can(true, "write"); f->chk(true); auto& s = b.is(K_BYTES) ? b.as<BytesObj>()->s : d; if (f->level == L_RAW && !f->c->fp) f->c->drain(s.data(), s.size()); else f->c->put(s.data(), s.size()); return V::Int((int64_t)s.size()); }
+        FT; a.need(2, 2, "write"); if (f->level != L_TEXT) { V b = uw(a[1]); std::string d = b.is(K_BYTES) ? std::string() : buffer_of(a[1]); f->can(true, "write"); f->chk(true); auto& s = b.is(K_BYTES) ? b.as<BytesObj>()->s : d; if (f->level == L_RAW && !f->c->fp) { int64_t k = f->c->write_some(s.data(), s.size()); return k < 0 ? V::Nil() : V::Int(k); } f->c->put(s.data(), s.size()); return V::Int((int64_t)s.size()); }
         if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "write() argument must be str, not " + tname(a[1])); f->chk(true); f->write(S(uw(a[1]))); return V::Int(len(a[1])); });
     reg(K_FILE, "writelines", FN { FO; a.need(2, 2, "writelines"); f->base(); static int w = intern("write"); ForIter it(a[1]); V x; while (it.next(x)) callm(a[0], w, x); return V::Nil(); });
     reg(K_FILE, "read", FN {
-        FT; int64_t n = size_(a, 1); f->can(false, "read"); f->chk(false); if (f->level == L_TEXT) return str(n < 0 ? f->rest() : f->chars((size_t)n)); if (f->level == L_BUF) { if (n < -1) raise(E_ValueError, "read length must be non-negative or -1"); return bytes(f->c->read(n < 0 ? std::string::npos : (size_t)n)); }
-        if (n < 0) return bytes(f->c->read(std::string::npos)); std::string s((size_t)n, 0); int64_t r = n ? f->c->get(&s[0], (size_t)n) : 0; if (r < 0) return V::Nil(); s.resize((size_t)r); return bytes(std::move(s)); });
-    reg(K_FILE, "readall", FN { FT; f->chk(false); return bytes(f->c->read(std::string::npos)); });
+        FT; int64_t n = size_(a, 1); f->can(false, "read"); f->chk(false); if (f->level == L_TEXT) return str(n < 0 ? f->rest() : f->chars((size_t)n)); if (f->level == L_BUF) { if (n < -1) raise(E_ValueError, "read length must be non-negative or -1"); f->c->waiting = false; std::string s = f->c->read(n < 0 ? std::string::npos : (size_t)n); return s.empty() && f->c->waiting ? V::Nil() : bytes(std::move(s)); }
+        if (n < 0) { f->c->waiting = false; std::string s = f->c->read(std::string::npos); return s.empty() && f->c->waiting ? V::Nil() : bytes(std::move(s)); } std::string s((size_t)n, 0); int64_t r = n ? f->c->get(&s[0], (size_t)n) : 0; if (r < 0) return V::Nil(); s.resize((size_t)r); return bytes(std::move(s)); });
+    reg(K_FILE, "readall", FN { FT; f->chk(false); f->c->waiting = false; std::string s = f->c->read(std::string::npos); return s.empty() && f->c->waiting ? V::Nil() : bytes(std::move(s)); });
     reg(K_FILE, "read1", FN { FT; int64_t n = size_(a, 1); f->can(false, "read1"); f->chk(false); if (n < 0) n = (int64_t)f->c->size; if (n && !f->c->ahead()) f->c->more(0); return bytes(f->c->take((size_t)n)); });
     reg(K_FILE, "peek", FN { FT; f->live("peek"); if (!f->c->rd) no_op("peek"); if (!f->c->ahead()) f->c->more(0); return bytes(f->c->rb.substr(f->c->rp)); });
     auto into = [](const Args& a, bool once) -> V {
@@ -357,7 +391,7 @@ static void init_files() {
     reg(K_FILE, "reconfigure", FN {
         FO; f->live("reconfigure"); V e = a.kwget("encoding"), r = a.kwget("errors"), n = a.kwget("newline"), l = a.kwget("line_buffering"), w = a.kwget("write_through"); bool es = e.set() && !e.none(), rs = r.set() && !r.none();
         if ((es || rs || n.set()) && (!f->chunk.empty() || !f->tail.empty())) no_op("It is not possible to set the encoding or newline of stream after the first read"); f->c->flush();
-        if (es) { f->set_encoding(S(uw(e)) == "locale" ? "utf-8" : S(uw(e))); if (!rs) f->errs = "strict"; } if (rs) f->errs = S(uw(r)); if (n.set()) f->set_newline(n); if (l.set() && !l.none()) f->line_buf = truth(l); if (w.set() && !w.none()) f->through = truth(w); return V::Nil(); });
+        static int en = intern("encode"); for (auto x : {&e, &r}) if (x->set() && uw(*x).is(K_STR)) callm(uw(*x), en); if (es) { f->set_encoding(S(uw(e)) == "locale" ? "utf-8" : S(uw(e))); if (!rs) f->errs = "strict"; } if (rs) f->errs = S(uw(r)); if (n.set()) f->set_newline(n); if (l.set() && !l.none()) f->line_buf = truth(l); if (w.set() && !w.none()) f->through = truth(w); return V::Nil(); });
     reg(K_FILE, "__enter__", FN { FO; f->base(); return a[0]; }); reg(K_FILE, "__exit__", FN { FO; if (!f->gone) f->c->close(); return V::Nil(); }); reg(K_FILE, "__next__", FN { V o; if (!file_next(a[0], o)) throw_exc(mkexc(E_StopIteration, {})); return o; });
     #undef FO
     #undef FT

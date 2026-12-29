@@ -24,15 +24,16 @@ static V cplx_op(Op op, const V& a, const V& b) {       // unset: not a complex 
     Cx x, y; if (!cx_of(a, x) || !cx_of(b, y)) return V();
     switch (op) { case ADD: return complex_(x.re + y.re, x.im + y.im); case SUB: return complex_(x.re - y.re, x.im - y.im); case MUL: return cv(cmul(x, y)); case DIV: return cv(cdiv(x, y)); case POW: return cv(cpow(x, y)); default: return V(); }
 }
+std::string plain_digits(const std::string& s);
 static std::string cplx_num(double d) { std::string s = float_repr(d); if (s.size() > 2 && s.compare(s.size() - 2, 2, ".0") == 0) s.resize(s.size() - 2); return s; }
 static std::string cplx_repr(const V& v) {
     auto c = v.as<ComplexObj>(); std::string i = cplx_num(c->im); if (c->re == 0 && !std::signbit(c->re)) return i + "j"; return "(" + cplx_num(c->re) + (i[0] == '-' ? "" : "+") + i + "j)";
 }
 static std::string fmt_float(double d, char ty, int prec, bool alt); static void group(std::string& digits, char sep, int every);
-static std::string cplx_text(const V& v, char ty, int prec, bool alt, char sep, char sign) {     // for format(), before the padding
+static std::string cplx_text(const V& v, char ty, int prec, bool alt, char sep, char sign, bool coerce) {     // for format(), before the padding
     auto c = v.as<ComplexObj>(); bool plain = !ty, only_im = plain && c->re == 0 && !std::signbit(c->re); if (ty && !std::strchr("eEfFgGn", ty)) raise(E_ValueError, std::string("Unknown format code '") + ty + "' for object of type 'complex'");
     auto one = [&](double d, char sg) { bool neg = std::signbit(d) && !std::isnan(d); d = std::fabs(d); std::string s = plain && prec < 0 ? cplx_num(d) : fmt_float(d, plain || ty == 'n' ? 'g' : ty, prec < 0 ? 6 : prec, alt);
-        if (sep && std::isfinite(d)) { size_t e = s.find_first_not_of("0123456789"); std::string ip = s.substr(0, e), rest = e == std::string::npos ? "" : s.substr(e); group(ip, sep, 3); s = ip + rest; } if (ty == 'n' && !num_locale().plain()) s = localized(s, num_locale(), 0); return (neg ? "-" : sg == '-' ? "" : std::string(1, sg)) + s; };
+        if (sep && std::isfinite(d)) { size_t e = s.find_first_not_of("0123456789"); std::string ip = s.substr(0, e), rest = e == std::string::npos ? "" : s.substr(e); group(ip, sep, 3); s = ip + rest; } if (coerce && neg && s.substr(0, s.find_first_of("eE")).find_first_of("123456789in") == std::string::npos) neg = false; if (ty == 'n' && !num_locale().plain()) s = localized(s, num_locale(), 0); return (neg ? "-" : sg == '-' ? "" : std::string(1, sg)) + s; };
     if (only_im) return one(c->im, sign) + "j"; std::string s = one(c->re, sign) + one(c->im, '+') + "j"; return plain ? "(" + s + ")" : s;
 }
 static bool parse_complex(const std::string& s0, Cx& out) {
@@ -52,9 +53,12 @@ static bool parse_complex(const std::string& s0, Cx& out) {
     return i == s.size();
 }
 static V complex_new(const Args& a) {
-    if (a.kw) for (auto& p : a.kw->v) if (name_str(p.first) != "real" && name_str(p.first) != "imag") raise(E_TypeError, "complex() got an unexpected keyword argument '" + name_str(p.first) + "'"); if (a.n > 2) raise(E_TypeError, "complex() takes at most 2 arguments (" + std::to_string(a.n) + " given)");
+    if (a.kw) for (auto& p : a.kw->v) if (name_str(p.first) != "real" && name_str(p.first) != "imag") odd_keyword("complex()", name_str(p.first), Names{"real", "imag"}); if (a.n > 2) raise(E_TypeError, "complex() takes at most 2 arguments (" + std::to_string(a.n) + " given)");
     V r = a.opt(0, "real"), i = a.opt(1, "imag"); const V& s = r.set() ? uw(r) : r;
-    if (r.set() && s.is(K_STR)) { if (i.set()) raise(E_TypeError, "complex() can't take second arg if first is a string"); Cx c; if (!parse_complex(S(s), c)) raise(E_ValueError, "complex() arg is a malformed string"); return cv(c); }
+    if (r.set() && s.is(K_STR)) { if (i.set()) raise(E_TypeError, "complex() can't take second arg if first is a string"); Cx c; const std::string t = plain_digits(S(s)); bool ok = parse_complex(t, c);
+        if (!ok) for (size_t k = 0; k < t.size(); ++k) if (t[k] == '_' && !(k && k + 1 < t.size() && std::isdigit((unsigned char)t[k - 1]) && std::isdigit((unsigned char)t[k + 1]))) raise(E_ValueError, "could not convert string to complex: " + repr(s));
+        if (!ok) raise(E_ValueError, "complex() arg is a malformed string"); return cv(c); }
+    if (r.set() && !i.set() && r.is(K_CPLX)) return r;
     if (i.set() && uw(i).is(K_STR)) raise(E_TypeError, "complex() second arg can't be a string");
     auto part = [&](const V& v, bool first) { Cx c{0, 0}; if (!v.set() || cx_of(uw(v), c)) return c; static int cm = intern("__complex__"), fl = intern("__float__"), ix = intern("__index__"); V x;
         if (first && has_class(v)) if (const V* f = class_lookup(v, cm)) { x = call_unbound(*f, v); if (!uw(x).is(K_CPLX)) raise(E_TypeError, tname(v) + ".__complex__() must return a complex, not " + tname(x)); cx_of(uw(x), c); return c; }

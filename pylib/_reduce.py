@@ -41,8 +41,7 @@ def getstate(o):
 
 
 def _state(o):
-    f = type(o).__getstate__
-    return getstate(o) if f is object.__getstate__ else f(o)
+    return getstate(o) if type(o).__getstate__ is object.__getstate__ else o.__getstate__()
 
 
 def reduce(o, proto, plain):

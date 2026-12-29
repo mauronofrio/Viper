@@ -85,7 +85,7 @@ static void exc_init(const V& self, const Args& a) {      // the __init__ of the
     if (!k) return; std::vector<V> v(a.a, a.a + a.n); exc_fill(o, k, v); if (k == X_OS) o->payload = tuple(std::move(v));
     if (a.named()) { auto& ids = exc_fields(k); const char* N = k == X_IMPORT ? "ImportError" : k == X_NAME ? "NameError" : "AttributeError"; static int ms = intern("msg"); size_t most = k == X_IMPORT ? 3 : ids.size();
         if (a.kw->v.size() > most) raise(E_TypeError, std::string(N) + "() takes at most " + std::to_string(most) + " keyword argument" + (most > 1 ? "s" : "") + " (" + std::to_string(a.kw->v.size()) + " given)");
-        for (auto& p : a.kw->v) { size_t i = 0; while (i < ids.size() && (ids[i] != p.first || p.first == ms)) ++i; if (i == ids.size()) raise(E_TypeError, std::string(N) + "() got an unexpected keyword argument '" + name_str(p.first) + "'"); o->f[i] = p.second; } }
+        for (auto& p : a.kw->v) { size_t i = 0; while (i < ids.size() && (ids[i] != p.first || p.first == ms)) ++i; if (i == ids.size()) { Names known; for (int x : ids) if (x != ms) known.push_back(name_str(x)); odd_keyword(std::string(N) + "()", name_str(p.first), known); } o->f[i] = p.second; } }
 }
 
 // ---- attributes

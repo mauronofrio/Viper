@@ -22,6 +22,12 @@ open = _open
 def _name(v): return "None" if v is None else type(v).__name__
 
 
+def _codec_name(s):
+    s.encode()
+    if "\0" in s:
+        raise ValueError("embedded null character")
+
+
 def open_code(path): return _open(path, "rb")
 
 
@@ -212,7 +218,7 @@ class FileIO(_RawIOBase):
 
     def __repr__(self):
         r = repr(self._f)
-        return r.replace("_io.FileIO", f"{type(self).__module__}.{type(self).__qualname__}", 1)
+        return r.replace("_io.FileIO", type(self).__name__, 1)
 
     @property
     def closefd(self): return self._f.closefd
@@ -232,6 +238,8 @@ class FileIO(_RawIOBase):
 
     def close(self):
         if not self.closed:
+            if self._finalizing and self._f.closefd:
+                _viper.warn("ResourceWarning", f"unclosed file {self!r}")
             try:
                 self.flush()
             finally:
@@ -308,6 +316,8 @@ class StringIO(_TextIOBase):
         return self.getvalue(), self._newline, self.tell(), rest or None
 
     def __setstate__(self, state):
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
         if not isinstance(state, tuple) or len(state) < 4:
             raise TypeError(f"_io.StringIO.__setstate__ argument should be 4-tuple, got {_name(state)}")
         value, newline, pos, rest = state[:4]
@@ -368,6 +378,7 @@ class BytesIO(_BufferedIOBase):
         return self.getvalue(), self.tell(), rest or None
 
     def __setstate__(self, state):
+        self._checkClosed()
         if not isinstance(state, tuple) or len(state) < 3:
             raise TypeError(f"_io.BytesIO.__setstate__ argument should be 3-tuple, got {_name(state)}")
         value, pos, rest = state[:3]
@@ -390,9 +401,5 @@ for _base, _types in ((RawIOBase, (FileIO,)), (BufferedIOBase, (BytesIO, Buffere
         _base.register(_t)
 
 
-# Files opened by the interpreter are native objects, one class for each layer.
-for _base, _types in ((RawIOBase, _viper.file_types[:1]), (BufferedIOBase, _viper.file_types[1:4]), (TextIOBase, _viper.file_types[4:])):
-    for _t in _types:
-        _viper.register(_base, _t)
-for _c, _t in zip((FileIO, BufferedReader, BufferedWriter, BufferedRandom, TextIOWrapper), _viper.file_types):
-    _viper.register(_c, _t)
+# Files opened by the interpreter are native objects: these are their classes, one for each layer.
+_viper.file_types(FileIO, BufferedReader, BufferedWriter, BufferedRandom, TextIOWrapper)

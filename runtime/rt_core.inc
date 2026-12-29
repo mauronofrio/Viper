@@ -266,18 +266,43 @@ static V int_from_double(double d) {
     while (w) { r.d.push_back((uint32_t)w); w >>= 32; }
     r.neg = d < 0; return from_big(r);
 }
+static bool warn_(const char* cat, const std::string& text);
+// How far two names are, as suggestions.c of CPython counts it: 2 for a letter, 1 for its case.
+static size_t name_distance(std::string a, std::string b, size_t most) {
+    auto cost = [](char x, char y) -> size_t { return x == y ? 0 : std::tolower((unsigned char)x) == std::tolower((unsigned char)y) ? 1 : 2; };
+    while (!a.empty() && !b.empty() && a[0] == b[0]) { a.erase(0, 1); b.erase(0, 1); } while (!a.empty() && !b.empty() && a.back() == b.back()) { a.pop_back(); b.pop_back(); }
+    if (a.empty() || b.empty()) return (a.size() + b.size()) * 2; if (a.size() > 40 || b.size() > 40) return most + 1; if (b.size() < a.size()) std::swap(a, b); if ((b.size() - a.size()) * 2 > most) return most + 1;
+    std::vector<size_t> row; for (size_t i = 0; i < a.size(); ++i) row.push_back((i + 1) * 2); size_t r = 0;
+    for (size_t j = 0; j < b.size(); ++j) { size_t dist = r = j * 2, low = SIZE_MAX; for (size_t i = 0; i < a.size(); ++i) { size_t sub = dist + cost(b[j], a[i]); dist = row[i]; r = std::min(sub, std::min(r, dist) + 2); row[i] = r; low = std::min(low, r); } if (low > most) return most + 1; }
+    return r;
+}
+template <class C> static std::string did_you_mean(const std::string& name, const C& names) {
+    std::string best; size_t least = SIZE_MAX; if (name.size() > 40) return "";
+    for (const std::string& x : names) if (x != name) { size_t most = std::min((name.size() + x.size() + 3) * 2 / 6, least - 1), n = name_distance(name, x, most); if (n <= most) { best = x; least = n; } }
+    return best.empty() ? "" : ". Did you mean '" + best + "'?";
+}
+template <class C> [[noreturn]] static void odd_keyword(const std::string& fn, const std::string& name, const C& names) { raise(E_TypeError, fn + " got an unexpected keyword argument '" + name + "'" + did_you_mean(name, names)); }
+using Names = std::vector<std::string>;
+// What a method gave for a number: one of a subclass (or a bool for an int) is taken with a warning.
+static V strict_number(const V& r, const std::string& method, bool whole) {
+    const V& u = uw(r); const char* t = whole ? "int" : "float"; if (whole ? !is_int(u) : u.t != FLOAT) raise(E_TypeError, method + " returned non-" + t + " (type " + tname(r) + ")");
+    if (&u == &r && u.t != BOOL) return r;
+    warn_("DeprecationWarning", method + " returned non-" + t + " (type " + tname(r) + ").  The ability to return an instance of a strict subclass of " + t + " is deprecated, and may be removed in a future version of Python.");
+    return u.t == BOOL ? V::Int(u.b) : u;
+}
 static double num(const V& v) {
     if (v.t == FLOAT) return v.f;
     if (v.is(K_BIG)) return bdbl(to_big(v));
     if (v.t == INT || v.t == BOOL) return (double)small(v);
-    V r; if (v.is(K_INST) && user_dunder(v, "__float__", r)) { if (uw(r).t != FLOAT) raise(E_TypeError, tname(v) + ".__float__ returned non-float (type " + tname(r) + ")"); return uw(r).f; }
-    if (v.is(K_INST) && user_dunder(v, "__index__", r)) return num(r);
+    if (uw(v).t == FLOAT) return uw(v).f;
+    V r; if (v.is(K_INST) && user_dunder(v, "__float__", r)) return strict_number(r, tname(v) + ".__float__", false).f;
+    if (v.is(K_INST) && user_dunder(v, "__index__", r)) return num(strict_number(r, "__index__", true));
     if (&uw(v) != &v) return num(uw(v));
     raise(E_TypeError, "must be real number, not " + tname(v));
 }
 static V as_int(const V& v0, const char* what = nullptr) {               // operator.index()
     const V& v = uw(v0); if (v.t == INT || v.is(K_BIG)) return v; if (v.t == BOOL) return V::Int(v.b);
-    V r; if (v.is(K_INST) && user_dunder(v, "__index__", r)) { if (!is_int(uw(r))) raise(E_TypeError, "__index__ returned non-int (type " + tname(r) + ")"); return as_int(r); }
+    V r; if (v.is(K_INST) && user_dunder(v, "__index__", r)) return strict_number(r, "__index__", true);
     raise(E_TypeError, what ? std::string(what) : "'" + tname(v0) + "' object cannot be interpreted as an integer");
 }
 [[noreturn]] static void too_large() { raise(E_OverflowError, "Python int too large to convert to C ssize_t"); }

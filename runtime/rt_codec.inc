@@ -83,7 +83,7 @@ static V mem_new(const Args& a0) {
 static V mem_cast(const Args& a) {
     V fm = a.opt(1, "format"); if (!fm.set()) raise(E_TypeError, "cast() missing required argument 'format' (pos 1)"); if (!uw(fm).is(K_STR)) raise(E_TypeError, "cast() argument 'format' must be str, not " + tname_none(fm)); auto m = mem_open(a[0]); V shape = a.opt(2, "shape"); if (shape.set() && !shape.is(K_LIST) && !shape.is(K_TUPLE)) raise(E_TypeError, "shape must be a list or a tuple");
     if (m->n > 1 && m->step != m->size1) raise(E_TypeError, "memoryview: casts are restricted to C-contiguous views"); if (shape.set() && !m->flat && !(m->dims.size() == 1)) raise(E_TypeError, "memoryview: cast must be 1D -> ND or ND -> 1D"); if (!m->flat) for (auto x : m->dims) if (!x) raise(E_TypeError, "memoryview: cannot cast view with zeros in shape or strides");
-    std::string f = S(a[1]); bool at = f.size() == 2 && f[0] == '@'; if (at) f = f.substr(1); int64_t size = f.size() == 1 && f != "u" && f != "w" ? mem_size(f[0]) : 0; if (f == "e") size = 0; if (!size) raise(E_ValueError, "memoryview: destination format must be a native single character format prefixed with an optional '@'");
+    std::string f = S(uw(fm)); bool at = f.size() == 2 && f[0] == '@'; if (at) f = f.substr(1); int64_t size = f.size() == 1 && f != "u" && f != "w" ? mem_size(f[0]) : 0; if (f == "e") size = 0; if (!size) raise(E_ValueError, "memoryview: destination format must be a native single character format prefixed with an optional '@'");
     auto bytewise = [](char c) { return c == 'B' || c == 'b' || c == 'c'; }; if (!bytewise(m->fmt) && !bytewise(f[0])) raise(E_TypeError, "memoryview: cannot cast between two non-byte formats"); int64_t total = m->n * m->size1; if (total % size) raise(E_TypeError, "memoryview: length is not a multiple of itemsize");
     auto r = new MemObj(*m, m->off, total / size, size, m->ro); V out(r); r->fmt = f[0]; r->size1 = size; r->native = at; r->flat = true; r->dims.clear();
     if (shape.set()) {
@@ -93,12 +93,12 @@ static V mem_cast(const Args& a) {
     return out;
 }
 static void init_mem() {
-    reg(K_MEM, "tobytes", FN { args_kw(a, 0, 1, "tobytes"); a[0].is(K_MEM); V o = a.opt(1, "order"); if (o.set() && !o.none()) { if (!uw(o).is(K_STR)) raise(E_TypeError, "tobytes() argument 'order' must be str or None, not " + tname(o)); std::string s = S(uw(o)); if (s != "C" && s != "F" && s != "A") raise(E_ValueError, "order must be 'C', 'F' or 'A'"); auto m = mem_open(a[0]); if (s == "F" && !m->flat && m->dims.size() > 1) { std::string t = m->copy(), r; auto& d = m->dims; std::vector<int64_t> at(d.size()); for (int64_t i = 0; i < m->n; ++i) { int64_t p = 0; for (size_t k = 0; k < d.size(); ++k) p = p * d[k] + at[k]; r.append(t, p * m->size1, m->size1); for (size_t k = 0; k < d.size() && ++at[k] == d[k]; ++k) at[k] = 0; } return bytes(r); } } return bytes(mem_open(a[0])->copy()); });
+    reg(K_MEM, "tobytes", FN { args_kw(a, 0, 1, "tobytes", {"order"}); a[0].is(K_MEM); V o = a.opt(1, "order"); if (o.set() && !o.none()) { if (!uw(o).is(K_STR)) raise(E_TypeError, "tobytes() argument 'order' must be str or None, not " + tname(o)); std::string s = S(uw(o)); if (s != "C" && s != "F" && s != "A") raise(E_ValueError, "order must be 'C', 'F' or 'A'"); auto m = mem_open(a[0]); if (s == "F" && !m->flat && m->dims.size() > 1) { std::string t = m->copy(), r; auto& d = m->dims; std::vector<int64_t> at(d.size()); for (int64_t i = 0; i < m->n; ++i) { int64_t p = 0; for (size_t k = 0; k < d.size(); ++k) p = p * d[k] + at[k]; r.append(t, p * m->size1, m->size1); for (size_t k = 0; k < d.size() && ++at[k] == d[k]; ++k) at[k] = 0; } return bytes(r); } } return bytes(mem_open(a[0])->copy()); });
     reg(K_MEM, "tolist", FN { args_none(a, "tolist"); return mem_values(a[0]); });
-    reg(K_MEM, "hex", FN { args_kw(a, 0, 2, "hex"); static int id = intern("hex"); V f = getattr(mem_snap(a[0]), id); return call(f, Args{a.a + 1, a.n - 1, a.kw}); });
+    reg(K_MEM, "hex", FN { args_kw(a, 0, 2, "hex", {"sep", "bytes_per_sep"}); static int id = intern("hex"); V f = getattr(mem_snap(a[0]), id); return call(f, Args{a.a + 1, a.n - 1, a.kw}); });
     reg(K_MEM, "release", FN { args_none(a, "release"); a[0].as<MemObj>()->release(); return V::Nil(); }); reg(K_MEM, "__enter__", FN { args_none(a, "__enter__"); mem_open(a[0]); return a[0]; }); reg(K_MEM, "__exit__", FN { a[0].as<MemObj>()->release(); return V::Nil(); });
     reg(K_MEM, "toreadonly", FN { args_none(a, "toreadonly"); auto m = mem_open(a[0]); return V(new MemObj(*m, m->off, m->n, m->step, true)); });
-    reg(K_MEM, "cast", FN { args_kw(a, 0, 2, "cast"); return mem_cast(a); });
+    reg(K_MEM, "cast", FN { args_kw(a, 0, 2, "cast", {"format", "shape"}); return mem_cast(a); });
 }
 
 // ---------- codecs ----------

@@ -17,7 +17,7 @@ static Big bbit(Op op, const Big& a, const Big& b) {
     Big r; r.neg = x.back() >> 31; if (r.neg) { uint64_t c = 1; for (auto& w : x) { c += (uint32_t)~w; w = (uint32_t)c; c >>= 32; } } r.d = x; trim(r); return r;
 }
 static V cplx_op(Op op, const V& a, const V& b); static std::string cplx_repr(const V& v); static double cplx_abs(const V& v); static V cplx_neg(const V& v); static bool cplx_eq(const V& a, const V& b);      // rt_complex.inc
-static std::string cplx_text(const V& v, char ty, int prec, bool alt, char sep, char sign);
+static std::string cplx_text(const V& v, char ty, int prec, bool alt, char sep, char sign, bool coerce);
 struct DequeObj : Obj {
     std::vector<V> b; size_t h = 0, n = 0; int64_t maxlen = -1; uint64_t state = 0;      // the size of b is a power of two; state changes with every change of size
     DequeObj() : Obj(K_DEQUE) { gc_track(this); }
@@ -252,6 +252,7 @@ static V builtin_cmp(Cmp op, const V& a, const V& b) {
     }
     return V();
 }
+static bool own_ne(const V& v) { static int id = intern("__ne__"); return class_lookup(v, id) != nullptr; }      // else != is the opposite of its __eq__
 V compare(Cmp op, const V& a, const V& b) {
     static const char* N[] = {"__lt__", "__le__", "__eq__", "__ne__", "__gt__", "__ge__"}; static int ids[6]; static bool init = false;
     if (!init) { for (int i = 0; i < 6; ++i) ids[i] = intern(N[i]); init = true; }
@@ -264,9 +265,9 @@ V compare(Cmp op, const V& a, const V& b) {
     if (ia || ib) {
         V r;
         bool rfirst = a.is(K_INST) && b.is(K_INST) && a.as<InstObj>()->c() != b.as<InstObj>()->c() && b.as<InstObj>()->c()->subof(a.as<InstObj>()->c());
-        if (rfirst) { if (dunder2(b, ids[SW[op]], a, r)) return r; if (op == NE && dunder2(b, ids[EQ], a, r)) return V::Bool(!truth(r)); }
-        if (ia) { if (dunder2(a, ids[op], b, r)) return r; if (op == NE && dunder2(a, ids[EQ], b, r)) return V::Bool(!truth(r)); }
-        if (ib && !rfirst) { if (dunder2(b, ids[SW[op]], a, r)) return r; if (op == NE && dunder2(b, ids[EQ], a, r)) return V::Bool(!truth(r)); }
+        if (rfirst) { if (dunder2(b, ids[SW[op]], a, r)) return r; if (op == NE && !own_ne(b) && dunder2(b, ids[EQ], a, r)) return V::Bool(!truth(r)); }
+        if (ia) { if (dunder2(a, ids[op], b, r)) return r; if (op == NE && !own_ne(a) && dunder2(a, ids[EQ], b, r)) return V::Bool(!truth(r)); }
+        if (ib && !rfirst) { if (dunder2(b, ids[SW[op]], a, r)) return r; if (op == NE && !own_ne(b) && dunder2(b, ids[EQ], a, r)) return V::Bool(!truth(r)); }
         const V &x = uw(a), &y = uw(b); if (&x != &a || &y != &b) { r = builtin_cmp(op, x, y); if (r.set()) return r; }
     } else { V r = builtin_cmp(op, a, b); if (r.set()) return r; }
     if (op == EQ) return V::Bool(is_same(a, b));
@@ -320,7 +321,7 @@ V getitem_slow(const V& c, const V& k0) {
         const V& p = uw(c); if (&p != &c) { if (p.is(K_DICT)) { V* x = p.as<DictObj>()->get(k0); if (x) return *x; f = class_lookup(c, mid); if (f) return call_unbound(*f, c, k0); raise_key(k0); } return getitem_slow(p, k0); }
         raise(E_TypeError, "'" + tname(c) + "' object is not subscriptable");
     }
-    if (c.is(K_CLASS)) { static int gid = intern("__getitem__"), cid = intern("__class_getitem__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0); V m; if (c.as<ClassObj>()->lookup(cid) || (c.as<ClassObj>()->meta.set() && class_lookup(c, cid))) return try_getattr(c, cid, m) ? callv(m, k0) : V(); if (subscriptable(c.as<ClassObj>())) return generic_alias(c, k0); raise(E_TypeError, "type '" + c.as<ClassObj>()->name + "' is not subscriptable"); }  // list[int]
+    if (c.is(K_CLASS)) { static int gid = intern("__getitem__"), cid = intern("__class_getitem__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0); V m; if (const V* g = c.as<ClassObj>()->lookup(cid); g && g->none()) raise(E_TypeError, "type '" + c.as<ClassObj>()->name + "' is not subscriptable"); if (c.as<ClassObj>()->lookup(cid) || (c.as<ClassObj>()->meta.set() && class_lookup(c, cid))) return try_getattr(c, cid, m) ? callv(m, k0) : V(); if (subscriptable(c.as<ClassObj>())) return generic_alias(c, k0); raise(E_TypeError, "type '" + c.as<ClassObj>()->name + "' is not subscriptable"); }  // list[int]
     if (c.is(K_DICT)) { V* x = c.as<DictObj>()->get(k0); if (!x) raise_key(k0); return *x; }
     if (c.is(K_MEM)) return mem_get(c, k0); if (c.is(K_DEQUE)) return deque_get(c, k0);
     const V& k = uw(k0);
@@ -518,7 +519,7 @@ std::string format(const V& v0, const std::string& spec) {
             if (ty && !std::strchr("eEfFgGn%", ty)) unk();
             double d = num(v); if (std::signbit(d) && !std::isnan(d)) { sg = "-"; d = -d; }
             if (!ty && prec < 0) body = float_repr(d);
-            else if (!ty) { body = fmt_float(d, 'g', prec ? prec : 1, alt); if (body.find_first_of(".en") == std::string::npos) body += ".0"; }
+            else if (!ty) { if (!prec) prec = 1; body = fmt_float(d, 'g', prec, alt); if (body.find_first_of(".en") == std::string::npos) { if (std::isfinite(d) && (int)body.size() >= prec) { body = fmt_float(d, 'e', prec - 1, alt); size_t e = body.find('e'), q = e; if (body.find('.') != std::string::npos && !alt) { while (body[q - 1] == '0') --q; if (body[q - 1] == '.') --q; body.erase(q, e - q); } } else body += ".0"; } }
             else if (ty == '%') body = fmt_float(d * 100, 'f', prec < 0 ? 6 : prec, alt) + "%";
             else body = fmt_float(d, ty == 'n' ? 'g' : ty, prec < 0 ? 6 : prec, alt);
             if (coerce && sg == "-" && body.substr(0, body.find_first_of("eE")).find_first_of("123456789in") == std::string::npos) sg.clear();
@@ -534,7 +535,7 @@ std::string format(const V& v0, const std::string& spec) {
             std::string pad; if (width > tot) pad.reserve(room(width - tot)); for (int64_t i = tot; i < width; ++i) put_u8(pad, fill); return sg + pre + pad + body;
         }
         body = sg + pre + body;
-    } else if (v.is(K_CPLX)) { body = cplx_text(v, ty, prec, alt, sep, sign); if (!al) al = '>';
+    } else if (v.is(K_CPLX)) { body = cplx_text(v, ty, prec, alt, sep, sign, coerce); if (!al) al = '>';
     } else {
         if (!v.is(K_STR)) raise(E_TypeError, "unsupported format string passed to " + tname(v0) + ".__format__");
         if (ty && ty != 's') unk(); if (signs) raise(E_ValueError, sign == ' ' ? "Space not allowed in string format specifier" : "Sign not allowed in string format specifier"); if (coerce) raise(E_ValueError, "Negative zero coercion (z) not allowed in string format specifier"); if (alt) raise(E_ValueError, "Alternate form (#) not allowed in string format specifier");
@@ -576,7 +577,7 @@ static V pct_format(const std::string& f, const V& args, bool by) {
             if (c == 'd' || c == 'i' || c == 'u') b = format(v.t == FLOAT ? int_from_double(v.f) : v, sp2 + "d"); else if (std::strchr("xXo", c)) b = format(v, sp2 + c); else b = format(v, sp2 + (pr >= 0 ? "." + std::to_string(pr) : "") + c);
         }
         if (pr > 0 && std::strchr("diouxX", c)) { size_t at = b.find_first_not_of("+- "); if (alt && std::strchr("oxX", c)) at += 2; if ((size_t)pr > b.size() - at) b.insert(at, pr - (b.size() - at), '0'); }
-        int64_t pad = w - u8len(b); if (pad > INT64_MAX / 32) raise(E_MemoryError); if (pad > 0) { if (left) b += std::string(pad, ' '); else if (zero) b.insert(b[0] == '-' || b[0] == '+' ? 1 : 0, pad, '0'); else b.insert(0, pad, ' '); }
+        int64_t pad = w - u8len(b); if (pad > INT64_MAX / 32) raise(E_MemoryError); if (pad > 0) { if (left) b += std::string(pad, ' '); else if (zero) b.insert((b[0] == '-' || b[0] == '+' || b[0] == ' ' ? 1 : 0) + (alt && std::strchr("oxX", c) ? 2 : 0), pad, '0'); else b.insert(0, pad, ' '); }
         o += b;
     }
     if (!mapped && !map && ai < (args.is(K_TUPLE) ? T(args).size() : 1)) raise(E_TypeError, by ? "not all arguments converted during bytes formatting" : "not all arguments converted during string formatting");
@@ -592,6 +593,7 @@ static V pct_bytes(const V& f, const V& args) {
     for (size_t i = 0; i < t.size(); ++i) if (t[i] == '%') { ++i; i = past(t, i, mapped); while (i < t.size() && std::strchr("-+ #0123456789.*", t[i])) { if (t[i] == '*') conv += '*'; ++i; } if (i < t.size() && t[i] != '%') conv += t[i]; }
     auto arg = [&](const V& v, char c) -> V {
         if (c == 'c' && uw(v).is(K_BYTES)) { if (len(v) != 1) raise(E_TypeError, "%c requires an integer in range(256) or a single byte"); return str(latin(uw(v).as<BytesObj>()->s)); }
+        if (c == 'c') { static int ix = intern("__index__"); if (!is_int(uw(v)) && !(v.is(K_INST) && class_lookup(v, ix))) raise(E_TypeError, "%c requires an integer in range(256) or a single byte"); V n = as_int(v); if (n.t != INT || n.i < 0 || n.i > 255) raise(E_OverflowError, "%c arg not in range(256)"); return n; }
         if (c == 'a' || c == 'r') { static int id = intern("ascii"); (void)id; return callv(bi("ascii"), v); }
         if (c != 's' && c != 'b') return v;
         if (uw(v).is(K_BYTES)) return str(latin(uw(v).as<BytesObj>()->s));

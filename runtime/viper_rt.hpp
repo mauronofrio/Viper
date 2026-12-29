@@ -301,7 +301,7 @@ struct IterObj : Obj { const char* tname = "iterator"; uint8_t role = 0; /* 1 ge
     virtual V hint() { return V(); } virtual V reduce() { return V(); } virtual void seek(const V&) {} };      // show: repr(), if it is not the usual one; __length_hint__, __reduce__ and __setstate__
 struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false, loading = false; ModuleObj() : Obj(K_MODULE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(attrs); g(vars); } void gc_clear() override { attrs.drop(); V x = std::move(vars); vars = V(); } };
 struct MemberObj : Obj { V cls; int id; MemberObj(const V& c, int i) : Obj(K_MEMBER), cls(c), id(i) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); } };      // what a class has for a name in its __slots__
-struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) { gc_track(this); } void gc_visit(const Visitor& g) override { g(get); g(set); g(del); g(doc); g(name); } };
+struct PropObj : Obj { V get, set, del, doc, name; bool own_doc = false; /* given, not that of the getter */ PropObj() : Obj(K_PROP) { gc_track(this); } void gc_visit(const Visitor& g) override { g(get); g(set); g(del); g(doc); g(name); } };
 struct WrapObj : Obj { V fn, dict; WrapObj(Kind k, const V& f) : Obj(k), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(fn); g(dict); } };       // dict: attributes of its own, once it has some
 struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); g(self); } };
 struct ViewObj : Obj { V d; int what; bool od = false;      /* of an OrderedDict */ ViewObj(const V& x, int w) : Obj(K_VIEW), d(x), what(w) { gc_track(this); } void gc_visit(const Visitor& g) override { g(d); } };
@@ -621,6 +621,7 @@ struct CallBuf {
 void prepare_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const KW& kw);
 V make_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const Cell* cell, const KW& kw);
 V super_(const V& cls, const V& self);
+V super_here(const V& cls, const V& self, bool found);      // super() with no arguments
 V absent(const char* name);                        // module (or name in it) that could not be translated
 V left_out(const char* name);                      // library function the compiler found unused
 void add_native(const char* name, V (*make)());     // modules of linked extensions

@@ -6,10 +6,10 @@ using namespace ext;
 #define FN [](const Args& a) -> V
 namespace {
 struct Buf : Obj {                                 // what was given stays as it is until the first change: then `store`, a bytearray, has the contents
-    V whole, store, view; int64_t pos = 0; bool closed = false; Buf() : Obj(K_ELLIPSIS) {}
+    V whole, store; std::vector<V> views; int64_t pos = 0; bool closed = false; Buf() : Obj(K_ELLIPSIS) {}
     const std::string& s() const { return (store.set() ? store : whole).as<BytesObj>()->s; }
     std::string& own() { if (!store.set()) store = V(new BytesObj(whole.as<BytesObj>()->s, true)); whole = V(); return store.as<BytesObj>()->s; }
-    bool exported() { if (view.set() && (!view.as<MemObj>()->open || view.o->rc == 1)) view = V(); return view.set(); }
+    bool exported() { std::erase_if(views, [](const V& v) { return !v.as<MemObj>()->open || v.o->rc == 1; }); return !views.empty(); }
     void fixed() { if (exported()) raise(E_BufferError, "Existing exports of data: object cannot be re-sized"); }
 };
 [[noreturn]] void shut() { raise(E_ValueError, "I/O operation on closed file."); }
@@ -76,7 +76,7 @@ V mod_membuf() {
         a.need(2, 3, "seek"); a.nokw("seek"); Buf& b = buf(a); int64_t n = integer(a[1]), w = a.n > 2 ? integer(a[2]) : 0; if (w == 0 && n < 0) raise(E_ValueError, "negative seek value " + std::to_string(n)); if (w < 0 || w > 2) raise(E_ValueError, "invalid whence (" + std::to_string(w) + ", should be 0, 1 or 2)");
         int64_t base = w == 0 ? 0 : w == 1 ? b.pos : (int64_t)b.s().size(); if (n > INT64_MAX - base) raise(E_OverflowError, "new position too large"); b.pos = std::max<int64_t>(0, base + n); return V::Int(b.pos); });
     method(m, "truncate", FN { a.need(1, 2, "truncate"); a.nokw("truncate"); Buf& b = buf(a); b.fixed(); int64_t n = a.n > 1 && !a[1].none() ? integer(a[1]) : b.pos; if (n < 0) raise(E_ValueError, "negative size value " + std::to_string(n)); if (n < (int64_t)b.s().size()) b.own().resize((size_t)n); return V::Int(n); });
-    method(m, "getbuffer", FN { a.need(1, 1, "getbuffer"); Buf& b = buf(a); if (b.exported()) return b.view; b.own(); b.view = callv(bi("memoryview"), b.store); return b.view; });
+    method(m, "getbuffer", FN { a.need(1, 1, "getbuffer"); Buf& b = buf(a); b.exported(); b.own(); b.views.push_back(callv(bi("memoryview"), b.store)); return b.views.back(); });
     def(m, "text", FN {                            // (initial text, newline mode)
         auto t = new Text; V r(t); t->nl = (int)integer(a[1]); t->put(a[0]); t->pos = 0; return r; });
     def(m, "text_close", FN { auto& t = *static_cast<Text*>(a[0].o); t.closed = true; t.whole = V(); std::string().swap(t.a); std::u32string().swap(t.w); return V::Nil(); });

@@ -109,6 +109,7 @@ class Scope:
         self.is_gen = kind == "genexp"
         self.kind_of_gen = 1        # as FuncInfo::gen: 1 generator, 2 coroutine, 3 async generator
         self.class_cell = False
+        self.static = {}            # of a class: what its methods assign to self, for __static_attributes__
         self.qual = ""
 
     @property
@@ -177,7 +178,7 @@ class Analyzer(ast.NodeVisitor):
     """Builds the scope tree of a module and finds captured variables."""
 
     def __init__(self, mod, comp):
-        self.m, self.c, self.cls = mod, comp, None
+        self.m, self.c, self.cls, self.augmented = mod, comp, None, None
         self.s = mod.scope = Scope("module", mod.tree, None, comp.uid())
         for n in ("__name__", "__file__", "__doc__", "__package__", "__path__"):
             self.s.bind(n)
@@ -210,7 +211,7 @@ class Analyzer(ast.NodeVisitor):
 
     def capture(self, scope, name):
         d = resolve(scope, name)
-        if d is None or (d.kind == "class" and name != "__class__"):
+        if d is None or in_namespace(d, scope, name):
             return
         o = scope.owner
         while o is not d.owner:
@@ -318,20 +319,39 @@ class Analyzer(ast.NodeVisitor):
         if isinstance(n.ctx, ast.Load):
             self.use(name)
             if name in ("super", "__class__"):
-                s = self.s
-                while s and s.kind != "class":
-                    s = s.parent
-                if s:
-                    s.class_cell = True
-                    self.use("__class__")
+                self.class_cell()
         else:
+            if name == "__class__" and name in self.s.nonlocals:
+                self.class_cell()
             self.store(name)
             if isinstance(n.ctx, ast.Del):
                 self.s.deleted.add(name)
 
+    def class_cell(self):
+        """What a function calls __class__ is the class around it, and so for the body of a class in a method."""
+        s = self.s.parent if self.s.kind == "class" else self.s
+        while s and s.kind != "class":
+            s = s.parent
+        if s:
+            s.class_cell = True
+            self.use("__class__")
+
+    def visit_AugAssign(self, n):
+        self.augmented = n.target
+        self.generic_visit(n)
+
     def visit_Attribute(self, n):
         if not isinstance(n.ctx, ast.Load):
             self.c.attr_stores.add(n.attr)
+        if isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name) and n.value.id == "self" and n is not self.augmented:
+            s = self.s
+            while s.kind in ("comp", "genexp"):
+                s = s.parent
+            s = s.parent
+            while s and s.kind != "class":
+                s = s.parent
+            if s:
+                s.static[n.attr] = None
         self.visit(n.value)
 
     def visit_AnnAssign(self, n):
@@ -502,6 +522,11 @@ def resolve(scope, name, skip_class=False):
     return None
 
 
+def in_namespace(d, scope, name):
+    """Whether the variable `name` that code in `scope` finds in scope d is an entry of the namespace of a class."""
+    return d.kind == "class" and (name != "__class__" or d is scope)
+
+
 class Fn:
     """State of the C++ function being emitted."""
 
@@ -564,6 +589,12 @@ NATIVE_LAYER = """
 
     __module__ = "_io"
     _raw = None
+    _detached = False
+
+    def __getattr__(self, name):
+        if name in ("_read_lock", "_write_lock"):
+            raise ValueError("I/O operation on uninitialized object")
+        raise AttributeError(f"'{type(self).__module__}.{type(self).__qualname__}' object has no attribute '{name}'")
 """
 IO_LAYERS = [       # (pattern, text) for io_layers
     (r"(?<=\()BufferedIOBase(?=\):)", "_BufferedIOBase"), (r"(?<=\()TextIOBase(?=\):)", "_TextIOBase"), (r"(?<=class IncrementalNewlineDecoder)\(codecs.IncrementalDecoder\)", ""),
@@ -574,15 +605,15 @@ IO_LAYERS = [       # (pattern, text) for io_layers
     (r"(?<=class BufferedRWPair\(_BufferedIOBase\):\n)", "\n    __module__ = '_io'\n"), (r"(?<=class IncrementalNewlineDecoder:\n)", "\n    __module__ = '_io'\n"),
     (r"(?<=class TextIOWrapper\(_TextIOBase\):\n)", """
     def __new__(cls, buffer=None, encoding=None, errors=None, newline=None, line_buffering=False, write_through=False, *args, **kwargs):
-        if cls is TextIOWrapper and _viper.file_layer(buffer) == 2 and (newline is None or isinstance(newline, str)):
+        if cls is TextIOWrapper and _viper.file_layer(buffer) == 2 and (newline is None or isinstance(newline, str)) and (encoding is None or isinstance(encoding, str) and _viper.file_codec(encoding)):
             return _viper.file_text(buffer, "utf-8" if encoding in (None, "locale") else encoding, errors or "strict", newline, line_buffering, write_through)
         return super().__new__(cls)
 
     __module__ = "_io"
 """),
     # what a detached layer says
-    (r"        return self._raw\n", "        if self._raw is None:\n            raise ValueError('raw stream has been detached')\n        return self._raw\n"),
-    (r"        return self._buffer\n", "        if self._buffer is None:\n            raise ValueError('underlying buffer has been detached')\n        return self._buffer\n"),
+    (r"        return self._raw\n", "        if self._raw is None:\n            raise ValueError('raw stream has been detached' if self._detached else 'I/O operation on uninitialized object')\n        return self._raw\n"),
+    (r"        return self._buffer\n", "        if self._buffer is None:\n            raise ValueError('underlying buffer has been detached' if self._detached else 'I/O operation on uninitialized object')\n        return self._buffer\n"),
     (r"        if self.raw is None:\n            raise ValueError\(\"raw stream already detached\"\)\n        self.flush\(\)\n", "        self.flush()\n"),
     (r"        if self.buffer is None:\n            raise ValueError\(\"buffer is already detached\"\)\n", ""),
     (r"self.raw is not None and not self.closed", "not self.closed"), (r"self.buffer is not None and not self.closed", "not self.closed"), (r"self.raw is None or self.closed", "self.closed"),
@@ -663,6 +694,35 @@ IO_LAYERS = [       # (pattern, text) for io_layers
     (r"        if not codecs.lookup", "        import codecs\n        if not codecs.lookup"),
     (r"        make_encoder = ", "        import codecs\n        make_encoder = "), (r"        make_decoder = ", "        import codecs\n        make_decoder = "),
     (r"os\.linesep", "_linesep"),
+    # text waits here, as in the C version, until there is a chunk of it
+    (r"        self\.buffer\.write\(b\)\n        if self\._line_buffering and \(haslf or \"\\r\" in s\):\n            self\.flush\(\)\n", """            now = self._line_buffering and (haslf or "\\r" in s)
+        while self._waiting and self._waiting + len(b) > self._CHUNK_SIZE:
+            self._writeflush()
+        self._pending.append(b)
+        self._waiting += len(b)
+        if self._waiting >= self._CHUNK_SIZE or now or self._write_through:
+            self._writeflush()
+        if now:
+            self.flush()
+""".replace("            now", "        now", 1)),
+    (r"(?=    def flush\(self\):\n        self\.buffer\.flush\(\)\n)", """    def _writeflush(self):
+        if self._waiting:
+            b, self._pending, self._waiting = b"".join(self._pending), [], 0
+            self.buffer.write(b)
+
+"""),
+    (r"(?<=    def flush\(self\):\n)(?=        self\.buffer\.flush\(\)\n)", "        if self.closed:\n            raise ValueError('I/O operation on closed file.')\n        self._writeflush()\n"),
+    (r"(?=        decoder = self\._decoder or self\._get_decoder\(\)\n        if size < 0:)", "        self._writeflush()\n"),
+    (r"(?=        self\._check_newline\(newline\)\n        encoding = text_encoding)", "        self._buffer, self._detached, self._pending, self._waiting = None, False, [], 0\n"),
+    (r"(?=        encoder = self\._encoder or self\._get_encoder\(\)\n        # XXX)", "        if self._encoder is None and not self.buffer.writable():\n            raise UnsupportedOperation('not writable')\n"),
+    (r"(?<=        b = encoder\.encode\(s\)\n)", "        if not isinstance(b, bytes):\n            raise TypeError(f\"encoder should return a bytes object, not '{type(b).__name__}'\")\n"),
+    (r"(?<=            newline = self\._readnl\n)", "        elif newline is not None and not isinstance(newline, str):\n            raise TypeError(f\"reconfigure() argument 'newline' must be str or None, not {_name(newline)}\")\n"),
+    (r"raise TypeError\(\"invalid errors: %r\" % errors\)\n", "raise TypeError(f\"reconfigure() argument 'errors' must be str or None, not {_name(errors)}\")\n        else:\n            _codec_name(errors)\n"),
+    (r"raise TypeError\(\"invalid encoding: %r\" % encoding\)\n", "raise TypeError(f\"reconfigure() argument 'encoding' must be str or None, not {_name(encoding)}\")\n            encoding.encode()\n"),
+    (r"raise ValueError\(\"invalid encoding: %r\" % encoding\)", "raise TypeError(f\"TextIOWrapper() argument 'encoding' must be str or None, not {_name(encoding)}\")"),
+    (r"raise ValueError\(\"invalid errors: %r\" % errors\)", "raise TypeError(f\"TextIOWrapper() argument 'errors' must be str or None, not {_name(errors)}\")\n            _codec_name(errors)"),
+    (r"(?<=        self\._raw = None\n)(?=        return raw)", "        self._detached = True\n"), (r"(?<=        self\._buffer = None\n)(?=        return buffer)", "        self._detached = True\n"),
+    (r"(?<=    _buffer = None\n)", "    _detached = False\n"),
 ]
 
 
@@ -1967,7 +2027,7 @@ class Compiler:
                 self.emit(f"V {t}; if (V* p = ns_{self.scope.uid}.get({self.nid(name)})) {t} = *p; else {t} = module_name({self.imp(self.mod)}(), {self.nid(name)});")
                 return t
             return self.tmp(f"module_name({self.imp(self.mod)}(), {self.nid(name)})")
-        if d.kind == "class" and name != "__class__":
+        if in_namespace(d, scope, name):
             t = f"t{self.uid()}"
             self.emit(f"V {t};")
             self.emit(f"if (V* p = ns_{d.uid}.get({self.nid(name)})) {t} = *p;")
@@ -1983,7 +2043,7 @@ class Compiler:
         d = resolve(self.scope, name)
         if d is None:
             self.emit(f"{self.gvar(name)} = {val};")
-        elif d.kind == "class":
+        elif in_namespace(d, self.scope, name):
             self.emit(f"ns_{d.uid}.put({self.nid(name)}, {val});")
         else:
             self.emit(f"{self.var(d, name)} = {val};")
@@ -1994,7 +2054,7 @@ class Compiler:
         d = resolve(self.scope, name)
         if d is None:
             return self.gvar(name)
-        return None if d.kind == "class" else self.var(d, name)
+        return None if in_namespace(d, self.scope, name) else self.var(d, name)
 
     def mg(self, n):
         return mangle(n, self.cls)
@@ -2327,9 +2387,10 @@ class Compiler:
                     s = s.parent
                     if s is None:
                         self.err(self.mod, n, "super(): no arguments")
-                if not s.params:
+                if not s.params or isinstance(s.node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and not (s.node.args.posonlyargs or s.node.args.args):
                     return self.tmp('raise_expr(E_RuntimeError, "super(): no arguments")')
-                return self.tmp(f"super_({self.load_name('__class__')}, {self.load_name(s.params[0])})")
+                d = resolve(self.scope, "__class__")
+                return self.tmp(f"super_here({self.var(d, '__class__') if d else 'V()'}, {self.var(resolve(self.scope, s.params[0]), s.params[0])}, {str(d is not None).lower()})")
             if is_bi and not args and not n.keywords and name in ("globals", "locals", "vars", "dir"):
                 d = f"module_dict({self.imp(self.mod)}())" if name == "globals" else self.local_names()
                 return self.tmp(f"names_of({d})" if name == "dir" else d)
@@ -2630,21 +2691,25 @@ class Compiler:
             self.emit(f"Cell {cell};")
         self.emit(f"{ns}.put({self.nid('__module__')}, {'str(main_name)' if self.mod is self.main else self.const(self.shown_name(self.mod))});")
         s.qual = self.qualname(n.name)
-        if s.qual != n.name:
-            self.emit(f"{ns}.put({self.nid('__qualname__')}, {self.const(s.qual)});")
-        doc = ast.get_docstring(n, clean=True)
-        if doc is not None and self.uses_doc:
-            self.emit(f"{ns}.put({self.nid('__doc__')}, {self.const(doc)});")
+        self.emit(f"{ns}.put({self.nid('__qualname__')}, {self.const(s.qual)});")
+        own = not self.external_module(self.mod)
+        if own:
+            self.emit(f"{ns}.put({self.nid('__firstlineno__')}, V::Int({min([n.lineno] + [d.lineno for d in n.decorator_list])}));")
         anns = [st for st in n.body if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name)]
         if anns:
             d = self.tmp("dict()")
             for st in anns if not self.mod.ann else ():
                 self.emit(f"{d}.as<DictObj>()->put({self.const(st.target.id)}, {self.const(ast.unparse(st.annotation))});")
             self.emit(f"{ns}.put({self.nid('__annotations__')}, {d});")
+        doc = ast.get_docstring(n, clean=True)
+        if doc is not None and self.uses_doc:
+            self.emit(f"{ns}.put({self.nid('__doc__')}, {self.const(doc)});")
         old_scope, old_cls, old_ctx = self.scope, self.cls, self.f.ctx
         self.scope, self.cls, self.f.ctx = s, n.name, []
         self.stmts(n.body)
         self.scope, self.cls, self.f.ctx = old_scope, old_cls, old_ctx
+        if own:
+            self.emit(f"{ns}.put({self.nid('__static_attributes__')}, tuple({{{', '.join(self.const(x) for x in s.static)}}}));")
         c = self.tmp(f"make_class({cstr(n.name)}, {bases}, {ns}, {'&' + cell if cell else 'nullptr'}, {kw})")
         for d in reversed(decs):
             c = self.tmp(f"callv({d}, {c})")
