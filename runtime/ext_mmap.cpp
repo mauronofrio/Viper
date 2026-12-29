@@ -16,7 +16,7 @@ namespace {
 struct Map { char* p; size_t n; int views = 0; void* named = nullptr; };        // named: on Windows the name lasts as long as its handle
 struct View : Obj { V map; Map* m; View(const V& v, Map* x) : Obj(K_ELLIPSIS), map(v), m(x) { ++m->views; } ~View() override { --m->views; } };       // keeps the map open
 #ifdef _WIN32
-std::wstring wide(const V& v) { std::string s = data(v); std::wstring w((size_t)MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0), L'\0'); MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), (int)w.size()); return w; }
+std::wstring wide(const V& v) { return wide_text(data(v)); }
 #endif
 void unmap(Map* m) {
 #ifdef _WIN32

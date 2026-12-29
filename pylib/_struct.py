@@ -25,6 +25,8 @@ def _layout(fmt):
     r = _cache.get(fmt)
     if r is not None:
         return r
+    if "\0" in fmt:
+        raise error("embedded null character")
     order, align, body = "little", True, fmt
     if fmt[:1] and fmt[0] in "@=<>!":
         order, align, body = "big" if fmt[0] in ">!" else "little", fmt[0] == "@", fmt[1:]
@@ -130,11 +132,14 @@ def pack(fmt, *args):
 
 
 def _bytes_like(b):
-    if isinstance(b, (bytes, bytearray, memoryview)):
+    if isinstance(b, (bytes, bytearray)):
         return b
+    if isinstance(b, memoryview):
+        return b if b.itemsize == 1 else b.cast("B")
     if not hasattr(type(b), "__buffer__"):
         raise TypeError(f"a bytes-like object is required, not '{type(b).__name__}'")
-    return memoryview(b)
+    b = memoryview(b)
+    return b if b.itemsize == 1 else b.cast("B")
 
 
 def unpack_from(fmt, buffer, offset=0):
@@ -169,18 +174,12 @@ def iter_unpack(fmt, buffer):
         raise error("cannot iteratively unpack with a struct of length 0")
     if len(buffer) % n:
         raise error(f"iterative unpacking requires a buffer of a multiple of {n} bytes")
-    return _each(_native(lay), buffer if isinstance(buffer, bytes) else bytes(buffer), n)
+    return _accel.struct_iterator(_native(lay), buffer if isinstance(buffer, bytes) else bytes(buffer))
 
 
 def _format_of(fmt):
     lay = _layout(fmt)
     return _native(lay) if lay[3] <= 10000 else None       # with more values the list of them would take too much room
-
-
-def _each(native, buffer, n):
-    unpack = _accel.struct_unpack
-    for i in range(0, len(buffer), n):
-        yield unpack(native, buffer, i)
 
 
 def pack_into(fmt, buffer, offset, *args):
@@ -191,7 +190,8 @@ def pack_into(fmt, buffer, offset, *args):
     if isinstance(buffer, memoryview):
         if buffer.readonly:
             raise TypeError("argument must be read-write bytes-like object, not memoryview")
-        buffer = buffer.cast("B")
+        if buffer.format != "B" or buffer.ndim != 1:
+            buffer = buffer.cast("B")
     size, whole = calcsize(fmt), len(buffer)
     if offset < 0:
         if offset + size > 0:
@@ -215,9 +215,10 @@ class Struct:
 
     def pack(self, *a): return pack(self.format, *a)
     def unpack(self, b): return unpack(self.format, b)
-    def unpack_from(self, b, offset=0): return unpack_from(self.format, b, offset)
+    def unpack_from(self, buffer, offset=0): return unpack_from(self.format, buffer, offset)
     def pack_into(self, b, offset, *a): return pack_into(self.format, b, offset, *a)
     def iter_unpack(self, b): return iter_unpack(self.format, b)
+    def __repr__(self): return f"{type(self).__name__}({self.format!r})"
 
 
 pack, unpack, unpack_from, calcsize = _accel.struct_setup(Struct, pack, unpack, unpack_from, calcsize, _format_of)

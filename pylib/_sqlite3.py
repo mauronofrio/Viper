@@ -1,4 +1,5 @@
 """CPython's _sqlite3, on top of the native _sqlite layer."""
+import weakref
 import _sqlite
 
 SQLITE_ABORT = 4
@@ -172,8 +173,23 @@ SQLITE_WARNING_AUTOINDEX = 284
 _RESULTS = {0: 'SQLITE_OK', 1: 'SQLITE_ERROR', 2: 'SQLITE_INTERNAL', 3: 'SQLITE_PERM', 4: 'SQLITE_ABORT', 5: 'SQLITE_BUSY', 6: 'SQLITE_LOCKED', 7: 'SQLITE_NOMEM', 8: 'SQLITE_READONLY', 9: 'SQLITE_INTERRUPT', 10: 'SQLITE_IOERR', 11: 'SQLITE_CORRUPT', 12: 'SQLITE_NOTFOUND', 13: 'SQLITE_FULL', 14: 'SQLITE_CANTOPEN', 15: 'SQLITE_PROTOCOL', 16: 'SQLITE_EMPTY', 17: 'SQLITE_SCHEMA', 18: 'SQLITE_TOOBIG', 19: 'SQLITE_CONSTRAINT', 20: 'SQLITE_MISMATCH', 21: 'SQLITE_MISUSE', 22: 'SQLITE_NOLFS', 23: 'SQLITE_AUTH', 24: 'SQLITE_FORMAT', 25: 'SQLITE_RANGE', 26: 'SQLITE_NOTADB', 27: 'SQLITE_NOTICE', 28: 'SQLITE_WARNING', 100: 'SQLITE_ROW', 101: 'SQLITE_DONE', 256: 'SQLITE_OK_LOAD_PERMANENTLY', 257: 'SQLITE_ERROR_MISSING_COLLSEQ', 261: 'SQLITE_BUSY_RECOVERY', 262: 'SQLITE_LOCKED_SHAREDCACHE', 264: 'SQLITE_READONLY_RECOVERY', 266: 'SQLITE_IOERR_READ', 267: 'SQLITE_CORRUPT_VTAB', 270: 'SQLITE_CANTOPEN_NOTEMPDIR', 275: 'SQLITE_CONSTRAINT_CHECK', 279: 'SQLITE_AUTH_USER', 283: 'SQLITE_NOTICE_RECOVER_WAL', 284: 'SQLITE_WARNING_AUTOINDEX', 512: 'SQLITE_OK_SYMLINK', 513: 'SQLITE_ERROR_RETRY', 516: 'SQLITE_ABORT_ROLLBACK', 517: 'SQLITE_BUSY_SNAPSHOT', 518: 'SQLITE_LOCKED_VTAB', 520: 'SQLITE_READONLY_CANTLOCK', 522: 'SQLITE_IOERR_SHORT_READ', 523: 'SQLITE_CORRUPT_SEQUENCE', 526: 'SQLITE_CANTOPEN_ISDIR', 531: 'SQLITE_CONSTRAINT_COMMITHOOK', 539: 'SQLITE_NOTICE_RECOVER_ROLLBACK', 769: 'SQLITE_ERROR_SNAPSHOT', 773: 'SQLITE_BUSY_TIMEOUT', 776: 'SQLITE_READONLY_ROLLBACK', 778: 'SQLITE_IOERR_WRITE', 779: 'SQLITE_CORRUPT_INDEX', 782: 'SQLITE_CANTOPEN_FULLPATH', 787: 'SQLITE_CONSTRAINT_FOREIGNKEY', 1032: 'SQLITE_READONLY_DBMOVED', 1034: 'SQLITE_IOERR_FSYNC', 1038: 'SQLITE_CANTOPEN_CONVPATH', 1043: 'SQLITE_CONSTRAINT_FUNCTION', 1288: 'SQLITE_READONLY_CANTINIT', 1290: 'SQLITE_IOERR_DIR_FSYNC', 1294: 'SQLITE_CANTOPEN_DIRTYWAL', 1299: 'SQLITE_CONSTRAINT_NOTNULL', 1544: 'SQLITE_READONLY_DIRECTORY', 1546: 'SQLITE_IOERR_TRUNCATE', 1550: 'SQLITE_CANTOPEN_SYMLINK', 1555: 'SQLITE_CONSTRAINT_PRIMARYKEY', 1802: 'SQLITE_IOERR_FSTAT', 1811: 'SQLITE_CONSTRAINT_TRIGGER', 2058: 'SQLITE_IOERR_UNLOCK', 2067: 'SQLITE_CONSTRAINT_UNIQUE', 2314: 'SQLITE_IOERR_RDLOCK', 2323: 'SQLITE_CONSTRAINT_VTAB', 2570: 'SQLITE_IOERR_DELETE', 2579: 'SQLITE_CONSTRAINT_ROWID', 2826: 'SQLITE_IOERR_BLOCKED', 2835: 'SQLITE_CONSTRAINT_PINNED', 3082: 'SQLITE_IOERR_NOMEM', 3338: 'SQLITE_IOERR_ACCESS', 3594: 'SQLITE_IOERR_CHECKRESERVEDLOCK', 3850: 'SQLITE_IOERR_LOCK', 4106: 'SQLITE_IOERR_CLOSE', 4362: 'SQLITE_IOERR_DIR_CLOSE', 4618: 'SQLITE_IOERR_SHMOPEN', 4874: 'SQLITE_IOERR_SHMSIZE', 5130: 'SQLITE_IOERR_SHMLOCK', 5386: 'SQLITE_IOERR_SHMMAP', 5642: 'SQLITE_IOERR_SEEK', 5898: 'SQLITE_IOERR_DELETE_NOENT', 6154: 'SQLITE_IOERR_MMAP', 6410: 'SQLITE_IOERR_GETTEMPPATH', 6666: 'SQLITE_IOERR_CONVPATH', 6922: 'SQLITE_IOERR_VNODE', 7178: 'SQLITE_IOERR_AUTH', 7434: 'SQLITE_IOERR_BEGIN_ATOMIC', 7690: 'SQLITE_IOERR_COMMIT_ATOMIC', 7946: 'SQLITE_IOERR_ROLLBACK_ATOMIC', 8202: 'SQLITE_IOERR_DATA', 8458: 'SQLITE_IOERR_CORRUPTFS'}
 
 PARSE_DECLTYPES, PARSE_COLNAMES, LEGACY_TRANSACTION_CONTROL = 1, 2, -1
-sqlite_version, _deprecated_version, threadsafety, enable_callback_tracebacks = _sqlite.version, "2.6.0", 3, lambda on: None
+sqlite_version, _deprecated_version, threadsafety = _sqlite.version, "2.6.0", 3
 adapters, converters = {}, {}
+
+
+class _Ignored:
+    err_msg = None
+
+    def __init__(self, exc, who):
+        self.exc_type, self.exc_value, self.exc_traceback, self.object = type(exc), exc, exc.__traceback__, who
+
+
+def _report(exc, who):
+    import sys
+    sys.unraisablehook(_Ignored(exc, who))
+
+
+def enable_callback_tracebacks(enable, /): _sqlite.tracebacks(_report if enable else None)
 
 
 class Warning(Exception): pass
@@ -255,7 +271,7 @@ def _keyword(sql):
     return sql[i:j].upper()
 
 
-class _Statement:
+class Statement:
     __slots__ = ("handle", "sql", "dml", "names", "columns")
 
 
@@ -516,7 +532,156 @@ class Row:
     def __ne__(self, o): return not self == o if isinstance(o, Row) else NotImplemented
 
 
-class Blob: pass
+_OPEN = object()
+
+
+class Blob:
+    """Access to one BLOB of a table without reading all of it."""
+    __iter__ = __contains__ = None
+
+    def __new__(cls, connection=None, handle=None, key=None):
+        if key is not _OPEN:
+            raise TypeError("cannot create 'sqlite3.Blob' instances")
+        b = object.__new__(cls)
+        b._con, b._blob, b._at = connection, handle, 0
+        return b
+
+    def _check(self):
+        self._con._check()
+        if self._blob is None:
+            raise ProgrammingError("Cannot operate on a closed blob.")
+
+    def _close(self):
+        if self._blob is not None:
+            h, self._blob = self._blob, None
+            _sqlite.blob_close(h)
+
+    def close(self):
+        self._con._check()
+        self._close()
+
+    def _get(self, n, at):
+        r = _sqlite.blob_read(self._blob, n, at)
+        if type(r) is int:
+            self._con._fail()
+        return r
+
+    def _put(self, data, at):
+        if len(data) > _sqlite.blob_bytes(self._blob) - at:
+            raise ValueError("data longer than blob length")
+        if _sqlite.blob_write(self._blob, data, at):
+            self._con._fail()
+
+    def read(self, length=-1, /):
+        self._check()
+        left = _sqlite.blob_bytes(self._blob) - self._at
+        n = length.__index__()
+        if n < 0 or n > left:
+            n = left
+        if n <= 0:
+            return b""
+        r = self._get(n, self._at)
+        self._at += n
+        return r
+
+    def write(self, data, /):
+        data = _bytes(data)
+        self._check()
+        self._put(data, self._at)
+        self._at += len(data)
+
+    def seek(self, offset, origin=0, /):
+        self._check()
+        size = _sqlite.blob_bytes(self._blob)
+        if origin not in (0, 1, 2):
+            raise ValueError("'origin' should be os.SEEK_SET, os.SEEK_CUR, or os.SEEK_END")
+        base = 0 if origin == 0 else self._at if origin == 1 else size
+        if offset > 2147483647 - base:
+            raise OverflowError("seek offset results in overflow")
+        if not 0 <= offset + base <= size:
+            raise ValueError("offset out of blob range")
+        self._at = offset + base
+
+    def tell(self):
+        self._check()
+        return self._at
+
+    def __len__(self):
+        self._check()
+        return _sqlite.blob_bytes(self._blob)
+
+    def __enter__(self):
+        self._check()
+        return self
+
+    def __exit__(self, type, val, tb, /):
+        self._check()
+        self._close()
+        return False
+
+    def _index(self, k):
+        n = _sqlite.blob_bytes(self._blob)
+        i = k.__index__()
+        if i < 0:
+            i += n
+        if not 0 <= i < n:
+            raise IndexError("Blob index out of range")
+        return i
+
+    def __getitem__(self, k):
+        self._check()
+        if hasattr(type(k), "__index__"):
+            return self._get(1, self._index(k))[0]
+        if not isinstance(k, slice):
+            raise TypeError("Blob indices must be integers")
+        r = range(*k.indices(_sqlite.blob_bytes(self._blob)))
+        if not r:
+            return b""
+        low, high = min(r[0], r[-1]), max(r[0], r[-1])
+        data = self._get(high - low + 1, low)
+        return data if r.step == 1 else bytes([data[i - low] for i in r])
+
+    def __setitem__(self, k, value):
+        self._check()
+        if hasattr(type(k), "__index__"):
+            if not isinstance(value, int):
+                raise TypeError(f"'{type(value).__name__}' object cannot be interpreted as an integer")
+            i = self._index(k)
+            if not 0 <= value <= 255:
+                raise ValueError("byte must be in range(0, 256)")
+            self._put(bytes([value]), i)
+            return
+        if not isinstance(k, slice):
+            raise TypeError("Blob indices must be integers")
+        r = range(*k.indices(_sqlite.blob_bytes(self._blob)))
+        if not r:
+            return
+        value = _bytes(value)
+        if len(value) != len(r):
+            raise IndexError("Blob slice assignment is wrong size")
+        if r.step == 1:
+            self._put(value, r[0])
+            return
+        low, high = min(r[0], r[-1]), max(r[0], r[-1])
+        data = bytearray(self._get(high - low + 1, low))
+        for i, x in zip(r, value):
+            data[i - low] = x
+        self._put(bytes(data), low)
+
+    def __delitem__(self, k):
+        self._check()
+        if hasattr(type(k), "__index__"):
+            raise TypeError("Blob doesn't support item deletion")
+        if isinstance(k, slice):
+            raise TypeError("Blob doesn't support slice deletion")
+        raise TypeError("Blob indices must be integers")
+
+
+def _bytes(data):
+    try:
+        return memoryview(data).tobytes()
+    except TypeError:
+        raise TypeError(f"a bytes-like object is required, not '{type(data).__name__}'") from None
 
 
 _LEVELS = ("", "DEFERRED", "IMMEDIATE", "EXCLUSIVE")
@@ -540,6 +705,7 @@ class Connection:
         self._thread = _sqlite.thread() if check_same_thread else None
         self._db, self._detect, self._idle, self._keep = db, detect_types, {}, cached_statements
         self.row_factory, self.text_factory = None, str
+        self._blobs, self._hooks = weakref.WeakSet(), {}
         self._autocommit = autocommit
         if autocommit is False:
             self._exec("BEGIN")
@@ -575,7 +741,7 @@ class Connection:
             raise ProgrammingError("You can only execute one statement at a time.")
         if h is None:
             return None
-        st = _Statement()
+        st = Statement()
         st.handle, st.sql, st.dml, st.names = h, sql, _keyword(sql) in ("INSERT", "UPDATE", "DELETE", "REPLACE"), _sqlite.parameters(h)
         return st
 
@@ -658,8 +824,11 @@ class Connection:
         for st in self._idle.values():
             _sqlite.finalize(st.handle)
         self._idle.clear()
+        for b in list(self._blobs):
+            b._close()
         db, self._db = self._db, None
         _sqlite.close(db)
+        self._hooks.clear()
 
     def __enter__(self):
         self._check()
@@ -676,21 +845,20 @@ class Connection:
             self.rollback()
         return False
 
-    def __call__(self, sql, /): raise NotSupportedError("Connection() as a function is not supported by Viper")
+    def __call__(self, sql, /):
+        self._check()
+        if not isinstance(sql, str):
+            raise TypeError(f"argument 1 must be str, not {type(sql).__name__}")
+        return self._prepare(sql)
 
     def create_function(self, name, narg, func, /, *, deterministic=False):
         self._check()
-        if _sqlite.function(self._db, name, narg, deterministic, None if func is None else lambda args: func(*args), False):
+        if _sqlite.function(self._db, name, narg, deterministic, func, False):
             raise OperationalError("Error creating function")
 
     def create_aggregate(self, name, n_arg, aggregate_class, /):
         self._check()
-
-        def run(obj, args=None):
-            if obj is None:
-                return aggregate_class()
-            obj.step(*args)
-        if _sqlite.function(self._db, name, n_arg, False, None if aggregate_class is None else run, True):
+        if _sqlite.function(self._db, name, n_arg, False, aggregate_class, True):
             raise OperationalError("Error creating aggregate")
 
     def create_collation(self, name, callback, /):
@@ -700,15 +868,77 @@ class Connection:
         if _sqlite.collation(self._db, name, callback):
             self._fail()
 
-    def create_window_function(self, *a): raise NotSupportedError("window functions written in Python are not supported by Viper")
-    def set_authorizer(self, authorizer_callback): raise NotSupportedError("set_authorizer is not supported by Viper")
-    def set_progress_handler(self, progress_handler, n): raise NotSupportedError("set_progress_handler is not supported by Viper")
-    def set_trace_callback(self, trace_callback): raise NotSupportedError("set_trace_callback is not supported by Viper")
-    def enable_load_extension(self, enable, /): raise NotSupportedError("SQLite extensions are not supported by Viper")
-    def load_extension(self, name, /, *, entrypoint=None): raise NotSupportedError("SQLite extensions are not supported by Viper")
-    def blobopen(self, *a, **k): raise NotSupportedError("blobopen is not supported by Viper")
-    def serialize(self, *, name="main"): raise NotSupportedError("serialize is not supported by Viper")
-    def deserialize(self, data, /, *, name="main"): raise NotSupportedError("deserialize is not supported by Viper")
+    def create_window_function(self, name, num_params, aggregate_class, /):
+        self._check()
+        r = _sqlite.window(self._db, name, num_params, aggregate_class)
+        if r:
+            raise ProgrammingError(_sqlite.errstr(r))
+
+    def set_authorizer(self, authorizer_callback):
+        self._check()
+        r, keep = _sqlite.authorizer(self._db, authorizer_callback)
+        self._hooks["authorizer"] = keep
+        if r:
+            raise OperationalError("Error setting authorizer callback")
+
+    def set_progress_handler(self, progress_handler, n):
+        self._check()
+        self._hooks["progress"] = _sqlite.progress(self._db, progress_handler, n)
+
+    def set_trace_callback(self, trace_callback):
+        self._check()
+        self._hooks["trace"] = _sqlite.trace(self._db, trace_callback)
+
+    def enable_load_extension(self, enable, /):
+        self._check()
+        if _sqlite.extensions(self._db, enable):
+            raise OperationalError("Error enabling load extension")
+
+    def load_extension(self, name, /, *, entrypoint=None):
+        self._check()
+        e = _sqlite.load(self._db, name, entrypoint)
+        if e is not None:
+            raise OperationalError(e)
+
+    def blobopen(self, table, column, row, /, *, readonly=False, name="main"):
+        self._check()
+        h = _sqlite.blob_open(self._db, name, table, column, row, not readonly)
+        if type(h) is int:
+            if h == SQLITE_MISUSE:
+                raise InterfaceError(_sqlite.errstr(h))
+            self._fail()
+        b = Blob(self, h, _OPEN)
+        self._blobs.add(b)
+        return b
+
+    def serialize(self, *, name="main"):
+        self._check()
+        r = _sqlite.serialize(self._db, name)
+        if r is None:
+            raise OperationalError(f"unable to serialize '{name}'")
+        return r
+
+    def deserialize(self, data, /, *, name="main"):
+        self._check()
+        if _sqlite.deserialize(self._db, data if isinstance(data, str) else _bytes(data), name):
+            self._fail()
+
+    def getconfig(self, op, /):
+        self._check()
+        return bool(self._config(op, -1))
+
+    def setconfig(self, op, enable=True, /):
+        self._check()
+        if self._config(op, bool(enable)) != bool(enable):
+            raise OperationalError("Unable to set config")
+
+    def _config(self, op, value):
+        if not SQLITE_DBCONFIG_ENABLE_FKEY <= op <= SQLITE_DBCONFIG_TRUSTED_SCHEMA:
+            raise ValueError(f"unknown config 'op': {op}")
+        r, now = _sqlite.config(self._db, op, value)
+        if r:
+            self._fail()
+        return now
 
     def interrupt(self):
         self._check()
@@ -756,5 +986,5 @@ def connect(database, timeout=5.0, detect_types=0, isolation_level="", check_sam
     return factory(database, timeout, detect_types, isolation_level, check_same_thread, factory, cached_statements, uri, autocommit=autocommit)
 
 
-for _c in (Connection, Cursor, Row, Blob, PrepareProtocol):
+for _c in (Connection, Cursor, Row, Blob, Statement, PrepareProtocol):
     _c.__module__ = "sqlite3"

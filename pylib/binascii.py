@@ -151,3 +151,38 @@ def a2b_qp(data, header=False):
         else:
             out.append(61)
     return bytes(out)
+
+
+def b2a_uu(data, /, *, backtick=False):
+    data = _viper.buffer(data)
+    n = len(data)
+    if n > 45:
+        raise Error("At most 45 bytes at once")
+    out = bytearray([32 + n])
+    for i in range(0, n, 3):
+        a, b, c = (data[i:i + 3] + b"\0\0")[:3]
+        out += bytes((32 + (a >> 2), 32 + ((a & 3) << 4 | b >> 4), 32 + ((b & 15) << 2 | c >> 6), 32 + (c & 63)))
+    return bytes(out).replace(b" ", b"`") + b"\n" if backtick else bytes(out) + b"\n"
+
+
+def a2b_uu(data, /):
+    data = _ascii(data)
+    n = (data[0] - 32 if data else -32) & 63
+    out, buf, bits, i = bytearray(), 0, 0, 1
+    while len(out) < n:
+        c = data[i] if i < len(data) else 10
+        if c in b"\r\n":
+            c = 0
+        elif not 32 <= c <= 96:
+            raise Error("Illegal char")
+        else:
+            c = c - 32 & 63
+        i += 1
+        buf, bits = buf << 6 | c, bits + 6
+        if bits >= 8:
+            bits -= 8
+            out.append(buf >> bits)
+            buf &= (1 << bits) - 1
+    if data[i:].strip(b" `\r\n"):
+        raise Error("Trailing garbage")
+    return bytes(out)

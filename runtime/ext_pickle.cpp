@@ -148,9 +148,9 @@ struct Reader {
         if (n <= in->size() - at) { const char* p = in->data() + at; at += n; return p; }
         if (!files) cut(); if (at < held.size()) bad("pickle exhausted before end of frame"); held = data(callv(file_read, V::Int((int64_t)n))); at = held.size(); if (at < n) cut(); return held.data();
     }
-    std::string line() {                           // without its end
-        size_t e = in->find('\n', at); if (e != std::string::npos) { std::string r = in->substr(at, e - at); at = e + 1; if (r.empty()) cut(); return r; }
-        if (!files) cut(); if (at < held.size()) bad("pickle exhausted before end of frame"); std::string r = data(callv(file_line)); if (r.size() < 2 || r.back() != '\n') cut(); r.pop_back(); return r;
+    std::string line(bool empty = false) {                           // without its end
+        size_t e = in->find('\n', at); if (e != std::string::npos) { std::string r = in->substr(at, e - at); at = e + 1; if (r.empty() && !empty) cut(); return r; }
+        if (!files) cut(); if (at < held.size()) bad("pickle exhausted before end of frame"); std::string r = data(callv(file_line)); if (r.size() < (empty ? 1u : 2u) || r.back() != '\n') cut(); r.pop_back(); return r;
     }
     uint64_t num(int n) { auto p = (const unsigned char*)take(n); uint64_t x = 0; for (int i = 0; i < n; ++i) x |= (uint64_t)p[i] << 8 * i; return x; }
     size_t floor() const { return marks.empty() ? 0 : marks.back(); }
@@ -218,7 +218,7 @@ struct Reader {
                 case 0x93: { V name = pop(), mod = pop(); if (!name.is(K_STR) || !mod.is(K_STR)) bad("STACK_GLOBAL requires str"); push(find(mod, name)); break; }
                 case 'c': { V mod = tool("utf8", {bytes(line())}); V name = tool("utf8", {bytes(line())}); push(find(mod, name)); break; }
                 case 'Q': { V id = pop(); static int pl = intern("persistent_load"); push(callm(self, pl, id)); break; }
-                case 'I': case 'L': case 'F': case 'S': case 'V': case 'P': push(tool("line", {self, V::Int(c), bytes(line())})); break;
+                case 'I': case 'L': case 'F': case 'S': case 'V': case 'P': push(tool("line", {self, V::Int(c), bytes(line(c == 'V'))})); break;
                 case 'T': { int64_t n = (int32_t)num(4); if (n < 0) bad("BINSTRING pickle has negative byte count"); push(tool("old_text", {self, bytes(chunk((uint64_t)n, "BINSTRING"))})); break; }
                 case 'U': push(tool("old_text", {self, bytes(chunk(num(1), "BINSTRING"))})); break;
                 case 0x82: push(tool("extension", {self, V::Int((int64_t)num(1))})); break; case 0x83: push(tool("extension", {self, V::Int((int64_t)num(2))})); break; case 0x84: push(tool("extension", {self, V::Int((int32_t)num(4))})); break;

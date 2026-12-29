@@ -120,12 +120,38 @@ static bool user_dunder_id(const V& v, int id, V& out);
 static V bind_attr(const V& f, const V& self);
 template <class... A> static V call_unbound(const V& f0, const V& self, const A&... a);
 static V pct_format(const std::string& f, const V& args, bool by = false);
-static const V& mem_snap(const V& v); static int64_t mem_len(const V& v); static V mem_get(const V& c, const V& k); static void mem_set(const V& c, const V& k, const V& v); static bool mem_attr(const V& o, int id, V& out);
+static const V& mem_snap(const V& v); namespace ext { V writable(const V& v, const std::string& who); } static V mem_hash(const V& v); static V mem_values(const V& v); static V mem_of(const V& v); static bool mem_equal(const V& a, const V& b); static int64_t mem_len(const V& v); static V mem_get(const V& c, const V& k); static void mem_set(const V& c, const V& k, const V& v); static bool mem_attr(const V& o, int id, V& out);
 static std::string uni_err_str(const V& cls, const std::vector<V>& a);
 static bool num_neg(const V& v) { return v.t == INT ? v.i < 0 : v.t == FLOAT ? v.f < 0 : v.is(K_BIG) && v.as<BigObj>()->neg; }
 static const std::string& no_nul(const std::string& s) { if (s.find('\0') != std::string::npos) raise(E_ValueError, "embedded null character"); return s; }
-static std::filesystem::path upath(const std::string& s) { no_nul(s); return std::filesystem::path(std::u8string(s.begin(), s.end())); }
-static std::string pathstr(const std::filesystem::path& p) { auto u = p.u8string(); return std::string(u.begin(), u.end()); }
+// File names. Windows allows single surrogates in them; elsewhere the bytes that are not UTF-8 are \udc80 to \udcff.
+static bool surrogates(const std::string& s) { for (size_t i = 0; i + 1 < s.size(); ++i) if ((unsigned char)s[i] == 0xED && (unsigned char)s[i + 1] >= 0xA0) return true; return false; }
+#ifdef _WIN32
+static std::wstring wide_name(const std::string& s) {
+    std::wstring w; w.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = s[i]; int n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4; uint32_t u = n == 1 ? c : c & (0xFF >> (n + 1)); for (int k = 1; k < n && i + k < s.size(); ++k) u = u << 6 | (s[i + k] & 63); i += n;
+        if (u > 0xFFFF) { w += (wchar_t)(0xD800 + ((u - 0x10000) >> 10)); w += (wchar_t)(0xDC00 + ((u - 0x10000) & 1023)); } else w += (wchar_t)u;
+    }
+    return w;
+}
+static std::filesystem::path upath(const std::string& s) { no_nul(s); return std::filesystem::path(wide_name(s)); }
+static std::string pathstr(const std::filesystem::path& p) {
+    std::string o; const std::wstring& w = p.native();
+    for (size_t i = 0; i < w.size(); ++i) {
+        uint32_t c = w[i]; if ((c & 0xFC00) == 0xD800 && i + 1 < w.size() && (w[i + 1] & 0xFC00) == 0xDC00) c = 0x10000 + ((c - 0xD800) << 10) + (w[++i] - 0xDC00);
+        if (c < 0x80) o += (char)c; else if (c < 0x800) { o += (char)(0xC0 | c >> 6); o += (char)(0x80 | (c & 63)); } else if (c < 0x10000) { o += (char)(0xE0 | c >> 12); o += (char)(0x80 | (c >> 6 & 63)); o += (char)(0x80 | (c & 63)); }
+        else { o += (char)(0xF0 | c >> 18); o += (char)(0x80 | (c >> 12 & 63)); o += (char)(0x80 | (c >> 6 & 63)); o += (char)(0x80 | (c & 63)); }
+    }
+    return o;
+}
+#else
+static V codec_encode(const V& v, const std::string& enc, const std::string& er); static V codec_decode(const V& b, const std::string& enc, const std::string& er);
+static std::filesystem::path upath(const std::string& s) { no_nul(s); return std::filesystem::path(surrogates(s) ? codec_encode(str(s), "utf-8", "surrogateescape").as<BytesObj>()->s : s); }
+static std::string pathstr(const std::filesystem::path& p) {
+    const std::string& s = p.native(); bool plain = true; for (unsigned char c : s) if (c >= 0x80) plain = false; return plain ? s : codec_decode(bytes(s), "utf-8", "surrogateescape").as<StrObj>()->s;
+}
+#endif
 #include "rt_core.inc"
 #include "rt_ops.inc"
 #include "rt_obj.inc"

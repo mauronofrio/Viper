@@ -89,7 +89,8 @@ V name_val(int id);
 struct KW { std::vector<std::pair<int, V>> v; };
 struct Args {
     const V* a; int n; const KW* kw;
-    const V& operator[](int i) const { return a[i]; }
+    const V& operator[](int i) const { if (__builtin_expect(i >= n, 0)) missing(i); return a[i]; }
+    [[noreturn]] void missing(int i) const;
     V kwget(const char* name) const;               // UNDEF if absent
     V opt(int i, const char* name) const;          // positional or keyword
     __attribute__((always_inline)) void need(int lo, int hi, const char* fname) const { if (__builtin_expect(n < lo || (hi >= 0 && n > hi), 0)) bad_count(lo, hi, fname); }
@@ -118,7 +119,12 @@ struct BigObj : Obj {
     bool neg = false; std::vector<uint32_t> d;     // little endian magnitude
     BigObj() : Obj(K_BIG) {}
 };
-struct BytesObj : Obj { std::string s; bool mut; BytesObj(std::string x, bool m = false) : Obj(K_BYTES), s(std::move(x)), mut(m) {} };
+struct BytesObj : Obj {
+    std::string s; bool mut; int views = 0;         // views: memoryviews that look at it
+    BytesObj(std::string x, bool m = false) : Obj(K_BYTES), s(std::move(x)), mut(m) {}
+    void resizing() const { if (__builtin_expect(views != 0, 0)) in_use(); }
+    [[noreturn]] static void in_use();
+};
 struct ListObj : Obj { std::vector<V> v; ListObj() : Obj(K_LIST) { gc_track(this); } void gc_visit(const Visitor& g) override { g(v); } void gc_clear() override { std::vector<V> old; old.swap(v); } };
 struct Items {                                     // the values of a tuple, that come right after this
     size_t n; explicit Items(size_t n) : n(n) {} Items(const Items&) = delete; Items& operator=(const Items&) = delete;
@@ -255,7 +261,7 @@ struct FuncObj : Obj {
     std::vector<V> defs, kwdefs; AttrMap attrs; bool nobind = false;   // nobind: stands in for a C function
     FuncObj() : Obj(K_FUNC) { gc_track(this); }
 };
-struct NativeObj : Obj { const char* name; NF fn; const char* mod = nullptr; Kind kind = K_NONOBJ; bool meth = false;   /* methods bind to the instance, builtin functions do not */
+struct NativeObj : Obj { const char* name; NF fn; const char* mod = nullptr; Kind kind = K_NONOBJ; bool meth = false; Obj* owner = nullptr;   /* owner: the built-in class of a __new__; methods bind to the instance, builtin functions do not */
     NativeObj(const char* n, NF f) : Obj(K_NATIVE), name(n), fn(f) {} };
 inline void c_function(const V& f) { if (f.is(K_FUNC)) f.as<FuncObj>()->nobind = true; }      // f is written in C in CPython: no method when found in a class
 struct BoundObj : Obj { V self, fn; BoundObj(const V& s, const V& f) : Obj(K_BOUND), self(s), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(self); g(fn); } };
@@ -285,7 +291,8 @@ struct ClassObj : Obj {
 struct TbEntry { int line, fn; };                  // one call in a traceback; fn: see add_functions
 struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); g(attrs); g(payload); } inline void gc_clear() override; virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
 void InstObj::gc_clear() { attrs.drop(); if (cls.set() && c()->is_exc) { V old = std::move(payload); payload = V(TupleObj::make(0)); } }
-struct IterObj : Obj { const char* tname = "iterator"; uint8_t role = 0; /* 1 generator, 2 coroutine_wrapper, 3 coroutine */ IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; virtual std::string show() { return {}; } };      // show: repr(), if it is not the usual one
+struct IterObj : Obj { const char* tname = "iterator"; uint8_t role = 0; /* 1 generator, 2 coroutine_wrapper, 3 coroutine */ IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; virtual std::string show() { return {}; }
+    virtual V hint() { return V(); } virtual V reduce() { return V(); } virtual void seek(const V&) {} };      // show: repr(), if it is not the usual one; __length_hint__, __reduce__ and __setstate__
 struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false; ModuleObj() : Obj(K_MODULE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(attrs); g(vars); } void gc_clear() override { attrs.drop(); V x = std::move(vars); vars = V(); } };
 struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) { gc_track(this); } void gc_visit(const Visitor& g) override { g(get); g(set); g(del); g(doc); g(name); } };
 struct WrapObj : Obj { V fn; WrapObj(Kind k, const V& f) : Obj(k), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(fn); } };
@@ -342,14 +349,27 @@ bool exc_match(const V& exc, const V& spec);
 V current_exc();                                   // the exception being handled, or an unset value
 // memoryview: a window on a bytes or bytearray
 struct MemObj : Obj {
-    V base, snap; int64_t off, n, step; bool ro, open = true;
+    V base, snap; int64_t off, n, step; bool ro, open = true, native = false, counted;     // n: number of items, step: bytes from one to the next, native: the format was written with @
+    char fmt = 'B'; int64_t size1 = 1; std::vector<int64_t> dims;                          // format and size of an item; dims: only when there is not exactly one dimension
+    bool flat = true;                                           // one dimension
     char* raw = nullptr; int64_t size = 0; V owner;             // memory of someone else, alive as long as `base` is
-    MemObj(const V& b, int64_t o, int64_t k, int64_t s, bool r) : Obj(K_MEM), base(b), off(o), n(k), step(s), ro(r) {}
-    MemObj(const MemObj& m, int64_t o, int64_t k, int64_t s, bool r) : MemObj(m.base, o, k, s, r) { raw = m.raw; size = m.size; owner = m.owner; }
-    void release() { open = false; if (raw) { base = V(); owner = V(); } }
-    char& at(int64_t i) { if (raw && open) { int64_t p = off + i * step; if (p < 0 || p >= size) raise(E_IndexError, "memoryview: out of bounds"); return raw[p]; } auto& s = base.as<BytesObj>()->s; int64_t p = off + i * step; if (!open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (p < 0 || p >= (int64_t)s.size()) raise(E_IndexError, "memoryview: underlying buffer was resized"); return s[p]; }
-    std::string copy() { if (!open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (raw) { if (step == 1) return std::string(raw + off, (size_t)n); } else if (step == 1 && off + n <= (int64_t)base.as<BytesObj>()->s.size()) return base.as<BytesObj>()->s.substr(off, n); std::string r; for (int64_t i = 0; i < n; ++i) r += at(i); return r; }
+    MemObj(const V& b, int64_t o, int64_t k, int64_t s, bool r) : Obj(K_MEM), base(b), off(o), n(k), step(s), ro(r), counted(b.is(K_BYTES)) { if (counted) ++b.as<BytesObj>()->views; }
+    MemObj(const MemObj& m, int64_t o, int64_t k, int64_t s, bool r) : MemObj(m.base, o, k, s, r) { raw = m.raw; size = m.size; owner = m.owner; native = m.native; fmt = m.fmt; size1 = m.size1; dims = m.dims; flat = m.flat; }
+    ~MemObj() { uncount(); }
+    void uncount() { if (counted) { --base.as<BytesObj>()->views; counted = false; } }
+    void release() { open = false; uncount(); if (raw) { base = V(); owner = V(); } }
+    char* item(int64_t i) {
+        if (!open) raise(E_ValueError, "operation forbidden on released memoryview object"); int64_t p = off + i * step;
+        if (raw) { if (p < 0 || p + size1 > size) raise(E_IndexError, "memoryview: out of bounds"); return raw + p; }
+        auto& s = base.as<BytesObj>()->s; if (p < 0 || p + size1 > (int64_t)s.size()) raise(E_IndexError, "memoryview: underlying buffer was resized"); return &s[p];
+    }
+    std::string copy() {
+        if (!open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (!n) return {}; if (step == size1) { item(n - 1); return std::string(item(0), (size_t)(n * size1)); }
+        std::string r; r.reserve((size_t)(n * size1)); for (int64_t i = 0; i < n; ++i) r.append(item(i), (size_t)size1); return r;
+    }
 };
+V mem_value(char format, const char* p); void mem_store(char format, char* p, const V& v);      // one item of a buffer
+int64_t mem_size(char format);                                  // 0: not a format of memoryview
 struct ExcBase { V exc; ExcBase* up; };
 struct ExcScope { V prev; explicit ExcScope(const V& e); ~ExcScope(); };
 [[noreturn]] void unbound(const char* n, bool local);
@@ -646,7 +666,7 @@ struct GenCo {
     };
     std::coroutine_handle<promise_type> h;
 };
-V mkgen(GenCo g, const char* name, int kind = 1, int fn = 0);   // kind: as FuncInfo::gen
+V mkgen(GenCo g, const char* name, int kind = 1, int fn = 0, int line = 0);   // kind: as FuncInfo::gen; line: of the def
 bool gen_step(const V& it, const V& sent, V& exc, V& out, V& result);  // for `yield from`; exc: thrown into the generator
 V await_iter(const V& v);                          // the iterator that `await v` runs
 V agen_value(const V& v);                          // marks what an async generator yields itself

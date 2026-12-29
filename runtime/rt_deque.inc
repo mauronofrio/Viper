@@ -10,10 +10,14 @@ static void deque_init(DequeObj* d, const Args& a) {
     if (m.set() && !m.none()) { if (!is_int(m)) raise(E_TypeError, "an integer is required"); k = index_of(m); if (k < 0) raise(E_ValueError, "maxlen must be non-negative"); }
     d->clear(); d->maxlen = k; if (it.set()) { if (it.is(K_LIST) || it.is(K_TUPLE)) d->set(to_vec(it)); else { ForIter f(it); V x; while (f.next(x)) d->push(x); } }
 }
-static V deque_iter(const V& v, bool rev) {
-    auto d = v.as<DequeObj>(); uint64_t st = d->state; size_t i = 0;
-    return mkiter(v, [st, i, rev](const V& v, V& o) mutable { auto d = v.as<DequeObj>(); if (d->state != st) raise(E_RuntimeError, "deque mutated during iteration"); if (i >= d->n) return false; o = d->at(rev ? d->n - 1 - i : i); ++i; return true; }, rev ? "_collections._deque_reverse_iterator" : "_collections._deque_iterator");
-}
+struct DequeIter : IterObj {
+    V v; uint64_t st; size_t i = 0; bool rev;
+    DequeIter(const V& d, bool r) : v(d), st(d.as<DequeObj>()->state), rev(r) { tname = r ? "_collections._deque_reverse_iterator" : "_collections._deque_iterator"; gc_track(this); } void gc_visit(const Visitor& g) override { g(v); }
+    bool next(V& o) override { auto d = v.as<DequeObj>(); if (d->state != st) raise(E_RuntimeError, "deque mutated during iteration"); if (i >= d->n) return false; o = d->at(rev ? d->n - 1 - i : i); ++i; return true; }
+    V hint() override { auto d = v.as<DequeObj>(); return V::Int(d->n > i ? (int64_t)(d->n - i) : 0); }
+    V reduce() override { if (rev) return V(); DequeIter c(v, false); c.rc = 1; c.i = i; c.st = st; return again("iter", {list(rest_of(&c))}); }
+};
+static V deque_iter(const V& v, bool rev) { return V(new DequeIter(v, rev)); }
 static int64_t deque_index(const V& v, const V& k, const char* msg = "deque index out of range") {
     if (!is_int(k) && !has_class(k)) raise(E_TypeError, "sequence index must be integer, not '" + tname(k) + "'"); int64_t i = item_of(k), n = len_deque(v); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, msg); return i;
 }

@@ -8,6 +8,7 @@
 namespace vp::ext {
 std::string text(const V& v, const char* error = "embedded null character");   // as data(), for C functions that stop at a NUL
 std::string data(const V& v);                      // contents of a str or bytes-like value
+V writable(const V& v, const std::string& who);        // the bytes of a writable buffer, as a memoryview; who: for the error
 const V& unwrapped(const V& v);                        // the built-in value inside an instance of a subclass of int, str, dict...
 std::string type_name(const V& v);
 int64_t integer(const V& v);
@@ -16,6 +17,7 @@ void def(const V& mod, const char* name, NF f);
 void def(const V& mod, const char* name, const V& v);
 V iter_type(const char* full, NF make);           // the class of the iterators that have this tname, "module.name"
 [[noreturn]] void win_error(int code);            // OSError for GetLastError() values
+std::wstring wide_text(const std::string& s); std::string from_wide(const wchar_t* w, size_t n);     // single surrogates stay as they are
 [[noreturn]] void os_error(int code);              // OSError subclass for errno / WSAGetLastError() values
 // Opaque native handle held by pylib code; freed with its last reference.
 template <class T> struct Handle : Obj { T h; void (*del)(T); Handle(T x, void (*d)(T)) : Obj(K_ELLIPSIS), h(x), del(d) {} ~Handle() override { if (h) del(h); } };

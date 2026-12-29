@@ -62,7 +62,7 @@ static V cert_out(X509* x) {
 struct Use { std::mutex m; int n = 0; }; static std::map<SSL*, Use> uses;
 struct Using { SSL* s; Use& u; explicit Using(SSL* x) : s(x), u(uses[x]) { ++u.n; } ~Using() { if (!--u.n) uses.erase(s); } };
 template <class F> static int drive(SSL* s, const V& timeout, V& fail, F op) {
-    Deadline d(timeout); bool nb = !timeout.none() && number(timeout) == 0; sock_t fd = (sock_t)SSL_get_fd(s); Using use(s);
+    Deadline d(timeout); sock_t fd = (sock_t)SSL_get_fd(s); bool nb = SSL_get_fd(s) < 0 || (!timeout.none() && number(timeout) == 0); Using use(s);
     for (;;) {
         int r, se, e; { Away u; std::lock_guard<std::mutex> l(use.u.m); ERR_clear_error(); r = op(); se = sock_err(); e = r > 0 ? 0 : SSL_get_error(s, r); } if (r > 0) return r;
         if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) { if (nb) { fail = failure(e == SSL_ERROR_WANT_READ ? "want_read" : "want_write"); return -1; } net_wait(fd, e == SSL_ERROR_WANT_WRITE, d); continue; }
@@ -91,7 +91,7 @@ V mod_tls() {
     OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, nullptr);      // never read openssl.cnf from a compiled-in path
     V m = new_module("_tls", {});
     def(m, "context", FN { auto c = SSL_CTX_new(integer(a[0]) == 0 ? TLS_client_method() : integer(a[0]) == 1 ? TLS_server_method() : TLS_method()); if (!c) return failure("ssl");
-        SSL_CTX_set_verify(c, SSL_VERIFY_PEER, nullptr); SSL_CTX_set_mode(c, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_AUTO_RETRY); static const unsigned char sid[] = "Viper"; SSL_CTX_set_session_id_context(c, sid, 5); SSL_CTX_set_default_passwd_cb(c, no_password); return handle<SSL_CTX*>(c, SSL_CTX_free); });
+        SSL_CTX_set_verify(c, SSL_VERIFY_PEER, nullptr); SSL_CTX_set_mode(c, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_AUTO_RETRY); static const unsigned char sid[] = "Viper"; SSL_CTX_set_session_id_context(c, sid, 5); SSL_CTX_set_default_passwd_cb(c, no_password); return handle<SSL_CTX*>(c, SSL_CTX_free); });
     def(m, "set_verify", FN { int k = (int)integer(a[1]); SSL_CTX_set_verify(get<SSL_CTX*>(a[0]), k == 0 ? SSL_VERIFY_NONE : k == 1 ? SSL_VERIFY_PEER : SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr); return V::Nil(); });
     def(m, "options", FN { auto c = get<SSL_CTX*>(a[0]); if (!a[1].none()) { uint64_t want = (uint64_t)integer(a[1]), cur = SSL_CTX_get_options(c); SSL_CTX_clear_options(c, cur & ~want); SSL_CTX_set_options(c, want); } return V::Int((int64_t)SSL_CTX_get_options(c)); });
     def(m, "verify_flags", FN { auto p = SSL_CTX_get0_param(get<SSL_CTX*>(a[0])); if (!a[1].none()) { unsigned long w = (unsigned long)integer(a[1]), cur = X509_VERIFY_PARAM_get_flags(p); X509_VERIFY_PARAM_clear_flags(p, cur & ~w); X509_VERIFY_PARAM_set_flags(p, w); } return V::Int((int64_t)X509_VERIFY_PARAM_get_flags(p)); });
@@ -156,8 +156,13 @@ V mod_tls() {
     def(m, "load_chain", FN { auto c = get<SSL_CTX*>(a[0]); std::string cf = text(a[1]), kf = a[2].none() ? cf : data(a[2]), pw = a[3].none() ? "" : data(a[3]);
         if (!a[3].none()) { SSL_CTX_set_default_passwd_cb(c, nullptr); SSL_CTX_set_default_passwd_cb_userdata(c, pw.data()); }
         bool ok = SSL_CTX_use_certificate_chain_file(c, cf.c_str()) == 1 && SSL_CTX_use_PrivateKey_file(c, kf.c_str(), SSL_FILETYPE_PEM) == 1 && SSL_CTX_check_private_key(c) == 1; SSL_CTX_set_default_passwd_cb(c, no_password); SSL_CTX_set_default_passwd_cb_userdata(c, nullptr); return ok ? V::Nil() : failure("ssl"); });
-    def(m, "connection", FN {                                           // (ctx, fd, server side, host or None, check host, host flags)
-        SSL* s = SSL_new(get<SSL_CTX*>(a[0])); if (!s) return failure("ssl"); V r = handle<SSL*>(s, SSL_free); SSL_set_fd(s, (int)integer(a[1])); if (truth(a[2])) SSL_set_accept_state(s); else SSL_set_connect_state(s);
+    def(m, "bio", FN { BIO* b = BIO_new(BIO_s_mem()); if (!b) return failure("ssl"); BIO_set_mem_eof_return(b, -1); return handle<BIO*>(b, [](BIO* x) { BIO_free(x); }); });      // bytes in memory in place of a socket
+    def(m, "bio_pending", FN { return V::Int((int64_t)BIO_ctrl_pending(get<BIO*>(a[0]))); });
+    def(m, "bio_read", FN { BIO* b = get<BIO*>(a[0]); int64_t n = integer(a[1]), all = (int64_t)BIO_ctrl_pending(b); if (n < 0 || n > all) n = all; std::string s((size_t)n, 0); if (n) { int k = BIO_read(b, &s[0], (int)n); s.resize(k > 0 ? (size_t)k : 0); } return bytes(s); });
+    def(m, "bio_write", FN { std::string s = data(a[1]); if (s.empty()) return V::Int(0); if (s.size() > INT32_MAX) raise(E_OverflowError, "string longer than 2147483647 bytes"); int k = BIO_write(get<BIO*>(a[0]), s.data(), (int)s.size()); return k < 0 ? failure("ssl") : V::Int(k); });
+    def(m, "bio_eof", FN { BIO_set_mem_eof_return(get<BIO*>(a[0]), 0); return V::Nil(); });
+    def(m, "connection", FN {                                           // (ctx, fd or two bios, server side, host or None, check host, host flags)
+        SSL* s = SSL_new(get<SSL_CTX*>(a[0])); if (!s) return failure("ssl"); V r = handle<SSL*>(s, SSL_free); if (a[1].is(K_TUPLE)) { auto b = to_vec(a[1]); BIO *in = get<BIO*>(b[0]), *out = get<BIO*>(b[1]); BIO_up_ref(in); BIO_up_ref(out); SSL_set_bio(s, in, out); } else SSL_set_fd(s, (int)integer(a[1])); if (truth(a[2])) SSL_set_accept_state(s); else SSL_set_connect_state(s);
         if (!a[3].none()) { std::string h = text(a[3]); auto ip = a2i_IPADDRESS(h.c_str()); if (!ip) { ERR_clear_error(); if (!SSL_set_tlsext_host_name(s, h.c_str())) return failure("ssl"); }
             if (truth(a[4])) { auto p = SSL_get0_param(s); X509_VERIFY_PARAM_set_hostflags(p, (unsigned)integer(a[5])); int ok = ip ? X509_VERIFY_PARAM_set1_ip(p, ASN1_STRING_get0_data(ip), ASN1_STRING_length(ip)) : X509_VERIFY_PARAM_set1_host(p, h.data(), h.size()); if (!ok) { ASN1_OCTET_STRING_free(ip); return failure("ssl"); } }
             ASN1_OCTET_STRING_free(ip); }
@@ -171,7 +176,7 @@ V mod_tls() {
     def(m, "handshake", FN { auto s = get<SSL*>(a[0]); V f = V::Nil(); drive(s, a[1], f, [&] { return SSL_do_handshake(s); }); return f; });
     def(m, "read", FN { auto s = get<SSL*>(a[0]); std::string b((size_t)std::min<int64_t>(std::max<int64_t>(integer(a[1]), 0), 1 << 24), '\0'); if (b.empty()) return bytes(""); V f; int n = drive(s, a[2], f, [&] { return SSL_read(s, b.data(), (int)b.size()); }); if (n < 0) return SSL_get_shutdown(s) & SSL_RECEIVED_SHUTDOWN && data(to_vec(f)[0]) == "zero" ? bytes("") : f; b.resize(n); return bytes(b); });
     def(m, "write", FN { auto s = get<SSL*>(a[0]); std::string b = data(a[1]); if (b.empty()) return V::Int(0); V f; int n = drive(s, a[2], f, [&] { return SSL_write(s, b.data(), (int)std::min<size_t>(b.size(), 1 << 30)); }); return n < 0 ? f : V::Int(n); });
-    def(m, "shutdown", FN { auto s = get<SSL*>(a[0]); ERR_clear_error(); int r = SSL_shutdown(s); if (r == 0) { V f = V::Nil(); drive(s, a[1], f, [&] { return SSL_shutdown(s); }); return f; } ERR_clear_error(); return V::Nil(); });
+    def(m, "shutdown", FN { auto s = get<SSL*>(a[0]); V f = V::Nil(); drive(s, a[1], f, [&] { int r = SSL_shutdown(s); if (!r) r = SSL_shutdown(s); return r ? r : 1; }); return f; });      // the first call sends, the second waits for the answer
     def(m, "pending", FN { return V::Int(SSL_pending(get<SSL*>(a[0]))); });
     def(m, "version", FN { auto s = get<SSL*>(a[0]); return SSL_is_init_finished(s) ? str(SSL_get_version(s)) : V::Nil(); });
     def(m, "cipher", FN { auto c = SSL_get_current_cipher(get<SSL*>(a[0])); return c ? tuple({str(SSL_CIPHER_get_name(c)), str(SSL_CIPHER_get_version(c)), V::Int(SSL_CIPHER_get_bits(c, nullptr))}) : V::Nil(); });

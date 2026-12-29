@@ -1,3 +1,4 @@
+import sys
 import _viper
 from abc import abstractmethod, ABCMeta
 
@@ -453,10 +454,12 @@ class MutableMapping(Mapping):
         return default
 
 
-for _t in (tuple, str, range, bytes):
+for _t in (tuple, str, range, memoryview, bytes):
     Sequence.register(_t)
 for _t in (list, bytearray):
     MutableSequence.register(_t)
+if "array" in sys.modules:
+    MutableSequence.register(sys.modules["array"].array)
 Set.register(frozenset)
 MutableSet.register(set)
 MutableMapping.register(dict)

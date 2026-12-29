@@ -167,7 +167,26 @@ class SSLSession: pass
 
 class MemoryBIO:
     def __init__(self):
-        raise NotImplementedError("ssl.MemoryBIO is not supported by Viper")
+        self._bio, self._ended = _check(_tls.bio()), False
+
+    def read(self, size=-1, /): return _tls.bio_read(self._bio, _whole(size))
+
+    def write(self, b, /):
+        if isinstance(b, str) or not isinstance(b, (bytes, bytearray, memoryview)) and not hasattr(type(b), "__buffer__"):
+            raise TypeError(f"a bytes-like object is required, not '{type(b).__name__}'")
+        if self._ended:
+            raise SSLError("cannot write() after write_eof()")
+        return _check(_tls.bio_write(self._bio, memoryview(b).tobytes()))
+
+    def write_eof(self):
+        self._ended = True
+        _tls.bio_eof(self._bio)
+
+    @property
+    def pending(self): return _tls.bio_pending(self._bio)
+
+    @property
+    def eof(self): return self._ended and not self.pending
 
 
 class _SSLContext:
@@ -352,8 +371,11 @@ class _SSLContext:
     def _wrap_socket(self, sock, server_side, server_hostname=None, *, owner=None, session=None):
         return _SSLSocket(self, sock, server_side, server_hostname)
 
-    def _wrap_bio(self, *a, **k):
-        raise NotImplementedError("ssl.SSLContext.wrap_bio() is not supported by Viper")
+    def _wrap_bio(self, incoming, outgoing, server_side, server_hostname=None, *, owner=None, session=None):
+        for b in (incoming, outgoing):
+            if not isinstance(b, MemoryBIO):
+                raise TypeError(f"_wrap_bio() argument must be _ssl.MemoryBIO, not {type(b).__name__}")
+        return _SSLSocket(self, owner, server_side, server_hostname, (incoming, outgoing))
 
 
 def _whole(n):
@@ -400,7 +422,7 @@ class _SSLSocket:
     session = None
     session_reused = False
 
-    def __init__(self, context, sock, server_side, server_hostname):
+    def __init__(self, context, sock, server_side, server_hostname, bios=None):
         if server_hostname is not None:
             if ("\0" if isinstance(server_hostname, str) else b"\0") in server_hostname:
                 raise TypeError(f"argument must be encoded string without null bytes, not {type(server_hostname).__name__}")
@@ -412,8 +434,8 @@ class _SSLSocket:
                 server_hostname = server_hostname.encode("idna").decode("ascii")
         self._context, self._first = context, context
         self.server_side, self.server_hostname = server_side, server_hostname
-        self._sock, self._done = _weakref.ref(sock), False
-        self._ssl = _check(_tls.connection(context._ctx, sock.fileno(), server_side, server_hostname,
+        self._sock, self._done, self._bios = (lambda: None) if sock is None else _weakref.ref(sock), False, bios
+        self._ssl = _check(_tls.connection(context._ctx, (bios[0]._bio, bios[1]._bio) if bios else sock.fileno(), server_side, server_hostname,
                                            context._check and not server_side, context._host_flags))
 
         _live[_tls.address(self._ssl)] = self
@@ -428,7 +450,15 @@ class _SSLSocket:
         _tls.set_context(self._ssl, c._ctx)
         self._context = c
 
+    @property
+    def owner(self): return self._sock()
+
+    @owner.setter
+    def owner(self, sock): self._sock = _weakref.ref(sock)
+
     def _run(self, what, f, *a):
+        if self._bios:
+            return _check(f(self._ssl, *a, 0), self.server_hostname)
         sock = self._sock()
         if sock is None or sock.fileno() < 0:
             raise OSError(9, "Bad file descriptor")
@@ -458,7 +488,7 @@ class _SSLSocket:
 
     def shutdown(self):
         self._run("shutdown", _tls.shutdown)
-        return self._sock()
+        return None if self._bios else self._sock()
 
     def getpeercert(self, binary_form=False):
         if not self._done:

@@ -1,32 +1,104 @@
 // Text encodings and memoryview. Charmap tables come from the building Python (see build.py).
 #include "gen_charmap.inc"
 static const V& mem_snap(const V& v) { auto m = v.as<MemObj>(); m->snap = bytes(m->copy()); return m->snap; }
-static int64_t mem_len(const V& v) { auto m = v.as<MemObj>(); if (!m->open) raise(E_ValueError, "operation forbidden on released memoryview object"); return m->n; }
+void BytesObj::in_use() { raise(E_BufferError, "Existing exports of data: object cannot be re-sized"); }
+int64_t mem_size(char f) {
+    switch (f) { case 'c': case 'b': case 'B': case '?': return 1; case 'h': case 'H': case 'e': return 2; case 'i': case 'I': case 'f': return 4; case 'l': case 'L': return sizeof(long); case 'q': case 'Q': case 'd': case 'n': case 'N': case 'P': return 8; case 'u': return sizeof(wchar_t); case 'w': return 4; default: return 0; }
+}
+template <class T> static T mem_load(const char* p) { T x; std::memcpy(&x, p, sizeof x); return x; }
+static V mem_unsigned(uint64_t u) { return u >> 63 ? binop(ADD, binop(LSH, V::Int((int64_t)(u >> 1)), V::Int(1)), V::Int((int64_t)(u & 1))) : V::Int((int64_t)u); }
+V mem_value(char f, const char* p) {
+    switch (f) {
+        case 'B': return V::Int((unsigned char)*p); case 'b': return V::Int((signed char)*p); case 'c': return bytes(std::string(p, 1)); case '?': return V::Bool(*p != 0);
+        case 'h': return V::Int(mem_load<int16_t>(p)); case 'H': return V::Int(mem_load<uint16_t>(p)); case 'i': return V::Int(mem_load<int32_t>(p)); case 'I': return V::Int(mem_load<uint32_t>(p));
+        case 'l': return V::Int(mem_load<long>(p)); case 'L': return mem_unsigned(mem_load<unsigned long>(p)); case 'q': case 'n': return V::Int(mem_load<int64_t>(p)); case 'Q': case 'N': case 'P': return mem_unsigned(mem_load<uint64_t>(p));
+        case 'f': return V::Flt(mem_load<float>(p)); case 'd': return V::Flt(mem_load<double>(p)); case 'u': case 'w': { std::string o; put_u8(o, mem_size(f) == 2 ? mem_load<uint16_t>(p) : mem_load<uint32_t>(p)); return str(o); }
+    }
+    raise(E_NotImplementedError, std::string("memoryview: format ") + f + " not supported");
+}
+void mem_store(char f, char* p, const V& v0) {
+    auto type = [&] { raise(E_TypeError, std::string("memoryview: invalid type for format '") + f + "'"); }; auto range = [&] { raise(E_ValueError, std::string("memoryview: invalid value for format '") + f + "'"); };
+    static int ix = intern("__index__"), fl = intern("__float__"); auto put = [&](auto x) { std::memcpy(p, &x, sizeof x); };
+    if (f == 'c') { const V& v = uw(v0); if (!v.is(K_BYTES) || v.as<BytesObj>()->mut) type(); if (v.as<BytesObj>()->s.size() != 1) range(); *p = v.as<BytesObj>()->s[0]; return; }
+    if (f == '?') { *p = truth(v0); return; }
+    if (f == 'f' || f == 'd') { if (!is_int(v0) && uw(v0).t != FLOAT && !(v0.is(K_INST) && (class_lookup(v0, fl) || class_lookup(v0, ix)))) type(); double d = num(v0); if (f == 'd') put(d); else put((float)d); return; }
+    if (!is_int(v0) && !is_int(uw(v0)) && !(v0.is(K_INST) && class_lookup(v0, ix))) type();
+    V v = is_int(v0) ? v0 : is_int(uw(v0)) ? uw(v0) : callm(v0, ix); int64_t size = mem_size(f); bool sign = f == 'n' || (f >= 'a' && f <= 'z'); int64_t x = 0;
+    if (v.is(K_BIG)) { if (sign || size < 8 || compare(LT, v, V::Int(0)).i || !compare(LT, v, binop(LSH, V::Int(1), V::Int(64))).i) range(); V low = binop(AND, v, V::Int(INT64_MAX)); put((uint64_t)index_of(low) | 1ull << 63); return; }
+    x = index_of(v); if (!sign ? x < 0 || (size < 8 && x >> 8 * size) : size < 8 && (x < -(1ll << (8 * size - 1)) || x >= 1ll << (8 * size - 1))) range(); std::memcpy(p, &x, (size_t)size);
+}
+static MemObj* mem_open(const V& v) { auto m = v.as<MemObj>(); if (!m->open) raise(E_ValueError, "operation forbidden on released memoryview object"); return m; }
+static int64_t mem_len(const V& v) { auto m = mem_open(v); if (!m->flat && m->dims.empty()) raise(E_TypeError, "0-dim memory has no length"); return m->flat ? m->n : m->dims[0]; }
+static V mem_list(MemObj* m, size_t dim, int64_t& at) { std::vector<V> r; int64_t k = m->flat ? m->n : m->dims[dim]; r.reserve((size_t)k); for (int64_t i = 0; i < k; ++i) r.push_back(m->flat || dim + 1 == m->dims.size() ? mem_value(m->fmt, m->item(at++)) : mem_list(m, dim + 1, at)); return list(std::move(r)); }
+static V mem_values(const V& v) { auto m = mem_open(v); int64_t at = 0; if (!m->flat && m->dims.empty()) return mem_value(m->fmt, m->item(0)); return mem_list(m, 0, at); }
+static int64_t mem_place(MemObj* m, const V& k) {               // number of the item that an index or a tuple of indexes names
+    if (m->flat) { int64_t i = index_of(k.is(K_TUPLE) && T(k).size() == 1 ? T(k)[0] : k); if (i < 0) i += m->n; if (i < 0 || i >= m->n) raise(E_IndexError, "index out of bounds on dimension 1"); return i; }
+    if (!k.is(K_TUPLE)) { if (m->dims.empty()) raise(E_TypeError, "invalid indexing of 0-dim memory"); raise(E_NotImplementedError, "multi-dimensional sub-views are not implemented"); }
+    auto& t = T(k); for (auto& x : t) if (!is_int(x) && !is_int(uw(x))) { bool slices = true; for (auto& y : t) slices &= y.is(K_SLICE); if (slices) raise(E_NotImplementedError, "multi-dimensional slicing is not implemented"); raise(E_TypeError, "memoryview: invalid slice key"); }
+    if (t.size() < m->dims.size()) raise(E_NotImplementedError, "sub-views are not implemented"); if (t.size() > m->dims.size()) raise(E_TypeError, "cannot index " + std::to_string(m->dims.size()) + "-dimension view with " + std::to_string(t.size()) + "-element tuple");
+    int64_t at = 0; for (size_t d = 0; d < t.size(); ++d) { int64_t i = index_of(t[d]), n = m->dims[d]; if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, "index out of bounds on dimension " + std::to_string(d + 1)); at = at * n + i; } return at;
+}
+static void mem_key(const V& k) { static int ix = intern("__index__"); if (!is_int(k) && !k.is(K_SLICE) && !k.is(K_TUPLE) && !is_int(uw(k)) && !(k.is(K_INST) && class_lookup(k, ix))) raise(E_TypeError, "memoryview: invalid slice key"); }
 static V mem_get(const V& c, const V& k) {
-    auto m = c.as<MemObj>(); mem_len(c);
-    if (k.is(K_SLICE)) { int64_t a, st, n; slice_idx(k.as<SliceObj>(), m->n, a, st, n); return V(new MemObj(*m, m->off + a * m->step, n, m->step * st, m->ro)); }
-    int64_t i = index_of(k); if (i < 0) i += m->n; if (i < 0 || i >= m->n) raise(E_IndexError, "index out of bounds on dimension 1"); return V::Int((unsigned char)m->at(i));
+    auto m = mem_open(c); mem_key(k); if (!m->flat && m->dims.empty() && k.t == OBJ && (k.is(K_ELLIPSIS) || (k.is(K_TUPLE) && T(k).empty()))) return k.is(K_ELLIPSIS) ? c : mem_value(m->fmt, m->item(0));
+    if (k.is(K_SLICE)) { int64_t a, st, n; if (!m->flat) { if (m->dims.empty()) raise(E_TypeError, "invalid indexing of 0-dim memory"); slice_idx(k.as<SliceObj>(), m->dims[0], a, st, n); if (st != 1 && n > 1) raise(E_NotImplementedError, "Viper does not implement steps in slices of memoryviews with several dimensions"); int64_t row = m->dims[0] ? m->n / m->dims[0] : 0; V r(new MemObj(*m, m->off + a * row * m->step, n * row, m->step, m->ro)); r.as<MemObj>()->dims[0] = n; return r; } slice_idx(k.as<SliceObj>(), m->n, a, st, n); return V(new MemObj(*m, m->off + a * m->step, n, m->step * st, m->ro)); }
+    return mem_value(m->fmt, m->item(mem_place(m, k)));
+}
+static V mem_new(const Args& a);
+static V mem_of(const V& v) {                                    // a view of anything with a buffer, or nothing
+    static int bu = intern("__buffer__"); if (v.is(K_MEM)) return v; if (v.is(K_BYTES) || (v.is(K_INST) && (uw(v).is(K_BYTES) || class_lookup(v, bu)))) return mem_new(Args{&v, 1, nullptr}); return V();
 }
 static void mem_set(const V& c, const V& k, const V& v) {
-    auto m = c.as<MemObj>(); mem_len(c); if (m->ro) raise(E_TypeError, "cannot modify read-only memory");
+    auto m = mem_open(c); if (m->ro) raise(E_TypeError, "cannot modify read-only memory"); mem_key(k);
     if (k.is(K_SLICE)) {
-        int64_t a, st, n; slice_idx(k.as<SliceObj>(), m->n, a, st, n); const V& x = uw(v); if (!x.is(K_BYTES)) raise(E_TypeError, "a bytes-like object is required, not '" + tname(v) + "'"); std::string s = x.as<BytesObj>()->s;
-        if ((int64_t)s.size() != n) raise(E_ValueError, "memoryview assignment: lvalue and rvalue have different structures"); for (int64_t i = 0; i < n; ++i) m->at(a + i * st) = s[i]; return;
+        if (!m->flat) raise(E_NotImplementedError, "memoryview slice assignments are currently restricted to ndim = 1");
+        int64_t a, st, n; slice_idx(k.as<SliceObj>(), m->n, a, st, n); V from = mem_of(v); if (!from.set()) raise(E_TypeError, "a bytes-like object is required, not '" + tname(v) + "'"); auto x = mem_open(from);
+        if (x->n != n || x->fmt != m->fmt || !x->flat) raise(E_ValueError, "memoryview assignment: lvalue and rvalue have different structures"); std::string s = x->copy(); for (int64_t i = 0; i < n; ++i) std::memcpy(m->item(a + i * st), s.data() + i * m->size1, (size_t)m->size1); return;
     }
-    int64_t i = index_of(k); if (i < 0) i += m->n; if (i < 0 || i >= m->n) raise(E_IndexError, "index out of bounds on dimension 1"); if (!is_int(v)) raise(E_TypeError, "memoryview: invalid type for format 'B'"); int64_t x = index_of(v); if (x < 0 || x > 255) raise(E_ValueError, "memoryview: invalid value for format 'B'"); m->at(i) = (char)x;
+    char b[8]; int64_t at = mem_place(m, k); mem_store(m->fmt, b, v); std::memcpy(m->item(at), b, (size_t)m->size1);
 }
+static std::vector<int64_t> mem_shape(MemObj* m) { return m->flat ? std::vector<int64_t>{m->n} : m->dims; }
+static bool mem_equal(const V& a, const V& b) {
+    auto x = a.as<MemObj>(), y = b.as<MemObj>(); if (x == y) return true; if (!x->open || !y->open) return false; if (mem_shape(x) != mem_shape(y)) return false;
+    if (x->fmt == y->fmt && x->fmt != 'f' && x->fmt != 'd') return x->copy() == y->copy(); for (int64_t i = 0; i < x->n; ++i) if (!eq(mem_value(x->fmt, x->item(i)), mem_value(y->fmt, y->item(i)))) return false; return true;
+}
+static V mem_hash(const V& v) { auto m = mem_open(v); if (!m->ro) raise(E_ValueError, "cannot hash writable memoryview object"); if (m->fmt != 'B' && m->fmt != 'b' && m->fmt != 'c') raise(E_ValueError, "memoryview: hashing is restricted to formats 'B', 'b' or 'c'"); return mem_snap(v); }
 static bool mem_attr(const V& o, int id, V& out) {
-    auto m = o.as<MemObj>(); const std::string& n = name_str(id);
-    if (n == "nbytes") out = V::Int(m->n); else if (n == "itemsize" || n == "ndim") out = V::Int(1); else if (n == "format") out = str("B"); else if (n == "readonly") out = V::Bool(m->ro); else if (n == "obj") out = m->raw ? m->owner : m->base; else if (n == "shape") out = tuple({V::Int(m->n)}); else if (n == "strides") out = tuple({V::Int(m->step)}); else if (n == "contiguous" || n == "c_contiguous" || n == "f_contiguous") out = V::Bool(m->step == 1); else if (n == "suboffsets") out = tuple({}); else return false;
+    static const std::unordered_map<int, int> N = {{intern("nbytes"), 0}, {intern("itemsize"), 1}, {intern("ndim"), 2}, {intern("format"), 3}, {intern("readonly"), 4}, {intern("obj"), 5}, {intern("shape"), 6}, {intern("strides"), 7}, {intern("contiguous"), 8}, {intern("c_contiguous"), 8}, {intern("f_contiguous"), 9}, {intern("suboffsets"), 10}};
+    auto i = N.find(id); if (i == N.end()) return false; auto m = mem_open(o); std::vector<V> t; auto shape = mem_shape(m);
+    switch (i->second) {
+        case 0: out = V::Int(m->n * m->size1); break; case 1: out = V::Int(m->size1); break; case 2: out = V::Int((int64_t)shape.size()); break; case 3: out = str((m->native ? "@" : "") + std::string(1, m->fmt)); break;
+        case 4: out = V::Bool(m->ro); break; case 5: out = m->owner.set() ? m->owner : m->base; break; case 6: for (auto x : shape) t.push_back(V::Int(x)); out = tuple(std::move(t)); break;
+        case 7: { int64_t s = m->step; t.resize(shape.size()); for (size_t d = shape.size(); d-- > 0; s *= shape[d]) t[d] = V::Int(s); out = tuple(std::move(t)); break; }
+        case 8: out = V::Bool(m->step == m->size1 || m->n < 2); break; case 9: { int big = 0; for (auto x : shape) big += x != 1; out = V::Bool((m->step == m->size1 || m->n < 2) && (big < 2 || !m->n)); break; } default: out = tuple({});
+    }
     return true;
 }
-static V mem_new(const Args& a) { a.need(1, 1, "memoryview"); static int bu = intern("__buffer__"); if (a[0].is(K_INST)) if (const V* f = class_lookup(a[0], bu)) return call_unbound(*f, a[0], V::Int(0)); const V& b = a[0].is(K_INST) ? uw(a[0]) : a[0]; if (b.is(K_MEM)) { auto m = b.as<MemObj>(); mem_len(b); return V(new MemObj(*m, m->off, m->n, m->step, m->ro)); } if (!b.is(K_BYTES)) raise(E_TypeError, "memoryview: a bytes-like object is required, not '" + tname(a[0]) + "'"); return V(new MemObj(b, 0, len(b), 1, !b.as<BytesObj>()->mut)); }
+static V mem_new(const Args& a0) {
+    static int bu = intern("__buffer__"); V b = a0.n == 0 && a0.named() ? a0.kwget("object") : V(); if (!b.set()) { if (!a0.n) raise(E_TypeError, "memoryview() missing required argument 'object' (pos 1)"); a0.need(1, 1, "memoryview"); b = a0[0]; }
+    const V given = b; if (b.is(K_INST)) { if (const V* f = class_lookup(b, bu)) { V r = call_unbound(*f, b, V::Int(0)); if (!r.is(K_MEM)) raise(E_TypeError, "__buffer__ returned non-memoryview object"); return r; } b = uw(b); }
+    if (b.is(K_MEM)) { auto m = mem_open(b); return V(new MemObj(*m, m->off, m->n, m->step, m->ro)); } if (!b.is(K_BYTES)) raise(E_TypeError, "memoryview: a bytes-like object is required, not '" + tname(given) + "'");
+    auto r = new MemObj(b, 0, len(b), 1, !b.as<BytesObj>()->mut); if (given.o != b.o) r->owner = given; return V(r);
+}
+static V mem_cast(const Args& a) {
+    a.need(2, 3, "cast"); auto m = mem_open(a[0]); if (!a[1].is(K_STR)) raise(E_TypeError, "cast() argument 'format' must be str, not " + tname(a[1])); V shape = a.opt(2, "shape"); if (shape.set() && !shape.is(K_LIST) && !shape.is(K_TUPLE)) raise(E_TypeError, "shape must be a list or a tuple");
+    if (m->n > 1 && m->step != m->size1) raise(E_TypeError, "memoryview: casts are restricted to C-contiguous views"); if (shape.set() && !m->flat && !(m->dims.size() == 1)) raise(E_TypeError, "memoryview: cast must be 1D -> ND or ND -> 1D"); if (!m->flat) for (auto x : m->dims) if (!x) raise(E_TypeError, "memoryview: cannot cast view with zeros in shape or strides");
+    std::string f = S(a[1]); bool at = f.size() == 2 && f[0] == '@'; if (at) f = f.substr(1); int64_t size = f.size() == 1 && f != "u" && f != "w" ? mem_size(f[0]) : 0; if (f == "e") size = 0; if (!size) raise(E_ValueError, "memoryview: destination format must be a native single character format prefixed with an optional '@'");
+    auto bytewise = [](char c) { return c == 'B' || c == 'b' || c == 'c'; }; if (!bytewise(m->fmt) && !bytewise(f[0])) raise(E_TypeError, "memoryview: cannot cast between two non-byte formats"); int64_t total = m->n * m->size1; if (total % size) raise(E_TypeError, "memoryview: length is not a multiple of itemsize");
+    auto r = new MemObj(*m, m->off, total / size, size, m->ro); V out(r); r->fmt = f[0]; r->size1 = size; r->native = at; r->flat = true; r->dims.clear();
+    if (shape.set()) {
+        auto t = to_vec(shape); if (t.size() > 64) raise(E_ValueError, "memoryview: number of dimensions must not exceed 64"); int64_t all = size; for (auto& x : t) { if (!is_int(x)) raise(E_TypeError, "memoryview.cast(): elements of shape must be integers"); int64_t k = index_of(x); if (k <= 0) raise(E_ValueError, "memoryview.cast(): elements of shape must be integers > 0"); if (__builtin_mul_overflow(all, k, &all)) raise(E_ValueError, "memoryview.cast(): product(shape) > SSIZE_MAX"); r->dims.push_back(k); }
+        if (all != total) raise(E_TypeError, "memoryview: product(shape) * itemsize != buffer size"); if (r->dims.size() == 1) r->dims.clear(); else r->flat = false;
+    }
+    return out;
+}
 static void init_mem() {
-    reg(K_MEM, "tobytes", FN { return bytes(a[0].as<MemObj>()->copy()); }); reg(K_MEM, "tolist", FN { return list(to_vec(mem_snap(a[0]))); });
-    reg(K_MEM, "hex", FN { static int id = intern("hex"); return callm(mem_snap(a[0]), id); });
-    reg(K_MEM, "release", FN { a[0].as<MemObj>()->release(); return V::Nil(); }); reg(K_MEM, "__enter__", FN { return a[0]; }); reg(K_MEM, "__exit__", FN { a[0].as<MemObj>()->release(); return V::Nil(); });
-    reg(K_MEM, "toreadonly", FN { auto m = a[0].as<MemObj>(); return V(new MemObj(*m, m->off, m->n, m->step, true)); });
-    reg(K_MEM, "cast", FN { std::string f = S(a[1]); if (f != "B" && f != "@B") raise(E_NotImplementedError, "memoryview.cast() only supports format 'B' in Viper"); return a[0]; });
+    reg(K_MEM, "tobytes", FN { a[0].is(K_MEM); V o = a.opt(1, "order"); if (o.set() && !o.none()) { std::string s = S(o); if (s != "C" && s != "F" && s != "A") raise(E_ValueError, "order must be 'C', 'F' or 'A'"); auto m = mem_open(a[0]); if (s == "F" && !m->flat && m->dims.size() > 1) { std::string t = m->copy(), r; auto& d = m->dims; std::vector<int64_t> at(d.size()); for (int64_t i = 0; i < m->n; ++i) { int64_t p = 0; for (size_t k = 0; k < d.size(); ++k) p = p * d[k] + at[k]; r.append(t, p * m->size1, m->size1); for (size_t k = 0; k < d.size() && ++at[k] == d[k]; ++k) at[k] = 0; } return bytes(r); } } return bytes(mem_open(a[0])->copy()); });
+    reg(K_MEM, "tolist", FN { a.need(1, 1, "tolist"); return mem_values(a[0]); });
+    reg(K_MEM, "hex", FN { static int id = intern("hex"); V f = getattr(mem_snap(a[0]), id); return call(f, Args{a.a + 1, a.n - 1, a.kw}); });
+    reg(K_MEM, "release", FN { a[0].as<MemObj>()->release(); return V::Nil(); }); reg(K_MEM, "__enter__", FN { mem_open(a[0]); return a[0]; }); reg(K_MEM, "__exit__", FN { a[0].as<MemObj>()->release(); return V::Nil(); });
+    reg(K_MEM, "toreadonly", FN { auto m = mem_open(a[0]); return V(new MemObj(*m, m->off, m->n, m->step, true)); });
+    reg(K_MEM, "cast", FN { return mem_cast(a); });
 }
 
 // ---------- codecs ----------
@@ -86,10 +158,14 @@ static std::string enc_native(const std::string& k) {
         {"utf16", "utf-16"}, {"u16", "utf-16"}, {"utf16le", "utf-16-le"}, {"utf16be", "utf-16-be"}, {"unicodelittleunmarked", "utf-16-le"}, {"unicodebigunmarked", "utf-16-be"}, {"utf32", "utf-32"}, {"u32", "utf-32"}, {"utf32le", "utf-32-le"}, {"utf32be", "utf-32-be"}};
     auto i = M.find(k); return i == M.end() ? "" : i->second;
 }
+static V codec_text;                               // _codecs._text: the encodings that a program registers
 static const Hook* find_hook(const std::string& key) {
     auto i = hooks().find(key); if (i != hooks().end()) return &i->second;
-    auto j = compiled().find("encodings." + key); if (j == compiled().end()) return nullptr;     // translated standard codec: idna, punycode
+    if (codec_text.set()) return nullptr; auto j = compiled().find("encodings." + key); if (j == compiled().end() || j->second.package) return nullptr;     // translated standard codec: idna, punycode
     V info = callm(j->second.get(), intern("getregentry")); return &(hooks()[key] = Hook{getattr(info, intern("encode")), getattr(info, intern("decode")), to_str(getattr(info, intern("name")))});
+}
+static V searched(const std::string& enc, const V& v, const std::string& er, bool back) {
+    if (!codec_text.set()) raise(E_LookupError, "unknown encoding: " + enc); return callv(codec_text, str(enc), v, str(er), V::Bool(back));
 }
 static void dec_escape(Dec& d, const std::string& s, bool raw) {      // unicode-escape and raw-unicode-escape
     int64_t n = s.size();
@@ -136,7 +212,7 @@ static V codec_decode(const V& b, const std::string& enc, const std::string& er)
     }
     else if (auto m = charmap(k)) { d.name = "charmap"; for (size_t i = d.at; i < s.size(); ++i) { uint16_t c = m->to[(unsigned char)s[i]]; if (c == 0xFFFE) d.fail(i, i + 1, "character maps to <undefined>"); else put_u8(d.out, c); } }
     else if (auto h = find_hook(k)) { V dec = h->dec; return getitem(callv(dec, b, str(er)), V::Int(0)); }
-    else raise(E_LookupError, "unknown encoding: " + enc);
+    else return searched(enc, b, er, true);
     return str(d.out);
     } catch (Resume& r) { d.at = r.at; }
 }
@@ -154,7 +230,7 @@ static V codec_encode(const V& v, const std::string& enc, const std::string& er)
         name = "charmap"; why = "character maps to <undefined>"; put = [&](uint32_t c) { auto i = t.find(c); if (i == t.end()) return false; out += i->second; return true; };
     }
     else if (auto h = find_hook(k)) { V e = h->enc; return getitem(callv(e, v, str(er)), V::Int(0)); }
-    else raise(E_LookupError, "unknown encoding: " + enc);
+    else return searched(enc, v, er, false);
     auto u = cps(s); int64_t z = u.size();
     for (int64_t i = 0; i < z; ++i) {
         if (put(u[i])) continue; if (er == "ignore") continue;

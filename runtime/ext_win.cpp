@@ -9,8 +9,8 @@ using namespace ext;
 #define FN [](const Args& a) -> V
 #ifdef _WIN32
 namespace {
-std::wstring wide(const V& v) { if (v.none()) return L""; std::string s = data(v); std::wstring w((size_t)MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0), L'\0'); if (!s.empty()) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], (int)w.size()); return w; }
-V text(const wchar_t* w, size_t n) { std::string s((size_t)WideCharToMultiByte(CP_UTF8, 0, w, (int)n, nullptr, 0, nullptr, nullptr), 0); if (n) WideCharToMultiByte(CP_UTF8, 0, w, (int)n, &s[0], (int)s.size(), nullptr, nullptr); return str(s); }
+std::wstring wide(const V& v) { return v.none() ? std::wstring() : wide_text(data(v)); }
+V text(const wchar_t* w, size_t n) { return str(from_wide(w, n)); }
 HKEY key(const V& v) { return (HKEY)(intptr_t)integer(v); }
 V number_of(uint64_t n) { return n >> 63 ? binop(ADD, binop(MUL, V::Int((int64_t)(n >> 1)), V::Int(2)), V::Int((int64_t)(n & 1))) : V::Int((int64_t)n); }
 void check(LSTATUS e) { if (e) win_error((int)e); }

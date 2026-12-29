@@ -86,9 +86,10 @@ static void init_generic() {
     d(C_union, "__repr__", FN { std::string s; for (auto& x : to_vec(getattr(a[0], ID_targs))) s += (s.empty() ? "" : " | ") + type_text(x); return str(s); });
     d(C_union, "__eq__", FN { if (!is_union(a[1])) return NotImplemented; auto x = to_vec(getattr(a[0], ID_targs)), y = to_vec(getattr(a[1], ID_targs)); if (x.size() != y.size()) return V::Bool(false); for (auto& p : x) { bool ok = false; for (auto& q : y) ok = ok || eq(p, q); if (!ok) return V::Bool(false); } return V::Bool(true); });
     d(C_union, "__hash__", FN { int64_t h = 0x3c6ef372; for (auto& x : to_vec(getattr(a[0], ID_targs))) h ^= hash(x); return V::Int(h); });
+    d(C_type, "__or__", FN { a.need(2, 2, "__or__"); return binop(OR, a[0], a[1]); }); d(C_type, "__ror__", FN { a.need(2, 2, "__ror__"); return binop(OR, a[1], a[0]); });
     d(C_union, "__getitem__", FN { V r; for (auto& x : to_vec(substitute(a[0], a[1]))) r = r.set() ? binop(OR, r, x) : x; return r; });
     d(C_union, "__instancecheck__", FN { for (auto& x : to_vec(getattr(a[0], ID_targs))) { if (is_alias(x)) raise(E_TypeError, "isinstance() argument 2 cannot be a parameterized generic"); if (isinstance(a[1], x)) return V::Bool(true); } return V::Bool(false); });
-    d(C_union, "__subclasscheck__", FN { for (auto& x : to_vec(getattr(a[0], ID_targs))) { if (is_alias(x)) raise(E_TypeError, "issubclass() argument 2 cannot be a parameterized generic"); if (issubclass(a[1], x)) return V::Bool(true); } return V::Bool(false); });
+    d(C_union, "__subclasscheck__", FN { a.need(2, 2, "__subclasscheck__"); if (!a[1].is(K_CLASS)) raise(E_TypeError, "issubclass() arg 1 must be a class"); for (auto& x : to_vec(getattr(a[0], ID_targs))) { if (is_alias(x)) raise(E_TypeError, "issubclass() argument 2 cannot be a parameterized generic"); if (issubclass(a[1], x)) return V::Bool(true); } return V::Bool(false); });
 }
 
 // globals() and module.__dict__: a mapping over the module's variables, which stay C++ statics. Writes go to the module.

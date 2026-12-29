@@ -147,6 +147,12 @@ V read_values(const Format& f, const unsigned char* p) {
         }
         return r;
 }
+struct UnpackIter : IterObj {
+    V fmt, b; size_t at = 0; UnpackIter(const V& f, const V& x) : fmt(f), b(x) { tname = "_struct.unpack_iterator"; }
+    size_t left() const { return b.set() ? b.as<BytesObj>()->s.size() - at : 0; }
+    bool next(V& o) override { if (!left()) { b = V(); return false; } auto& f = fmt_of(fmt); o = read_values(f, (const unsigned char*)b.as<BytesObj>()->s.data() + at); at += (size_t)f.total; return true; }
+    V hint() override { return V::Int((int64_t)left() / fmt_of(fmt).total); }
+};
 V write_values(const Format& f, const V* v, size_t n) {      // None: the Python version decides
         if (n != f.f.size()) return V::Nil(); std::string o((size_t)f.total, '\0');
         for (size_t i = 0; i < n; ++i) {
@@ -221,6 +227,7 @@ V mod_accel() {
     def(m, "struct_unpack", FN {                   // (format, data, offset)
         auto& f = fmt_of(a[0]); const V& b = unwrapped(a[1]); std::string copy; const std::string* s; if (b.is(K_BYTES)) s = &b.as<BytesObj>()->s; else { copy = data(a[1]); s = &copy; }
         int64_t at = integer(a[2]); if (at < 0 || at + f.total > (int64_t)s->size()) raise(E_ValueError, "buffer too small"); return read_values(f, (const unsigned char*)s->data() + at); });
+    def(m, "struct_iterator", FN { return V(new UnpackIter(a[0], a[1])); });      // (format, bytes)
     def(m, "struct_pack", FN { auto v = to_vec(a[1]); return write_values(fmt_of(a[0]), v.data(), v.size()); });      // (format, values) -> bytes, or None: let the Python version decide
     def(m, "struct_setup", FN {                    // (Struct, pack, unpack, unpack_from, calcsize, format -> struct_format) -> native pack, unpack, unpack_from, calcsize
         formats = new std::unordered_map<std::string, V>; layout = new V(a[5]); V p = hook_struct<PACK>(a[0], a[1], "pack"), u = hook_struct<UNPACK>(a[0], a[2], "unpack"), f = hook_struct<UNPACK_FROM>(a[0], a[3], "unpack_from"), c = hook_struct<CALCSIZE>(a[0], a[4], "calcsize"); ++class_ver; return tuple({p, u, f, c}); });

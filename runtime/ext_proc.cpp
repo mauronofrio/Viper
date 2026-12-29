@@ -43,7 +43,7 @@ static void drain(void* x) {
 #ifdef _WIN32
 static HANDLE hv(const V& v) { return (HANDLE)(intptr_t)integer(v); }
 static V vh(HANDLE h) { return V::Int((int64_t)(intptr_t)h); }
-static std::wstring wide(const V& v) { std::string s = data(v); int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0); std::wstring w(n, 0); MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n); if (w.find(L'\0') != std::wstring::npos) raise(E_ValueError, "embedded null character"); return w; }
+static std::wstring wide(const V& v) { std::wstring w = wide_text(data(v)); if (w.find(L'\0') != std::wstring::npos) raise(E_ValueError, "embedded null character"); return w; }
 // Failures are (code, errno, message) for the Python side, that raises the OSError.
 static V failure() {
     DWORD e = GetLastError(); wchar_t w[512]; DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, e, 0, w, 512, nullptr); while (n && (w[n - 1] <= L' ' || w[n - 1] == L'.')) --n;

@@ -25,7 +25,7 @@ import templates
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart"}      # native modules linked only when used
+EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 LIBRARIES = {"_bz2": "bzlib.h", "_lzma": "lzma.h"}      # modules that need a C library which may not be there
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError"} | {"__import__"}
@@ -39,6 +39,10 @@ CMP = {ast.Lt: ("LT", "lt"), ast.LtE: ("LE", "le"), ast.Eq: ("EQ", "eq_"), ast.N
        ast.Gt: ("GT", "gt"), ast.GtE: ("GE", "ge")}
 FUNCS = (ast.FunctionDef, ast.Lambda, ast.GeneratorExp)
 COMPS = (ast.ListComp, ast.SetComp, ast.DictComp)
+
+
+TRANSFORMS = {"base64": "base64_codec", "bz2": "bz2_codec", "hex": "hex_codec", "quopri": "quopri_codec", "quotedprintable": "quopri_codec", "rot13": "rot_13", "uu": "uu_codec", "zip": "zlib_codec", "zlib": "zlib_codec"}
+TRANSFORMS |= {"base64codec": "base64_codec", "bz2codec": "bz2_codec", "hexcodec": "hex_codec", "quopricodec": "quopri_codec", "uucodec": "uu_codec", "zlibcodec": "zlib_codec", "undefined": "undefined"}
 
 
 def cjk_names():
@@ -1052,6 +1056,12 @@ class Compiler:
             if not mod.name.startswith("encodings"):
                 attempt("encodings." + codec)
                 self.mention("getregentry")
+        if not stdlib and "codecs" in src:              # codecs.encode(data, "base64")
+            for word in TRANSFORMS.keys() & words:
+                attempt("encodings." + TRANSFORMS[word])
+                self.mention("getregentry")
+        if not stdlib and "_codecs" not in self.preload and words & {"utf7", "mbcs", "oem"} and attempt("_codecs"):
+            self.preload.append("_codecs")
         if not stdlib and "_cjkcodecs" not in self.preload and words & cjk_names() and attempt("_cjkcodecs"):
             self.preload.append("_cjkcodecs")
 
@@ -2112,7 +2122,7 @@ class Compiler:
             self.comp_loops(n.generators, 0, "p_iter", lambda: self.emit(f"co_yield {self.own_value(self.expr(n.elt))};"))
         self.function(s, "genexpr", ["p_iter"], body)
         free = [self.cell_ref(d, x) for d, x in s.free]
-        return self.tmp(f"mkgen(f{s.uid}_genexpr({self.cell_array(free)}, &{first}), \"genexpr\", {s.kind_of_gen | (8 if s.kind_of_gen == 1 else 0)}, fn_ + {self.last_fn})")
+        return self.tmp(f"mkgen(f{s.uid}_genexpr({self.cell_array(free)}, &{first}), \"genexpr\", {s.kind_of_gen | (8 if s.kind_of_gen == 1 else 0)}, fn_ + {self.last_fn}, file_ | {n.lineno})")
 
     def cell_array(self, cells):
         if not cells:
@@ -2233,7 +2243,7 @@ class Compiler:
         code = f"return {call};"
         if s.is_gen:
             kind = s.kind_of_gen | (8 if s.kind_of_gen == 1 and plain_generator(n) else 0)
-            code = f"return mkgen(f{s.uid}_{cname(cpp)}(c, a), {cstr(name)}, {kind}, {fn});"
+            code = f"return mkgen(f{s.uid}_{cname(cpp)}(c, a), {cstr(name)}, {kind}, {fn}, file_ | {s.node.lineno});"
         f = self.tmp(f"mkfunc(&{info}, [](const Cell* c, const V* a) -> V {{ {code} }}, {{{', '.join(cells)}}}, "
                         f"{{{', '.join(defs)}}}, {{{', '.join(kwd)}}})")
         if s.free and not self.mentioned.isdisjoint(("__closure__", "co_freevars")):

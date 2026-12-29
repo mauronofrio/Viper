@@ -103,11 +103,11 @@ def length_hint(o, default=0):
         raise TypeError(f"'{type(default).__name__}' object cannot be interpreted as an integer")
     if hasattr(type(o), "__len__"):
         return len(o)
-    at = _viper.iter_state(o)
-    if at and not isinstance(at[0], str):
-        return max(len(at[0]) - at[1], 0) if at[1] >= 0 else 0
     hint = getattr(type(o), "__length_hint__", None)
-    r = NotImplemented if hint is None else hint(o)
+    try:
+        r = NotImplemented if hint is None else hint(o)
+    except TypeError:
+        r = NotImplemented
     if r is NotImplemented:
         return default
     if not isinstance(r, int):

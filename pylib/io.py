@@ -116,11 +116,13 @@ class _BufferedIOBase(_IOBase):
     def detach(self): raise UnsupportedOperation("detach")
 
     def readinto(self, b):
+        b = memoryview(b).cast("B")
         data = self.read(len(b))
         b[:len(data)] = data
         return len(data)
 
     def readinto1(self, b):
+        b = memoryview(b).cast("B")
         data = self.read1(len(b))
         b[:len(data)] = data
         return len(data)
@@ -452,6 +454,8 @@ class BytesIO(_BufferedIOBase):
         m = memoryview(b)
         if m.readonly:
             raise TypeError(f"readinto() argument must be read-write bytes-like object, not {type(b).__name__}")
+        if m.itemsize != 1 or m.ndim != 1:
+            m = m.cast("B")
         data = BytesIO.read(self, m.nbytes)
         m[:len(data)] = data
         return len(data)

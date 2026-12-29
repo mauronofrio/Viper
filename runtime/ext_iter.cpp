@@ -25,6 +25,7 @@ struct Count : It { V step; Count(const V& s, const V& d) : It("itertools.count"
     std::string show() override { V n = x; return "count(" + repr(n) + (step.t == INT && step.i == 1 ? "" : ", " + repr(step)) + ")"; } };
 struct Repeat : It { int64_t left; Repeat(const V& v, int64_t n) : It("itertools.repeat"), left(n) { x = v; }
     bool next(V& o) override { if (!left) return false; if (left > 0) --left; o = x; return true; }
+    V hint() override { if (left < 0) raise(E_TypeError, "len() of unsized object"); return V::Int(left); }
     std::string show() override { return "repeat(" + repr(x) + (left < 0 ? "" : ", " + std::to_string(left)) + ")"; } };
 struct Cycle : It { size_t i = 0; Cycle(const V& s) : It("itertools.cycle") { src = s; }
     bool next(V& o) override { if (src.set()) { if (pull(o)) { pool.push_back(o); return true; } src = V(); } if (pool.empty()) return false; o = pool[i]; i = (i + 1) % pool.size(); return true; } };

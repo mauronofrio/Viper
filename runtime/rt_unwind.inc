@@ -147,4 +147,38 @@ __attribute__((noinline)) _Unwind_Reason_Code _Unwind_RaiseException(_Unwind_Exc
 _Unwind_Reason_Code _Unwind_Resume_or_Rethrow(_Unwind_Exception* x) { return _Unwind_RaiseException(x); }
 __attribute__((noinline)) void _Unwind_Resume(_Unwind_Exception* x) { UwRegs g; UW_CAPTURE(g); uw_step(g, uw_find(g.rip)); uw_go(g, x); }
 }
+// The memory of exceptions and the two words that libstdc++ keeps for every thread. Its own versions take a malloc for each
+// exception and, for the words, several calls at every throw and catch.
+namespace {
+constexpr size_t EH_HEAD = 192, EH_USUAL = 128, EH_SPARE = 1024;       // room before the object (libstdc++ needs less), usual size of the object, size of the blocks for when memory is over
+static_assert(sizeof(UwHeader) + 16 <= EH_HEAD);
+std::atomic<void*> eh_free[4]; alignas(16) char eh_reserve[64][EH_SPARE]; std::atomic<uint64_t> eh_taken{0};
+void* eh_block(size_t n) {
+    if (void* p = std::malloc(n)) return p;
+    if (n <= EH_SPARE) for (int i = 0; i < 64; ++i) if (!(eh_taken.fetch_or(1ull << i) >> i & 1)) return eh_reserve[i];
+    std::terminate();
+}
+void eh_give(void* p) { size_t d = (size_t)((char*)p - &eh_reserve[0][0]); if (d < sizeof eh_reserve) eh_taken.fetch_and(~(1ull << d / EH_SPARE)); else std::free(p); }
+// Two neighbouring slots of the thread block (TEB), which every thread has at hand.
+std::atomic<uint32_t> eh_slots{0};                 // offset in the block, 0 before the first use
+uint32_t eh_find_slots() {
+    DWORD got[64]; int n = 0; uint32_t at = 0; while (n < 64) { DWORD i = TlsAlloc(); if (i == TLS_OUT_OF_INDEXES) break; if (i >= 64) { TlsFree(i); break; } got[n++] = i; if (n > 1 && got[n - 2] + 1 == i) { at = 0x1480 + got[n - 2] * 8; n -= 2; break; } }
+    for (int i = 0; i < n; ++i) TlsFree(got[i]); if (!at) std::abort();
+    uint32_t none = 0; if (eh_slots.compare_exchange_strong(none, at)) return at; TlsFree((at - 0x1480) / 8); TlsFree((at - 0x1480) / 8 + 1); return none;      // another thread was faster
+}
+}
+extern "C" {
+void* __cxa_get_globals() noexcept { uint32_t at = eh_slots.load(std::memory_order_acquire); if (__builtin_expect(!at, 0)) at = eh_find_slots(); return (char*)NtCurrentTeb() + at; }
+void* __cxa_get_globals_fast() noexcept { return __cxa_get_globals(); }
+void* __cxa_allocate_exception(size_t n) noexcept {
+    void* p = nullptr; if (n <= EH_USUAL) { for (auto& f : eh_free) if (f.load(std::memory_order_relaxed) && (p = f.exchange(nullptr, std::memory_order_acquire))) break; if (!p) p = eh_block(EH_HEAD + EH_USUAL); } else p = eh_block(EH_HEAD + n);
+    std::memset(p, 0, EH_HEAD); *(size_t*)p = n; return (char*)p + EH_HEAD;       // the size stays in the part that libstdc++ does not use
+}
+void __cxa_free_exception(void* x) noexcept {
+    void* p = (char*)x - EH_HEAD; if (*(size_t*)p <= EH_USUAL && !((char*)p >= &eh_reserve[0][0] && (char*)p < &eh_reserve[0][0] + sizeof eh_reserve)) for (auto& f : eh_free) { void* none = nullptr; if (!f.load(std::memory_order_relaxed) && f.compare_exchange_strong(none, p, std::memory_order_release)) return; }
+    eh_give(p);
+}
+void* __cxa_allocate_dependent_exception() noexcept { void* p = eh_block(256); std::memset(p, 0, 256); return p; }
+void __cxa_free_dependent_exception(void* p) noexcept { eh_give(p); }
+}
 #endif

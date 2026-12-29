@@ -42,6 +42,7 @@ EXTENSIONS = {
     "_hash": ("ext_hash.cpp", [], []),
     "_win": ("ext_win.cpp", [], []),
     "_ctypes_rt": ("ext_ctypes.cpp", [], ["-ldl"]),
+    "_array": ("ext_array.cpp", [], []),
     "_csvrt": ("ext_csv.cpp", [], []),
     "_iter": ("ext_iter.cpp", [], []),
     "_membuf": ("ext_mem.cpp", [], []),

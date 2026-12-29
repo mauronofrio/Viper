@@ -1,1 +1,2 @@
-from codecs import MultibyteIncrementalDecoder, IncrementalEncoder as MultibyteIncrementalEncoder
+from _codecs import MultibyteIncrementalDecoder
+from codecs import IncrementalEncoder as MultibyteIncrementalEncoder

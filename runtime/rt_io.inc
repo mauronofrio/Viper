@@ -299,7 +299,7 @@ static void init_files() {
     #define FT FO; auto own_ = f->c; Turn turn(own_.get())
     auto size = [](const Args& a, int i) -> int64_t { if (a.n <= i || a[i].none()) return -1; if (!is_int(a[i])) raise(E_TypeError, "argument should be integer or None, not '" + tname(a[i]) + "'"); return index_of(a[i]); }; static auto size_ = size;
     reg(K_FILE, "write", FN {
-        FT; a.need(2, 2, "write"); if (f->level != L_TEXT) { V b = uw(a[1]); if (b.is(K_STR) || is_num(b) || b.none()) raise(E_TypeError, "a bytes-like object is required, not '" + tname(a[1]) + "'"); f->chk(true); std::string d = b.is(K_BYTES) ? std::string() : to_bytes(b); auto& s = b.is(K_BYTES) ? b.as<BytesObj>()->s : d; if (f->level == L_RAW && !f->c->fp) f->c->drain(s.data(), s.size()); else f->c->put(s.data(), s.size()); return V::Int((int64_t)s.size()); }
+        FT; a.need(2, 2, "write"); if (f->level != L_TEXT) { V b = uw(a[1]); std::string d = b.is(K_BYTES) ? std::string() : buffer_of(a[1]); f->chk(true); auto& s = b.is(K_BYTES) ? b.as<BytesObj>()->s : d; if (f->level == L_RAW && !f->c->fp) f->c->drain(s.data(), s.size()); else f->c->put(s.data(), s.size()); return V::Int((int64_t)s.size()); }
         if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "write() argument must be str, not " + tname(a[1])); f->chk(true); f->write(S(uw(a[1]))); return V::Int(len(a[1])); });
     reg(K_FILE, "writelines", FN { FO; a.need(2, 2, "writelines"); f->live("write"); static int w = intern("write"); ForIter it(a[1]); V x; while (it.next(x)) callm(a[0], w, x); return V::Nil(); });
     reg(K_FILE, "read", FN {
@@ -309,10 +309,9 @@ static void init_files() {
     reg(K_FILE, "read1", FN { FT; int64_t n = size_(a, 1); f->chk(false); if (n < 0) n = (int64_t)f->c->size; if (n && !f->c->ahead()) f->c->more(0); return bytes(f->c->take((size_t)n)); });
     reg(K_FILE, "peek", FN { FT; f->live("peek"); if (!f->c->rd) no_op("peek"); if (!f->c->ahead()) f->c->more(0); return bytes(f->c->rb.substr(f->c->rp)); });
     auto into = [](const Args& a, bool once) -> V {
-        FT; a.need(2, 2, "readinto"); f->chk(false); static int nb = intern("nbytes"); V to = a[1], k; bool mem = to.is(K_MEM); size_t n = (size_t)(mem && try_getattr(to, nb, k) ? index_of(k) : len(to)); auto& c = *f->c; std::string s;
+        FT; a.need(2, 2, "readinto"); f->chk(false); V to = ext::writable(a[1], "readinto() argument"); size_t n = (size_t)len(to); auto& c = *f->c; std::string s;
         if (f->level == L_RAW) { s.resize(n); int64_t r = n ? c.get(&s[0], n) : 0; if (r < 0) return V::Nil(); s.resize((size_t)r); } else if (once) { if (n && !c.ahead()) c.more(n); s = c.take(n); } else s = c.read(n);
-        if (uw(to).is(K_BYTES) && uw(to).as<BytesObj>()->mut) std::memcpy(&uw(to).as<BytesObj>()->s[0], s.data(), s.size());
-        else { V m = mem ? to : callv(V(C_mem), to); static int cast = intern("cast"); if (len(m) != (int64_t)n) m = callm(m, cast, str("B")); setitem(m, slice(V::Int(0), V::Int((int64_t)s.size()), V::Nil()), bytes(s)); }
+        if (auto m = to.as<MemObj>(); m->step == 1) { if (!s.empty()) std::memcpy(m->item(0), s.data(), s.size()); } else for (size_t i = 0; i < s.size(); ++i) *m->item((int64_t)i) = s[i];
         return V::Int((int64_t)s.size()); }; static auto into_ = into;
     reg(K_FILE, "readinto", FN { return into_(a, false); }); reg(K_FILE, "readinto1", FN { return into_(a, true); });
     reg(K_FILE, "readline", FN { FT; int64_t n = size_(a, 1); if (f->level == L_BUF && f->closed()) raise(E_ValueError, "readline of closed file"); f->chk(false); std::string s; f->line(s, n); return f->mk(std::move(s)); });

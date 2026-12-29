@@ -1,5 +1,5 @@
 """What collections takes from C. deque and the constructor of named tuples are in the runtime."""
-from _viper import od_move as _od_move, od_popitem as _od_popitem, deque, nt_new as _nt_new, tuplegetter as _tuplegetter
+from _viper import od_move as _od_move, od_popitem as _od_popitem, deque, nt_new as _nt_new, tuplegetter as _tuplegetter, showing as _showing
 
 
 class defaultdict(dict):
@@ -96,6 +96,8 @@ class OrderedDict(dict):
         return self.__class__, (), state, None, iter(self.items())
 
     def __repr__(self):
+        if _showing(self):
+            return "..."
         return f"{self.__class__.__name__}({dict(self.items())!r})" if self else f"{self.__class__.__name__}()"
 
     def __ior__(self, other):
