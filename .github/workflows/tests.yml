@@ -1,0 +1,71 @@
+name: tests
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", LICENSE]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.2"
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-openssl mingw-w64-x86_64-zlib mingw-w64-x86_64-bzip2 mingw-w64-x86_64-xz
+      - run: Add-Content $env:GITHUB_PATH "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin"
+      - run: pip install numpy==2.3.2 requests
+      - uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/viper
+          key: viper-windows-${{ github.sha }}
+          restore-keys: viper-windows-
+      - run: python tests/run_conformance.py
+      - run: python test_suite.py
+        if: ${{ !cancelled() }}
+      - run: python tests/test_build.py
+        if: ${{ !cancelled() }}
+      - run: python tests/test_fetch.py
+        if: ${{ !cancelled() }}
+      - run: python tests/test_numpy_gaps.py
+        if: ${{ !cancelled() }}
+
+  linux:                        # never worked on yet: shows what is missing, and does not count as a failure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    continue-on-error: true
+    env:
+      CXX: g++-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.2"
+      - run: sudo apt-get update && sudo apt-get install -y g++-14 libssl-dev zlib1g-dev libbz2-dev liblzma-dev libsqlite3-0
+      - run: pip install numpy==2.3.2 requests
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/viper
+          key: viper-linux-${{ github.sha }}
+          restore-keys: viper-linux-
+      - run: python viper.py example.py -o example
+      - run: python tests/run_conformance.py
+        if: ${{ !cancelled() }}
+      - run: python test_suite.py
+        if: ${{ !cancelled() }}
+      - run: python tests/test_build.py
+        if: ${{ !cancelled() }}

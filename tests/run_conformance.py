@@ -72,6 +72,8 @@ def main():
             if problem:
                 failed += 1
                 print("        " + problem.replace("\n", "\n        "))
+                if os.environ.get("GITHUB_ACTIONS"):
+                    print(f"::error title={case.stem}::" + problem[:1500].replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
     print(f"\n{len(cases) - failed} passed, {failed} failed, {len(cases)} total")
     return 1 if failed else 0
 
