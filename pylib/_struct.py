@@ -1,8 +1,11 @@
+import sys
+
 import _accel
 import _viper
 
 _STD = {"x": 1, "c": 1, "b": 1, "B": 1, "?": 1, "h": 2, "H": 2, "i": 4, "I": 4, "l": 4, "L": 4, "q": 8, "Q": 8,
         "n": 8, "N": 8, "P": 8, "e": 2, "f": 4, "d": 8, "s": 1, "p": 1}
+_LONG = 4 if sys.platform == "win32" else 8     # of the C compiler: only without a byte order
 _cache = {}
 
 
@@ -40,7 +43,7 @@ def _layout(fmt):
             raise error("total struct size too long")
         n = int(num) if num else 1
         num = ""
-        size = _STD[c]
+        size = _LONG if align and c in "lL" else _STD[c]
         if align and size > 1:
             off = (off + size - 1) // size * size
         if off + size * n > _MOST:

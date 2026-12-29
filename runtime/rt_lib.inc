@@ -607,7 +607,7 @@ static V mod_sys() {
     mfn(m, "unraisablehook", FN { static int et = intern("exc_value"); std::vector<Obj*> seen; std::fflush(stdout); print_error(getattr(a[0], et), seen); return V::Nil(); }); mset(m, "__unraisablehook__", getattr(m, intern("unraisablehook")));
     mset(m, "pycache_prefix", V::Nil()); mset(m, "orig_argv", py_argv); mset(m, "builtin_module_names", tuple({})); mset(m, "_git", tuple({str("CPython"), str(""), str("")})); mset(m, "_framework", str("")); mset(m, "_home", V::Nil()); mset(m, "_base_executable", str(""));
 #ifndef _WIN32
-    mset(m, "platlibdir", str("lib"));
+    mset(m, "platlibdir", str("lib")); mset(m, "abiflags", str(""));
 #else
     mset(m, "platlibdir", str("DLLs")); mset(m, "_vpath", str("")); mset(m, "winver", str(std::to_string(py_ver[0]) + "." + std::to_string(py_ver[1])));
 #endif

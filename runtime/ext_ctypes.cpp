@@ -56,17 +56,25 @@ using namespace ext;
 namespace {
 // ---------- faults ----------
 thread_local void** guard = nullptr; thread_local uint64_t fault_at = 0; thread_local bool fault_write = false;
-void on_segv() { if (guard) __builtin_longjmp(guard, 1); }
 #ifdef _WIN32
+extern "C" __attribute__((returns_twice)) void NTAPI RtlCaptureContext(PCONTEXT);
+void on_segv() { if (guard) RtlRestoreContext((CONTEXT*)guard, nullptr); }       // all registers, unlike __builtin_longjmp, which with GCC 16 does not get out of a handler
 LONG CALLBACK note_fault(EXCEPTION_POINTERS* e) {
     auto r = e->ExceptionRecord; if (guard && r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) { fault_write = r->ExceptionInformation[0] == 1; fault_at = r->ExceptionInformation[1]; }
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#else
+void on_segv() { if (guard) __builtin_longjmp(guard, 1); }
 #endif
 struct Unguard { void** g = guard; Unguard() { guard = nullptr; } ~Unguard() { guard = g; } };
 template <class F> __attribute__((noinline)) bool try_run(F* f) {       // f must own nothing: a fault skips its destructors
-    void* here[5]; void** volatile up = guard; if (__builtin_setjmp(here)) { guard = up; return false; }
-    guard = here; (*f)(); guard = up; return true;
+    void** volatile up = guard;
+#ifdef _WIN32
+    alignas(16) CONTEXT here; volatile bool back = false; RtlCaptureContext(&here); if (back) { guard = up; return false; } back = true;
+#else
+    void* here[5]; if (__builtin_setjmp(here)) { guard = up; return false; }
+#endif
+    guard = (void**)&here; asm volatile("" ::: "memory"); (*f)(); asm volatile("" ::: "memory"); guard = up; return true;      // the signal handler reads guard, which the compiler cannot know
 }
 [[noreturn]] void fault() {
     char b[80]; std::snprintf(b, sizeof b, "exception: access violation %s 0x%016llX", fault_write ? "writing" : "reading", (unsigned long long)fault_at); raise(E_OSError, b);

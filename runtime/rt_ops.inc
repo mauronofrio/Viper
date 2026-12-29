@@ -375,7 +375,7 @@ bool contains(const V& c, const V& x) {
 // ---------- str / repr / format ----------
 struct ReprGuard { Obj* o; ReprGuard* up; bool again = false; static thread_local ReprGuard* top; explicit ReprGuard(Obj* x) : o(x), up(top) { for (auto g = up; g && !again; g = g->up) again = g->o == x; top = this; } ~ReprGuard() { top = up; } }; thread_local ReprGuard* ReprGuard::top = nullptr;      // what this thread is showing
 static std::string join_repr(const std::vector<V>& v) { std::string s; for (size_t i = 0; i < v.size(); ++i) { if (i) s += ", "; V k = v[i]; s += repr(k); } return s; }
-static std::string addr(const V& v) { char b[32]; std::snprintf(b, 32, "0x%016llX", (unsigned long long)(uintptr_t)v.o); return b; }
+static std::string addr(const V& v) { char b[32]; std::snprintf(b, 32, sizeof(long) == 4 ? "0x%016llX" : "0x%llx", (unsigned long long)(uintptr_t)v.o); return b; }      // as printf("%p") of the system
 static std::string file_repr(const V& f);
 std::string repr(const V& v) {
     switch (v.t) { case NONE: return "None"; case BOOL: return v.b ? "True" : "False"; case INT: return std::to_string(v.i); case FLOAT: return float_repr(v.f); case UNDEF: return "<undef>"; default: break; }

@@ -6,6 +6,7 @@ Usage: python tests/run_conformance.py [name-filter ...]
 import concurrent.futures
 import difflib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -74,8 +75,12 @@ def main():
                 print("        " + problem.replace("\n", "\n        "))
                 problems.append(f"{case.stem}: {problem.strip()}")
     if os.environ.get("GITHUB_ACTIONS") and problems:      # can be read without signing in: ten at most, of 4 KB each
-        room = 34000 // len(problems)
-        text = "\n".join(p if len(p) <= room else p[:room * 2 // 3] + " ... " + p[-room // 3:] for p in problems)
+        causes = {}
+        for p in problems:                                 # the same error of the compiler or the linker only once
+            name, _, text = p.partition(": ")
+            errors = [x.split("ld.exe: ")[-1] for x in text.splitlines() if re.search(r"error:|undefined reference|multiple definition", x)] if text.startswith("build failed") else []
+            causes.setdefault("\n".join(errors[:3])[:900] or text[:900], []).append(name)
+        text = "\n".join(f"== {', '.join(names)}\n{cause}" for cause, names in causes.items())[:34000]
         for i in range(0, len(text), 3800):
             print("::error title=failed::" + text[i:i + 3800].replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
     print(f"\n{len(cases) - failed} passed, {failed} failed, {len(cases)} total")

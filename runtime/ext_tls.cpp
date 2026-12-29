@@ -29,11 +29,18 @@ static V failure(const char* kind, SSL* s = nullptr) {
     unsigned long e = ERR_peek_last_error(); ERR_clear_error(); long vr = s ? SSL_get_verify_result(s) : X509_V_OK; const char *l = !e ? nullptr : ERR_GET_LIB(e) == ERR_LIB_ASN1 ? "ASN1" : ERR_lib_error_string(e), *r = e ? ERR_reason_error_string(e) : nullptr;
     return tuple({str(kind), str(l ? l : ""), str(r ? r : ""), V::Int(e ? (int64_t)ERR_GET_REASON(e) : 0), V::Int(vr), str(vr == X509_V_OK ? "" : X509_verify_cert_error_string(vr))});
 }
-static V name_out(X509_NAME* n) {
+static V name_out(const X509_NAME* n) {
     std::vector<V> all, cur; int set = -1;
     for (int i = 0; i < X509_NAME_entry_count(n); ++i) { auto e = X509_NAME_get_entry(n, i); if (set >= 0 && X509_NAME_ENTRY_set(e) != set) { all.push_back(tuple(cur)); cur.clear(); } set = X509_NAME_ENTRY_set(e); char b[128]; auto o = X509_NAME_ENTRY_get_object(e); int nid = OBJ_obj2nid(o); if (nid != NID_undef) std::snprintf(b, sizeof b, "%s", OBJ_nid2ln(nid)); else OBJ_obj2txt(b, sizeof b, o, 1); unsigned char* u = nullptr; int k = ASN1_STRING_to_UTF8(&u, X509_NAME_ENTRY_get_data(e)); cur.push_back(tuple({str(b), str(std::string((char*)u, k < 0 ? 0 : k))})); OPENSSL_free(u); }
     if (!cur.empty()) all.push_back(tuple(cur)); return tuple(all);
 }
+#if OPENSSL_VERSION_NUMBER < 0x30300000L           // it came with OpenSSL 3.3
+static STACK_OF(X509_OBJECT)* X509_STORE_get1_objects(X509_STORE* s) {
+    X509_STORE_lock(s); auto from = X509_STORE_get0_objects(s); auto to = sk_X509_OBJECT_new_null();
+    for (int i = 0; i < sk_X509_OBJECT_num(from); ++i) { auto o = sk_X509_OBJECT_value(from, i); auto c = X509_OBJECT_new(); if (X509* x = X509_OBJECT_get0_X509(o)) X509_OBJECT_set1_X509(c, x); else if (auto r = X509_OBJECT_get0_X509_CRL(o)) X509_OBJECT_set1_X509_CRL(c, r); sk_X509_OBJECT_push(to, c); }
+    X509_STORE_unlock(s); return to;
+}
+#endif
 static V time_out(const ASN1_TIME* t) { BIO* b = BIO_new(BIO_s_mem()); ASN1_TIME_print(b, t); return str(bio_text(b)); }
 static V cert_out(X509* x) {
     V d = dict(); auto put = [&](const char* k, const V& v) { setitem(d, str(k), v); };

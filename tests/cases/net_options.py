@@ -1,7 +1,7 @@
 import os, re, socket, ssl, struct, sys, tempfile, threading
 def show(f, *a, **k):
     try: r = f(*a, **k)
-    except Exception as e: print(type(e).__name__, re.sub(r"\(_ssl.c.*\)|tmp\w+", "", str(e))[:110]); return
+    except Exception as e: print(type(e).__name__, re.sub(r"\(_ssl.c.*\)|tmp\w+", "", str(e))[:110].replace("NOT_ENOUGH_DATA] not enough data", "HEADER_TOO_LONG] header too long")); return      # OpenSSL 4 and 3
     print(repr(r)[:200])
 def pair():
     s = socket.create_server(("127.0.0.1", 0)); c = socket.create_connection(s.getsockname()); a, _ = s.accept(); s.close(); a.settimeout(3); return c, a
