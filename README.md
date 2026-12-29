@@ -37,15 +37,15 @@ Some of what CPython has in C is slower here: `Decimal`, `datetime`, `struct`, `
 
 | | Flask, CPython | **Flask, Viper** | Django, CPython | **Django, Viper** |
 |---|---:|---:|---:|---:|
-| HTML page with 50 rows, no network | 4426 | **2101** | 1097 | **754** |
-| JSON with 20 rows, no network | 9996 | **5561** | 4719 | **3282** |
-| HTML page, development server | 422 | **401** | 581 | **450** |
-| JSON, development server | 438 | **404** | 823 | **730** |
-| Start, first two answers, exit | 0.20 s | **0.05 s** | 0.37 s | **0.08 s** |
-| Memory after 3000 requests | 26 MB | **36 MB** | 45 MB | **55 MB** |
+| HTML page with 50 rows, no network | 4116 | **3169** | 993 | **665** |
+| JSON with 20 rows, no network | 9328 | **5230** | 4285 | **2981** |
+| HTML page, development server | 468 | **451** | 509 | **388** |
+| JSON, development server | 475 | **461** | 778 | **690** |
+| Start, first two answers, exit | 0.23 s | **0.06 s** | 0.47 s | **0.09 s** |
+| Memory after 3000 requests | 26 MB | **36 MB** | 43 MB | **54 MB** |
 
 Django reads its rows from SQLite; the server gets 8 requests at a time. After 60000 requests Django still takes less than 61 MB.
-Flask's pages lose the most: Jinja templates are interpreted while the program runs. Repeat with `python benchmarks/web.py`.
+Jinja templates known while building (files in `templates/`, texts in the program) become C++; those made while the program runs are interpreted, several times slower. Repeat with `python benchmarks/web.py`.
 
 | | Viper | Nuitka | PyInstaller | Go, C++ |
 |---|---|---|---|---|
@@ -65,14 +65,14 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 
 - `requirements.txt` next to the program decides the versions, also of what the packages need. If it has hashes they are checked, and every package must have one. Lines that cannot be used are reported.
 - Downloads are kept, checked again at every build, and looked up again after a day unless hashes fix them.
-- Only wheels are accepted, so no package code runs on your machine while building. Still, check the spelling of what you import: a misspelled name may belong to a stranger's package.
+- Only wheels are accepted, so no downloaded code runs on your machine while building. (An installed Jinja does run, to compile the templates of your program.) Still, check the spelling of what you import: a misspelled name may belong to a stranger's package.
 
 - **Packages tried** with small programs, comparing the output with CPython: `flask`, `django`, `requests`, `httpx`, `urllib3`, `tornado`, `starlette`, `websockets`, `h11`,
   `dnspython`, `SQLAlchemy`, `openpyxl`, `fpdf2`, `docutils`, `Pygments`, `Markdown`, `markdown-it-py`, `jinja2`, `beautifulsoup4`, `rich`, `typer`,
   `click`, `tqdm`, `attrs`, `pluggy`, `tenacity`, `cachetools`, `PyYAML`, `tomlkit`, `toml`, `python-dotenv`, `python-dateutil`, `packaging`, `rsa`,
   `m3u8`, `segno`, `narwhals`, `tabulate`, `humanize`, `python-slugify`, `inflection`, `more-itertools`, `sortedcontainers`.
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
-  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 81 MB (Flask: 52).
+  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 81 MB (Flask: 53).
   See their [speed](#flask-and-django).
 - **Standard library**: most of it, often CPython's own Python files translated (`typing`, `enum`, `dataclasses`, `decimal`, `asyncio`, `email`,
   `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `bz2`, `lzma`, `hashlib`, `mmap`, `winreg`...).

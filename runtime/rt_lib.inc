@@ -661,7 +661,17 @@ static V dunder_import(const Args& a) {
     return level ? find_module(n.substr(0, n.find('.', rel.size() + (n.size() > rel.size())))) : top;
 }
 static V code_object(const char* file, const char* qual, int line, const FuncInfo* fi);
-static const V& inner_type(int i) { static V t[3]; if (!t[0].set()) { V O(C_object); const char* N[] = {"code", "traceback", "frame"}; for (int k = 0; k < 3; ++k) { auto c = mkcls(N[k], {O}, K_NONOBJ, nullptr); c->module = str("builtins"); t[k] = V(c); } } return t[i]; }
+static const V& inner_type(int i) { static V t[3]; if (!t[0].set()) { V O(C_object); const char* N[] = {"code", "traceback", "frame"}; for (int k = 0; k < 3; ++k) { auto c = mkcls(N[k], {O}, K_NONOBJ, nullptr); c->module = str("builtins"); t[k] = V(c); }
+    auto n = new NativeObj("replace", FN {
+        a.need(1, 1, "replace"); auto o = new InstObj; V r(o); auto from = a[0].as<InstObj>(); o->cls = from->cls; o->attrs = from->attrs; if (!a.kw) return r;
+        static const std::map<std::string, char> known = {{"co_argcount", 'i'}, {"co_posonlyargcount", 'i'}, {"co_kwonlyargcount", 'i'}, {"co_nlocals", 'i'}, {"co_stacksize", 'i'}, {"co_flags", 'i'}, {"co_firstlineno", 'i'}, {"co_code", 'b'}, {"co_linetable", 'b'},
+            {"co_exceptiontable", 'b'}, {"co_consts", 't'}, {"co_names", 't'}, {"co_varnames", 't'}, {"co_freevars", 't'}, {"co_cellvars", 't'}, {"co_filename", 's'}, {"co_name", 's'}, {"co_qualname", 's'}};
+        for (auto& x : a.kw->v) {
+            std::string name = name_str(x.first); auto k = known.find(name); if (k == known.end()) raise(E_TypeError, "replace() got an unexpected keyword argument '" + name + "'");
+            char want = k->second; const V& v = x.second; if (want == 'i' ? !is_int(v) : !v.is(want == 'b' ? K_BYTES : want == 't' ? K_TUPLE : K_STR)) raise(E_TypeError, "replace() argument '" + name + "' must be " + (want == 'b' ? "bytes" : want == 't' ? "tuple" : want == 's' ? "str" : "int") + ", not " + tname(v));
+            o->attrs.put(x.first, v);
+        } return r; });
+    V keep(n); n->meth = true; t[0].as<ClassObj>()->attrs.put(intern("replace"), keep); } return t[i]; }
 static ClassObj* C_modict;                             // the live dictionary of a module
 static const V& cell_type();
 struct ChainIter : IterObj {                                          // itertools.chain
@@ -709,6 +719,9 @@ static V mod_viper() {                                                 // hooks 
         }
         auto f = new FuncObj; V r(f); f->fi = &it->second; size_t n = T(a[2]).size(); f->defs = T(a[9]); for (auto& x : L(a[10])) f->kwdefs.push_back(is_same(x, a[11]) ? V() : x);
         V run = a[12]; f->body = [run, n](const V* p) { return callv(run, list(std::vector<V>(p, p + n))); }; return r; });
+    mfn(m, "text_key", FN {                            // as fingerprint in templates.py
+        const std::string& s = S(a[0]); unsigned __int128 h = (unsigned __int128)0x6C62272E07BB0142ull << 64 | 0x62B821756295C58Dull, p = (unsigned __int128)0x1000000ull << 64 | 0x13B;
+        for (unsigned char c : s) h = (h ^ c) * p; char t[64]; std::snprintf(t, 64, ":%016llx%016llx", (unsigned long long)(h >> 64), (unsigned long long)h); return str(std::to_string(len(a[0])) + t); });
     mfn(m, "match_abc", FN { abc_seq = a[0].as<ClassObj>(); abc_map = a[1].as<ClassObj>(); ++a[0].o->rc; ++a[1].o->rc; return V::Nil(); });
     mfn(m, "submodules", FN {                                           // [(name, is it a package)] of the modules compiled from a folder, or None
         std::string s = S(a[0]); for (char& c : s) if (c == '\\') c = '/'; while (!s.empty() && s.back() == '/') s.pop_back(); const auto& root = virtual_root();

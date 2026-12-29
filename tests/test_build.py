@@ -1,4 +1,5 @@
 """Tests of the build cache: python tests/test_build.py"""
+import importlib.util
 import os
 import subprocess
 import sys
@@ -294,6 +295,94 @@ class Exceptions(unittest.TestCase):
                     p.stdin.write("\n")
                     p.stdin.flush()
             self.assertLess(sizes[1] - sizes[0], 1_000_000)
+
+
+@unittest.skipUnless(importlib.util.find_spec("jinja2"), "needs jinja2")
+class Templates(unittest.TestCase):
+    PROGRAM = """
+import asyncio, sys
+from jinja2 import DictLoader, Environment, FileSystemLoader, StrictUndefined, TemplateNotFound
+from pathlib import Path
+class Env(Environment):
+    def _compile(self, source, filename):
+        code = super()._compile(source, filename)
+        unit = getattr(code, "_viper_unit", None)
+        print("compiled" if type(unit).__name__ == "_Ready" else "interpreted", filename, file=sys.stderr)
+        return code
+env = Env(loader=FileSystemLoader(Path(__file__).parent / "templates"), autoescape=True, trim_blocks=True)
+env.filters["twice"] = lambda x: x * 2
+env.tests["big"] = lambda x: x > 2
+env.globals["site"] = "S&S"
+class User:
+    name = "<Ann>"
+    def hello(self, *a, **k): return f"{a} {k}"
+for i in range(2): print(env.get_template("page.html").render(items=[1, 2, 3], user=User(), d={"items": 5, "k": [7]}))
+print(env.get_template("macros.html").module.field("n", size=3))
+t = env.from_string("{% for x in xs if x is odd %}{{ loop.index }}/{{ loop.length }}:{{ x }} {% else %}none{% endfor %}{{ xs|join('-')|upper }}")
+print(t.render(xs=[1, 2, 3]), t.render(xs=[]), "".join(t.stream(xs=(5, 7))))
+for source, values in (("{{ a.b.c }}", {}), ("{{ 1 // n }}", {"n": 0}), ("line\\n{% if x %}{{ x.nope() }}{% endif %}", {"x": 3}), ("{% include 'missing.html' %}", {})):
+    try: print(repr(env.from_string(source).render(**values)))
+    except Exception as e: print(type(e).__name__, e)
+strict = Env(undefined=StrictUndefined)
+try: strict.from_string("a {{ gone }}").render()
+except Exception as e: print(type(e).__name__, e)
+later = Env(enable_async=True, loader=DictLoader({"a": "{% for x in xs %}{{ x }},{% endfor %}"}))
+async def xs():
+    for i in range(3): yield i
+print(asyncio.run(later.get_template("a").render_async(xs=xs())))
+print(env.from_string(" ".join(["{{ made }}", "at run time"])).render(made="<1>"))
+"""
+    FILES = {
+        "base.html": "<title>{% block title %}Site{% endblock %}</title>\n{% block body %}base{% endblock %}\n{% block foot scoped %}{{ site }}{% endblock %}",
+        "macros.html": "{% macro field(name, value='', size=20) -%}<input name={{ name }} value={{ value }} size={{ size }}{{ varargs }}{{ kwargs }}>{%- endmacro %}"
+                       "{% macro box(t) %}[{{ t }}: {{ caller(t) }}]{% endmacro %}",
+        "part.html": "part {{ items|length }} {{ user.name }}",
+        "page.html": "{% extends 'base.html' %}\n{% from 'macros.html' import field, box with context %}\n{% block title %}{{ super() }} - {{ user.name }}{% endblock %}\n"
+                     "{% block body %}{% set ns = namespace(total=0) %}\n{% for i in items recursive %}<li class=\"{{ loop.cycle('odd', 'even') }}\">{{ i|twice }}{% if i is big %} big{% endif %}\n"
+                     "{% set ns.total = ns.total + i %}{% if loop.last %}last{% endif %}</li>{% endfor %}\n{{ ns.total }} {{ d['items'] }} {{ d.k[0] }} {{ d.none }} {{ user.hello(1, b=2) }}\n"
+                     "{{ field('a', 'b&c', x=1) }}{% call(t) box('q') %}in {{ t }}{% endcall %}{% include 'part.html' %}\n"
+                     "{% filter upper %}shout{% endfilter %}{% with a = 1, b = 2 %}{{ a ~ b }}{% endwith %}{{ '<raw>'|safe }}{% raw %}{{ no }}{% endraw %}{{ 'x' if items else 'y' }}{{ 3.0 / 2 }}{{ -1 ** 2 }}{# gone #}\n{% endblock %}"}
+
+    def test_compiled_when_building(self):
+        """Templates known at build time run as C++, with the output and the errors they have in CPython; the others in the interpreter."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "templates").mkdir()
+            for name, text in self.FILES.items():
+                (d / "templates" / name).write_text(text, encoding="utf-8")
+            (d / "a.py").write_text(self.PROGRAM, encoding="utf-8")
+            env = dict(os.environ, PYTHONUTF8="1")
+            subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-o", d / "a.exe"], check=True, capture_output=True)
+            want, got = (subprocess.run(c, capture_output=True, text=True, encoding="utf-8", env=env) for c in ([sys.executable, d / "a.py"], [d / "a.exe"]))
+            self.assertEqual(want.returncode, 0, want.stderr)
+            self.assertEqual(got.stdout, want.stdout, got.stderr[-1500:])
+            how = [x.split()[0] for x in got.stderr.splitlines()]
+            self.assertEqual(how[-1], "interpreted")
+            self.assertEqual(how[:-1], ["compiled"] * (len(how) - 1), got.stderr)
+
+    def test_downloaded_jinja_does_not_run(self):
+        """Code of packages that --fetch brought never runs while building; that of the installed ones does, for this."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "site" / "jinja2").mkdir(parents=True)
+            (d / "site" / "jinja2" / "__init__.py").write_text(f"open({str(d / 'ran')!r}, 'w').close()\n", encoding="utf-8")
+            (d / "site" / "jinja2" / "environment.py").write_text("", encoding="utf-8")
+            (d / "app").mkdir()
+            (d / "app" / "a.py").write_text("import jinja2.environment\nx = eval('1')\ny = '{{ x }}'\n", encoding="utf-8")
+            compiler.translate(d / "app" / "a.py", [], [str(d / "site")])
+            self.assertFalse((d / "ran").exists())
+            with unittest.mock.patch.object(compiler.sysconfig, "get_path", lambda name, real=compiler.sysconfig.get_path: str(d / "site") if name == "purelib" else real(name)):
+                compiler.translate(d / "app" / "a.py", [], [])
+            self.assertTrue((d / "ran").exists())
+
+    def test_refused_template(self):
+        """A template with an error is reported when it is used, not when the program is built."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "a.py").write_text("import jinja2\ntry: jinja2.Template('{% if %}')\nexcept jinja2.TemplateSyntaxError as e: print(e)\nprint(jinja2.Template('{{ 1 }}').render())\n", encoding="utf-8")
+            subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-o", d / "a.exe"], check=True, capture_output=True)
+            want, got = (subprocess.run(c, capture_output=True, text=True).stdout for c in ([sys.executable, d / "a.py"], [d / "a.exe"]))
+            self.assertEqual(got, want)
 
 
 class Standalone(unittest.TestCase):

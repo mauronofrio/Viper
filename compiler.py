@@ -20,6 +20,7 @@ from pathlib import Path
 
 import build
 import tables
+import templates
 
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
@@ -853,6 +854,7 @@ class Compiler:
         self.search = [self.main_path.parent] + [p for p in given if p not in installed]
         self.external = [Path(p) for p in dict.fromkeys(
             [*installed, *(packages or ()), sysconfig.get_path("purelib"), sysconfig.get_path("platlib"), sysconfig.get_path("stdlib")]) if p]
+        self.fetched = [Path(p) for p in packages or ()]
         self.modules, self.order = {}, []
         self.n = 0
         self.attr_stores = set()
@@ -867,6 +869,7 @@ class Compiler:
         self.absent, self.lacking, self.evaluating = {}, set(), set()
         self.waiting_for_user, self.user_words = {}, set()      # as `waiting`, but for words of the user's program only
         self.preload, self.resources, self.optional, self.listings = [], {}, set(), {}
+        self.templates, self.written = [], {}                    # (name, text) of Jinja templates; modules made by the compiler: {name: source}
 
     def uid(self):
         self.n += 1
@@ -922,7 +925,7 @@ class Compiler:
         self.loading.append(name)
         before, done = list(self.modules), len(self.order)
         try:
-            src = path.read_text(encoding="utf-8-sig") if path.is_file() or not is_pkg else ""
+            src = self.written[name] if name in self.written else path.read_text(encoding="utf-8-sig") if path.is_file() or not is_pkg else ""
             for old, new in PATCHES.get(name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
                 src = src.replace(old, new) if isinstance(old, str) else old.sub(lambda m: new, src)
             src = REPLACED.get(name, src)
@@ -1033,6 +1036,22 @@ class Compiler:
         if not stdlib and "_cjkcodecs" not in self.preload and words & cjk_names() and attempt("_cjkcodecs"):
             self.preload.append("_cjkcodecs")
 
+    def jinja_templates(self):
+        """The templates known now, compiled: see templates.py. Jinja itself runs here, so not if it was just downloaded."""
+        found = self.find("jinja2") if "jinja2.environment" in self.modules and "_pyexec" in self.modules else None
+        if not found or not any(found[0].is_relative_to(b) for b in self.external) or any(found[0].is_relative_to(p) for p in self.fetched):
+            return
+        own, options = [m for m in self.order if not self.external_module(m)], []
+        for m in own:
+            options += templates.options_in(m.tree)
+        texts = [(name, f.read_text("utf-8", "replace")) for name, f in self.templates] + [x for m in own for x in templates.strings_in(m.tree)]
+        src = templates.module(found[0].parent.parent, options, texts) if texts else None
+        if src:
+            self.written["_jinja_ready"] = src
+            self.load("_jinja_ready", PYLIB / "_jinja_ready.py")
+            self.preload.append("_jinja_ready")
+            self.load_reachable()
+
     def template_words(self, path):
         """What a template uses can be used."""
         if path.suffix in (".html", ".htm", ".txt", ".xml", ".jinja", ".jinja2", ".j2", ".tmpl", ".svg", ".js"):
@@ -1047,6 +1066,7 @@ class Compiler:
         if top in self.sites or not found:
             return
         self.sites.add(top)
+        self.templates += [(f.relative_to(top / f.relative_to(top).parts[0]).as_posix(), f) for f in found if f.relative_to(top).parts[0] in ("templates", "jinja2") and f.suffix in templates.SUFFIXES]
         files = [f for f in found if not is_private(f.relative_to(top)) and f.resolve().is_relative_to(top.resolve())]
         names = lambda fs: ", ".join(f.relative_to(top).as_posix() for f in fs[:20]) + (f" and {len(fs) - 20} more" if len(fs) > 20 else "")
         if len(files) < len(found) and embed:
@@ -2902,6 +2922,7 @@ class Compiler:
         """Return the translation units of the program; the last one holds main()."""
         self.main = self.load(self.main_path.stem, self.main_path)
         self.load_reachable()
+        self.jinja_templates()
         if self.absent:
             raise MissingPackage(self.absent)
         if self.lacking:

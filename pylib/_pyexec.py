@@ -613,6 +613,22 @@ def _matches(e, t):
 
 
 # ---------- code ----------
+_ready = {}      # fingerprint of a source compiled when the program was built: (function of the namespace, names). See templates.py
+
+
+class _Ready:
+    """The code of such a source: runs as C++, in the interpreter only where its namespaces are not one plain dictionary."""
+
+    def __init__(self, run, source, filename):
+        self.made, self.source, self.filename = run, source, filename
+
+    def run(self, g, l):
+        if g is l and type(g) is dict:
+            self.made(g)
+        else:
+            _Unit(_parse(self.source, self.filename, "exec"), self.filename, self.source).run(g, l)
+
+
 class _Unit:
     """Makes the closures. Expressions are f(frame) -> value; statements f(frame) -> None, _BREAK, _CONTINUE or _RETURN.
 
@@ -2101,6 +2117,16 @@ def compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1, *,
     if not isinstance(filename, str):
         import os
         filename = os.fsdecode(filename)
+    if _ready and mode == "exec" and not flags and type(source) is str:
+        made = _ready.get(_viper.text_key(source))
+        if made:
+            code = _viper.new_code(filename, "<module>", 1)
+            code.co_flags = 0
+            code.co_consts = (None,)
+            code.co_names = made[1]
+            code.co_freevars = code.co_cellvars = ()
+            code._viper_unit = _Ready(made[0], source, filename)
+            return code
     if isinstance(source, _ast.AST):
         if flags & _ast.PyCF_ONLY_AST:
             return source

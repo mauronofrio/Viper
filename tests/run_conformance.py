@@ -18,7 +18,7 @@ import build  # noqa: E402
 import server  # noqa: E402
 
 ENV = dict(os.environ, PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", VIPER_JOBS="2")
-PARALLEL = max(1, (os.cpu_count() or 2) // 4)      # programs at a time, two compilers each: half of the machine
+PARALLEL = max(1, (os.cpu_count() or 2) // (1 if os.environ.get("GITHUB_ACTIONS") else 4))      # programs at a time, two compilers each: half of the machine
 
 
 def step_aside():
