@@ -64,7 +64,7 @@ def main():
     if any(c.stem.startswith("net_") for c in cases):
         ENV.update(server.start())
     build.runtime_object(build.find_compiler())
-    failed = 0
+    failed, problems = 0, []
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, \
             concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
         for case, problem in zip(cases, pool.map(lambda c: check(c, tmp), cases)):
@@ -72,8 +72,12 @@ def main():
             if problem:
                 failed += 1
                 print("        " + problem.replace("\n", "\n        "))
-                if os.environ.get("GITHUB_ACTIONS"):
-                    print(f"::error title={case.stem}::" + problem[:1500].replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
+                problems.append(f"{case.stem}: {problem.strip()}")
+    if os.environ.get("GITHUB_ACTIONS") and problems:      # can be read without signing in: ten at most, of 4 KB each
+        room = 34000 // len(problems)
+        text = "\n".join(p if len(p) <= room else p[:room * 2 // 3] + " ... " + p[-room // 3:] for p in problems)
+        for i in range(0, len(text), 3800):
+            print("::error title=failed::" + text[i:i + 3800].replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
     print(f"\n{len(cases) - failed} passed, {failed} failed, {len(cases)} total")
     return 1 if failed else 0
 

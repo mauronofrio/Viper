@@ -189,10 +189,14 @@ static V prefixed(const V& v, int base, const char* p) { V i = as_int(v); std::s
     int c = e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_CURRENT_DIRECTORY ? EACCES : e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS ? EEXIST : e == ERROR_DIR_NOT_EMPTY ? ENOTEMPTY : e == ERROR_DIRECTORY ? ENOTDIR : e == ERROR_NOT_SAME_DEVICE ? EXDEV : e == ERROR_INVALID_HANDLE ? EBADF : e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA ? EPIPE : e == ERROR_NOT_ENOUGH_MEMORY ? ENOMEM : e == ERROR_DISK_FULL ? ENOSPC : e == ERROR_BAD_NETPATH || e == ERROR_INVALID_DRIVE || e == ERROR_NO_MORE_FILES || e == ERROR_BAD_PATHNAME || e == ERROR_FILENAME_EXCED_RANGE ? ENOENT : e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_NO_ASSOCIATION ? ENOENT : EINVAL; throw_exc(callv(E_OSError, V::Int(c), str(pathstr(std::filesystem::path(w))), path.empty() ? V::Nil() : str(path), V::Int((int64_t)e)));
 }
 [[noreturn]] static void win_err2(const std::string& p, const std::string& q) { static int f2 = intern("filename2"); try { win_err(p); } catch (PyExc& e) { setattr(e.v, f2, str(q)); throw; } }
-namespace ext { V iter_type(const char* full, NF make) { std::string s = full; size_t d = s.rfind('.'); auto c = mkcls(s.substr(d + 1).c_str(), {V(C_object)}, K_ITER, make); V r(c); c->module = str(s.substr(0, d)); iter_classes()[s] = c; return r; }
-std::string type_name(const V& v) { return tname(v); } [[noreturn]] void win_error(int code) { SetLastError((DWORD)code); win_err(); } }
 static DWORD parent_pid() { DWORD r = 0, me = GetCurrentProcessId(); HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); PROCESSENTRY32 e; e.dwSize = sizeof e; for (int ok = Process32First(h, &e); ok; ok = Process32Next(h, &e)) if (e.th32ProcessID == me) { r = e.th32ParentProcessID; break; } CloseHandle(h); return r; }
 #endif
+namespace ext { V iter_type(const char* full, NF make) { std::string s = full; size_t d = s.rfind('.'); auto c = mkcls(s.substr(d + 1).c_str(), {V(C_object)}, K_ITER, make); V r(c); c->module = str(s.substr(0, d)); iter_classes()[s] = c; return r; }
+std::string type_name(const V& v) { return tname(v); }
+#ifdef _WIN32
+[[noreturn]] void win_error(int code) { SetLastError((DWORD)code); win_err(); }
+#endif
+}
 static V dunder_import(const Args& a);
 static V dir_of(const V& v) {                         // object.__dir__()
     std::vector<std::string> n; auto addm = [&](AttrMap& m) { if (m.d.set()) for (auto& e : m.d.as<DictObj>()->es) if (e.k.is(K_STR)) n.push_back(S(e.k)); for (auto& e : m.v) n.push_back(name_str(e.first)); }; if (v.is(K_INST)) addm(v.as<InstObj>()->attrs); if (v.is(K_MODULE)) { addm(v.as<ModuleObj>()->attrs); for (auto& e : v.as<ModuleObj>()->ext) if (e.second->set()) n.push_back(name_str(e.first)); } else { ClassObj* c = v.is(K_CLASS) ? v.as<ClassObj>() : class_of(v); static const std::vector<const char*> own{"__dict__", "__module__", "__weakref__", "__doc__"}; for (auto k : c->mro) { addm(k->attrs); if (k->builtin) for (int id : builtin_names()[k->name]) n.push_back(name_str(id)); else for (auto x : own) n.push_back(x); } } std::sort(n.begin(), n.end()); n.erase(std::unique(n.begin(), n.end()), n.end()); std::vector<V> r; for (auto& s : n) r.push_back(str(s)); return list(r);

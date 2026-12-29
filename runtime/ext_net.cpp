@@ -98,7 +98,11 @@ V mod_net() {
         if (int e = lookup(a[0].none() ? "" : data(a[0]), a[0].none(), a[1].none() ? "" : to_str(a[1]), a[1].none(), h, &r)) return V::Int(e);
         std::vector<V> o; for (auto p = r; p; p = p->ai_next) { Addr x; std::memcpy(&x.s, p->ai_addr, std::min<size_t>(p->ai_addrlen, sizeof x.s)); o.push_back(tuple({V::Int(p->ai_family), V::Int(p->ai_socktype), V::Int(p->ai_protocol), str(p->ai_canonname ? p->ai_canonname : ""), addr_out(x)})); }
         freeaddrinfo(r); return list(o); });
+#ifdef _WIN32
     def(m, "gai_strerror", FN { return str(gai_strerrorA((int)integer(a[0]))); });
+#else
+    def(m, "gai_strerror", FN { return str(gai_strerror((int)integer(a[0]))); });
+#endif
     def(m, "getnameinfo", FN { Addr x; int ge; if (!addr_in(AF_UNSPEC, a[0], x, ge)) return V::Int(ge); char h[1025], s[32]; int fl = (int)integer(a[1]), e; { Unlocked u; e = getnameinfo(x.p(), x.n, h, sizeof h, s, sizeof s, fl); } if (e) return V::Int(e); return tuple({str(h), str(s)}); });
     def(m, "gethostname", FN { char b[1025] = {0}; if (gethostname(b, 1024)) os_error(sock_err()); return str(b); });
     def(m, "aton", FN {
