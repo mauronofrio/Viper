@@ -55,7 +55,7 @@ EXTENSIONS = {
     "_zlib": ("ext_zlib.cpp", ["-lz"], ["-lz"]),
     "_bz2rt": ("ext_bz2.cpp", ["-lbz2"], ["-lbz2"]),
     "_lzmart": ("ext_lzma.cpp", ["-llzma"], ["-llzma"]),
-    "_tls": ("ext_tls.cpp", [*SSL_LIBS, "-lcrypt32", "-lws2_32", "-lgdi32", "-ladvapi32", "-luser32", "-lbcrypt"], SSL_LIBS),
+    "_tls": ("ext_tls.cpp", [*SSL_LIBS, "-lcrypt32", "-lws2_32", "-lgdi32", "-ladvapi32", "-luser32"], SSL_LIBS),
 }
 
 

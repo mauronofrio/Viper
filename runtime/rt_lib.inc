@@ -871,7 +871,7 @@ static const std::string* resource_at(const std::string& path) { std::string k =
 static std::vector<std::string> resource_dir(const std::string& path) {      // the names in an embedded folder
     std::string k = resource_key(path); std::set<std::string> n; if (k.empty()) return {}; k += '/'; for (auto& e : resources()) if (e.first.compare(0, k.size(), k) == 0) n.insert(e.first.substr(k.size(), e.first.find('/', k.size()) - k.size())); return {n.begin(), n.end()};
 }
-static const V& os_class(int n) { return n == 2 ? E_FileNotFoundError : n == 17 ? E_FileExistsError : n == 13 || n == 1 ? E_PermissionError : E_OSError; }
+static const V& os_class(int n) { auto c = errno_class(n); return c ? *c : E_OSError; }
 [[noreturn]] static void fs_err(const std::error_code& e, const std::string& p) {
 #ifdef _WIN32
     if (e.category() == std::system_category()) { SetLastError((DWORD)e.value()); win_err(p); }
@@ -929,7 +929,7 @@ static void set_times(const std::string& p, int fd, bool now, int64_t at, int64_
 }
 #else
 static V file_stat(const std::string& p, int fd, bool follow) {
-    struct stat st; if (fd >= 0 ? ::fstat(fd, &st) : follow ? ::stat(p.c_str(), &st) : ::lstat(p.c_str(), &st)) { if (fd >= 0) fd_err(); fs_err(std::error_code(errno, std::generic_category()), p); }
+    struct stat st; if (fd < 0) no_nul(p); if (fd >= 0 ? ::fstat(fd, &st) : follow ? ::stat(p.c_str(), &st) : ::lstat(p.c_str(), &st)) { if (fd >= 0) fd_err(); fs_err(std::error_code(errno, std::generic_category()), p); }
 #ifdef __APPLE__
     auto ns = [](const timespec& t) { return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }; int64_t t[3] = {ns(st.st_atimespec), ns(st.st_mtimespec), ns(st.st_ctimespec)};
 #else
@@ -1025,6 +1025,13 @@ static V mod_os() {
     mfn(m, "getppid", FN { return V::Int((int64_t)::getppid()); }); mfn(m, "getlogin", FN { const char* n = ::getlogin(); if (!n) fd_err(); return str(n); });
     mfn(m, "kill", FN { if (::kill((pid_t)index_of(a[0]), (int)index_of(a[1]))) fd_err(); return V::Nil(); });
     mfn(m, "get_inheritable", FN { int f = fcntl((int)index_of(a[0]), F_GETFD); if (f < 0) fd_err(); return V::Bool(!(f & FD_CLOEXEC)); });
+    mfn(m, "set_blocking", FN { int d = (int)index_of(a[0]), f = fcntl(d, F_GETFL); if (f < 0 || fcntl(d, F_SETFL, truth(a[1]) ? f & ~O_NONBLOCK : f | O_NONBLOCK) < 0) fd_err(); return V::Nil(); });
+    mfn(m, "get_blocking", FN { int f = fcntl((int)index_of(a[0]), F_GETFL); if (f < 0) fd_err(); return V::Bool(!(f & O_NONBLOCK)); });
+    mfn(m, "sysconf", FN { errno = 0; long r = ::sysconf((int)index_of(a[0])); if (r < 0 && errno) fd_err(); return V::Int((int64_t)r); });
+    mfn(m, "chown", FN { std::string p = to_str(a[0]); auto u = (uid_t)index_of(a[1]); auto g = (gid_t)index_of(a[2]); no_nul(p); if (truth(a[3]) ? ::chown(p.c_str(), u, g) : ::lchown(p.c_str(), u, g)) fs_err(std::error_code(errno, std::generic_category()), p); return V::Nil(); });
+    mfn(m, "mkfifo", FN { std::string p = to_str(a[0]); if (::mkfifo(no_nul(p).c_str(), (mode_t)index_of(a[1]))) fs_err(std::error_code(errno, std::generic_category()), p); return V::Nil(); });
+    mfn(m, "alarm", FN { return V::Int((int64_t)::alarm((unsigned)index_of(a[0]))); });
+    mfn(m, "wake_fd", FN { int old = wake_fd; wake_fd = (int)index_of(a[0]); return V::Int(old); });
     mfn(m, "waitpid", FN { pid_t p = (pid_t)index_of(a[0]), r; int o = (int)index_of(a[1]), st = 0; for (;;) { { Unlocked u; r = ::waitpid(p, &st, o); } if (r >= 0) break; if (errno != EINTR) fd_err(); run_signals(); } return tuple({V::Int((int64_t)r), V::Int(st)}); });
     mfn(m, "ids", FN { return tuple({V::Int((int64_t)::getuid()), V::Int((int64_t)::geteuid()), V::Int((int64_t)::getgid()), V::Int((int64_t)::getegid()), V::Int((int64_t)::getpgrp())}); });
     mfn(m, "getpgid", FN { pid_t r = ::getpgid((pid_t)index_of(a[0])); if (r < 0) fd_err(); return V::Int((int64_t)r); }); mfn(m, "getsid", FN { pid_t r = ::getsid((pid_t)index_of(a[0])); if (r < 0) fd_err(); return V::Int((int64_t)r); });

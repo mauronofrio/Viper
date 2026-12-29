@@ -289,6 +289,21 @@ def waitstatus_to_exitcode(status):
 
 if sys.platform != "win32":
     WNOHANG, WUNTRACED, WCONTINUED = 1, 2, 8
+    sysconf_names = {"SC_ARG_MAX": 0, "SC_CHILD_MAX": 1, "SC_CLK_TCK": 2, "SC_NGROUPS_MAX": 3, "SC_OPEN_MAX": 4, "SC_PAGE_SIZE": 30, "SC_PAGESIZE": 30, "SC_SEM_NSEMS_MAX": 32, "SC_IOV_MAX": 60,
+                     "SC_NPROCESSORS_CONF": 83, "SC_NPROCESSORS_ONLN": 84, "SC_PHYS_PAGES": 85, "SC_AVPHYS_PAGES": 86, "SC_GETPW_R_SIZE_MAX": 70, "SC_HOST_NAME_MAX": 180}
+
+    def sysconf(name, /):
+        if isinstance(name, str):
+            if name not in sysconf_names:
+                raise ValueError("unrecognized configuration name")
+            name = sysconf_names[name]
+        return _os.sysconf(name)
+
+    def set_blocking(fd, blocking, /): _os.set_blocking(fd, blocking)
+    def get_blocking(fd, /): return _os.get_blocking(fd)
+    def chown(path, uid, gid, *, dir_fd=None, follow_symlinks=True): _os.chown(fspath(path), uid, gid, follow_symlinks)
+    def lchown(path, uid, gid): _os.chown(fspath(path), uid, gid, False)
+    def mkfifo(path, mode=0o666, *, dir_fd=None): _os.mkfifo(fspath(path), mode)
 
     def waitpid(pid, options, /): return _os.waitpid(pid, options)
     def wait(): return _os.waitpid(-1, 0)

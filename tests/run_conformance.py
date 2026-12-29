@@ -51,8 +51,8 @@ def check(case, tmp):
     try:
         want = execute([sys.executable, str(case)], dirs[0])
         got = execute([str(exe)], dirs[1])
-    except subprocess.TimeoutExpired:
-        return "timeout"
+    except subprocess.TimeoutExpired as e:
+        return f"timeout: {Path(e.cmd[0]).name}\n{(e.stdout or b'')[-600:].decode(errors='replace')}\n{(e.stderr or b'')[-600:].decode(errors='replace')}"
     if want[:2] == got[:2]:
         return None
     diff = difflib.unified_diff(want[1].splitlines(), got[1].splitlines(), "cpython", "viper", lineterm="", n=0)

@@ -5,7 +5,7 @@ static thread_local bool on_main = false; static int64_t user_rec_limit = 1000;
 #ifdef _WIN32
 static HANDLE sig_event = nullptr;
 #else
-static pthread_t main_thread;
+static pthread_t main_thread; static volatile int wake_fd = -1;
 #endif
 extern "C" void vp_on_signal(int sig) {
     int e = errno;
@@ -13,6 +13,9 @@ extern "C" void vp_on_signal(int sig) {
     std::signal(sig, vp_on_signal);                                     // Windows forgets the handler at each signal
 #else
     if (!pthread_equal(pthread_self(), main_thread)) { pthread_kill(main_thread, sig); errno = e; return; }     // it may be waiting
+#endif
+#ifndef _WIN32
+    if (int fd = wake_fd; fd >= 0) { unsigned char b = (unsigned char)sig; ssize_t r = ::write(fd, &b, 1); (void)r; }
 #endif
     sig_set[sig] = true; sig_any = true; lock_wanted = true; rec_limit = -1;                                    // the next tick() or Frame looks
 #ifdef _WIN32

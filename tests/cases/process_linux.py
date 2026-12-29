@@ -1,5 +1,5 @@
 # What os and subprocess offer only on Linux.
-import os, shutil, signal, subprocess, sys, time
+import asyncio, os, re, shutil, signal, subprocess, sys, time
 if sys.platform == "win32":
     print("only Linux"); raise SystemExit
 
@@ -7,7 +7,7 @@ if sys.platform == "win32":
 def show(name, f, *a, **k):
     try: r = f(*a, **k)
     except Exception as e: r = type(e).__name__, str(e)
-    print(name, r)
+    print(name, re.sub(r"after [\d.]+", "after", str(r)))
 
 
 r = subprocess.run(["sh", "-c", "echo $0 $1; echo err >&2; exit 3", "a b", "c"], capture_output=True, text=True); print(r)
@@ -31,3 +31,12 @@ f = os.popen("echo popen; exit 2"); print(f.read(), f.close(), os.system("exit 3
 u = os.uname(); print(u.sysname, u[0], len(u), type(u).__name__, os.getuid() == os.geteuid(), os.getgid() == os.getegid())
 s = os.statvfs("/"); print(len(s), s.f_bsize > 0, s.f_blocks >= s.f_bfree, s.f_namemax); show("statvfs", os.statvfs, "/no/such"); print(shutil.disk_usage("/")._fields)
 sys.stdout.flush(); fast = subprocess.run(["yes"], stdout=subprocess.PIPE, timeout=None) if False else subprocess.run("yes | head -1", shell=True, capture_output=True); print(fast)
+r, w = os.pipe(); print(os.get_blocking(r)); os.set_blocking(r, False); print(os.get_blocking(r)); show("would block", os.read, r, 5); os.close(r); os.close(w)
+print(os.sysconf("SC_PAGE_SIZE") >= 4096, os.sysconf("SC_NPROCESSORS_ONLN") > 0); show("sysconf", os.sysconf, "SC_NOTHING")
+print([(s.name, s.value, signal.strsignal(s)) for s in signal.Signals], len(signal.valid_signals()), signal.getsignal(signal.SIGPIPE))
+def rang(n, f): raise TimeoutError("alarm")
+signal.signal(signal.SIGALRM, rang); print(signal.alarm(1)); show("alarm", time.sleep, 9)
+async def served():
+    loop = asyncio.get_running_loop(); got = asyncio.Event(); loop.add_signal_handler(signal.SIGUSR1, got.set); os.kill(os.getpid(), signal.SIGUSR1); await asyncio.wait_for(got.wait(), 5); print(loop.remove_signal_handler(signal.SIGUSR1))
+    p = await asyncio.create_subprocess_exec("cat", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE); print(len((await p.communicate(b"y" * 200000))[0]), p.returncode)
+asyncio.run(served())

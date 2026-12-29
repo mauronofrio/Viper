@@ -248,6 +248,15 @@ V make_class(const char* name, const std::vector<V>& bases0, AttrMap& ns, const 
 static void only_kw(const Args& a, const char* fn, std::initializer_list<const char*> ok) {
     if (a.kw) for (auto& p : a.kw->v) { bool found = false; for (auto n : ok) found = found || name_str(p.first) == n; if (!found) raise(E_TypeError, ok.size() ? std::string(fn) + "() got an unexpected keyword argument '" + name_str(p.first) + "'" : std::string(fn) + "() takes no keyword arguments"); }
 }
+static const V* errno_class(int code) {                              // OSError(errno, message) is an instance of this subclass, if any
+    static const std::map<int, const V*> M = {{ENOENT, &E_FileNotFoundError}, {EEXIST, &E_FileExistsError}, {EPERM, &E_PermissionError}, {EACCES, &E_PermissionError}, {ENOTDIR, &E_NotADirectoryError}, {EISDIR, &E_IsADirectoryError}, {EINTR, &E_InterruptedError}, {ECHILD, &E_ChildProcessError}, {ESRCH, &E_ProcessLookupError}, {EPIPE, &E_BrokenPipeError}, {EAGAIN, &E_BlockingIOError},
+#ifdef _WIN32
+            {138, &E_TimeoutError}, {10035, &E_BlockingIOError}, {10036, &E_BlockingIOError}, {10037, &E_BlockingIOError}, {10053, &E_ConnectionAbortedError}, {10054, &E_ConnectionResetError}, {10058, &E_BrokenPipeError}, {10060, &E_TimeoutError}, {10061, &E_ConnectionRefusedError}, {10013, &E_PermissionError}, {10004, &E_InterruptedError}};
+#else
+            {EINPROGRESS, &E_BlockingIOError}, {EALREADY, &E_BlockingIOError}, {ESHUTDOWN, &E_BrokenPipeError}, {ETIMEDOUT, &E_TimeoutError}, {ECONNABORTED, &E_ConnectionAbortedError}, {ECONNRESET, &E_ConnectionResetError}, {ECONNREFUSED, &E_ConnectionRefusedError}};
+#endif
+    auto hit = M.find(code); return hit == M.end() ? nullptr : hit->second;
+}
 static V instantiate(ClassObj* c, const Args& a) {
     if (!c->builtin && a.n == 3 && a[0].is(K_STR) && c->subof(C_type)) {   // Meta(name, bases, namespace)
         AttrMap ns; const V& d = uw(a[2]); if (!d.is(K_DICT)) raise(E_TypeError, "type.__new__() argument 3 must be dict, not " + tname(a[2])); ns.d = a[2];
@@ -262,13 +271,8 @@ static V instantiate(ClassObj* c, const Args& a) {
     if (a.n >= 4 && a[3].t == INT && c->is_exc) code = win_errno(a[3].i);
 #endif
     if (c == E_OSError.as<ClassObj>() && a.n >= 2 && a.n <= 5 && code >= 0) {      // OSError(errno, msg) picks the specific subclass
-        const V* s = nullptr; static const std::map<int, const V*> M = {{ENOENT, &E_FileNotFoundError}, {EEXIST, &E_FileExistsError}, {EPERM, &E_PermissionError}, {EACCES, &E_PermissionError}, {ENOTDIR, &E_NotADirectoryError}, {EISDIR, &E_IsADirectoryError}, {EINTR, &E_InterruptedError}, {ECHILD, &E_ChildProcessError}, {ESRCH, &E_ProcessLookupError}, {EPIPE, &E_BrokenPipeError}, {EAGAIN, &E_BlockingIOError},
-#ifdef _WIN32
-            {138, &E_TimeoutError}, {10035, &E_BlockingIOError}, {10036, &E_BlockingIOError}, {10037, &E_BlockingIOError}, {10053, &E_ConnectionAbortedError}, {10054, &E_ConnectionResetError}, {10058, &E_BrokenPipeError}, {10060, &E_TimeoutError}, {10061, &E_ConnectionRefusedError}, {10013, &E_PermissionError}, {10004, &E_InterruptedError}};
-#else
-            {EINPROGRESS, &E_BlockingIOError}, {EALREADY, &E_BlockingIOError}, {ESHUTDOWN, &E_BrokenPipeError}, {ETIMEDOUT, &E_TimeoutError}, {ECONNABORTED, &E_ConnectionAbortedError}, {ECONNRESET, &E_ConnectionResetError}, {ECONNREFUSED, &E_ConnectionRefusedError}};
-#endif
-        auto hit = M.find((int)code); if (hit != M.end()) s = hit->second;
+        const V* s = nullptr; 
+        s = errno_class((int)code);
         if (s) c = s->as<ClassObj>();
     }
     const V *nw = c->core().neu, *in; V o;
