@@ -80,3 +80,52 @@ def walk_packages(path=None, prefix="", onerror=None):
                 onerror(info.name)
             else:
                 yield from walk_packages(getattr(m, "__path__", None) or [], info.name + ".", onerror)
+
+
+def simplegeneric(func):
+    """Make a trivial single-dispatch generic function."""
+    registry = {}
+
+    def wrapper(*args, **kw):
+        for t in type(args[0]).__mro__:
+            if t in registry:
+                return registry[t](*args, **kw)
+        return func(*args, **kw)
+
+    def register(typ, func=None):
+        if func is None:
+            return lambda f: register(typ, f)
+        registry[typ] = func
+        return func
+    wrapper.__name__, wrapper.__doc__ = func.__name__, func.__doc__
+    wrapper.__dict__.update(func.__dict__)
+    wrapper.register = register
+    return wrapper
+
+
+def get_importer(path_item):
+    """None: there are no modules in folders at run time, they are all in the executable."""
+
+
+def iter_importers(fullname=""):
+    import importlib.machinery as m
+    if fullname.startswith("."):
+        raise ImportError(f"Relative module name {fullname!r} not supported")
+    if "." in fullname:
+        importlib.import_module(fullname.rpartition(".")[0])
+    yield from sys.meta_path or (m.BuiltinImporter, m.FrozenImporter, m.PathFinder)
+
+
+def find_loader(fullname):
+    import importlib.util
+    if fullname.startswith("."):
+        raise ImportError(f"Relative module name {fullname!r} not supported")
+    spec = importlib.util.find_spec(fullname)
+    return spec.loader if spec is not None else None
+
+
+def get_loader(module_or_name):
+    if module_or_name in sys.modules:
+        module_or_name = sys.modules[module_or_name]
+    name = module_or_name.__name__ if isinstance(module_or_name, type(sys)) else module_or_name
+    return find_loader(name)

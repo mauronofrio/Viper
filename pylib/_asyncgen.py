@@ -2,6 +2,7 @@
 
 The generated code gives a plain generator that marks the values of the program's own `yield`,
 to tell them from what `await` passes to the event loop."""
+import builtins
 import sys
 
 import _viper
@@ -42,6 +43,18 @@ class async_generator:
         f, self._finalizer = self._finalizer, None
         if f is not None and not self._closed and self._g.gi_running is False and self._g.gi_frame is not None:
             f(self)
+
+    @property
+    def ag_frame(self): return None if self._closed else self._g.gi_frame
+
+    @property
+    def ag_code(self): return self._g.gi_code
+
+    @property
+    def ag_suspended(self): return not self._closed and not self.ag_running and self._g.gi_suspended
+
+    @property
+    def ag_await(self): return None
 
     def __class_getitem__(cls, x): return cls
     def __repr__(self): return f"<async_generator object {self.__name__} at 0x{id(self):016X}>"
@@ -171,3 +184,6 @@ async def _anext(step, default):
         return await step
     except StopAsyncIteration:
         return default
+
+
+builtins.anext = anext

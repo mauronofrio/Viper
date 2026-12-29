@@ -1,6 +1,11 @@
 // _net: sockets as plain descriptors. pylib/socket.py builds the classes.
 #include "ext_net.hpp"
 #include <vector>
+#ifdef _WIN32
+#include <iphlpapi.h>
+#else
+#include <net/if.h>
+#endif
 namespace vp {
 using namespace ext;
 static sock_t fd_of(const V& v) { int64_t n = integer(v); if (n < 0) os_error(
@@ -50,6 +55,23 @@ template <class F> static auto retry(sock_t s, bool write, const V& timeout, F o
     for (;;) { if (wait) net_wait(s, write, d); decltype(op()) r; { Unlocked u; r = op(); } if (r != (decltype(r))-1) return r; int e = sock_err(); if (SOCK_INTR(e) || (wait && SOCK_AGAIN(e))) continue; os_error(e); }
 }
 #define FN [](const Args& a) -> V
+#ifdef _WIN32
+template <class F> static F iphlp(const char* name) { static HMODULE h = LoadLibraryExA("iphlpapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); return (F)(void*)GetProcAddress(h, name); }
+#define IP(f) iphlp<decltype(&f)>(#f)
+#else
+#define IP(f) f
+#endif
+static V interfaces() {
+    std::vector<V> r;
+#ifdef _WIN32
+    MIB_IF_TABLE2* t = nullptr; if (auto e = IP(GetIfTable2Ex)(MibIfTableRaw, &t)) os_error((int)e); auto name = IP(ConvertInterfaceLuidToNameA);
+    for (ULONG i = 0; i < t->NumEntries; ++i) { char n[NDIS_IF_MAX_STRING_SIZE + 1]; if (!name(&t->Table[i].InterfaceLuid, n, sizeof n)) r.push_back(tuple({V::Int(t->Table[i].InterfaceIndex), str(n)})); }
+    IP(FreeMibTable)(t);
+#else
+    auto t = if_nameindex(); if (!t) os_error(errno); for (auto p = t; p->if_index || p->if_name; ++p) r.push_back(tuple({V::Int(p->if_index), str(p->if_name)})); if_freenameindex(t);
+#endif
+    return list(std::move(r));
+}
 V mod_net() {
 #ifdef _WIN32
     WSADATA w; WSAStartup(MAKEWORD(2, 2), &w);
@@ -123,24 +145,12 @@ V mod_net() {
 #endif
         int r; for (;;) { int t = d.ms(), cut = main_waits() && (t < 0 || t > 100) ? 100 : t; { Unlocked u; r = poll(p.data(), (unsigned long)p.size(), cut); } int e = r < 0 ? sock_err() : 0; run_signals(); if (r > 0 || (r == 0 && cut == t)) break; if (r < 0 && !SOCK_INTR(e)) os_error(e); }
         std::vector<V> o; for (auto& x : p) if (x.revents) { bool bad = x.revents & (POLLERR | POLLHUP | POLLNVAL); o.push_back(tuple({V::Int((int64_t)x.fd), V::Bool((x.events & POLLIN) && (bad || (x.revents & POLLIN))), V::Bool((x.events & POLLOUT) && (bad || (x.revents & POLLOUT)))})); } return list(o); });
-#define C(n) def(m, #n, V::Int((int64_t)n));
-    C(AF_UNSPEC) C(AF_INET) C(AF_INET6) C(SOCK_STREAM) C(SOCK_DGRAM) C(SOCK_RAW) C(IPPROTO_TCP) C(IPPROTO_UDP) C(IPPROTO_IP) C(IPPROTO_IPV6) C(IPPROTO_ICMP) C(TCP_NODELAY) C(SOL_SOCKET) C(SO_REUSEADDR) C(SO_KEEPALIVE) C(SO_BROADCAST) C(SO_ERROR) C(SO_RCVBUF) C(SO_SNDBUF) C(SO_LINGER) C(SO_TYPE)
-    C(SO_RCVTIMEO) C(SO_SNDTIMEO) C(MSG_PEEK) C(MSG_OOB) C(MSG_WAITALL) C(AI_PASSIVE) C(AI_CANONNAME) C(AI_NUMERICHOST) C(AI_NUMERICSERV) C(AI_ADDRCONFIG) C(NI_NUMERICHOST) C(NI_NUMERICSERV) C(EAI_AGAIN) C(EAI_FAIL) C(EAI_FAMILY) C(EAI_NONAME) C(EAI_SERVICE) C(EAI_SOCKTYPE) C(EAI_MEMORY) C(EAI_BADFLAGS) C(IPV6_V6ONLY) C(IP_TTL) C(IP_ADD_MEMBERSHIP) C(IP_MULTICAST_TTL) C(INADDR_ANY) C(INADDR_LOOPBACK) C(SOMAXCONN)
-#ifdef SO_EXCLUSIVEADDRUSE
-    C(SO_EXCLUSIVEADDRUSE)
-#endif
-#ifdef SO_REUSEPORT
-    C(SO_REUSEPORT)
-#endif
-#ifdef TCP_KEEPIDLE
-    C(TCP_KEEPIDLE)
-#endif
-#ifdef TCP_KEEPINTVL
-    C(TCP_KEEPINTVL)
-#endif
-#ifdef TCP_KEEPCNT
-    C(TCP_KEEPCNT)
-#endif
+    def(m, "servbyport", FN { std::string p = a[1].none() ? "" : text(a[1]); auto e = getservbyport(htons((unsigned short)integer(a[0])), a[1].none() ? nullptr : p.c_str()); return e ? str(e->s_name) : V::Nil(); });
+    def(m, "interfaces", FN { return interfaces(); });
+    def(m, "name_index", FN { return V::Int(IP(if_nametoindex)(text(a[0]).c_str())); });
+    def(m, "index_name", FN { char b[256]; errno = 0; return IP(if_indextoname)((unsigned)integer(a[0]), b) ? str(b) : V::Int(errno); });
+
+
     return m;
 }
 }

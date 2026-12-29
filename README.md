@@ -79,13 +79,14 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 - **Standard library**: most of it, often CPython's own Python files translated (`typing`, `enum`, `dataclasses`, `decimal`, `asyncio`, `email`,
   `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `bz2`, `lzma`, `hashlib`, `mmap`, `winreg`...).
 - `eval`, `exec`, `compile` and `ast` work: programs that use them get a Python parser and interpreter, also translated to C++ (about 4 MB more).
-- `sqlite3` works through the SQLite library already in Windows 10 and later (`libsqlite3` on Linux); authorizers, tracing, blobs and window functions written in Python are missing.
+- `sqlite3` works through the SQLite library already in Windows 10 and later (`libsqlite3` on Linux).
 - `threading`, `queue`, `concurrent.futures` with threads: one thread at a time runs Python code, as in CPython, so threads
-  help programs that wait, not those that compute. `multiprocessing` does not work.
+  help programs that wait, not those that compute.
+- `multiprocessing` and `ProcessPoolExecutor` use all the cores: the executable starts copies of itself. Write `if __name__ == "__main__":` as with CPython on Windows.
 - `asyncio`: tasks, streams, servers, UDP, child processes. On Windows every loop uses `select()`; named pipes are missing.
 - `subprocess` and `os.popen` work on Windows and Linux.
 - `ctypes`: types, structures, calls and callbacks on Windows x64; on Linux callbacks and structures passed by value are missing.
-- **Do not work**: `marshal`, `tkinter`, and packages made mostly of C such as `pandas` and `scipy`. If a library imports an
+- **Do not work**: `tkinter`, and packages made mostly of C such as `pandas` and `scipy`. If a library imports an
   unsupported module, the program is built with a warning and gets an `ImportError` only if it uses it.
 
 The first build of a big package is slow (`requests`: about 3 minutes), then its modules come from a cache (6 seconds).

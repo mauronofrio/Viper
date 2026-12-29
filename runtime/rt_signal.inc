@@ -41,6 +41,9 @@ void run_signals() {
         if (sig_fn[i].set()) callv(sig_fn[i], V::Int(i), V::Nil()); else if (i == SIGINT) throw_exc(mkexc(V(E_KeyboardInterrupt), {}));
     }
 }
+#ifdef _WIN32
+void* signal_event() { return on_main ? sig_event : nullptr; }
+#endif
 bool main_waits() { return on_main; }
 bool signals_pending() { return on_main && sig_any; }
 void wait_seconds(double s) {                                           // the whole time, unless a handler raises
@@ -74,3 +77,8 @@ static void sig_start() {
 #endif
     auto old = std::signal(SIGINT, vp_on_signal); if (old == SIG_IGN) std::signal(SIGINT, SIG_IGN); else sig_install(SIGINT, false, false);
 }
+#ifndef _WIN32
+void forked() {                                    // in the child: this is the only thread left, and it holds the lock
+    new (&gl_m) std::mutex; new (&gl_free) std::condition_variable; new (&gl_taken) std::condition_variable; gl_held = true; gl_waiting = 0; lock_wanted = false; on_main = true; main_thread = pthread_self();
+}
+#endif

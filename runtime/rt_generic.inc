@@ -61,7 +61,7 @@ static V substitute(const V& self, const V& item0) {       // list[T][int]
 }
 static bool subscriptable(ClassObj* c) {            // of the classes without __class_getitem__
     if (c->builtin) return c == C_list || c == C_dict || c == C_tuple || c == C_set || c == C_frozenset || c == C_type || c == C_deque || c == C_gen || c == C_coro || c->name == "Pattern" || c->name == "Match";
-    for (auto k : c->mro) if (k != C_object && (k->builtin ? subscriptable(k) : k->module.is(K_STR) && S(k->module) != "__main__")) return true; return false;   // the library's own classes accept them
+    for (auto k : c->mro) if (k != C_object && (k->builtin ? subscriptable(k) : k->module.is(K_STR) && S(k->module) != main_name)) return true; return false;   // the library's own classes accept them
 }
 static void init_generic() {
     static V O(C_object); C_alias = mkcls("GenericAlias", {O}, K_NONOBJ, FN { a.need(2, 2, "GenericAlias"); return make_alias(C_alias, a[0], a[1]); }); C_union = mkcls("UnionType", {O}, K_NONOBJ, FN { raise(E_TypeError, "cannot create 'types.UnionType' instances"); return V(); });

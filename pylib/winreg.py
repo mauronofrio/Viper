@@ -5,6 +5,7 @@ import _win
 if sys.platform != "win32":
     raise ModuleNotFoundError("No module named 'winreg'", name="winreg")
 
+_host_constants_ = None
 error = OSError
 (HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, HKEY_PERFORMANCE_DATA, HKEY_CURRENT_CONFIG,
  HKEY_DYN_DATA) = [0xFFFFFFFF80000000 + i for i in range(7)]

@@ -25,12 +25,13 @@ import templates
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builtins"}
-EXTENSIONS = {"_net", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
+OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
+EXTENSIONS = {"_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 LIBRARIES = {"_bz2": "bzlib.h", "_lzma": "lzma.h"}      # modules that need a C library which may not be there
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError"} | {"__import__"}
 GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen", "eval": "_pyexec", "exec": "_pyexec", "compile": "_pyexec"}      # builtins written in pylib
-UNSUPPORTED_BUILTINS = {"globals", "locals", "breakpoint", "help"}
+UNSUPPORTED_BUILTINS = {"globals", "locals", "help"}
 OPS = {ast.Add: "ADD", ast.Sub: "SUB", ast.Mult: "MUL", ast.Div: "DIV", ast.FloorDiv: "FDIV", ast.Mod: "MOD",
        ast.Pow: "POW", ast.LShift: "LSH", ast.RShift: "RSH", ast.BitAnd: "AND", ast.BitOr: "OR",
        ast.BitXor: "XOR", ast.MatMult: "MATMUL"}
@@ -43,6 +44,17 @@ COMPS = (ast.ListComp, ast.SetComp, ast.DictComp)
 
 TRANSFORMS = {"base64": "base64_codec", "bz2": "bz2_codec", "hex": "hex_codec", "quopri": "quopri_codec", "quotedprintable": "quopri_codec", "rot13": "rot_13", "uu": "uu_codec", "zip": "zlib_codec", "zlib": "zlib_codec"}
 TRANSFORMS |= {"base64codec": "base64_codec", "bz2codec": "bz2_codec", "hexcodec": "hex_codec", "quopricodec": "quopri_codec", "uucodec": "uu_codec", "zlibcodec": "zlib_codec", "undefined": "undefined"}
+
+
+def host_constants(name):
+    """The numbers and strings of a C module of this Python, as assignments: they are those of the operating system."""
+    m = importlib.import_module(name)
+    if name == "_opcode":                           # which opcodes have what: they change with every Python
+        import opcode
+        kinds = ("arg", "const", "name", "jump", "free", "local", "exc")
+        return (f"_HAS = {({k: {op for op in opcode.opmap.values() if (f := getattr(m, 'has_' + k, None)) and f(op)} for k in kinds})!r}; _ONE = {list(getattr(m, 'get_intrinsic1_descs', list)())!r}; "
+                f"_TWO = {list(getattr(m, 'get_intrinsic2_descs', list)())!r}; _NB = {list(getattr(m, 'get_nb_ops', list)())!r}")
+    return "; ".join(f"{n} = {v!r}" for n, v in vars(m).items() if type(v) in (int, str) and not n.startswith("_") and n != "AF_UNIX")      # Unix sockets are not there yet
 
 
 def cjk_names():
@@ -167,6 +179,8 @@ class Analyzer(ast.NodeVisitor):
         self.s = mod.scope = Scope("module", mod.tree, None, comp.uid())
         for n in ("__name__", "__file__", "__doc__", "__package__", "__path__"):
             self.s.bind(n)
+        if mod.path == comp.main_path:
+            self.s.bind("__spec__")
         mod.spelled = {}
         for st in mod.tree.body:
             self.visit(st)
@@ -497,9 +511,13 @@ class Fn:
 REPLACED = {    # modules whose source only works with the interpreter's own import machinery
     "requests.packages": "from .compat import chardet\nimport urllib3, idna\nimport urllib3.exceptions, urllib3.util\n",
 }
+_sre_codes = importlib.import_module("re._constants")
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
+    "timeit": [("_globals = globals\n", "_globals = lambda: globals()\n")],
+    "py_compile": [("import importlib._bootstrap_external\n", "")],
+    "genericpath": [("import os\nimport stat\n", "import stat\n"), (re.compile(r"\Z"), "\nimport os\n")],      # os imports it back: in CPython os is always there already
     "html": [("import re as _re\n", "import re as _re\nfrom _accel import escape as _escape\n"), ('    s = s.replace("&", "&amp;")', '    if type(s) is str:\n        return _escape(s, 1 if quote else 0)\n    s = s.replace("&", "&amp;")')],
-    "pickle": [("    Pickler, Unpickler = _Pickler, _Unpickler\n    dump, dumps, load, loads = _dump, _dumps, _load, _loads\n", "    from _viper_pickle import Pickler, Unpickler, dump, dumps, load, loads\n"),
+    "pickle": [("from _pickle import PickleBuffer", "from _picklebuffer import PickleBuffer"), ("    Pickler, Unpickler = _Pickler, _Unpickler\n    dump, dumps, load, loads = _dump, _dumps, _load, _loads\n", "    from _viper_pickle import Pickler, Unpickler, dump, dumps, load, loads\n"),
                ("        self.current_frame = io.BytesIO(self.file_read(frame_size))\n", "        frame = self.file_read(frame_size)\n        if len(frame) < frame_size:\n            raise UnpicklingError(\"pickle data was truncated\")\n        self.current_frame = io.BytesIO(frame)\n"),
                ("    def find_class(self, module, name):\n        # Subclasses", "    def _exactly(self, n):\n        d = self._unframer.read(n)\n        if len(d) < n:\n            raise UnpicklingError(\"pickle data was truncated\")\n        return d\n\n"
                 "    def _line(self):\n        d = self._unframer.readline()\n        if len(d) < 2 or d[-1] != 10:\n            raise UnpicklingError(\"pickle data was truncated\")\n        return d\n\n    def find_class(self, module, name):\n        # Subclasses"),
@@ -516,7 +534,7 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
     __new__.__doc__ = f'Create new instance of {typename}({arg_list})'
 """), (re.compile(r"class _OrderedDictKeysView.*?(?=try:\n    from _collections import OrderedDict)", re.S), ""),
                     ("from _collections import _tuplegetter", "from _collections import _tuplegetter, _nt_new")],
-    "socket": [("__all__.extend(os._get_exports_list(_socket))", ""), ("__all__", "_names"),
+    "socket": [("__all__.extend(os._get_exports_list(_socket))", "__all__.extend(n for n in dir(_socket) if n[0] != '_' and type(getattr(_socket, n)) is not type(os))"),
                *((f'if hasattr(_socket.socket, "{x}"):', "if sys.version_info < (3, 0):") for x in ("sendmsg", "recvmsg"))],
     "ntpath": [(re.compile(r"    from nt import _path_isdir as isdir\n.*?(?=except ImportError)", re.S), "    from nt import _path_isjunction as isjunction\n")],
     "http.client": [("globals().update(http.HTTPStatus.__members__)",
@@ -641,6 +659,23 @@ def _frozen_get_del_attr(cls, fields, func_builder):
 
 """)],
     # _winapi, msvcrt and _posixsubprocess come from pylib; on Windows communicate() reads the pipes with native threads.
+    "multiprocessing.spawn": [("import runpy\n", "import _viper\n"), ("    if getattr(sys, 'frozen', False):\n        return ([sys.executable,", "    if True:\n        return ([os.fsdecode(get_executable()),"),
+                              (re.compile(r"def _fixup_main_from_name.*?(?=def import_main_path)", re.S), """def _fixup_main_from_path(main_path):
+    if getattr(sys.modules.get('__main__'), '__file__', None) != main_path:         # a forked process has it already
+        _viper.import_main()
+
+
+_fixup_main_from_name = _fixup_main_from_path
+
+
+""")],
+    "multiprocessing.popen_spawn_win32": [("WINENV = not _path_eq(sys.executable, sys._base_executable)", "WINENV = False")],
+    "re._constants": [(re.compile(r"class PatternError\(Exception\):.*?(?=\n# Backward)", re.S), "from re import PatternError\n"),
+                      ("    globals().update({item.name: item for item in items})\n", ""),
+                      ("del OPCODES[-2:]", ", ".join(map(str, _sre_codes.OPCODES)) + ", MIN_REPEAT, MAX_REPEAT = OPCODES\ndel OPCODES[-2:]"),
+                      ("\n# replacement operations", "\n" + "\n".join(f"{', '.join(map(str, getattr(_sre_codes, x)))} = {x}" for x in ("ATCODES", "CHCODES")) + "\n\n# replacement operations")],
+    "multiprocessing.reduction": [("register(type(list.append), _reduce_method_descriptor)\nregister(type(int.__add__), _reduce_method_descriptor)\n", "")],     # all functions written in C have one type here, and pickle knows them
+    "multiprocessing.resource_tracker": [("args += ['-c', cmd % r]", "args = [exe, '--multiprocessing-tracker', str(r)]")],
     "subprocess": [("                args = list2cmdline(args)\n", "                args = list2cmdline(os._once(executable or (args := list(args))[0], args) if args else args)\n"),
                    ("            else:\n                args = list(args)\n\n            if shell:", "            else:\n                args = list(args)\n                args = os._once(executable or args[0], args) if args else args\n\n            if shell:"),
                    ("""try:
@@ -885,6 +920,7 @@ class Compiler:
         self.protos, self.bodies, self.infos = [], [], []
         self.warnings = []
         self.loading = []
+        self.asked = set()                                       # attributes and imported names in the program's own files
         self.mentioned = {"keys", "write"}                       # the runtime itself calls these: dict(x), print(file=x)
         self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
         self.binary, self.dists, self.named, self.sites = {}, {}, set(), set()
@@ -905,7 +941,7 @@ class Compiler:
     def find(self, name):
         rel = name.replace(".", "/")
         for base in self.search + [PYLIB] + self.external:
-            if base in self.external and name in NATIVE_MODULES:
+            if base in self.external and name in NATIVE_MODULES or base == PYLIB and name in OTHER_SYSTEM:
                 continue
             if base in self.external and self.compiled(base / name.split(".")[0]):
                 return None
@@ -952,11 +988,14 @@ class Compiler:
             for old, new in PATCHES.get(name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
                 src = src.replace(old, new) if isinstance(old, str) else old.sub(lambda m: new, src)
             src = REPLACED.get(name, src)
+            if path.parent == PYLIB and "\n_host_constants_ = None" in src:
+                src = src.replace("_host_constants_ = None", host_constants(name), 1)
             mod = Module(name, path, src, is_pkg)
             mod.tree = AsyncToDef().visit(mod.tree)
             if TypeParams.needed(mod.tree):
                 mod.tree = TypeParams().module(mod.tree)
             if not self.is_stdlib(mod):
+                self.asked |= {n.attr for n in ast.walk(mod.tree) if isinstance(n, ast.Attribute)} | {a.name for n in ast.walk(mod.tree) if isinstance(n, ast.ImportFrom) for a in n.names}
                 if not self.eval_ann and READS_ANNOTATIONS.search(src):
                     raise NeedAnnotations
                 future = any(isinstance(s, ast.ImportFrom) and s.module == "__future__" and any(a.name == "annotations" for a in s.names)
@@ -969,7 +1008,7 @@ class Compiler:
             if "six.moves" in src:
                 mod.tree = SixMoves().visit(mod.tree)
             if self.external_module(mod):
-                script = script_functions(mod.tree)
+                script = script_functions(mod.tree) - self.asked
                 mod.tree.body = [n for n in mod.tree.body if not (isinstance(n, ast.FunctionDef) and n.name in script)] or [ast.Pass()]
                 mod.tree = LibraryPrune().visit(mod.tree)
             self.modules[name] = mod
@@ -1035,6 +1074,11 @@ class Compiler:
                                 and all(p.isidentifier() for p in c.value.split(".")) and self.find(c.value):
                             attempt(c.value)
         stdlib = self.is_stdlib(mod)
+        if "find_spec(" in src and not self.external_module(mod):      # find_spec("pkg.module"), in the program itself
+            for c in ast.walk(mod.tree):
+                if isinstance(c, ast.Call) and c.args and isinstance(x := c.args[0], ast.Constant) and isinstance(x.value, str) and re.search(r"(?i)find|spec|lazy", ast.unparse(c.func)) \
+                        and x.value != mod.name and all(p.isidentifier() for p in x.value.split(".")) and self.find(x.value):
+                    attempt(x.value)
         if not stdlib:
             self.wait_dynamic(mod, src)
         if ("importlib.resources" in src or "get_data(" in src or "__file__" in src) and mod.package and not stdlib and self.external_module(mod):
@@ -1062,6 +1106,10 @@ class Compiler:
                 self.mention("getregentry")
         if not stdlib and "_codecs" not in self.preload and words & {"utf7", "mbcs", "oem"} and attempt("_codecs"):
             self.preload.append("_codecs")
+        if not stdlib and re.search(r"\bbuiltins\b", src):          # builtins.anext
+            for word in ("ExceptionGroup", "anext"):
+                if GROUPS[word] not in self.preload and word in src and attempt(GROUPS[word]):
+                    self.preload.append(GROUPS[word])
         if not stdlib and "_cjkcodecs" not in self.preload and words & cjk_names() and attempt("_cjkcodecs"):
             self.preload.append("_cjkcodecs")
 
@@ -1428,6 +1476,9 @@ class Compiler:
             self.require("_asyncgen")
 
     def require(self, name):
+        if name == "multiprocessing.spawn" and "_viper_mp" not in self.preload:
+            self.preload.append("_viper_mp")
+            self.require("_viper_mp")
         if name == "copyreg" and "_reduce" not in self.preload:      # pickle and copy
             self.preload.append("_reduce")
             self.require("_reduce")
@@ -1461,19 +1512,67 @@ class Compiler:
         parts = parts[:len(parts) - (n.level - 1)]
         return ".".join(parts + ([n.module] if n.module else []))
 
+    def public_names(self, mod, seen=()):
+        """The names in __all__, and whether they are certainly those."""
+        names, sure = None, True
+
+        def value(e):
+            if isinstance(e, (ast.List, ast.Tuple)):
+                out = []
+                for x in e.elts:
+                    if isinstance(x, ast.Constant):
+                        out.append(x.value)
+                    elif not isinstance(x, ast.Starred) or (v := value(x.value)) is None:
+                        return None
+                    else:
+                        out += v
+                return out
+            if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Add):
+                a, b = value(e.left), value(e.right)
+                return None if a is None or b is None else a + b
+            if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in ("list", "tuple", "sorted") and len(e.args) == 1 and not e.keywords:
+                return value(e.args[0])
+            if isinstance(e, ast.Attribute) and e.attr == "__all__" and isinstance(e.value, ast.Name):
+                for st in mod.tree.body:            # which module that name is
+                    if isinstance(st, (ast.Import, ast.ImportFrom)):
+                        for a in st.names:
+                            if (a.asname or a.name) == e.value.id:
+                                full = a.name if isinstance(st, ast.Import) else f"{self.absname(mod, st)}.{a.name}"
+                                if full in self.modules and full not in seen and full not in NATIVE_MODULES:
+                                    v, ok = self.public_names(self.modules[full], (*seen, mod.name))
+                                    return v if ok else None
+            return None
+        for st in mod.tree.body:
+            v = False
+            if isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                to = st.targets[0] if isinstance(st, ast.Assign) else st.target
+                if isinstance(to, ast.Name) and to.id == "__all__":
+                    v = value(st.value) if st.value else None
+                    if not isinstance(st, ast.AugAssign):
+                        names, sure = [], True
+            elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call) and isinstance(f := st.value.func, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "__all__" and len(st.value.args) == 1:
+                arg = st.value.args[0]
+                v = value(arg) if f.attr == "extend" else [arg.value] if f.attr == "append" and isinstance(arg, ast.Constant) else None
+            if v is False:                          # any other statement that names it can change it
+                if any(isinstance(x, ast.Name) and x.id == "__all__" for x in ast.walk(st)):
+                    sure = False
+            elif v is None or names is None:
+                sure = False
+                names = names or []
+            else:
+                names = names + v
+        return (names or [], sure and names is not None)
+
     def star_names(self, mod, n):
         name = self.absname(mod, n)
         if name in NATIVE_MODULES:
             import importlib
             return [x for x in dir(importlib.import_module(name)) if not x.startswith("_")]
-        tree = self.modules[name].tree
-        for st in tree.body:
-            if isinstance(st, ast.Assign) and isinstance(st.targets[0], ast.Name) and st.targets[0].id == "__all__" \
-                    and isinstance(st.value, (ast.List, ast.Tuple)):
-                return [e.value for e in st.value.elts if isinstance(e, ast.Constant)]
         if not hasattr(n, "viper_names"):           # the answer must not change between the analysis and the code
-            scope = self.modules[name].scope
-            n.viper_names = [x for x in (scope.bound if scope else top_names(tree)) if not x.startswith("_")]
+            m = self.modules[name]
+            n.viper_names, n.viper_sure = self.public_names(m)
+            if not n.viper_sure:                    # the program looks at __all__ when it runs
+                n.viper_names = list(dict.fromkeys(n.viper_names + [x for x in (m.scope.bound if m.scope else top_names(m.tree)) if n.viper_names or not x.startswith("_")]))
         return n.viper_names
 
     # ---- constants ----
@@ -2216,7 +2315,7 @@ class Compiler:
         names = [self.mg(p.arg) for p in pos + a.kwonlyargs] + [p.arg for p in (a.vararg, a.kwarg) if p]
         self.infos.append(f"static const int fn_{s.uid}[] = {{{', '.join([self.nid(x) for x in names] + ['0'])}}};")
         self.infos.append(f"static const FuncInfo fi_{s.uid}{{{cstr(n.name)}, fn_{s.uid}, {len(pos)}, {len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, "
-                          f"0, {cstr(self.qualname(n.name))}, {cstr(self.shown_name(self.mod))}, file_ | {n.lineno}}};")
+                          f"0, {cstr(self.qualname(n.name))}, {'main_name' if self.mod is self.main else cstr(self.shown_name(self.mod))}, file_ | {n.lineno}}};")
         value = lambda d: "V()" if d is None else self.const(d.value) if isinstance(d, ast.Constant) else "V::Nil()"
         return self.tmp(f"mkfunc(&fi_{s.uid}, [](const V*) -> V {{ return left_out({cstr(n.name)}); }}, {{{', '.join(map(value, a.defaults))}}}, {{{', '.join(map(value, a.kw_defaults))}}})")
 
@@ -2236,7 +2335,7 @@ class Compiler:
         self.infos.append(f"static const int fn_{s.uid}[] = {{{', '.join([self.nid(x) for x in names + [p.arg for p in (a.vararg, a.kwarg) if p]] + ['0'])}}};")
         self.infos.append(f"static const FuncInfo {info}{{{cstr(name)}, fn_{s.uid}, {len(pos)}, "
                           f"{len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, {s.kind_of_gen if s.is_gen else 0}, "
-                          f"{cstr(s.qual)}, {cstr(self.shown_name(self.mod))}, file_ | {min([n.lineno] + [d.lineno for d in getattr(n, 'decorator_list', [])])}}};")
+                          f"{cstr(s.qual)}, {'main_name' if self.mod is self.main else cstr(self.shown_name(self.mod))}, file_ | {min([n.lineno] + [d.lineno for d in getattr(n, 'decorator_list', [])])}}};")
         cells, inside = [self.cell_ref(d, x) for d, x in s.free], [f"c[{i}]" for i in range(len(s.free))]
         # s.params order: positional, keyword-only, *args, **kwargs = runtime slot order
         call = f"f{s.uid}_{cname(cpp)}({', '.join(inside + [f'a[{i}]' for i in range(len(params))])})"
@@ -2292,7 +2391,7 @@ class Compiler:
             s.cells.add("__class__")
             cell = self.cell_ref(s, "__class__")
             self.emit(f"Cell {cell};")
-        self.emit(f"{ns}.put({self.nid('__module__')}, {self.const(self.shown_name(self.mod))});")
+        self.emit(f"{ns}.put({self.nid('__module__')}, {'str(main_name)' if self.mod is self.main else self.const(self.shown_name(self.mod))});")
         s.qual = self.qualname(n.name)
         if s.qual != n.name:
             self.emit(f"{ns}.put({self.nid('__qualname__')}, {self.const(s.qual)});")
@@ -2778,7 +2877,18 @@ class Compiler:
         _, m = self.import_module(name)
         names = [(a.name, a.asname or a.name) for a in n.names]
         if names[0][0] == "*":
-            names = [(x, x) for x in self.star_names(self.mod, n)]
+            sure_names = self.star_names(self.mod, n)
+            for x in sure_names:
+                sub, before = f"{name}.{x}", set(self.f.sure)
+                if sub in self.modules:
+                    self.emit(f"{{ V o; if (!try_getattr({m}, {self.nid(x)}, o)) {self.modref(sub)}; }}")
+                t = f"t{self.uid()}"
+                self.emit(f"V {t};")
+                test = "" if getattr(n, "viper_sure", True) else f"star_has({m}, {self.nid(x)}) && "
+                with self.block(f"if ({test}(try_getattr({m}, {self.nid(x)}, {t}) || from_replaced({m}, {self.nid(x)}, {t})))"):
+                    self.store_name(x, t)
+                self.f.sure = before                # a name can be missing
+            return
         for src, dst in names:
             sub = f"{name}.{src}"
             if sub in self.modules:
@@ -2786,7 +2896,7 @@ class Compiler:
             t = f"t{self.uid()}"
             self.emit(f"V {t};")
             msg = cstr(f"cannot import name {src!r} from {name!r}")
-            fail = ";" if n.names[0].name == "*" else f"raise(E_ImportError, {msg});"
+            fail = f"raise(E_ImportError, {msg});"
             if sub in self.modules:                     # being imported right now: not an attribute yet
                 fail = f"{t} = {self.modref(sub)};"
             self.emit(f"if (!try_getattr({m}, {self.nid(src)}, {t}) && !from_replaced({m}, {self.nid(src)}, {t})) {fail}")
@@ -2898,7 +3008,9 @@ class Compiler:
         self.f, self.scope = Fn(m.scope), m.scope
         self.functions = []
         self.f.fn = self.fn_id("<module>")
-        self.emit(f"{self.gvar('__name__')} = {self.const(self.modname(m))};")
+        self.emit(f"{self.gvar('__name__')} = {'str(main_name)' if m is self.main else self.const(self.modname(m))};")
+        if m is self.main:
+            self.emit(f"{self.gvar('__spec__')} = V::Nil();")
         self.emit(f"{self.gvar('__package__')} = {self.const(None if m is self.main else m.package)};")
         where = m.name.replace(".", "/") + ("/__init__.py" if m.is_pkg else ".py") if m is not self.main else m.path.name
         self.emit(f"{self.gvar('__file__')} = {'V::Nil()' if m.is_pkg and not m.path.is_file() else f'virtual_path({cstr(where)})'};")
@@ -2982,6 +3094,8 @@ class Compiler:
             data = path if isinstance(path, bytes) else path.read_bytes()
             out.append(f"    add_resource({cstr(name)}, std::string({tables.lit(data)}, {len(data)}));")
         out += [f"    {self.imp(self.modules[x])}();" for x in self.preload]
+        if "_viper_mp" in self.preload:             # the processes it starts are this same program
+            out.append(f"    main_entry = {self.imp(self.main)}; if (mp_child()) {{ callm({self.imp(self.modules['_viper_mp'])}(), intern(\"start\")); return; }}")
         out += [f"    {self.imp(self.main)}();", "}", "",
                 "int main(int argc, char** argv) { return vp::run_main(argc, argv, program); }", ""]
         units.append(Unit("main", "\n".join(out), False))

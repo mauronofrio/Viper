@@ -205,8 +205,18 @@ def replace(src, dst, **kw):
     _os.rename(fspath(src), fspath(dst), True)
 
 
-def chmod(path, mode, **kw):
-    _os.chmod(fspath(path), mode)
+def chmod(path, mode, *, dir_fd=None, follow_symlinks=True):
+    if isinstance(path, int):
+        _os.fd_chmod(path, mode)
+    else:
+        _os.chmod(fspath(path), mode)
+
+
+def fchmod(fd, mode): _os.fd_chmod(fd, mode)
+def device_encoding(fd): return _os.device_encoding(fd)
+def get_blocking(fd, /): return _os.get_blocking(fd)
+def set_blocking(fd, blocking, /): _os.set_blocking(fd, blocking)
+def waitpid(pid, options, /): return _os.waitpid(pid, options)
 
 
 def utime(path, times=None, *, ns=None, dir_fd=None, follow_symlinks=True):
@@ -299,14 +309,42 @@ if sys.platform != "win32":
             name = sysconf_names[name]
         return _os.sysconf(name)
 
-    def set_blocking(fd, blocking, /): _os.set_blocking(fd, blocking)
-    def get_blocking(fd, /): return _os.get_blocking(fd)
     def chown(path, uid, gid, *, dir_fd=None, follow_symlinks=True): _os.chown(fspath(path), uid, gid, follow_symlinks)
     def lchown(path, uid, gid): _os.chown(fspath(path), uid, gid, False)
     def mkfifo(path, mode=0o666, *, dir_fd=None): _os.mkfifo(fspath(path), mode)
 
-    def waitpid(pid, options, /): return _os.waitpid(pid, options)
     def wait(): return _os.waitpid(-1, 0)
+
+    _at_fork = [], [], []
+
+    def register_at_fork(*, before=None, after_in_child=None, after_in_parent=None):
+        if before is after_in_child is after_in_parent is None:
+            raise TypeError("At least one argument is required.")
+        for fs, f in zip(_at_fork, (before, after_in_child, after_in_parent)):
+            if f is not None:
+                if not callable(f):
+                    raise TypeError(f"'{type(f).__name__}' object is not callable")
+                fs.append(f)
+
+    def fork():
+        def run(fs):
+            for f in fs:
+                try:
+                    f()
+                except BaseException as e:
+                    sys.unraisablehook(_Unraisable(e, f))
+        run(reversed(_at_fork[0]))
+        try:
+            pid = _os.fork()
+        except OSError:
+            run(_at_fork[2])
+            raise
+        run(_at_fork[1 if pid == 0 else 2])
+        return pid
+
+    class _Unraisable:
+        def __init__(self, e, f): self.exc_type, self.exc_value, self.exc_traceback, self.err_msg, self.object = type(e), e, e.__traceback__, None, f
+
     def WIFEXITED(status): return status & 127 == 0
     def WEXITSTATUS(status): return status >> 8 & 255
     def WIFSIGNALED(status): return 0 < status & 127 < 127
@@ -327,11 +365,14 @@ if sys.platform != "win32":
     def setpgrp(): _os.setpgid(0, 0)
     def killpg(pgid, signal, /): _os.killpg(pgid, signal)
 
-    uname_result = _structseq.make("uname_result", "posix", "sysname nodename release version machine")
-    statvfs_result = _structseq.make("statvfs_result", "os", "f_bsize f_frsize f_blocks f_bfree f_bavail f_files f_ffree f_favail f_flag f_namemax", "f_fsid")
 
     def uname(): return uname_result(_os.uname())
     def statvfs(path): return statvfs_result(_os.statvfs(path if isinstance(path, int) else fspath(path)))
+
+
+uname_result = _structseq.make("uname_result", "nt" if sys.platform == "win32" else "posix", "sysname nodename release version machine")
+statvfs_result = _structseq.make("statvfs_result", "os", "f_bsize f_frsize f_blocks f_bfree f_bavail f_files f_ffree f_favail f_flag f_namemax", "f_fsid")
+TMP_MAX = 2147483647 if sys.platform == "win32" else 238328
 
 
 def renames(old, new):
@@ -348,6 +389,24 @@ def renames(old, new):
 
 
 if sys.platform == "win32":
+    def lchmod(path, mode): _os.chmod(fspath(path), mode)
+    def listdrives(): return _os.drives()
+    def listvolumes(): return _os.volumes()
+    def listmounts(volume): return _os.mounts(fspath(volume))
+
+    class _AddedDllDirectory:
+        def __init__(self, path, cookie, remove_dll_directory): self.path, self._cookie, self._remove_dll_directory = path, cookie, remove_dll_directory
+
+        def close(self):
+            self._remove_dll_directory(self._cookie)
+            self.path = None
+
+        def __enter__(self): return self
+        def __exit__(self, *args): self.close()
+        def __repr__(self): return f"<AddedDllDirectory({self.path!r})>" if self.path else "<AddedDllDirectory()>"
+
+    def add_dll_directory(path): return _AddedDllDirectory(path, _os.add_dll(fspath(path)), _os.remove_dll)
+
     def startfile(filepath, operation="", *_): _os.startfile(fspath(filepath), operation)
 
 

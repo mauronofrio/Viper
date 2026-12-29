@@ -126,6 +126,8 @@ V mod_proc() {
     def(m, "locking", FN { if (_locking((int)integer(a[0]), (int)integer(a[1]), (long)integer(a[2]))) os_error(errno); return V::Nil(); });
     def(m, "kbhit", FN { return V::Bool(_kbhit()); });
     def(m, "getch", FN { std::fflush(stdout); bool e = truth(a[0]); int c; { Unlocked u; c = e ? _getwche() : _getwch(); } return V::Int(c); });
+    def(m, "ungetch", FN { if (_ungetwch((wchar_t)integer(a[0])) == WEOF) os_error(errno); return V::Nil(); });
+    def(m, "error_mode", FN { return V::Int((int64_t)(a[0].none() ? GetErrorMode() : SetErrorMode((UINT)integer(a[0])))); });
     def(m, "putch", FN { std::wstring w = wide(a[0]); for (wchar_t c : w) _putwch(c); return V::Nil(); });
 #else
     def(m, "fork_exec", fork_exec);

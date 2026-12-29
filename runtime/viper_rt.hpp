@@ -402,6 +402,11 @@ struct Locked { explicit Locked(int64_t depth); ~Locked(); };   // native code c
 void use_threads();                                // from now on Unlocked really gives the lock away
 extern void (*on_fault)();                         // called first on a memory fault; may jump away
 struct Importing { Importing(); ~Importing(); };   // no switch in tick(): others would see half a module
+inline char main_name[12] = "__main__";                 // __mp_main__ in a process of multiprocessing
+extern const V& (*main_entry)();                    // runs the program from the top
+bool mp_child();                                    // whether this process belongs to multiprocessing
+void* signal_event();                               // Windows: set when a signal arrives; null on the other threads
+void run_signals();
 void helper_thread(void (*f)(void*), void* p);      // native code only, never holds the global lock: memory from malloc
 void start_thread(const V& f);                     // calls f() on a new thread
 
@@ -617,6 +622,7 @@ void add_resource(const char* name, std::string data);     // package data files
 V native_module(const char* name);                 // UNDEF if unknown
 void add_module(const V& m, int file, bool in_c);   // in sys.modules; file: from add_file, << 20; in_c: written in C in CPython, so without frames
 void bind_submodule(const V& m);                       // a.b becomes the attribute b of a, once loaded
+bool star_has(const V& m, int id);                     // whether __all__ has that name
 bool from_replaced(const V& m, int id, V& out);        // `from m import x` when the module put something else in sys.modules
 V virtual_path(const char* rel);                       // the path a source or data file would have next to the executable
 void python_version(int major, int minor, int micro);   // version whose standard library was translated

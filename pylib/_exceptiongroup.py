@@ -1,4 +1,5 @@
 """BaseExceptionGroup and ExceptionGroup; the compiler loads this module when a program names them."""
+import builtins
 
 
 class BaseExceptionGroup(BaseException):
@@ -112,3 +113,6 @@ def _leaves(e, ids):
             _leaves(x, ids)
     else:
         ids.add(id(e))
+
+
+builtins.BaseExceptionGroup, builtins.ExceptionGroup = BaseExceptionGroup, ExceptionGroup

@@ -1,18 +1,10 @@
-"""The part of CPython's _winapi that runs programs."""
+"""CPython's _winapi: programs, pipes and shared memory."""
 import os
 
+import _mp
 import _proc
 
-ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS = 0x8000, 0x4000, 0x80
-IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, REALTIME_PRIORITY_CLASS = 0x40, 0x20, 0x100
-CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS = 0x10, 0x200, 0x8000000, 8
-CREATE_DEFAULT_ERROR_MODE, CREATE_BREAKAWAY_FROM_JOB = 0x4000000, 0x1000000
-STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE = 0xFFFFFFF6, 0xFFFFFFF5, 0xFFFFFFF4
-SW_HIDE, STARTF_USESTDHANDLES, STARTF_USESHOWWINDOW, STARTF_FORCEONFEEDBACK, STARTF_FORCEOFFFEEDBACK = 0, 0x100, 1, 0x40, 0x80
-DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS = 1, 2
-INFINITE, WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_ABANDONED_0, STILL_ACTIVE = 0xFFFFFFFF, 0, 258, 128, 259
-FILE_TYPE_UNKNOWN, FILE_TYPE_DISK, FILE_TYPE_CHAR, FILE_TYPE_PIPE, FILE_TYPE_REMOTE = 0, 1, 2, 3, 0x8000
-NULL = 0
+_host_constants_ = None
 
 
 def _check(r):
@@ -50,3 +42,80 @@ def CreateProcess(name, command_line, proc_attrs, thread_attrs, inherit_handles,
     handles = (s.lpAttributeList or {}).get("handle_list") or [] if getattr(s, "lpAttributeList", None) else []
     info = (s.dwFlags, int(s.hStdInput or 0), int(s.hStdOutput or 0), int(s.hStdError or 0), s.wShowWindow, [int(h) for h in handles])
     return _check(_proc.create(name, command_line, bool(inherit_handles), creation_flags, env, current_directory, info))
+
+
+class Overlapped:
+    """An operation under way on a pipe."""
+
+    def __init__(self, op): self._op, self.event = op, _mp.ov_event(op)
+    def cancel(self): _mp.ov_cancel(self._op)
+    def GetOverlappedResult(self, wait, /): return _mp.ov_result(self._op, wait)
+
+    def getbuffer(self):
+        r = _mp.ov_data(self._op)
+        if r is None:
+            raise ValueError("can't get read buffer before GetOverlappedResult() signals the operation completed")
+        return r
+
+
+Overlapped.__module__ = "_winapi"
+
+
+def ReadFile(handle, size, overlapped=False):
+    r, err = _mp.read(int(handle), size, overlapped)
+    return Overlapped(r) if overlapped else r, err
+
+
+def WriteFile(handle, buffer, overlapped=False):
+    r, err = _mp.write(int(handle), buffer, overlapped)
+    return Overlapped(r) if overlapped else r, err
+
+
+def ConnectNamedPipe(handle, overlapped=False):
+    r = _mp.connect(int(handle), overlapped)
+    return Overlapped(r) if overlapped else None
+
+
+def GetLastError():
+    global _last
+    r, _last = _last, None                          # of the mapping just made, or of the last call
+    return _mp.last_error() if r is None else r
+
+
+def CreateFileMapping(file_handle, security_attributes, protect, max_size_high, max_size_low, name, /):
+    global _last
+    h, _last = _mp.create_mapping(-1 if file_handle == INVALID_HANDLE_VALUE else int(file_handle), protect, max_size_high << 32 | max_size_low, name)
+    return h
+
+
+_last = None
+def OpenProcess(desired_access, inherit_handle, process_id, /): return _mp.open_process(desired_access, inherit_handle, process_id)
+def CreateFile(file_name, desired_access, share_mode, security_attributes, creation_disposition, flags_and_attributes, template_file, /): return _mp.create_file(file_name, desired_access, share_mode, creation_disposition, flags_and_attributes)
+def CreateNamedPipe(name, open_mode, pipe_mode, max_instances, out_buffer_size, in_buffer_size, default_timeout, security_attributes, /): return _mp.named_pipe(name, open_mode, pipe_mode, max_instances, out_buffer_size, in_buffer_size, default_timeout)
+def SetNamedPipeHandleState(named_pipe, mode, max_collection_count, collect_data_timeout, /): _mp.pipe_state(int(named_pipe), mode, max_collection_count, collect_data_timeout)
+def WaitNamedPipe(name, timeout, /): _mp.wait_pipe(name, timeout)
+def PeekNamedPipe(handle, size=0, /): return _mp.peek(int(handle), size)
+def WaitForMultipleObjects(handle_seq, wait_flag, milliseconds=INFINITE, /): return _mp.wait_many(handle_seq, wait_flag, milliseconds)
+def OpenFileMapping(desired_access, inherit_handle, name, /): return _mp.open_mapping(desired_access, inherit_handle, name)
+def MapViewOfFile(file_map, desired_access, file_offset_high, file_offset_low, number_bytes, /): return _mp.map_view(int(file_map), desired_access, file_offset_high << 32 | file_offset_low, number_bytes)
+def UnmapViewOfFile(address, /): _mp.unmap_view(address)
+def VirtualQuerySize(address, /): return _mp.view_size(address)
+
+
+def BatchedWaitForMultipleObjects(handle_seq, wait_all, milliseconds=INFINITE, /):
+    import time
+    hs, end = list(handle_seq), None if milliseconds == INFINITE else time.monotonic() + milliseconds / 1000
+    parts = [hs[i:i + 60] for i in range(0, len(hs), 60)]
+    if wait_all:
+        for p in parts:
+            if _mp.wait_many(p, True, INFINITE if end is None else max(0, int((end - time.monotonic()) * 1000))) == WAIT_TIMEOUT:
+                raise TimeoutError(10060, "Operation timed out", None, WAIT_TIMEOUT)
+        return None
+    while True:                                     # a look at every part, then a short sleep on the first
+        found = [i * 60 + r % 128 for i, p in enumerate(parts) if (r := _mp.wait_many(p, False, 0)) != WAIT_TIMEOUT]
+        if found:
+            return found
+        left = 10 if end is None else min(10, int((end - time.monotonic()) * 1000))
+        if left <= 0:
+            raise OSError(22, "The wait operation timed out", None, WAIT_TIMEOUT)
+        _mp.wait_many(parts[0], False, left)

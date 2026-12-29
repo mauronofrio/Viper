@@ -211,6 +211,8 @@ template <class C> static V seq_cmp(Cmp op, const C& a, const C& b) {
 static bool subset(const SetObj* a, const SetObj* b) { if (a->used > b->used) return false; EACH_ENTRY(e, a) if (b->find(e.k, e.h) < 0) return false; return true; }
 // How deep values are inside each other, for what walks them without calling functions of the program. As much as CPython allows.
 struct Nested { static int depth; explicit Nested(const char* what) { if (++depth > 3000) { --depth; raise(E_RecursionError, std::string("maximum recursion depth exceeded") + what); } } ~Nested() { --depth; } Nested(const Nested&) = delete; }; int Nested::depth = 0;
+static int descriptor(const NativeObj* f); static bool slot_method(const V& v);     // rt_obj.inc
+static bool same_fn(const V& a, const V& b) { return eq(a, b) || (a.is(K_NATIVE) && b.is(K_NATIVE) && a.as<NativeObj>()->fn == b.as<NativeObj>()->fn && !std::strcmp(a.as<NativeObj>()->name, b.as<NativeObj>()->name)); }     // C functions made at each look up
 static V builtin_cmp(Cmp op, const V& a, const V& b) {
     if (is_num(a) && is_num(b)) { bool nan; int c = num_cmp(a, b, nan); if (nan) return V::Bool(op == NE); return V::Bool(cmp_ok(op, c)); }
     Kind ka = a.kind(), kb = b.kind();
@@ -222,7 +224,7 @@ static V builtin_cmp(Cmp op, const V& a, const V& b) {
         case K_TUPLE: { Nested n(" in comparison"); return seq_cmp(op, T(a), T(b)); } case K_DEQUE: { Nested n(" in comparison"); return deque_cmp(op, a, b); }
         case K_DICT: if (op == EQ || op == NE) { Nested n(" in comparison"); auto x = a.as<DictObj>(), y = b.as<DictObj>(); bool e = x->live == y->live; if (e) for (size_t i = 0; i < x->es.size() && e; ++i) if (DictObj::E p = x->es[i]; p.k.set()) { int64_t j = y->find(p.k, p.h()); if (j < 0) { e = false; break; } V w = y->es[j].v; e = is_same(p.v, w) || eq(p.v, w); } return V::Bool(e == (op == EQ)); } break;
         case K_RANGE: if (op == EQ || op == NE) { auto x = a.as<RangeObj>(), y = b.as<RangeObj>(); bool e = x->n == y->n && (!x->n || (x->a == y->a && (x->n == 1 || x->s == y->s))); if (x->big() || y->big()) e = eq(r_len(x), r_len(y)) && (!x->n || (eq(r_start(x), r_start(y)) && (x->n == 1 || eq(r_step(x), r_step(y))))); return V::Bool(e == (op == EQ)); } break;
-        case K_BOUND: if (op == EQ || op == NE) return V::Bool((is_same(a.as<BoundObj>()->self, b.as<BoundObj>()->self) && eq(a.as<BoundObj>()->fn, b.as<BoundObj>()->fn)) == (op == EQ)); break;
+        case K_BOUND: if (op == EQ || op == NE) return V::Bool((is_same(a.as<BoundObj>()->self, b.as<BoundObj>()->self) && same_fn(a.as<BoundObj>()->fn, b.as<BoundObj>()->fn)) == (op == EQ)); break;
         default: break;
     }
     if ((ka == K_SET || ka == K_VIEW) && (kb == K_SET || kb == K_VIEW) && !(ka == K_VIEW && a.as<ViewObj>()->what == 1) && !(kb == K_VIEW && b.as<ViewObj>()->what == 1)) {
@@ -400,20 +402,20 @@ std::string repr(const V& v) {
         case K_SET: { auto o = v.as<SetObj>(); if (!o->used) return o->frozen ? "frozenset()" : "set()"; std::string s; EACH_ENTRY(e, o) { if (!s.empty()) s += ", "; s += repr(e.k); } return o->frozen ? "frozenset({" + s + "})" : "{" + s + "}"; }
         case K_RANGE: { auto r = v.as<RangeObj>(); V st = r_step(r); return "range(" + repr(r_start(r)) + ", " + repr(r_stop(r)) + (st.t == INT && st.i == 1 ? "" : ", " + repr(st)) + ")"; }
         case K_SLICE: { auto s = v.as<SliceObj>(); return "slice(" + repr(s->a) + ", " + repr(s->b) + ", " + repr(s->s) + ")"; }
-        case K_FUNC: { V q; static int id = intern("__qualname__"); V* p = v.as<FuncObj>()->attrs.get(id); return "<function " + (p ? to_str(*p) : std::string(v.as<FuncObj>()->fi->qual)) + " at " + addr(v) + ">"; }
-        case K_NATIVE: return std::string("<built-in function ") + v.as<NativeObj>()->name + ">";
+        case K_FUNC: { V q; if (v.as<FuncObj>()->nobind) return "<built-in function " + std::string(v.as<FuncObj>()->fi->name) + ">"; static int id = intern("__qualname__"); V* p = v.as<FuncObj>()->attrs.get(id); return "<function " + (p ? to_str(*p) : std::string(v.as<FuncObj>()->fi->qual)) + " at " + addr(v) + ">"; }
+        case K_NATIVE: if (int d = descriptor(v.as<NativeObj>())) return std::string(d == 2 ? "<slot wrapper '" : "<method '") + v.as<NativeObj>()->name + "' of '" + static_cast<ClassObj*>(v.as<NativeObj>()->owner)->name + "' objects>"; return std::string("<built-in function ") + v.as<NativeObj>()->name + ">";
         case K_MEM: return (v.as<MemObj>()->open ? "<memory at " : "<released memory at ") + addr(v) + ">";
-        case K_BOUND: { auto b = v.as<BoundObj>(); if (b->fn.is(K_NATIVE)) return "<built-in method " + std::string(b->fn.as<NativeObj>()->name) + " of " + tname(b->self) + " object at " + addr(b->self) + ">"; static int id = intern("__qualname__"); V q; return "<bound method " + (try_getattr(b->fn, id, q) ? to_str(q) : std::string("?")) + " of " + repr(b->self) + ">"; }
+        case K_BOUND: { auto b = v.as<BoundObj>(); if (slot_method(v)) return "<method-wrapper '" + std::string(b->fn.as<NativeObj>()->name) + "' of " + tname(b->self) + " object at " + addr(b->self) + ">"; if (b->fn.is(K_NATIVE)) return "<built-in method " + std::string(b->fn.as<NativeObj>()->name) + " of " + tname(b->self) + " object at " + addr(b->self) + ">"; static int id = intern("__qualname__"); V q; return "<bound method " + (try_getattr(b->fn, id, q) ? to_str(q) : std::string("?")) + " of " + repr(b->self) + ">"; }
         case K_SUPER: { auto s = v.as<SuperObj>(); std::string n = s->self.is(K_CLASS) ? s->self.as<ClassObj>()->name : tname(s->self); return "<super: <class '" + s->cls.as<ClassObj>()->name + "'>, " + (s->self.none() ? "NULL>" : "<" + n + " object>>"); }
-        case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); auto c = v.as<ClassObj>(); return "<class '" + ((c->builtin && !c->module.set()) || (c->module.is(K_STR) && to_str(c->module) == "builtins") ? "" : (c->module.set() ? to_str(c->module) : std::string("__main__")) + ".") + (c->qual.empty() ? c->name : c->qual) + "'>"; }
+        case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); auto c = v.as<ClassObj>(); return "<class '" + ((c->builtin && !c->module.set()) || (c->module.is(K_STR) && to_str(c->module) == "builtins") ? "" : (c->module.set() ? to_str(c->module) : main_name) + ".") + (c->qual.empty() ? c->name : c->qual) + "'>"; }
         case K_NOTIMPL: return "NotImplemented"; case K_ELLIPSIS: return "Ellipsis"; case K_MODULE: { static int fi = intern("__file__"); V f; std::string s = "<module '" + v.as<ModuleObj>()->name + "'"; if (try_getattr(v, fi, f) && f.is(K_STR)) return s + " from " + repr(f) + ">"; const auto& n = v.as<ModuleObj>()->name; return s + (n == "sys" || n == "math" || n == "builtins" || n == "time" ? " (built-in)>" : ">"); }
         case K_VIEW: { static const char* N[] = {"dict_keys([", "dict_values([", "dict_items(["}; return g.again ? "..." : N[v.as<ViewObj>()->what] + join_repr(to_vec(v)) + "])"; }
         case K_INST: {
             V r; if (user_dunder(v, "__repr__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__repr__ returned non-string (type " + tname(r) + ")"); return S(uw(r)); }
             auto c = v.as<InstObj>()->c(); const V& p = v.as<InstObj>()->payload;
             if (c->is_exc) return c->name + "(" + join_repr(T(p)) + ")";
-            if (p.is(K_DEQUE)) return deque_repr(p, c->name, g.again); if (p.set()) return p.is(K_SET) ? c->name + "(" + (p.as<SetObj>()->used ? repr(copy_set(p, false)) : "") + ")" : repr(p);
-            return "<" + (c->module.set() ? to_str(c->module) : std::string("__main__")) + "." + (c->qual.empty() ? c->name : c->qual) + " object at " + addr(v) + ">";
+            if (p.is(K_DEQUE)) return deque_repr(p, c->name, g.again); if (p.is(K_BYTES) && p.as<BytesObj>()->mut) return c->name + repr(p).substr(9); if (p.set()) return p.is(K_SET) ? c->name + "(" + (p.as<SetObj>()->used ? repr(copy_set(p, false)) : "") + ")" : repr(p);
+            return "<" + (c->module.set() ? to_str(c->module) : main_name) + "." + (c->qual.empty() ? c->name : c->qual) + " object at " + addr(v) + ">";
         }
         case K_ITER: { if (std::string s = v.as<IterObj>()->show(); !s.empty()) return s; static int id = intern("__qualname__"); V q; if (v.o->kind == K_ITER && try_getattr(v, id, q) && q.is(K_STR)) return "<" + tname(v) + " object " + to_str(q) + " at " + addr(v) + ">"; return "<" + tname(v) + " object at " + addr(v) + ">"; }
         default: return "<" + tname(v) + " object at " + addr(v) + ">";
@@ -434,8 +436,8 @@ std::string to_str(const V& v) {
     if (v.is(K_STR)) return S(v);
     if (v.is(K_INST)) {
         V r; if (user_dunder(v, "__str__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__str__ returned non-string (type " + tname(r) + ")"); return S(uw(r)); }
-        auto o = v.as<InstObj>(); if (o->c()->is_exc) return exc_str(v); if (o->payload.is(K_STR) || o->payload.is(K_BYTES)) return to_str(o->payload);      // these have their own __str__
-        static int rid = intern("__repr__"); if (o->payload.set() && !class_lookup(v, rid)) return o->payload.is(K_SET) || o->payload.is(K_DEQUE) ? repr(v) : to_str(o->payload);
+        auto o = v.as<InstObj>(); if (o->c()->is_exc) return exc_str(v); if (o->payload.is(K_STR) || (o->payload.is(K_BYTES) && !o->payload.as<BytesObj>()->mut)) return to_str(o->payload);      // these have their own __str__
+        static int rid = intern("__repr__"); if (o->payload.set() && !class_lookup(v, rid)) return o->payload.is(K_SET) || o->payload.is(K_DEQUE) || (o->payload.is(K_BYTES) && o->payload.as<BytesObj>()->mut) ? repr(v) : to_str(o->payload);
     }
     return repr(v);
 }

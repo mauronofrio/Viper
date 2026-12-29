@@ -355,3 +355,31 @@ def escape(s):
 def purge():
     _cache.clear()
     _plain.clear()
+
+
+class Scanner:
+    """Splits a string in tokens: the first phrase of the lexicon that matches says what to do with the text."""
+
+    def __init__(self, lexicon, flags=0):
+        self.lexicon = lexicon
+        self._phrases = [(compile(p, flags), action) for p, action in lexicon]
+
+    def scan(self, string):
+        out, i = [], 0
+        while True:
+            for p, action in self._phrases:
+                m = p.match(string, i)
+                if m is not None:
+                    break
+            else:
+                break
+            j = m.end()
+            if i == j:
+                break
+            if callable(action):
+                self.match = m
+                action = action(self, m.group())
+            if action is not None:
+                out.append(action)
+            i = j
+        return out, string[i:]

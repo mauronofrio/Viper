@@ -23,10 +23,10 @@ class EndOfBlock(Exception): pass
 def isclass(object): return isinstance(object, type)
 def ismodule(object): return isinstance(object, _Module)
 def isfunction(object): return isinstance(object, _Function)
-def ismethod(object): return isinstance(object, _Method) and isinstance(object.__func__, _Function)
-def isbuiltin(object): return isroutine(object) and not isfunction(object) and not ismethod(object)
-def isroutine(object): return isinstance(object, (_Function, types.BuiltinFunctionType, _Method))
-def ismethoddescriptor(object): return False
+def ismethod(object): return isinstance(object, _Method)
+def isbuiltin(object): return isinstance(object, types.BuiltinFunctionType)
+def isroutine(object): return isinstance(object, (_Function, types.BuiltinFunctionType, _Method, types.MethodDescriptorType, types.WrapperDescriptorType, types.MethodWrapperType))
+def ismethoddescriptor(object): return isinstance(object, (types.MethodDescriptorType, types.WrapperDescriptorType))
 def isgenerator(object): return isinstance(object, types.GeneratorType)
 def iscoroutine(object): return isinstance(object, types.CoroutineType)
 def isawaitable(object): return iscoroutine(object) or _viper.is_awaitable(object) or hasattr(type(object), "__await__")
@@ -45,7 +45,7 @@ def isframe(object): return isinstance(object, types.FrameType)
 def iscode(object): return isinstance(object, types.CodeType)
 def isgetsetdescriptor(object): return False
 def ismemberdescriptor(object): return False
-def ismethodwrapper(object): return False
+def ismethodwrapper(object): return isinstance(object, types.MethodWrapperType)
 
 
 CO_OPTIMIZED, CO_NEWLOCALS, CO_VARARGS, CO_VARKEYWORDS, CO_NESTED, CO_GENERATOR = 1, 2, 4, 8, 16, 32
@@ -602,3 +602,134 @@ def getfullargspec(func):
             if p.default is not _empty:
                 kod[p.name] = p.default
     return FullArgSpec(args, var, kw, tuple(defaults) or None, ko, kod or None, ann)
+
+
+def getasyncgenstate(agen):
+    if agen.ag_running:
+        return AGEN_RUNNING
+    if agen.ag_frame is None:
+        return AGEN_CLOSED
+    return AGEN_SUSPENDED if agen.ag_suspended else AGEN_CREATED
+
+
+class BufferFlags(enum.IntFlag):
+    SIMPLE = 0
+    WRITABLE = 1
+    FORMAT = 4
+    ND = 8
+    STRIDES = 24
+    C_CONTIGUOUS = 56
+    F_CONTIGUOUS = 88
+    ANY_CONTIGUOUS = 152
+    INDIRECT = 280
+    CONTIG = 9
+    CONTIG_RO = 8
+    STRIDED = 25
+    STRIDED_RO = 24
+    RECORDS = 29
+    RECORDS_RO = 28
+    FULL = 285
+    FULL_RO = 284
+    READ = 256
+    WRITE = 512
+
+
+Arguments = _nt("Arguments", "args, varargs, varkw")
+ArgInfo = _nt("ArgInfo", "args varargs keywords locals")
+Attribute = _nt("Attribute", "name kind defining_class object")
+
+
+def getargs(co):
+    if not iscode(co):
+        raise TypeError(f"{co!r} is not a code object")
+    names, n = list(co.co_varnames), co.co_argcount + co.co_kwonlyargcount
+    rest = names[n:]
+    varargs = rest.pop(0) if co.co_flags & CO_VARARGS else None
+    return Arguments(names[:n], varargs, rest[0] if co.co_flags & CO_VARKEYWORDS else None)
+
+
+def formatargvalues(args, varargs, varkw, locals, formatarg=str, formatvarargs=lambda name: "*" + name, formatvarkw=lambda name: "**" + name, formatvalue=lambda value: "=" + repr(value)):
+    out = [formatarg(a) + formatvalue(locals[a]) for a in args]
+    if varargs:
+        out.append(formatvarargs(varargs) + formatvalue(locals[varargs]))
+    if varkw:
+        out.append(formatvarkw(varkw) + formatvalue(locals[varkw]))
+    return "(" + ", ".join(out) + ")"
+
+
+def formatannotationrelativeto(object):
+    module = getattr(object, "__module__", None)
+    return lambda annotation: formatannotation(annotation, module)
+
+
+def getabsfile(object, _filename=None):
+    import os
+    return os.path.normcase(os.path.abspath(_filename or getsourcefile(object) or getfile(object)))
+
+
+def walktree(classes, children, parent):
+    out = []
+    classes.sort(key=lambda c: (c.__module__, c.__name__))
+    for c in classes:
+        out.append((c, c.__bases__))
+        if c in children:
+            out.append(walktree(children[c], children, c))
+    return out
+
+
+def getclasstree(classes, unique=False):
+    """Nested lists: after each class, the list of those derived from it."""
+    children, roots = {}, []
+    for c in classes:
+        for parent in c.__bases__:
+            below = children.setdefault(parent, [])
+            if c not in below:
+                below.append(c)
+            if unique and parent in classes:
+                break
+        if not c.__bases__ and c not in roots:
+            roots.append(c)
+    return walktree(roots + [p for p in children if p not in classes], children, None)
+
+
+def classify_class_attrs(cls):
+    """What each name of dir(cls) is, and the class that defines it."""
+    meta = tuple(c for c in type(cls).__mro__ if c not in (type, object))
+    homes = (cls,) + cls.__mro__
+    names = dir(cls) + [k for c in cls.__mro__ for k, v in c.__dict__.items() if isinstance(v, types.DynamicClassAttribute) and v.fget is not None]
+    out, done = [], set()
+    for name in names:
+        home = got = entry = None
+        if name not in done:
+            try:
+                if name != "__dict__":
+                    got = getattr(cls, name)
+            except Exception:
+                pass
+            else:
+                home = getattr(got, "__objclass__", None) if name != "__dict__" else None
+                if home not in homes:
+                    home = None
+                    for c in homes:
+                        if name != "__dict__" and getattr(c, name, None) is got:
+                            home = c
+        for c in homes + meta:
+            if name in c.__dict__:
+                entry = c.__dict__[name]
+                if home not in meta:
+                    home = c
+                break
+        if home is None:
+            continue
+        obj = got if got is not None else entry
+        if isinstance(entry, staticmethod) or isinstance(entry, types.BuiltinMethodType) and name == "__new__":
+            kind, obj = "static method", entry
+        elif isinstance(entry, classmethod) or name in ("__init_subclass__", "__subclasshook__") and home is object:
+            kind, obj = "class method", entry
+        elif isinstance(entry, property):
+            kind, obj = "property", entry
+        else:
+            kind = "method" if isroutine(obj) else "data"
+        out.append(Attribute(name, kind, home, obj))
+        done.add(name)
+    return out

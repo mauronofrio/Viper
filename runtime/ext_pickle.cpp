@@ -77,7 +77,7 @@ struct Writer {
         result(v, tool("reduce", {v, V::Int(proto)}));
     }
     V table_entry(const V& v) {
-        V t = type_of(v); if (table.set()) return tool("entry", {table, t}); static V* all = new V(getattr(*tools, intern("table"))); V* p = all->as<DictObj>()->live ? all->as<DictObj>()->get(t) : nullptr; return p ? *p : V();
+        V t = type_of(v); if (table.set()) { V f = tool("entry", {table, t}); return f.none() ? V() : f; } static V* all = new V(getattr(*tools, intern("table"))); V* p = all->as<DictObj>()->live ? all->as<DictObj>()->get(t) : nullptr; return p ? *p : V();
     }
     bool easy_class(ClassObj* c) { auto p = easy.find(c); if (p != easy.end()) return p->second; auto& n = N(); return easy[c] = simple_class(c) && !defines_any(c, {n.reduce_ex, n.reduce, n.getstate, n.args, n.args_ex, n.getattribute, n.getattr_, n.cls, n.dict, n.slots}); }
     void instance(const V& v) {                    // what copyreg.__newobj__ and the attributes make

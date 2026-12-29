@@ -180,6 +180,11 @@ def print_tb(tb, limit=None, file=None): print("".join(format_tb(tb, limit)), en
 def clear_frames(tb): pass
 
 
+def print_list(extracted_list, file=None):
+    for item in StackSummary.from_list(extracted_list).format():
+        print(item, file=file or sys.stderr, end="")
+
+
 # The calls in progress are not recorded: only those an exception has gone through.
 def walk_stack(f):
     if f is None:

@@ -3,58 +3,7 @@ import _net
 import sys as _sys
 import errno as _errno
 
-AF_UNSPEC, AF_INET, AF_INET6 = _net.AF_UNSPEC, _net.AF_INET, _net.AF_INET6
-SOCK_STREAM, SOCK_DGRAM, SOCK_RAW = _net.SOCK_STREAM, _net.SOCK_DGRAM, _net.SOCK_RAW
-IPPROTO_TCP = _net.IPPROTO_TCP
-IPPROTO_UDP = _net.IPPROTO_UDP
-IPPROTO_IP = _net.IPPROTO_IP
-IPPROTO_IPV6 = _net.IPPROTO_IPV6
-IPPROTO_ICMP = _net.IPPROTO_ICMP
-TCP_NODELAY = _net.TCP_NODELAY
-SOL_SOCKET = _net.SOL_SOCKET
-SO_REUSEADDR = _net.SO_REUSEADDR
-SO_KEEPALIVE = _net.SO_KEEPALIVE
-SO_BROADCAST = _net.SO_BROADCAST
-SO_ERROR = _net.SO_ERROR
-SO_RCVBUF = _net.SO_RCVBUF
-SO_SNDBUF = _net.SO_SNDBUF
-SO_LINGER = _net.SO_LINGER
-SO_TYPE = _net.SO_TYPE
-SO_RCVTIMEO = _net.SO_RCVTIMEO
-SO_SNDTIMEO = _net.SO_SNDTIMEO
-MSG_PEEK = _net.MSG_PEEK
-MSG_OOB = _net.MSG_OOB
-MSG_WAITALL = _net.MSG_WAITALL
-AI_PASSIVE = _net.AI_PASSIVE
-AI_CANONNAME = _net.AI_CANONNAME
-AI_NUMERICHOST = _net.AI_NUMERICHOST
-AI_NUMERICSERV = _net.AI_NUMERICSERV
-AI_ADDRCONFIG = _net.AI_ADDRCONFIG
-NI_NUMERICHOST = _net.NI_NUMERICHOST
-NI_NUMERICSERV = _net.NI_NUMERICSERV
-EAI_AGAIN = _net.EAI_AGAIN
-EAI_FAIL = _net.EAI_FAIL
-EAI_FAMILY = _net.EAI_FAMILY
-EAI_NONAME = _net.EAI_NONAME
-EAI_SERVICE = _net.EAI_SERVICE
-EAI_SOCKTYPE = _net.EAI_SOCKTYPE
-EAI_MEMORY = _net.EAI_MEMORY
-EAI_BADFLAGS = _net.EAI_BADFLAGS
-IPV6_V6ONLY = _net.IPV6_V6ONLY
-IP_TTL = _net.IP_TTL
-IP_ADD_MEMBERSHIP = _net.IP_ADD_MEMBERSHIP
-IP_MULTICAST_TTL = _net.IP_MULTICAST_TTL
-INADDR_ANY = _net.INADDR_ANY
-INADDR_LOOPBACK = _net.INADDR_LOOPBACK
-SOMAXCONN = _net.SOMAXCONN
-SHUT_RD, SHUT_WR, SHUT_RDWR = 0, 1, 2
-if _sys.platform == "win32":
-    SO_EXCLUSIVEADDRUSE = _net.SO_EXCLUSIVEADDRUSE
-if _sys.platform != "win32":
-    SO_REUSEPORT = _net.SO_REUSEPORT
-TCP_KEEPIDLE = _net.TCP_KEEPIDLE
-TCP_KEEPINTVL = _net.TCP_KEEPINTVL
-TCP_KEEPCNT = _net.TCP_KEEPCNT
+_host_constants_ = None          # the compiler puts here the constants of the _socket it runs with: they belong to the system
 has_ipv6 = True
 error, timeout = OSError, TimeoutError
 _WIN = _sys.platform == "win32"
@@ -114,7 +63,7 @@ class socket:
             if family == -1:
                 family = AF_INET6 if len(_net.getsockname(fileno)) == 4 else AF_INET
             if type == -1:
-                type = _net.getsockopt(fileno, _net.SOL_SOCKET, _net.SO_TYPE, 0)
+                type = _net.getsockopt(fileno, SOL_SOCKET, SO_TYPE, 0)
             proto = 0 if proto == -1 else proto
         else:
             family = AF_INET if family == -1 else family
@@ -289,7 +238,7 @@ def gethostbyname(host):
 
 def gethostbyname_ex(host):
     _no_nul(host, "gethostbyname_ex")
-    r = getaddrinfo(host, None, AF_INET, SOCK_STREAM, 0, _net.AI_CANONNAME)
+    r = getaddrinfo(host, None, AF_INET, SOCK_STREAM, 0, AI_CANONNAME)
     return r[0][3] or host, [], [x[4][0] for x in r]
 
 
@@ -316,6 +265,45 @@ def getservbyname(name, proto=None):
         return getaddrinfo(None, name, AF_INET, SOCK_DGRAM if proto == "udp" else SOCK_STREAM)[0][4][1]
     except gaierror:
         raise OSError("service/proto not found") from None
+
+
+def getservbyport(*args):
+    if not 1 <= len(args) <= 2:
+        raise TypeError(f"getservbyport() takes at {'most 2 arguments' if args else 'least 1 argument'} ({len(args)} given)")
+    port, proto = _index(args[0]), args[1] if len(args) == 2 else None
+    if not 0 <= port <= 65535:
+        raise OverflowError("getservbyport: port must be 0-65535.")
+    r = _net.servbyport(port, None if proto is None else _name(proto))
+    if r is None:
+        raise OSError("port/proto not found")
+    return r
+
+
+def _index(n):
+    if not hasattr(type(n), "__index__"):
+        raise TypeError(f"'{type(n).__name__}' object cannot be interpreted as an integer")
+    return n.__index__()
+
+
+def if_nameindex(): return _net.interfaces()
+
+
+def if_nametoindex(name, /):
+    r = _net.name_index(_name(_fsdecode(name)))
+    if not r:
+        raise OSError("no interface with this name")
+    return r
+
+
+def _fsdecode(s): return s.decode() if isinstance(s, bytes) else s
+
+
+def if_indextoname(index, /):
+    r = _net.index_name(_index(index))
+    if type(r) is int:
+        import os
+        raise OSError(r, os.strerror(r) if r else "Error")
+    return r
 
 
 def getprotobyname(name):

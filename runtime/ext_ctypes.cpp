@@ -327,7 +327,7 @@ V mod_ctypes_rt() {
     def(m, "wide_text", FN { size_t n = (size_t)integer(a[1]); std::string b = peek((const char*)mask(a[0]), n * sizeof(wchar_t)); return str(narrow((const wchar_t*)b.data(), n)); });
     def(m, "wide", FN { return wide_bytes(data(a[0])); });
     def(m, "view", FN {                                // the live bytearray, offset and length behind a buffer, or None if it is read-only
-        const V& b = a[0]; if (b.is(K_MEM)) { auto v = b.as<MemObj>(); if (v->ro || v->step != v->size1 || !v->open || !v->base.is(K_BYTES) || !v->base.as<BytesObj>()->mut) return V::Nil(); return tuple({v->base, V::Int(v->off), V::Int(v->n * v->size1)}); }
+        const V& b = a[0]; if (b.is(K_MEM)) { auto v = b.as<MemObj>(); if (v->raw && !v->ro && v->open && v->flat && (v->step == v->size1 || v->n <= 1)) return tuple({V::Nil(), V::Int((int64_t)(intptr_t)(v->raw + v->off)), V::Int(v->n * v->size1)}); if (v->ro || v->step != v->size1 || !v->open || !v->base.is(K_BYTES) || !v->base.as<BytesObj>()->mut) return V::Nil(); return tuple({v->base, V::Int(v->off), V::Int(v->n * v->size1)}); }
         const V& u = unwrapped(b); if (!u.is(K_BYTES) || !u.as<BytesObj>()->mut) return V::Nil(); return tuple({u, V::Int(0), V::Int((int64_t)u.as<BytesObj>()->s.size())}); });
     def(m, "errno", FN { int o = saved_errno; if (a.n) saved_errno = (int)integer(a[0]); return V::Int(o); });
 #ifdef _WIN32

@@ -19,7 +19,10 @@ def _getfullpathname(path):
 
 
 _LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, _LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x100, 0x1000
-def __getattr__(name): return getattr(os, name)
+def __getattr__(name):
+    if "os" not in globals():                         # asked by ntpath while `os` is still loading
+        raise AttributeError(f"module 'nt' has no attribute {name!r}")
+    return getattr(os, name)
 
 
 import os       # last: it loads ntpath, which wants the functions above

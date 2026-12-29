@@ -6,6 +6,7 @@ from _viper import iter_reduce, set_reduce
 
 _BUILTIN = {range: lambda o: (range, (o.start, o.stop, o.step)), slice: lambda o: (slice, (o.start, o.stop, o.step)),
             bytearray: lambda o: (bytearray, (bytes(o),))}
+_DESCRIPTORS = type(str.upper), type(int.__add__)
 
 
 def _newargs(o):
@@ -47,6 +48,8 @@ def _state(o):
 
 def reduce(o, proto, plain):
     """plain: an instance of a class, or a value of a builtin type that the runtime knows how to rebuild."""
+    if type(o) in _DESCRIPTORS:
+        return getattr, (o.__objclass__, o.__name__)
     t = type(o)
     if t in _BUILTIN:
         return _BUILTIN[t](o)
