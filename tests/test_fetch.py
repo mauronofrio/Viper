@@ -146,13 +146,13 @@ class Gaps(Base):
         wheel(self.dir / "wheels", "vipertest_gap", "1.0", {f"vipertest_gap/{k}.py": v for k, v in files.items()})
 
     def test_module_that_cannot_be_translated_matters_only_if_used(self):
-        self.package(__init__="import _tkinter, _overlapped\nkept = _tkinter.TclError\nfrom _tkinter import create\n"
-                              "def ok(): return 'fine'\ndef bad(): return _overlapped.ConnectEx()\ndef worse(): return create()\n")
+        self.package(__init__="import _tkinter, _symtable\nkept = _tkinter.TclError\nfrom _tkinter import create\n"
+                              "def ok(): return 'fine'\ndef bad(): return _symtable.symtable()\ndef worse(): return create()\n")
         r = self.viper("import vipertest_gap as g\nprint(g.ok())\nfor f in (g.bad, g.worse):\n    try: f()\n"
                        "    except ImportError as e: print(e)\n", "--fetch")
-        self.assertEqual(r.stdout, "fine\n'_overlapped.ConnectEx' is needed here, but Viper cannot translate that module\n"
+        self.assertEqual(r.stdout, "fine\n'_symtable.symtable' is needed here, but Viper cannot translate that module\n"
                                    "'_tkinter.create' is needed here, but Viper cannot translate that module\n", r.stderr)
-        self.assertIn("_overlapped", r.stderr)
+        self.assertIn("_symtable", r.stderr)
 
     def test_missing_compression_modules_fail_at_import(self):
         """Without the libraries on this machine: tarfile, zipfile and shutil look for them in a try, and do without."""
