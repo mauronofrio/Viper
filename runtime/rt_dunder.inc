@@ -21,7 +21,7 @@ template <bool rev> static V slot_pow(const Args& a) {
     const V& z = uw(a[2]); if (int_like(x) && !int_like(z)) return NotImplemented; static V p = bi("pow"); return rev ? callv(p, y, x, z) : callv(p, x, y, z);
 }
 template <int c> static V slot_cmp(const Args& a) {
-    slot_args(a, 1); const V &x = uw(a[0]), &y = uw(a[1]); if (!operand_ok(x, y) || (x.is(K_BYTES) && !x.as<BytesObj>()->mut && (a[1].is(K_MEM) || y.as<BytesObj>()->mut)) || (c > 1 && (x.is(K_DICT) || x.is(K_RANGE) || x.is(K_CPLX)))) return NotImplemented;
+    slot_args(a, 1); if (a[0].none()) return c < 2 && a[1].none() ? V::Bool(c == 0) : NotImplemented; const V &x = uw(a[0]), &y = uw(a[1]); if (!operand_ok(x, y) || (x.is(K_BYTES) && !x.as<BytesObj>()->mut && (a[1].is(K_MEM) || y.as<BytesObj>()->mut)) || (c > 1 && (x.is(K_DICT) || x.is(K_RANGE) || x.is(K_CPLX)))) return NotImplemented;
     return V::Bool(c == 0 ? eq(x, y) : c == 1 ? !eq(x, y) : c == 2 ? lt(x, y) : c == 3 ? le(x, y) : c == 4 ? lt(y, x) : le(y, x));
 }
 static std::unordered_map<std::string, std::vector<int>>& builtin_names() {

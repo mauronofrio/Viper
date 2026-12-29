@@ -147,6 +147,7 @@ struct TbSaved { bool on, skip; std::vector<TbEntry> t; TbSaved() : on(tb_on), s
 V Args::kwget(const char* name) const { if (!kw) return V(); int id = intern(name); for (auto& p : kw->v) if (p.first == id) return p.second; return V(); }
 V Args::opt(int i, const char* name) const { return i < n ? a[i] : kwget(name); }
 void Args::missing(int i) const { raise(E_TypeError, "expected at least " + std::to_string(i + 1) + " argument" + (i ? "s" : "") + ", got " + std::to_string(n)); }
+void Args::take(int lo, int hi, const char* f) const { if (__builtin_expect(n < lo || n > hi, 0)) raise(E_TypeError, std::string(f) + " expected " + (lo == hi ? "" : n < lo ? "at least " : "at most ") + std::to_string(n < lo ? lo : hi) + ((n < lo ? lo : hi) == 1 ? " argument" : " arguments") + ", got " + std::to_string(n)); }
 void Args::bad_count(int lo, int hi, const char* f) const {
     std::string s = std::string(f) + "() "; int d = 0;
     if (lo == hi) s += lo == 0 ? "takes no arguments" : "takes exactly " + std::to_string(lo - d) + " argument" + (lo == 1 ? "" : "s"); else s += n < lo ? "expected at least " + std::to_string(lo) + " argument" + (lo == 1 ? "" : "s") + "," : "expected at most " + std::to_string(hi) + " argument" + (hi == 1 ? "" : "s") + ",";
@@ -281,9 +282,20 @@ static const V* errno_class(int code) {                              // OSError(
 #endif
     auto hit = M.find(code); return hit == M.end() ? nullptr : hit->second;
 }
+static void name_ok(const V& v) {                       // a class name: it must have a form in UTF-8 and no NUL
+    static int en = intern("encode"); callm(uw(v), en); if (S(uw(v)).find('\0') != std::string::npos) raise(E_ValueError, "type name must not contain null characters");
+}
+static void type_args(const Args& a) {                  // type.__new__(name, bases, namespace)
+    if (!uw(a[0]).is(K_STR)) raise(E_TypeError, "type.__new__() argument 1 must be str, not " + (a[0].none() ? "None" : tname(a[0]))); if (!uw(a[1]).is(K_TUPLE)) raise(E_TypeError, "type.__new__() argument 2 must be tuple, not " + (a[1].none() ? "None" : tname(a[1])));
+    if (!uw(a[2]).is(K_DICT)) raise(E_TypeError, "type.__new__() argument 3 must be dict, not " + (a[2].none() ? "None" : tname(a[2]))); static int en = intern("__mro_entries__"); V f;
+    for (auto& b : T(uw(a[1]))) if (!b.is(K_CLASS)) raise(E_TypeError, try_getattr(b, en, f) ? "type() doesn't support MRO entry resolution; use types.new_class()" : "metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases");
+    name_ok(a[0]); if (V* d = uw(a[2]).as<DictObj>()->get(str("__doc__")); d && uw(*d).is(K_STR)) { static int enc = intern("encode"); callm(uw(*d), enc); }
+}
+static V module_of(int line);
+static V caller_name() { static int nm = intern("__name__"); V m = module_of(cur_line), n; if (m.is(K_MODULE) && try_getattr(m, nm, n)) return n; return str("__main__"); }       // __name__ where the running code is
 static V instantiate(ClassObj* c, const Args& a) {
-    if (!c->builtin && a.n == 3 && a[0].is(K_STR) && c->subof(C_type)) {   // Meta(name, bases, namespace)
-        AttrMap ns; const V& d = uw(a[2]); if (!d.is(K_DICT)) raise(E_TypeError, "type.__new__() argument 3 must be dict, not " + tname(a[2])); ns.set_dict(a[2]);
+    if (!c->builtin && a.n == 3 && c->subof(C_type)) {   // Meta(name, bases, namespace)
+        type_args(a); AttrMap ns; ns.set_dict(a[2]);
         KW kw; if (a.kw) kw = *a.kw; kw.v.emplace_back(intern("metaclass"), V(c)); return make_class(name_str(intern(S(a[0]))).c_str(), to_vec(a[1]), ns, nullptr, kw);
     }
     if (c->builtin && !c->ctor && !c->is_exc && no_base(c)) { static const std::unordered_set<std::string> N = {"dict_keys", "dict_values", "dict_items", "builtin_function_or_method", "method_descriptor", "wrapper_descriptor", "method-wrapper", "generator", "coroutine", "async_generator", "frame"}; if (N.count(c->name)) raise(E_TypeError, "cannot create '" + c->name + "' instances"); }
@@ -626,7 +638,7 @@ static void raw_setattr(const V& o, int id, const V& v) {
         if (__builtin_expect(i->c()->slotted, 0) && !settable(i->c(), id)) no_slot(o, id);
         i->attrs.put(id, v); return;
     }
-    if (o.is(K_CLASS) && !o.as<ClassObj>()->builtin) { static int nm = intern("__name__"); static int qn = intern("__qualname__"), md = intern("__module__"); auto c = o.as<ClassObj>(); if (id == nm || id == qn) { if (!uw(v).is(K_STR)) raise(E_TypeError, "can only assign string to " + c->name + "." + name_str(id) + ", not '" + tname(v) + "'"); if (id == nm && c->qual.empty()) c->qual = c->name; (id == nm ? c->name : c->qual) = to_str(v); return; } if (id == md) c->module = v; static int bs = intern("__bases__"); if (id == bs) return set_bases(o.as<ClassObj>(), v); o.as<ClassObj>()->attrs.put(id, v); class_changed(o.as<ClassObj>(), id); return; }
+    if (o.is(K_CLASS) && !o.as<ClassObj>()->builtin) { static int nm = intern("__name__"); static int qn = intern("__qualname__"), md = intern("__module__"); auto c = o.as<ClassObj>(); if (id == nm || id == qn) { if (!uw(v).is(K_STR)) raise(E_TypeError, "can only assign string to " + c->name + "." + name_str(id) + ", not '" + tname(v) + "'"); if (id == nm && c->qual.empty()) c->qual = c->name; if (id == nm) name_ok(v); (id == nm ? c->name : c->qual) = to_str(v); return; } static const std::unordered_set<int> FIXED = {intern("__dict__"), intern("__mro__")}, PLAIN = {intern("__base__"), intern("__flags__"), intern("__weakrefoffset__"), intern("__basicsize__"), intern("__itemsize__"), intern("__dictoffset__")}; if (FIXED.count(id)) raise(E_AttributeError, "attribute '" + name_str(id) + "' of 'type' objects is not writable"); if (PLAIN.count(id)) raise(E_AttributeError, "readonly attribute"); if (id == md) c->module = v; static int bs = intern("__bases__"); if (id == bs) return set_bases(o.as<ClassObj>(), v); o.as<ClassObj>()->attrs.put(id, v); class_changed(o.as<ClassObj>(), id); return; }
     if (o.is(K_FUNC)) {
         static int df = intern("__defaults__"), kd = intern("__kwdefaults__"); auto f = o.as<FuncObj>();
         if (id == df) { if (!v.none() && !v.is(K_TUPLE)) raise(E_TypeError, "__defaults__ must be set to a tuple object"); f->defs = v.none() ? std::vector<V>() : T(v); if ((int)f->defs.size() > f->fi->npos) f->defs.erase(f->defs.begin(), f->defs.end() - f->fi->npos); return; }
@@ -673,10 +685,15 @@ void setattr_miss(const V& o, int id, const V& v, Site& s) {
 static void raw_delattr(const V& o, int id);
 void delattr(const V& o, int id) { if (is_gen(o) && (id == intern("__name__") || id == intern("__qualname__"))) raise(E_TypeError, name_str(id) + " must be set to a string object"); static int did = intern("__delattr__"); if (has_class(o)) if (const V* f = class_lookup(o, did)) { call_unbound(*f, o, name_val(id)); return; } raw_delattr(o, id); }
 static void raw_delattr(const V& o, int id) {
+    if (static int di = intern("__dict__"); id == di && o.is(K_INST) && !o.as<InstObj>()->c()->slotted) { V d(new DictObj); o.as<InstObj>()->attrs = AttrMap(); o.as<InstObj>()->attrs.set_dict(d); return; }
     if (o.is(K_INST)) { const V* p = o.as<InstObj>()->c()->lookup(id); if (p && p->is(K_PROP)) { V f = p->as<PropObj>()->del; if (f.set() && !f.none()) { callv(f, o); return; } raise(E_AttributeError, "property '" + name_str(id) + "' of '" + tname(o) + "' object has no deleter"); }
         if (p && p->is(K_INST)) { static int di = intern("__delete__"), si = intern("__set__"); V d = *p; if (const V* g = class_lookup(d, di)) { call_unbound(*g, d, o); return; } if (class_lookup(d, si)) raise(E_AttributeError, "__delete__"); }
         if (!p && o.as<InstObj>()->c()->is_exc && exc_set(o, id, V())) return; if (o.as<InstObj>()->attrs.erase(id)) return;
         if (o.as<InstObj>()->c()->slotted) { if (!settable(o.as<InstObj>()->c(), id)) no_slot(o, id); raise(E_AttributeError, name_str(id)); } raise(E_AttributeError, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'"); }
+    if (o.is(K_CLASS) && !o.as<ClassObj>()->builtin) {
+        static const std::unordered_set<int> KEPT = {intern("__name__"), intern("__qualname__"), intern("__module__"), intern("__bases__"), intern("__type_params__")}, FIXED = {intern("__dict__"), intern("__mro__")};
+        if (KEPT.count(id)) raise(E_TypeError, "cannot delete '" + name_str(id) + "' attribute of immutable type '" + o.as<ClassObj>()->name + "'"); if (FIXED.count(id)) raise(E_AttributeError, "attribute '" + name_str(id) + "' of 'type' objects is not writable");
+    }
     if (o.is(K_CLASS) && o.as<ClassObj>()->attrs.erase(id)) { class_changed(o.as<ClassObj>(), id); return; }
     if (o.is(K_FUNC) && o.as<FuncObj>()->attrs.erase(id)) return; if ((o.is(K_STATICM) || o.is(K_CLASSM)) && wrap_dict(o).as<DictObj>()->erase(name_val(id))) return;
     if (o.is(K_FILE) && file_attrs(o).erase(id)) return;
@@ -690,12 +707,12 @@ static void raw_delattr(const V& o, int id) {
 // ---------- classes ----------
 static void compute_mro(ClassObj* c) {
     std::vector<std::vector<ClassObj*>> seqs; for (auto& b : c->bases) seqs.push_back(b.as<ClassObj>()->mro);
-    std::vector<ClassObj*> bs; for (auto& b : c->bases) bs.push_back(b.as<ClassObj>()); seqs.push_back(bs); c->mro = {c};
+    std::vector<ClassObj*> bs; for (auto& b : c->bases) bs.push_back(b.as<ClassObj>()); for (size_t i = 0; i < bs.size(); ++i) for (size_t k = 0; k < i; ++k) if (bs[i] == bs[k]) raise(E_TypeError, "duplicate base class " + bs[i]->name); seqs.push_back(bs); c->mro = {c};
     for (;;) {
         bool any = false; ClassObj* cand = nullptr;
         for (auto& s : seqs) { if (s.empty()) continue; any = true; bool ok = true; for (auto& t : seqs) if (std::find(t.begin() + !t.empty(), t.end(), s[0]) != t.end()) ok = false; if (ok) { cand = s[0]; break; } }
         if (!any) return;
-        if (!cand) raise(E_TypeError, "Cannot create a consistent method resolution order (MRO)");
+        if (!cand) { std::vector<ClassObj*> heads; std::string t; for (auto& q : seqs) if (!q.empty() && std::find(heads.begin(), heads.end(), q[0]) == heads.end()) { heads.push_back(q[0]); t += (t.empty() ? " " : ", ") + q[0]->name; } raise(E_TypeError, "Cannot create a consistent method resolution order (MRO) for bases" + t); }
         c->mro.push_back(cand); for (auto& s : seqs) if (!s.empty() && s[0] == cand) s.erase(s.begin());
     }
 }
@@ -733,7 +750,7 @@ static void set_slots(ClassObj* c) {
     if (s) for (auto& x : uw(*s).is(K_STR) ? std::vector<V>{*s} : to_vec(*s)) {
         if (!uw(x).is(K_STR)) raise(E_TypeError, "__slots__ items must be strings, not '" + tname(x) + "'"); std::string n = S(uw(x)); static int isid = intern("isidentifier"); if (!truth(callm(uw(x), isid))) raise(E_TypeError, "__slots__ must be identifiers");
         if (n.compare(0, 2, "__") == 0 && n.compare(n.size() - 2, 2, "__") != 0) { size_t p = c->name.find_first_not_of('_'); if (p != std::string::npos) n = "_" + c->name.substr(p) + n; }
-        int id = intern(n); if (id == di || id == wk) { if (had || (id == di ? dict_ : weak)) raise(E_TypeError, name_str(id) + " slot disallowed: we already got one"); (id == di ? dict_ : weak) = true; if (id == di) open = true; if (id == di) continue; } else c->own_slots = true; if (c->attrs.get(id) && !c->builtin) raise(E_ValueError, "'" + n + "' in __slots__ conflicts with class variable"); c->slots.push_back(id);
+        int id = intern(n); if (id == di || id == wk) { if (had || (id == di ? dict_ : weak)) raise(E_TypeError, name_str(id) + " slot disallowed: we already got one"); (id == di ? dict_ : weak) = true; if (id == di) open = true; if (id == di) continue; } else { c->own_slots = true; for (auto& b : c->bases) if (auto n = b.as<ClassObj>(); n->native == K_TUPLE || n->native == K_BYTES || n->native == K_CLASS || n == C_type || n->subof(C_int)) if (n != C_bytearray) raise(E_TypeError, "nonempty __slots__ not supported for subtype of '" + n->name + "'"); } if (c->attrs.get(id) && !c->builtin) raise(E_ValueError, "'" + n + "' in __slots__ conflicts with class variable"); c->slots.push_back(id);
     }
     c->slotted = !open;
 }
@@ -747,7 +764,7 @@ static V type_new(const std::string& name, std::vector<V> bases, const AttrMap& 
     auto c = new ClassObj; V r(c); c->name = name; if (bases.empty()) bases.push_back(V(C_object)); c->bases = bases; c->meta = meta; c->attrs = ns;
     static int eqi = intern("__eq__"), hi = intern("__hash__"); if (c->attrs.get(eqi) && !c->attrs.get(hi)) c->attrs.put(hi, V::Nil());
     for (auto& b : bases) { if (!b.is(K_CLASS)) raise(E_TypeError, "bases must be types"); auto k = b.as<ClassObj>(); if (k->builtin && no_base(k)) raise(E_TypeError, "type '" + k->name + "' is not an acceptable base type"); c->is_exc |= k->is_exc; c->native_scalar |= k->native_scalar; if (k->native != K_NONOBJ) c->native = k->native; if (!c->meta.set() && k->meta.set()) c->meta = k->meta; }
-    static int md = intern("__module__"), qu = intern("__qualname__"); if (V* m = c->attrs.get(md)) c->module = *m; if (V* q = c->attrs.get(qu)) { c->qual = S(*q); c->attrs.erase(qu); }
+    static int md = intern("__module__"), qu = intern("__qualname__"); if (V* m = c->attrs.get(md)) c->module = *m; else if (V n = caller_name(); !eq(n, str(main_name))) c->module = n; if (V* q = c->attrs.get(qu)) { if (!uw(*q).is(K_STR)) raise(E_TypeError, "type __qualname__ must be a str, not " + tname(*q)); c->qual = S(uw(*q)); c->attrs.erase(qu); }
     compute_mro(c); set_slots(c); one_layout(bases); ++class_ver; if (class_cell) { **class_cell = r; class_cell = nullptr; }
     static int sn = intern("__set_name__"), isc = intern("__init_subclass__"); AttrMap items = c->attrs;
     for (auto& e : items) if (e.v.is(K_INST)) if (const V* f = class_lookup(e.v, sn)) call_unbound(*f, e.v, r, name_val(e.id()));
@@ -765,10 +782,14 @@ void prepare_class(const char* name, const std::vector<V>& bases, AttrMap& ns, c
 }
 V make_class(const char* name, const std::vector<V>& bases0, AttrMap& ns, const Cell* cell, const KW& kw0) {
     static int me = intern("__mro_entries__"), ob = intern("__orig_bases__"); bool orig = false;
-    std::vector<V> bases; for (auto& b : bases0) if (b.is(K_CLASS)) bases.push_back(b); else if (V f; b.t == OBJ && !b.is(K_MODULE) && try_getattr(b, me, f)) { orig = true; for (auto& x : to_vec(callv(f, tuple(bases0)))) bases.push_back(x); } else if (b.is(K_MODULE) && b.as<ModuleObj>()->absent) not_translated(b, ""); else raise(E_TypeError, "bases must be types");
+    std::vector<V> bases; for (auto& b : bases0) if (b.is(K_CLASS)) bases.push_back(b); else if (V f; b.t == OBJ && !b.is(K_MODULE) && try_getattr(b, me, f)) { orig = true; for (auto& x : to_vec(callv(f, tuple(bases0)))) bases.push_back(x); } else if (b.is(K_MODULE) && b.as<ModuleObj>()->absent) not_translated(b, ""); else bases.push_back(b);
     if (orig) ns.put(ob, tuple(bases0));
     static int mk = intern("metaclass"); V meta; KW kw; for (auto& p : kw0.v) if (p.first == mk) meta = p.second; else kw.v.push_back(p);
-    for (auto& b : bases) { auto m = b.as<ClassObj>()->meta; if (m.set() && (!meta.set() || (meta.is(K_CLASS) && m.as<ClassObj>()->subof(meta.as<ClassObj>())))) meta = m; }
+    if (!meta.set()) meta = bases.empty() ? V(C_type) : type_of(bases[0]);
+    if (meta.is(K_CLASS)) {                            // the most derived type of the bases, which may be anything
+        for (auto& b : bases) { const V t = type_of(b); auto w = meta.as<ClassObj>(), k = t.as<ClassObj>(); if (w->subof(k)) continue; if (!k->subof(w)) raise(E_TypeError, "metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases"); meta = t; }
+        if (!meta.as<ClassObj>()->subof(C_type)) { std::vector<V> a{str(name), tuple(bases), attrs_dict(ns)}; V r = call(meta, Args{a.data(), 3, &kw}); if (cell) **cell = r; return r; }
+    }
     if (meta.is(K_CLASS) && meta.as<ClassObj>() == C_type) meta = V();
     static int nid = intern("__new__"), iid = intern("__init__"); V r, nd; if (meta.set()) nd = attrs_dict(ns); struct Keep { const Cell* c = class_cell; ~Keep() { class_cell = c; } } keep; class_cell = cell;
     const V* nw = meta.is(K_CLASS) ? meta.as<ClassObj>()->lookup(nid) : nullptr;

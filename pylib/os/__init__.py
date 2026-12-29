@@ -171,8 +171,9 @@ def putenv(key, value):
     environ[key] = value
 
 
-def listdir(path="."):
-    return _os.listdir(fspath(path))
+def listdir(path=None):
+    p = "." if path is None else fspath(path)
+    return [fsencode(x) for x in _os.listdir(p)] if isinstance(p, bytes) else _os.listdir(p)
 
 
 def remove(path, *, dir_fd=None):
@@ -280,7 +281,8 @@ def times():
 
 
 def readlink(path, **kw):
-    return _os.readlink(fspath(path))
+    p = fspath(path)
+    return fsencode(_os.readlink(p)) if isinstance(p, bytes) else _os.readlink(p)
 
 
 EX_OK = 0

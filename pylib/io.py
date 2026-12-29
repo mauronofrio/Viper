@@ -192,7 +192,8 @@ class FileIO(_RawIOBase):
     def __new__(cls, file=None, mode="r", closefd=True, opener=None, *args, **kwargs):
         return _raw(file, mode, closefd, opener) if cls is FileIO else super().__new__(cls)
 
-    def __init__(self, file, mode="r", closefd=True, opener=None): self._f = _raw(file, mode, closefd, opener)
+    def __init__(self, file, mode="r", closefd=True, opener=None):
+        self._f = _raw(file, mode, closefd, opener)
 
     @property
     def closed(self): return self._f.closed
@@ -200,8 +201,18 @@ class FileIO(_RawIOBase):
     @property
     def name(self): return self._f.name
 
+    @name.setter
+    def name(self, value): self._f.name = value
+
     @property
     def mode(self): return self._f.mode
+
+    @property
+    def _blksize(self): return self._f._blksize
+
+    def __repr__(self):
+        r = repr(self._f)
+        return r.replace("_io.FileIO", f"{type(self).__module__}.{type(self).__qualname__}", 1)
 
     @property
     def closefd(self): return self._f.closefd
@@ -220,16 +231,29 @@ class FileIO(_RawIOBase):
     def seekable(self): return self._f.seekable()
 
     def close(self):
-        try:
-            super().close()
-        finally:
-            self._f.close()
+        if not self.closed:
+            try:
+                self.flush()
+            finally:
+                self._f.close()
 
 
 def _raw(file, mode, closefd, opener):
+    if not isinstance(mode, str):
+        raise TypeError(f"FileIO() argument 'mode' must be str, not {_name(mode)}")
     if mode.replace("b", "", 1).replace("+", "", 1) not in ("r", "w", "a", "x"):
         raise ValueError(f"invalid mode: {mode}" if set(mode) - set("rwaxb+") else "Must have exactly one of create/read/write/append mode and at most one plus")
     return _open(file, mode if "b" in mode else mode + "b", 0, closefd=closefd, opener=opener)
+
+
+def _state(pos, rest, nth, last):
+    """Checks a pickled position and the attributes that come with it."""
+    if not isinstance(pos, int):
+        raise TypeError(f"{nth} item of state must be an integer, {'got' if nth == 'third' else 'not'} {_name(pos)}")
+    if pos < 0:
+        raise ValueError("position value cannot be negative")
+    if rest is not None and not isinstance(rest, dict):
+        raise TypeError(f"{last} item of state should be a dict, got a {_name(rest)}")
 
 
 _layers_ = None
@@ -252,7 +276,15 @@ class StringIO(_TextIOBase):
     seek, tell, truncate = _membuf.text_seek, _membuf.text_tell, _membuf.text_truncate
     _check, _found = _membuf.text_check, _membuf.text_seen
 
-    def __iter__(self): return self
+    def __iter__(self): return self._checkClosed() or self
+    def isatty(self): return self._checkClosed() or False
+    def flush(self): pass
+
+    def writelines(self, lines):
+        self._checkClosed()
+        for x in lines:
+            self.write(x)
+
     def readable(self): return self._check() or True
     def writable(self): return self._check() or True
     def seekable(self): return self._check() or True
@@ -279,6 +311,10 @@ class StringIO(_TextIOBase):
         if not isinstance(state, tuple) or len(state) < 4:
             raise TypeError(f"_io.StringIO.__setstate__ argument should be 4-tuple, got {_name(state)}")
         value, newline, pos, rest = state[:4]
+        if value is not None and not isinstance(value, str):
+            raise TypeError(f"initial_value must be str or None, not {_name(value)}")
+        StringIO.__init__(self, "", newline)
+        _state(pos, rest, "third", "fourth")
         self._newline = newline
         self._buf = _membuf.text(value, 0)                      # it has been translated already
         _membuf.text_mode(self._buf, ("\n", None, "", "\r", "\r\n").index(newline))
@@ -307,10 +343,11 @@ class BytesIO(_BufferedIOBase):
     def __iter__(self): return self
 
     def readinto(self, b):
+        self._checkClosed()
         m = memoryview(b)
         if m.readonly:
             raise TypeError(f"readinto() argument must be read-write bytes-like object, not {type(b).__name__}")
-        if m.itemsize != 1 or m.ndim != 1:
+        if m.format != "B" or m.ndim != 1:
             m = m.cast("B")
         data = BytesIO.read(self, m.nbytes)
         m[:len(data)] = data
@@ -335,6 +372,7 @@ class BytesIO(_BufferedIOBase):
             raise TypeError(f"_io.BytesIO.__setstate__ argument should be 3-tuple, got {_name(state)}")
         value, pos, rest = state[:3]
         BytesIO.__init__(self, value)
+        _state(pos, rest, "second", "third")
         self.seek(pos)
         if rest:
             self.__dict__.update(rest)

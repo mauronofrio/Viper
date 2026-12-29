@@ -1248,9 +1248,12 @@ class Compiler:
                 return True
             except CompileError:
                 return False
-        if "import_module(" in src and mod.path.parent != PYLIB / "importlib":
+        calls = {"import_module"} if "import_module(" in src and mod.path.parent != PYLIB / "importlib" else set()
+        if "__import__(" in src and not self.is_stdlib(mod):
+            calls.add("__import__")
+        if calls:
             for st in [x for s in mod.tree.body for x in (s.body if isinstance(s, ast.ClassDef) else [s])]:
-                if any(isinstance(c, ast.Call) and ast.unparse(c.func).split(".")[-1] == "import_module" for c in ast.walk(st)):
+                if any(isinstance(c, ast.Call) and ast.unparse(c.func).split(".")[-1] in calls for c in ast.walk(st)):
                     for c in ast.walk(st):
                         if isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value != mod.name \
                                 and all(p.isidentifier() for p in c.value.split(".")) and self.find(c.value):
@@ -1898,6 +1901,9 @@ class Compiler:
                 return self.tmp(self.modref(f"{self.mod.name}.{name}"))    # submodules become attributes of the package
             if name == "__debug__":
                 return "True_"
+            if name == "__builtins__":                # a module in the main program, its dict elsewhere
+                m = "native_module(\"builtins\")"
+                return m if self.mod is self.main else self.tmp(f"getattr({m}, {self.nid('__dict__')})")
             if name in UNSUPPORTED_BUILTINS:
                 if self.external_module(self.mod):    # library code: fail only if it is really reached
                     return f"unsupported({cstr(name)})"

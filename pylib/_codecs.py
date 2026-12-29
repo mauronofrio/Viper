@@ -699,7 +699,22 @@ if _viper.code_pages():
     _MORE.update(mbcs="mbcs", ansi="mbcs", dbcs="mbcs", oem="oem")
 
 
+def _again(name, kind, errors):
+    """What a pickled incremental encoder or decoder is made of."""
+    return getattr(_make(name), kind)(errors)
+
+
 def _make(name):
+    """The CodecInfo, whose incremental classes can be pickled and copied although no name leads to them."""
+    info = _made(name)
+    for kind in ("incrementalencoder", "incrementaldecoder"):
+        def reduce(self, protocol=2, *, kind=kind):
+            return _again, (name, kind, self.errors), self.__dict__.copy()
+        getattr(info, kind).__reduce_ex__ = reduce
+    return info
+
+
+def _made(name):
     import codecs
     if name in _STATEFUL:
         enc, dec = _STATEFUL[name]

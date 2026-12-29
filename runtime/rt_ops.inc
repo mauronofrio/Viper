@@ -184,6 +184,7 @@ void iop(Op op, V& a, const V& b) {
         if (x.is(K_DEQUE) && op == ADD) { deque_extend(x, b, false); return; }
         if (x.is(K_DEQUE) && op == MUL && is_int(y)) { V r = deque_repeat(x, index_of(y)); x.as<DequeObj>()->set(r.as<DequeObj>()->all()); return; }
         if (x.is(K_LIST) && op == ADD) { auto v = to_vec(b); L(x).insert(L(x).end(), v.begin(), v.end()); return; }
+        if (static int bu = intern("__buffer__"); op == ADD && y.is(K_INST) && x.is(K_BYTES) && x.as<BytesObj>()->mut && class_lookup(y, bu)) { iop(op, a, uw(call_unbound(*class_lookup(y, bu), y, V::Int(0)))); return; }
         if (x.is(K_BYTES) && x.as<BytesObj>()->mut && op == ADD && y.is(K_BYTES)) { if (!y.as<BytesObj>()->s.empty()) x.as<BytesObj>()->resizing(); x.as<BytesObj>()->s.append(y.as<BytesObj>()->s); return; }
         if (x.is(K_BYTES) && x.as<BytesObj>()->mut && ((op == ADD && y.is(K_BYTES)) || (op == MUL && is_int(y)))) { V r = binop(op, x, y); x.as<BytesObj>()->resizing(); x.as<BytesObj>()->s = r.as<BytesObj>()->s; return; }
         if (x.is(K_LIST) && op == MUL && is_int(y)) { V r = repeat(x, index_of(y)); L(x).swap(L(r)); return; }
@@ -269,6 +270,7 @@ bool truth_slow(const V& v) {
         case K_MEM: return mem_len(v) != 0; case K_DEQUE: return len_deque(v) != 0;
         case K_INST: { V r; if (user_dunder(v, "__bool__", r)) { if (r.t != BOOL) raise(E_TypeError, "__bool__ should return bool, returned " + tname(r)); return r.b; } static int ln = intern("__len__"); if (class_lookup(v, ln)) return len(v) != 0; const V& p = uw(v); return &p == &v ? true : truth(p); }
         case K_CLASS: if (v.as<ClassObj>()->meta.set()) { V r; if (user_dunder(v, "__bool__", r)) { if (r.t != BOOL) raise(E_TypeError, "__bool__ should return bool, returned " + tname(r)); return r.b; } static int ln = intern("__len__"); if (class_lookup(v, ln)) return len(v) != 0; } return true;
+        case K_NOTIMPL: warn_("DeprecationWarning", "NotImplemented should not be used in a boolean context"); return true;
         default: return v.t != UNDEF;
     }
 }
@@ -277,7 +279,7 @@ int64_t len(const V& v) {
         case K_STR: return v.as<StrObj>()->len; case K_BYTES: return (int64_t)v.as<BytesObj>()->s.size(); case K_LIST: return (int64_t)L(v).size(); case K_TUPLE: return (int64_t)T(v).size();
         case K_DICT: return v.as<DictObj>()->live; case K_SET: return v.as<SetObj>()->used; case K_RANGE: if (v.as<RangeObj>()->n < 0) too_large(); return v.as<RangeObj>()->n; case K_VIEW: return v.as<ViewObj>()->d.as<DictObj>()->live;
         case K_MEM: return mem_len(v); case K_DEQUE: return len_deque(v);
-        case K_INST: case K_CLASS: { V r; if (user_dunder(v, "__len__", r)) { int64_t n = index_of(r); if (n < 0) raise(E_ValueError, "__len__() should return >= 0"); return n; } const V& p = uw(v); if (&p != &v && p.t == OBJ) return len(p); break; }
+        case K_INST: case K_CLASS: { V r; if (user_dunder(v, "__len__", r)) { const V k = as_int(r); if (k.t == INT ? k.i < 0 : num_neg(k)) raise(E_ValueError, "__len__() should return >= 0"); if (k.t != INT) raise(E_OverflowError, "cannot fit 'int' into an index-sized integer"); return k.i; } const V& p = uw(v); if (&p != &v && p.t == OBJ) return len(p); break; }
         default: break;
     }
     raise(E_TypeError, "object of type '" + tname(v) + "' has no len()");
@@ -382,8 +384,8 @@ void delitem(const V& c, const V& k0) {
 bool contains(const V& c, const V& x) {
     if (c.is(K_MEM)) return contains(mem_values(c), x);
     switch (c.kind()) {
-        case K_STR: if (!uw(x).is(K_STR)) raise(E_TypeError, "'in <string>' requires string as left operand, not " + tname(x)); return S(c).find(S(uw(x))) != std::string::npos;
-        case K_BYTES: { const V& y = uw(x); if (y.is(K_BYTES)) return c.as<BytesObj>()->s.find(y.as<BytesObj>()->s) != std::string::npos; static int ix = intern("__index__"); if (!is_int(y) && !(x.is(K_INST) && class_lookup(x, ix))) raise(E_TypeError, "a bytes-like object is required, not '" + tname(x) + "'"); V bn; try { bn = as_int(x); } catch (PyExc&) { raise(E_TypeError, "a bytes-like object is required, not '" + tname(x) + "'"); } char b = byte_of(bn); return c.as<BytesObj>()->s.find(b) != std::string::npos; }
+        case K_STR: if (!uw(x).is(K_STR)) raise(E_TypeError, "'in <string>' requires string as left operand, not " + tname(x)); return find_in(S(c), S(uw(x))) != std::string::npos;
+        case K_BYTES: { const V& y = uw(x); if (y.is(K_BYTES)) return find_in(c.as<BytesObj>()->s, y.as<BytesObj>()->s) != std::string::npos; static int ix = intern("__index__"); if (!is_int(y) && !(x.is(K_INST) && class_lookup(x, ix))) raise(E_TypeError, "a bytes-like object is required, not '" + tname(x) + "'"); V bn; try { bn = as_int(x); } catch (PyExc&) { raise(E_TypeError, "a bytes-like object is required, not '" + tname(x) + "'"); } char b = byte_of(bn); return c.as<BytesObj>()->s.find(b) != std::string::npos; }
         case K_LIST: { for (size_t i = 0; i < L(c).size(); ++i) { V y = L(c)[i]; if (is_same(y, x) || eq(y, x)) return true; } return false; }
         case K_TUPLE: for (auto& y : T(c)) if (is_same(y, x) || eq(y, x)) return true; return false;
         case K_DICT: return c.as<DictObj>()->get(x) != nullptr; case K_SET: return c.as<SetObj>()->has(x);

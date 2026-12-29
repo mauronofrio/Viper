@@ -26,7 +26,7 @@ def isfunction(object): return isinstance(object, _Function)
 def ismethod(object): return isinstance(object, _Method)
 def isbuiltin(object): return isinstance(object, types.BuiltinFunctionType)
 def isroutine(object): return isinstance(object, (_Function, types.BuiltinFunctionType, _Method, types.MethodDescriptorType, types.WrapperDescriptorType, types.MethodWrapperType))
-def ismethoddescriptor(object): return isinstance(object, (types.MethodDescriptorType, types.WrapperDescriptorType))
+def ismethoddescriptor(object): return isinstance(object, (types.MethodDescriptorType, types.WrapperDescriptorType)) or isinstance(object, types.BuiltinFunctionType) and hasattr(object, "__objclass__")
 def isgenerator(object): return isinstance(object, types.GeneratorType)
 def iscoroutine(object): return isinstance(object, types.CoroutineType)
 def isawaitable(object): return iscoroutine(object) or _viper.is_awaitable(object) or hasattr(type(object), "__await__")
@@ -265,7 +265,13 @@ def getfile(object):
     raise TypeError(f"module, class, method, function, traceback, frame, or code object was expected, got {type(object).__name__}")
 
 
-def getsourcefile(object): return None
+def getsourcefile(object):
+    try:
+        getfile(object)             # a TypeError for what comes from no file
+    except OSError:
+        pass
+
+
 def getsource(object): raise OSError("could not get source code")
 def getsourcelines(object): raise OSError("could not get source code")
 def getcomments(object): return None

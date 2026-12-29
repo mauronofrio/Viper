@@ -14,6 +14,17 @@ V name_val(int id) {
     if (!(*c)[id].set()) { V s = str(names()[id]); s.as<StrObj>()->know_id(id); (*c)[id] = s; }
     return (*c)[id];
 }
+// std::string_view::find(), which compares again and again what it has seen already; when that costs too much, Knuth-Morris-Pratt goes on from there.
+static size_t find_in(std::string_view s, std::string_view d, size_t p = 0) {
+    const size_t N = s.size(), M = d.size(), none = std::string_view::npos; if (M < 32) return s.find(d, p); if (p > N || M > N - p) return none;
+    for (size_t work = 0, from = p;; ++p) {
+        if (M > N - p) return none; const void* c = std::memchr(s.data() + p, d[0], N - p - M + 1); if (!c) return none; p = (size_t)((const char*)c - s.data());
+        size_t k = 1; while (k < M && s[p + k] == d[k]) ++k; if (k == M) return p; work += k; if (work > 4 * (p - from) + 4096 + M) { ++p; break; }
+    }
+    std::vector<size_t> back(M + 1, 0); for (size_t i = 1, k = 0; i < M; ++i) { while (k && d[i] != d[k]) k = back[k]; if (d[i] == d[k]) ++k; back[i + 1] = k; }
+    for (size_t k = 0; p < N; ++p) { while (k && s[p] != d[k]) k = back[k]; if (s[p] == d[k]) ++k; if (k == M) return p + 1 - M; }
+    return none;
+}
 static int id_of(const V& s) {
     if (!s.is(K_STR)) raise(E_TypeError, "attribute name must be string, not '" + tname(s) + "'");
     return s.as<StrObj>()->id();
@@ -367,6 +378,9 @@ static int64_t hash_double(double d) {
     int64_t r = (int64_t)x * sg; return r == -1 ? -2 : r;
 }
 static int64_t cplx_hash(const V& v);
+static int64_t hash_given(const V& r) {                // what a __hash__() returned
+    const V& n = uw(r); if (n.t == INT) return n.i == -1 ? -2 : n.i; if (n.t != BOOL && !n.is(K_BIG)) raise(E_TypeError, "__hash__ method should return an integer"); return hash(n);
+}
 int64_t hash_slow(const V& v) {
     switch (v.t) {
         case INT: { uint64_t u = v.i < 0 ? 0 - (uint64_t)v.i : (uint64_t)v.i; int64_t r = (int64_t)(u % HM); if (v.i < 0) r = -r; return r == -1 ? -2 : r; }
@@ -391,14 +405,14 @@ int64_t hash_slow(const V& v) {
         case K_SLICE: { auto s = v.as<SliceObj>(); uint64_t a = 2870177450012600261ull; for (const V* x : {&s->a, &s->b, &s->s}) { a += (uint64_t)hash(x->set() ? *x : V::Nil()) * 14029467366897019727ull; a = a << 31 | a >> 33; a *= 11400714785074694791ull; } return a == (uint64_t)-1 ? 1546275796 : (int64_t)a; }
         case K_INST: {
             V r; auto c = v.as<InstObj>()->c(); auto& core = c->core(); if (core.hashed == 1) return (int64_t)((uintptr_t)v.o >> 4); if (core.hashed == 3) goto bad;
-            if (core.hashed == 2) { V f = *core.hash; r = callv(f, v); if (r.t == INT) return r.i == -1 ? -2 : r.i; if (!r.is(K_BIG) && r.t != BOOL && !r.is(K_INST)) raise(E_TypeError, "__hash__ method should return an integer"); return hash(r); }
+            if (core.hashed == 2) { V f = *core.hash; return hash_given(callv(f, v)); }
             static int hid = intern("__hash__"), eid = intern("__eq__");
-            for (auto k : c->mro) { V* h = k->attrs.get(hid); if (h) { if (h->none()) goto bad; r = callv(*h, v); if (r.t == INT) return r.i == -1 ? -2 : r.i; if (!r.is(K_BIG) && r.t != BOOL && !r.is(K_INST)) raise(E_TypeError, "__hash__ method should return an integer"); return hash(r); } if (k->attrs.get(eid)) goto bad; if (k->builtin && !k->bases.empty() && &uw(v) != &v) break; }
+            for (auto k : c->mro) { V* h = k->attrs.get(hid); if (h) { if (h->none()) goto bad; return hash_given(callv(*h, v)); } if (k->attrs.get(eid)) goto bad; if (k->builtin && !k->bases.empty() && &uw(v) != &v) break; }
             if (&uw(v) != &v) return hash(uw(v));
             return (int64_t)((uintptr_t)v.o >> 4);
         }
-        case K_CLASS: if (v.as<ClassObj>()->meta.is(K_CLASS)) { static int hid = intern("__hash__"); const V* f = v.as<ClassObj>()->meta.as<ClassObj>()->lookup(hid); if (f && f->none()) goto bad; if (f && f->is(K_FUNC)) { V g = *f, r = callv(g, v); if (r.t != INT && !r.is(K_BIG) && r.t != BOOL) raise(E_TypeError, "__hash__ method should return an integer"); return hash(r); } } return (int64_t)((uintptr_t)v.o >> 4);
-        case K_BOUND: { auto b = v.as<BoundObj>(); return (b->self.t == OBJ && b->fn.is(K_NATIVE) ? (int64_t)(intptr_t)b->self.o >> 4 : hash(b->self)) ^ (b->fn.is(K_NATIVE) ? (int64_t)std::hash<std::string>()(b->fn.as<NativeObj>()->name) : hash(b->fn)); }
+        case K_CLASS: if (v.as<ClassObj>()->meta.is(K_CLASS)) { static int hid = intern("__hash__"); const V* f = v.as<ClassObj>()->meta.as<ClassObj>()->lookup(hid); if (f && f->none()) goto bad; if (f && f->is(K_FUNC)) { V g = *f; return hash_given(callv(g, v)); } } return (int64_t)((uintptr_t)v.o >> 4);
+        case K_BOUND: { auto b = v.as<BoundObj>(); return (b->self.t == OBJ ? (int64_t)(intptr_t)b->self.o >> 4 : hash(b->self)) ^ (b->fn.is(K_NATIVE) ? (int64_t)std::hash<std::string>()(b->fn.as<NativeObj>()->name) : hash(b->fn)); }
         default: return (int64_t)((uintptr_t)v.o >> 4);
     }
 bad:

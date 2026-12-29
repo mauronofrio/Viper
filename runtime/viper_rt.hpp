@@ -97,6 +97,7 @@ struct Args {
     __attribute__((always_inline)) void method(int lo, int hi, const char* fname) const { if (__builtin_expect(n - 1 < lo || n - 1 > hi || named(), 0)) bad_method(lo, hi, fname); }
     __attribute__((always_inline)) void need(int lo, int hi, const char* fname) const { if (__builtin_expect(n < lo || (hi >= 0 && n > hi), 0)) bad_count(lo, hi, fname); }
     [[noreturn]] void bad_count(int lo, int hi, const char* fname) const;
+    void take(int lo, int hi, const char* f) const;       // the counts, in the words of PyArg_UnpackTuple()
     void nokw(const char* fname) const;
     bool named() const { return kw && !kw->v.empty(); }      // f(*a, **{}) has an empty kw
 };

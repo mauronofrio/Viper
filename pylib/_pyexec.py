@@ -451,7 +451,7 @@ def _written(name):
 def _builtin(g, name):
     b = g.get("__builtins__", builtins)
     if b is builtins:
-        v = getattr(builtins, name, _UNSET)
+        v = getattr(builtins, name, True if name == "__debug__" else builtins if name == "__builtins__" else _UNSET)
     else:
         try:
             v = b[name] if not isinstance(b, types.ModuleType) else getattr(b, name)
