@@ -8,6 +8,9 @@ import sys
 import _viper
 
 
+_exit = object()      # the value of aclose()
+
+
 class async_generator:
     __slots__ = ("_g", "ag_running", "_closed", "_hooked", "_finalizer", "__weakref__")
 
@@ -46,7 +49,7 @@ class async_generator:
 
     def aclose(self):
         self._start()
-        return async_generator_athrow(self, None)
+        return async_generator_athrow(self, _exit)
 
     def __del__(self):
         f, self._finalizer = self._finalizer, None
@@ -74,7 +77,7 @@ class async_generator:
     @property
     def ag_await(self): return self._g.gi_yieldfrom
 
-    def __class_getitem__(cls, x): return cls
+    def __class_getitem__(cls, x, /): return type(list[int])(cls, x)
     def __repr__(self): return f"<async_generator object {self.__qualname__} at 0x{id(self):016X}>"
 
 
@@ -88,13 +91,23 @@ _viper.class_put(async_generator, "__qualname__", property(lambda self: self._g.
 
 class _Step:
     """What asend() and the others return: awaiting it runs the generator up to its next own `yield`."""
+    __slots__ = ("_gen", "_value", "_state")
 
     def __init__(self, gen, value): self._gen, self._value, self._state = gen, value, 0      # 0 new, 1 running, 2 ended
     def __await__(self): return self
     def __iter__(self): return self
     def __next__(self): return self.send(None)
 
+    def __del__(self):
+        if not self._state:
+            _viper.never_awaited(self._name(), self._gen.__qualname__)
+
     def _end(self): self._state, self._gen.ag_running = 2, False
+
+    def _enter(self, who):
+        if self._gen.ag_running:
+            self._state = 2
+            raise RuntimeError(f"{who}(): asynchronous generator is already running")
 
     def _unwrap(self, step, arg):
         gen = self._gen
@@ -114,59 +127,54 @@ class _Step:
             raise StopIteration(_viper.agen_value(r))
         return r
 
-    def close(self): self._state = 2
+    def close(self):
+        if self._state == 2:
+            return
+        try:
+            self.throw(GeneratorExit)
+        except (StopIteration, StopAsyncIteration, GeneratorExit):
+            return
+        raise RuntimeError("coroutine ignored GeneratorExit")
 
 
 class async_generator_asend(_Step):
-    def _begin(self):
+    __slots__ = ()
+
+    def _name(self): return "asend"
+
+    def send(self, arg, /):
         if self._state == 2:
             raise RuntimeError("cannot reuse already awaited __anext__()/asend()")
         if self._state == 0:
-            if self._gen.ag_running:
-                self._state = 2
-                raise RuntimeError("anext(): asynchronous generator is already running")
-            self._state, self._gen.ag_running = 1, True
-            return True
-        return False
-
-    def send(self, arg, /):
-        if self._begin() and arg is None:
-            arg = self._value
+            self._enter("anext")
+            if arg is None:
+                arg = self._value
+            self._state = 1
+        self._gen.ag_running = True
         if arg is not None and self._gen._g.gi_frame is None:
             arg = None
         return self._unwrap(self._gen._g.send, arg)
 
     def throw(self, typ, val=None, tb=None, /):
-        self._begin()
+        if self._state == 2:
+            raise RuntimeError("cannot reuse already awaited __anext__()/asend()")
+        if self._state == 0:
+            self._enter("anext")
+            self._state, self._gen.ag_running = 1, True
         return self._unwrap(self._gen._g.throw, typ if val is None else val)
 
 
 class async_generator_athrow(_Step):
-    def _begin(self):
-        """The first call throws the exception; False once that is done."""
-        gen = self._gen
-        name = "aclose()" if self._value is None else "athrow()"
-        if self._state == 2:
-            raise RuntimeError("cannot reuse already awaited aclose()/athrow()")
-        if self._state == 1:
-            return False
-        if gen.ag_running:
-            self._state = 2
-            raise RuntimeError(f"{name}: asynchronous generator is already running")
-        if gen._closed:
-            self._state = 2
-            raise StopIteration
-        self._state, gen.ag_running = 1, True
-        if self._value is None:
-            gen._closed = True
-        return True
+    __slots__ = ()
+
+    def _name(self): return "aclose" if self._value is _exit else "athrow"
 
     def _run(self, step, arg):
-        if self._value is not None:
+        if self._value is not _exit:
             return self._unwrap(step, arg)
         try:
             r = step(arg)
-        except (StopIteration, StopAsyncIteration, GeneratorExit):
+        except (StopAsyncIteration, StopIteration, GeneratorExit):
             self._end()
             raise StopIteration from None
         except BaseException:
@@ -178,15 +186,32 @@ class async_generator_athrow(_Step):
         return r
 
     def send(self, arg, /):
-        if self._begin():
-            if arg is not None:
-                self._end()
-                raise RuntimeError("can't send non-None value to a just-started coroutine")
-            return self._run(self._gen._g.throw, GeneratorExit() if self._value is None else self._value)
-        return self._run(self._gen._g.send, arg)
+        gen = self._gen
+        if self._state == 2:
+            raise RuntimeError("cannot reuse already awaited aclose()/athrow()")
+        if gen._g.gi_frame is None:
+            self._state = 2
+            raise StopIteration
+        if self._state == 1:
+            return self._run(gen._g.send, arg)
+        self._enter(self._name())
+        if gen._closed:
+            self._state = 2
+            raise StopAsyncIteration
+        if arg is not None:
+            raise RuntimeError("can't send non-None value to a just-started coroutine")
+        self._state, gen.ag_running = 1, True
+        if self._value is _exit:
+            gen._closed = True
+            return self._run(gen._g.throw, GeneratorExit)
+        return self._run(gen._g.throw, self._value)
 
     def throw(self, typ, val=None, tb=None, /):
-        self._begin()
+        if self._state == 2:
+            raise RuntimeError("cannot reuse already awaited aclose()/athrow()")
+        if self._state == 0:
+            self._enter(self._name())
+            self._state, self._gen.ag_running = 1, True
         return self._run(self._gen._g.throw, typ if val is None else val)
 
 

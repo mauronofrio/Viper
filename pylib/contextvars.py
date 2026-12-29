@@ -59,7 +59,7 @@ class ContextVar:
         d = "" if self._default is _none else f" default={self._default!r}"
         return f"<ContextVar name={self.name!r}{d} at 0x{id(self):016X}>"
 
-    def __class_getitem__(cls, x): return cls
+    def __class_getitem__(cls, x, /): return type(list[int])(cls, x)
 
 
 class Context(_Mapping):

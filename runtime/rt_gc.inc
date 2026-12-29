@@ -58,6 +58,11 @@ static int64_t collect(bool all = true) {
         for (auto o : dead) if (o->kind == K_INST && !(o->state & GC_FINAL)) if (const V* f = static_cast<InstObj*>(o)->c()->core().del) {
             o->state |= GC_FINAL; ran = true; V g = *f, self(o); try { call_unbound(g, self); } catch (PyExc& e) { unraisable(caught(e, 0), g); }
         }
+        auto gen = [](Obj* o) -> GenObj* { return o->kind == K_ITER && static_cast<IterObj*>(o)->role & 1 ? static_cast<GenObj*>(o) : nullptr; };
+        bool agens = false; for (auto o : dead) if (auto x = gen(o)) { if (x->kind == 3) agens = true; else ran |= x->finalize(); }
+        if (agens) {                               // asynchronous ones only if their finalizer has not taken them back
+            std::vector<Obj*> d; std::vector<CellBox*> c; find(d, c, depth); for (auto o : d) if (auto x = gen(o); x && o->state & GC_HELD) ran |= x->finalize();
+        }
         std::vector<Obj*> still; std::vector<CellBox*> boxes2;
         if (ran) { std::vector<Obj*> d; std::vector<CellBox*> c; find(d, c, depth); for (auto o : d) if (o->state & GC_HELD) still.push_back(o); for (auto b : c) if (b->held) boxes2.push_back(b); }      // some may be in use again
         auto& go = ran ? still : dead; auto& gob = ran ? boxes2 : cells; bool classes = false; for (auto o : go) classes |= o->kind == K_CLASS; class_ver += classes;

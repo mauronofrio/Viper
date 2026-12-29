@@ -26,7 +26,7 @@ def _standard(key):
     module = _viper.codec_module(_TRANSFORMS.get(key, key))
     if module is not None:
         return module.getregentry()
-    name = _MORE.get(key) or _viper.enc_name(key)
+    name = "charmap" if key == "charmap" else _MORE.get(key) or _viper.enc_name(key)
     return None if name is None else _make(name)
 
 
@@ -722,6 +722,36 @@ def _make(name):
 
 def _made(name):
     import codecs
+    if name == "charmap":                          # Latin-1, unless a mapping is given
+        class IncrementalEncoder(codecs.IncrementalEncoder):
+            def __init__(self, errors="strict", mapping=None):
+                super().__init__(errors)
+                self.mapping = mapping
+
+            def encode(self, input, final=False): return charmap_encode(input, self.errors, self.mapping)[0]
+
+        class IncrementalDecoder(codecs.IncrementalDecoder):
+            def __init__(self, errors="strict", mapping=None):
+                super().__init__(errors)
+                self.mapping = mapping
+
+            def decode(self, input, final=False): return charmap_decode(input, self.errors, self.mapping)[0]
+
+        class StreamWriter(codecs.StreamWriter):
+            def __init__(self, stream, errors="strict", mapping=None):
+                super().__init__(stream, errors)
+                self.mapping = mapping
+
+            def encode(self, input, errors="strict"): return charmap_encode(input, errors, self.mapping)
+
+        class StreamReader(codecs.StreamReader):
+            def __init__(self, stream, errors="strict", mapping=None):
+                super().__init__(stream, errors)
+                self.mapping = mapping
+
+            def decode(self, input, errors="strict"): return charmap_decode(input, errors, self.mapping)
+
+        return codecs.CodecInfo(charmap_encode, charmap_decode, StreamReader, StreamWriter, IncrementalEncoder, IncrementalDecoder, name)
     if name in _STATEFUL:
         enc, dec = _STATEFUL[name]
 

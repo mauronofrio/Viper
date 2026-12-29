@@ -68,11 +68,12 @@ struct AliasIter : IterObj {                        // iter(tuple[int]): only *t
     bool next(V& o) override { if (!a.set()) return false; auto i = a.as<InstObj>(); o = make_alias(i->c(), *i->attrs.get(ID_origin), *i->attrs.get(ID_targs), true); a = V(); return true; }
     V reduce() override { return again("iter", {a.set() ? a : tuple({})}); }
 };
+static V alias_new(ClassObj* c, const Args& a) { if (a.named()) raise(E_TypeError, "GenericAlias() takes no keyword arguments"); if (a.n != 2) raise(E_TypeError, "GenericAlias expected 2 arguments, got " + std::to_string(a.n)); return make_alias(c, a[0], a[1]); }
 static void init_generic() {
-    static V O(C_object); C_alias = mkcls("GenericAlias", {O}, K_NONOBJ, FN { a.need(2, 2, "GenericAlias"); return make_alias(C_alias, a[0], a[1]); }); C_union = mkcls("UnionType", {O}, K_NONOBJ, FN { raise(E_TypeError, "cannot create 'types.UnionType' instances"); return V(); });
+    static V O(C_object); C_alias = mkcls("GenericAlias", {O}, K_NONOBJ, FN { return alias_new(C_alias, a); }); C_union = mkcls("UnionType", {O}, K_NONOBJ, FN { raise(E_TypeError, "cannot create 'types.UnionType' instances"); return V(); });
     C_alias->module = C_union->module = str("types"); ++class_ver;
     auto d = [](ClassObj* c, const char* n, NF f) { auto x = new NativeObj(n, f); x->meth = true; c->attrs.put(intern(n), V(x)); };
-    { auto x = new NativeObj("__new__", FN { a.need(3, 3, "GenericAlias.__new__"); return make_alias(a[0].as<ClassObj>(), a[1], a[2]); }); C_alias->attrs.put(intern("__new__"), V(new WrapObj(K_STATICM, V(x)))); }
+    { auto x = new NativeObj("__new__", FN { a.need(1, -1, "GenericAlias.__new__"); return alias_new(a[0].as<ClassObj>(), Args{a.a + 1, a.n - 1, a.kw}); }); C_alias->attrs.put(intern("__new__"), V(new WrapObj(K_STATICM, V(x)))); }
     d(C_alias, "__init__", FN { return V::Nil(); });
     NF rd = FN { if (truth(getattr(a[0], ID_unpacked))) return tuple({bi("next"), tuple({iter(make_alias(a[0].as<InstObj>()->c(), getattr(a[0], ID_origin), getattr(a[0], ID_targs)))})}); return tuple({class_of(a[0]) == C_alias ? V(C_alias) : type_of(a[0]), tuple({getattr(a[0], ID_origin), getattr(a[0], ID_targs)})}); }; d(C_alias, "__reduce__", rd); d(C_alias, "__reduce_ex__", FN { static int id = intern("__reduce__"); return call_unbound(*class_lookup(a[0], id), a[0]); });
     d(C_alias, "__repr__", FN { V g = getattr(a[0], ID_targs); std::string s; for (auto& x : to_vec(g)) s += (s.empty() ? "" : ", ") + type_text(x); if (s.empty()) s = "()"; return str((truth(getattr(a[0], ID_unpacked)) ? "*" : "") + type_text(getattr(a[0], ID_origin)) + "[" + s + "]"); });
@@ -80,6 +81,8 @@ static void init_generic() {
     d(C_alias, "__eq__", FN { if (!is_alias(a[1])) return NotImplemented; return V::Bool(eq(getattr(a[0], ID_origin), getattr(a[1], ID_origin)) && eq(getattr(a[0], ID_targs), getattr(a[1], ID_targs)) && eq(getattr(a[0], ID_unpacked), getattr(a[1], ID_unpacked))); });
     d(C_alias, "__hash__", FN { return V::Int(hash(getattr(a[0], ID_origin)) ^ hash(getattr(a[0], ID_targs))); });
     d(C_alias, "__getitem__", FN { return make_alias(a[0].as<InstObj>()->c(), getattr(a[0], ID_origin), substitute(a[0], a[1]), truth(getattr(a[0], ID_unpacked))); });
+    d(C_alias, "__dir__", FN {
+        V l = callv(bi("dir"), getattr(a[0], ID_origin)); for (const char* n : {"__origin__", "__args__", "__parameters__", "__mro_entries__", "__reduce_ex__", "__reduce__", "__copy__", "__deepcopy__", "__unpacked__", "__typing_unpacked_tuple_args__", "__class__"}) if (!contains(l, str(n))) L(l).push_back(str(n)); return l; });
     d(C_alias, "__mro_entries__", FN { return tuple({getattr(a[0], ID_origin)}); });
     d(C_alias, "__instancecheck__", FN { raise(E_TypeError, "isinstance() argument 2 cannot be a parameterized generic"); return V(); });
     d(C_alias, "__subclasscheck__", FN { raise(E_TypeError, "issubclass() argument 2 cannot be a parameterized generic"); return V(); });

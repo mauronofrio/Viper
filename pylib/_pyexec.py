@@ -34,6 +34,8 @@ class _Scope:
         self.bound, self.globals, self.nonlocals, self.params = set(), set(), set(), []
         self.frame = parent.frame if kind == "comp" else self
         self.is_gen = self.is_async = False
+        self.used, self.annotated, self.returns, self.directives, self.imported = set(), set(), [], {}, set()
+        self.targets, self.walrus, self.iterating = set(), set(), parent.iterating if parent else 0      # of comprehensions
         self.cls = name if kind == "class" else parent.cls if parent else None      # for private names
         if kind != "comp":
             self.slots, self.cells, self.size = {}, set(), 0
@@ -46,6 +48,9 @@ class _Scope:
         if self.kind == "module":
             return ""
         return (self.parent.frame.qual() + self.name + ".") if self.kind == "class" else self.qualname + ".<locals>."
+
+    def loops(self):
+        return self.kind == "comp" or self.name == "<genexpr>"
 
     def slot(self, key):
         i = self.slots.get(key)
@@ -70,6 +75,73 @@ def _error(msg, n, unit):
     raise SyntaxError(msg, (unit.filename, getattr(n, "lineno", 1), getattr(n, "col_offset", 0) + 1, unit.line(n), getattr(n, "end_lineno", None), (getattr(n, "end_col_offset", None) or 0) + 1))
 
 
+def _key(n):
+    """The value of a literal that is the key of a mapping pattern."""
+    if isinstance(n, _ast.UnaryOp):
+        return -_key(n.operand)
+    if isinstance(n, _ast.BinOp):
+        return _key(n.left) + _key(n.right) if isinstance(n.op, _ast.Add) else _key(n.left) - _key(n.right)
+    return n.value
+
+
+def _check_pattern(p, names, last, unit):
+    """names: those the pattern has given a value so far; last: whether it may take everything."""
+    def store(name, n):
+        if name is not None:
+            if name in names:
+                _error(f"multiple assignments to name {name!r} in pattern", n, unit)
+            names.append(name)
+
+    t = type(p).__name__
+    if t == "MatchAs":
+        if p.pattern is not None:
+            _check_pattern(p.pattern, names, last, unit)
+        elif not last:
+            _error((f"name capture {p.name!r}" if p.name else "wildcard") + " makes remaining patterns unreachable", p, unit)
+        store(p.name, p)
+    elif t == "MatchStar":
+        store(p.name, p)
+    elif t == "MatchSequence":
+        if sum([isinstance(x, _ast.MatchStar) for x in p.patterns]) > 1:
+            _error("multiple starred names in sequence pattern", p, unit)
+        for x in p.patterns:
+            _check_pattern(x, names, True, unit)
+    elif t == "MatchClass":
+        for i, a in enumerate(p.kwd_attrs):
+            for j in range(i + 1, len(p.kwd_attrs)):
+                if a == p.kwd_attrs[j]:
+                    _error(f"attribute name repeated in class pattern: {a}", p.kwd_patterns[j], unit)
+        for x in p.patterns + p.kwd_patterns:
+            _check_pattern(x, names, True, unit)
+    elif t == "MatchMapping":
+        seen = set()
+        for k in p.keys:
+            if isinstance(k, (_ast.Constant, _ast.UnaryOp, _ast.BinOp)):
+                v = _key(k)
+                if v in seen:
+                    _error(f"mapping pattern checks duplicate key ({v!r})", p, unit)
+                seen.add(v)
+            elif not isinstance(k, _ast.Attribute):
+                _error("mapping pattern keys may only match literals and attribute lookups", p, unit)
+        for x in p.patterns:
+            _check_pattern(x, names, True, unit)
+        store(p.rest, p)
+    elif t == "MatchValue":
+        if not isinstance(p.value, (_ast.Constant, _ast.UnaryOp, _ast.BinOp, _ast.Attribute)):
+            _error("patterns may only match literals and attribute lookups", p, unit)
+    elif t == "MatchOr":
+        first = None
+        for x in p.patterns:
+            own = []
+            _check_pattern(x, own, last and x is p.patterns[-1], unit)
+            if first is None:
+                first = own
+            elif set(own) != set(first):
+                _error("alternative patterns bind different names", p, unit)
+        for name in first:
+            store(name, p)
+
+
 def _check_flow(nodes, loop, unit):
     """break and continue outside loops, cases after one that takes everything."""
     for n in nodes:
@@ -84,9 +156,7 @@ def _check_flow(nodes, loop, unit):
             _check_flow(n.body, False, unit)
         elif t == "Match":
             for c in n.cases:
-                p = c.pattern
-                if c is not n.cases[-1] and c.guard is None and isinstance(p, _ast.MatchAs) and p.pattern is None:
-                    _error((f"name capture {p.name!r}" if p.name else "wildcard") + " makes remaining patterns unreachable", p, unit)
+                _check_pattern(c.pattern, [], c is n.cases[-1] or c.guard is not None, unit)
                 _check_flow(c.body, loop, unit)
         elif t in ("If", "With", "AsyncWith", "Try", "TryStar"):
             _check_flow(n.body, loop, unit)
@@ -118,7 +188,14 @@ class _Names:
         while s.kind == "comp" and name not in s.bound:
             s = s.parent
         s.bound.add(name)
+        s.imported.discard(name)
         self.uses.append((s, name))
+
+    def imports(self, name, s):
+        new = _mangle(name, s) not in s.bound
+        self.bind(name, s)
+        if new:
+            s.imported.add(_mangle(name, s))      # `global` may still follow
 
     def child(self, kind, s, name, node):
         c = self.of[id(node)] = _Scope(kind, s, name, node)
@@ -147,12 +224,55 @@ class _Names:
     def n_Name(self, n, s):
         if isinstance(n.ctx, _ast.Load):
             self.uses.append((s, _mangle(n.id, s)))
+            s.used.add(_mangle(n.id, s))
             if n.id == "super":
                 self.uses.append((s, "__class__"))
         else:
             self.bind(n.id, s)
 
+    def n_AnnAssign(self, n, s):
+        t = n.target
+        if isinstance(t, _ast.Name):
+            name = _mangle(t.id, s)
+            if n.simple and s.kind != "module" and (name in s.globals or name in s.nonlocals):
+                _error(f"annotated name '{t.id}' can't be {'global' if name in s.globals else 'nonlocal'}", n, self.unit)
+            if n.simple or n.value is not None:
+                self.bind(t.id, s)
+            if n.simple:
+                s.annotated.add(name)
+        else:
+            self.visit(t, s)
+        if not self.unit.text_annotations:
+            self.visit(n.annotation, s)
+        if n.value is not None:
+            self.visit(n.value, s)
+
+    def n_Return(self, n, s):
+        if n.value is not None:
+            s.returns.append(n)
+            self.visit(n.value, s)
+
+    def n_AsyncFor(self, n, s):
+        if not s.frame.is_async:
+            _error(f"'async {'for' if isinstance(n, _ast.AsyncFor) else 'with'}' outside async function", n, self.unit)
+        for k in n._fields:
+            v = getattr(n, k, None)
+            self.all([x for x in (v if isinstance(v, list) else [v]) if isinstance(x, _ast.AST)], s)
+
+    n_AsyncWith = n_AsyncFor
+
     def n_NamedExpr(self, n, s):
+        name = n.target.id
+        if s.iterating:
+            _error("assignment expression cannot be used in a comprehension iterable expression", n, self.unit)
+        o = s
+        while o.loops():
+            if name in o.targets:
+                _error(f"assignment expression cannot rebind comprehension iteration variable '{name}'", n, self.unit)
+            o.walrus.add(name)
+            o = o.parent
+        if o is not s and o.kind == "class":
+            _error("assignment expression within a comprehension cannot be used in a class body", n, self.unit)
         o = s
         while o.kind == "comp":
             o = o.parent
@@ -174,15 +294,24 @@ class _Names:
 
     def n_Global(self, n, s):
         for x in n.names:
-            if x in s.bound:
-                _error(f"name '{x}' is {'parameter and global' if x in s.params else 'assigned to before global declaration'}", n, self.unit)
+            self.declared(x, n, s, "global")
             s.globals.add(_mangle(x, s))
+            s.directives.setdefault(_mangle(x, s), n)
+
+    def declared(self, x, n, s, what):
+        name = _mangle(x, s)
+        why = f"is parameter and {what}" if name in s.params else f"is used prior to {what} declaration" if name in s.used else f"can't be {what}" if name in s.annotated else f"is assigned to before {what} declaration" if name in s.bound and name not in s.imported else ""
+        if why:
+            _error(f"{'annotated ' if name in s.annotated and name not in s.used else ''}name '{x}' {why}", n, self.unit)
 
     def n_Nonlocal(self, n, s):
         if s.kind == "module":
             _error("nonlocal declaration not allowed at module level", n, self.unit)
         for x in n.names:
+            self.declared(x, n, s, "nonlocal")
             x = _mangle(x, s)
+            if x in s.globals:
+                _error(f"name '{x}' is nonlocal and global", s.directives[x], self.unit)
             p = s.parent
             while p and not (p.kind == "function" and x in p.bound):
                 p = p.parent
@@ -192,14 +321,14 @@ class _Names:
 
     def n_Import(self, n, s):
         for a in n.names:
-            self.bind(a.asname or a.name.split(".")[0], s)
+            self.imports(a.asname or a.name.split(".")[0], s)
 
     def n_ImportFrom(self, n, s):
         if n.module == "__future__" and any(a.name == "annotations" for a in n.names):
             self.unit.text_annotations = True
         for a in n.names:
             if a.name != "*":
-                self.bind(a.asname or a.name, s)
+                self.imports(a.asname or a.name, s)
             elif s.kind != "module":
                 _error("import * only allowed at module level", n, self.unit)
 
@@ -227,6 +356,9 @@ class _Names:
 
     def yields(self, n, s):
         f = s.frame
+        if s.loops() and not isinstance(n, _ast.Await):
+            what = {"ListComp": "list comprehension", "SetComp": "set comprehension", "DictComp": "dict comprehension"}.get(type(s.node).__name__, "generator expression")
+            _error(f"'yield' inside {what}", n, self.unit)
         if f.kind != "function":
             what = {"Await": "'await'", "YieldFrom": "'yield from'"}.get(type(n).__name__, "'yield'")
             _error(f"{what} outside function", n, self.unit)
@@ -249,6 +381,8 @@ class _Names:
     def params(self, a, c):
         for x in a.posonlyargs + a.args + a.kwonlyargs + ([a.vararg] if a.vararg else []) + ([a.kwarg] if a.kwarg else []):
             name = _mangle(x.arg, c)
+            if name in c.bound:
+                _error(f"duplicate argument '{x.arg}' in function definition", x, self.unit)
             c.params.append(name)
             c.bound.add(name)
             c.slot((id(c), name))
@@ -274,6 +408,8 @@ class _Names:
         c.is_async = isinstance(n, _ast.AsyncFunctionDef)
         self.params(n.args, c)
         self.all(n.body, c)
+        if c.is_async and c.is_gen and c.returns:
+            _error("'return' with value in async generator", c.returns[0], self.unit)
 
     n_AsyncFunctionDef = n_FunctionDef
 
@@ -293,7 +429,9 @@ class _Names:
         self.all(n.body, c)
 
     def comp(self, n, s):
+        s.iterating += 1
         self.visit(n.generators[0].iter, s)
+        s.iterating -= 1
         if isinstance(n, _ast.GeneratorExp):
             c = self.child("function", s, "<genexpr>", n)
             c.is_gen, c.is_async = True, _is_async(n)
@@ -303,32 +441,41 @@ class _Names:
         for g in n.generators:
             self.targets(g.target, c)
         for i, g in enumerate(n.generators):
+            self.targets(g.target, c, True)
             self.visit(g.target, c)
             if i:
+                c.iterating += 1
                 self.visit(g.iter, c)
+                c.iterating -= 1
             self.all(g.ifs, c)
         if isinstance(n, _ast.DictComp):
             self.visit(n.key, c)
             self.visit(n.value, c)
         else:
             self.visit(n.elt, c)
+        if c.kind == "comp" and not s.frame.is_async and _is_async(n):
+            _error("asynchronous comprehension outside of an asynchronous function", n, self.unit)
 
     n_ListComp = n_SetComp = n_DictComp = n_GeneratorExp = comp
 
-    def targets(self, t, c):
+    def targets(self, t, c, reached=False):
         if isinstance(t, _ast.Name):
             c.bound.add(_mangle(t.id, c))
+            if reached:
+                if t.id in c.walrus:
+                    _error(f"comprehension inner loop cannot rebind assignment expression target '{t.id}'", t, self.unit)
+                c.targets.add(t.id)
         elif isinstance(t, (_ast.Tuple, _ast.List)):
             for x in t.elts:
-                self.targets(x, c)
+                self.targets(x, c, reached)
         elif isinstance(t, _ast.Starred):
-            self.targets(t.value, c)
+            self.targets(t.value, c, reached)
 
     def resolve(self, scope, name):
         """("global",), ("name",) for a lookup in the namespace, or ("slot", key)."""
         s, first = scope, True
         while s is not None:
-            if name in s.globals:
+            if name in s.globals and (s.kind != "class" or s is scope):      # what a class declares is for its body only
                 return ("global",)
             if name in s.nonlocals:
                 pass
@@ -341,7 +488,7 @@ class _Names:
                 if s.kind != "module":
                     return self.capture(scope, s, name)
             s = s.parent
-        return ("name",) if scope.frame.kind != "function" else ("global",)
+        return ("name",) if scope.frame.kind == "module" or scope.kind == "class" else ("global",)      # a comprehension does not see the names of its class
 
     def capture(self, scope, owner, name):
         key = (id(owner), name)
@@ -508,7 +655,7 @@ def _has_yield(n):
 
 def _is_async(n):
     """Whether a generator expression is asynchronous."""
-    return any(g.is_async for g in n.generators) or _has_yield(n.elt) or any(_has_yield(x) for i, g in enumerate(n.generators) for x in g.ifs + ([g.iter] if i else []))
+    return any(g.is_async for g in n.generators) or any(_has_yield(x) for x in ((n.key, n.value) if isinstance(n, _ast.DictComp) else (n.elt,))) or any(_has_yield(x) for i, g in enumerate(n.generators) for x in g.ifs + ([g.iter] if i else []))
 
 
 def _clone(n):

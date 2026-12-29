@@ -18,7 +18,6 @@ if sys.platform == "win32":
 else:
     O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC, O_APPEND, O_NONBLOCK, O_CLOEXEC = 0o100, 0o200, 0o400, 0o1000, 0o2000, 0o4000, 0o2000000
 error = OSError
-supports_follow_symlinks = supports_fd = supports_dir_fd = supports_effective_ids = set()
 supports_bytes_environ = False
 
 
@@ -71,22 +70,48 @@ for _i, _f in enumerate(("st_atime", "st_mtime", "st_ctime")):      # made from 
     setattr(stat_result, _f, property((lambda i: lambda self: self._extra[i] if i < len(self._extra) and self._extra[i] is not None else self[7 + i])(_i)))
 
 
+def _no_dir_fd(fd):
+    if fd is not None:
+        if not hasattr(type(fd), "__index__"):
+            raise TypeError(f"argument should be integer or None, not {type(fd).__name__}")
+        raise NotImplementedError("dir_fd unavailable on this platform")
+
+
+def _no_dir_fds(who, src, dst):
+    if src is not None or dst is not None:
+        raise NotImplementedError(who + ": src_dir_fd and dst_dir_fd unavailable on this platform")
+
+
+def _unavailable(who, what): raise NotImplementedError(f"{who}: {what} unavailable on this platform")
+
+
 def stat(path, *, dir_fd=None, follow_symlinks=True):
+    _no_dir_fd(dir_fd)
+    if type(path) is int and not follow_symlinks:
+        raise ValueError("stat: cannot use fd and follow_symlinks together")
     if type(path) is int:
         return fstat(path)
     return _structseq.fast(stat_result, _os.stat(fspath(path), follow_symlinks), 10)
 
 
 def lstat(path, *, dir_fd=None):
+    _no_dir_fd(dir_fd)
     return stat(path, follow_symlinks=False)
 
 
-def access(path, mode, **kw):
-    try:
-        st = stat(path)
-    except OSError:
-        return False
-    return not (mode & W_OK) or bool(st.st_mode & 0o200)
+def access(path, mode, *, dir_fd=None, effective_ids=False, follow_symlinks=True):
+    if not isinstance(path, (str, bytes)) and not hasattr(type(path), "__fspath__"):
+        raise TypeError(f"access: path should be string, bytes or os.PathLike, not {type(path).__name__}")
+    _no_dir_fd(dir_fd)
+    if name == "nt":
+        if not follow_symlinks:
+            _unavailable("access", "follow_symlinks")
+        if effective_ids:
+            _unavailable("access", "effective_ids")
+    path = fspath(path)
+    if (b"\0" if isinstance(path, bytes) else "\0") in path:
+        raise ValueError("access: embedded null character in path")
+    return _os.access(path, mode, bool(effective_ids), bool(follow_symlinks))
 
 
 class _Environ(MutableMapping):
@@ -183,6 +208,7 @@ def listdir(path=None):
 
 
 def remove(path, *, dir_fd=None):
+    _no_dir_fd(dir_fd)
     _os.remove(fspath(path))
 
 
@@ -190,10 +216,12 @@ unlink = remove
 
 
 def rmdir(path, *, dir_fd=None):
+    _no_dir_fd(dir_fd)
     _os.rmdir(fspath(path))
 
 
 def mkdir(path, mode=0o777, *, dir_fd=None):
+    _no_dir_fd(dir_fd)
     _os.mkdir(fspath(path), mode)
 
 
@@ -215,19 +243,22 @@ def makedirs(name, mode=0o777, exist_ok=False):
             raise
 
 
-def rename(src, dst, **kw):
+def rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+    _no_dir_fds("rename", src_dir_fd, dst_dir_fd)
     _os.rename(fspath(src), fspath(dst), False)
 
 
-def replace(src, dst, **kw):
+def replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+    _no_dir_fds("replace", src_dir_fd, dst_dir_fd)
     _os.rename(fspath(src), fspath(dst), True)
 
 
-def chmod(path, mode, *, dir_fd=None, follow_symlinks=True):
+def chmod(path, mode, *, dir_fd=None, follow_symlinks=name != "nt"):
+    _no_dir_fd(dir_fd)
     if isinstance(path, int):
         _os.fd_chmod(path, mode)
-    else:
-        _os.chmod(fspath(path), mode)
+    elif not _os.chmod(fspath(path), mode, bool(follow_symlinks)):
+        _unavailable("chmod", "follow_symlinks")
 
 
 def fchmod(fd, mode): _os.fd_chmod(fd, mode)
@@ -238,6 +269,9 @@ def waitpid(pid, options, /): return _os.waitpid(pid, options)
 
 
 def utime(path, times=None, *, ns=None, dir_fd=None, follow_symlinks=True):
+    _no_dir_fd(dir_fd)
+    if name == "nt" and not follow_symlinks:
+        _unavailable("utime", "follow_symlinks")
     if times is not None and ns is not None:
         raise ValueError("utime: you may specify either 'times' or 'ns' but not both")
     if times is not None:
@@ -264,11 +298,14 @@ def _index(x):
     return f(x)
 
 
-def symlink(src, dst, target_is_directory=False, **kw):
+def symlink(src, dst, target_is_directory=False, *, dir_fd=None):
+    _no_dir_fd(dir_fd)
     _os.symlink(fspath(src), fspath(dst), target_is_directory)
 
 
-def link(src, dst, **kw): _os.link(fspath(src), fspath(dst))
+def link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+    _no_dir_fds("link", src_dir_fd, dst_dir_fd)
+    _os.link(fspath(src), fspath(dst))
 
 
 def truncate(path, length):
@@ -286,7 +323,8 @@ def times():
     return times_result((_time.process_time(), 0.0, 0.0, 0.0, 0.0 if name == "nt" else _time.monotonic()))
 
 
-def readlink(path, **kw):
+def readlink(path, *, dir_fd=None):
+    _no_dir_fd(dir_fd)
     p = fspath(path)
     return fsencode(_os.readlink(p)) if isinstance(p, bytes) else _os.readlink(p)
 
@@ -328,9 +366,13 @@ if sys.platform != "win32":
             name = sysconf_names[name]
         return _os.sysconf(name)
 
-    def chown(path, uid, gid, *, dir_fd=None, follow_symlinks=True): _os.chown(fspath(path), uid, gid, follow_symlinks)
+    def chown(path, uid, gid, *, dir_fd=None, follow_symlinks=True):
+        _no_dir_fd(dir_fd)
+        _os.chown(fspath(path), uid, gid, follow_symlinks)
     def lchown(path, uid, gid): _os.chown(fspath(path), uid, gid, False)
-    def mkfifo(path, mode=0o666, *, dir_fd=None): _os.mkfifo(fspath(path), mode)
+    def mkfifo(path, mode=0o666, *, dir_fd=None):
+        _no_dir_fd(dir_fd)
+        _os.mkfifo(fspath(path), mode)
 
     def wait(): return _os.waitpid(-1, 0)
 
@@ -408,7 +450,7 @@ def renames(old, new):
 
 
 if sys.platform == "win32":
-    def lchmod(path, mode): _os.chmod(fspath(path), mode)
+    def lchmod(path, mode): _os.chmod(fspath(path), mode, False)
     def listdrives(): return _os.drives()
     def listvolumes(): return _os.volumes()
     def listmounts(volume): return _os.mounts(fspath(volume))
@@ -437,7 +479,9 @@ process_cpu_count = cpu_count
 _open = open
 
 
-def open(path, flags, mode=0o777, *, dir_fd=None): return _os.fd_open(fspath(path), flags, mode)
+def open(path, flags, mode=0o777, *, dir_fd=None):
+    _no_dir_fd(dir_fd)
+    return _os.fd_open(fspath(path), flags, mode)
 def fdopen(fd, mode="r", buffering=-1, encoding=None, *args, **kwargs):
     if not isinstance(fd, int):
         raise TypeError(f"invalid fd type ({type(fd)}, expected integer)")
@@ -726,3 +770,10 @@ def get_exec_path(env=None):
 
 
 from . import path
+
+
+supports_dir_fd = set()
+if name == "nt":
+    supports_effective_ids, supports_follow_symlinks, supports_fd = set(), {stat, chmod}, {stat, chmod, truncate}
+else:
+    supports_effective_ids, supports_follow_symlinks, supports_fd = {access}, {stat, access, chown, utime}, {stat, chmod, truncate, utime, statvfs}

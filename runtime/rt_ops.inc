@@ -258,6 +258,7 @@ V compare(Cmp op, const V& a, const V& b) {
     if (!init) { for (int i = 0; i < 6; ++i) ids[i] = intern(N[i]); init = true; }
     static const Cmp SW[] = {GT, GE, EQ, NE, LT, LE};
     if (a.is(K_MEM) || b.is(K_MEM)) {
+        for (int k = 0; k < 2; ++k) if (const V& o = k ? b : a; o.is(K_INST) && !mem_of(o).set()) { V r; const V& m = k ? a : b; int id = ids[k ? SW[op] : op]; if (dunder2(o, id, m, r)) return r; if (op == NE && !own_ne(o) && dunder2(o, ids[EQ], m, r)) return V::Bool(!truth(r)); }
         if (op != EQ && op != NE) raise(E_TypeError, "'" + std::string(op == LT ? "<" : op == LE ? "<=" : op == GT ? ">" : ">=") + "' not supported between instances of '" + tname(a) + "' and '" + tname(b) + "'");
         V x = mem_of(a), y = mem_of(b); return V::Bool((x.set() && y.set() ? mem_equal(x, y) : false) == (op == EQ));
     }
@@ -545,8 +546,25 @@ std::string format(const V& v0, const std::string& spec) {
     int64_t pad = width - u8len(body); if (pad <= 0) return body;
     int64_t l = al == '<' ? 0 : al == '>' ? pad : pad / 2; std::string o; o.reserve(room(pad) + body.size()); for (int64_t i = 0; i < l; ++i) put_u8(o, fill); o += body; for (int64_t i = l; i < pad; ++i) put_u8(o, fill); return o;
 }
+V repr_v(const V& v) {
+    if (v.is(K_INST)) { ReprGuard g(v.o); Nested deeper(" while getting the repr of an object"); V r; static int id = intern("__repr__"); if (user_dunder_id(v, id, r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__repr__ returned non-string (type " + tname(r) + ")"); return r; } }
+    return str(repr(v));
+}
+V str_v(const V& v) {
+    if (v.is(K_STR)) return v;
+    if (v.is(K_INST)) {
+        Nested deeper(" while getting the str of an object"); V r; static int id = intern("__str__"), rid = intern("__repr__"); if (user_dunder_id(v, id, r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__str__ returned non-string (type " + tname(r) + ")"); return r; }
+        auto o = v.as<InstObj>(); if (!o->c()->is_exc && !o->payload.is(K_STR) && !o->payload.is(K_BYTES) && class_lookup(v, rid)) return repr_v(v);
+    }
+    return str(to_str(v));
+}
+V format_v(const V& v, const std::string& spec) {
+    if (has_class(v)) { static int id = intern("__format__"); if (const V* f = class_lookup(v, id)) { V r = call_unbound(*f, v, str(spec)); if (!uw(r).is(K_STR)) raise(E_TypeError, "__format__ must return a str, not " + tname(r)); return r; } }
+    return spec.empty() ? str_v(v) : str(format(v, spec));
+}
 V fstr(std::initializer_list<V> parts) { std::string s; for (auto& p : parts) s += S(p); return str(std::move(s)); }
 static V pct_format(const std::string& f, const V& args, bool by) {
+    if (f == "%s" && !by) { if (!args.is(K_TUPLE)) { if (args.is(K_INST) && !uw(args).is(K_DICT)) return str_v(args); } else if (T(args).size() == 1) return str_v(T(args)[0]); }
     std::string o; size_t ai = 0; auto next = [&]() -> V { if (args.is(K_TUPLE)) { if (ai >= T(args).size()) raise(E_TypeError, "not enough arguments for format string"); return T(args)[ai++]; } if (ai++) raise(E_TypeError, "not enough arguments for format string"); return args; };
     static int gi = intern("__getitem__"); const V& ua = uw(args); bool map = !args.is(K_TUPLE) && (ua.is(K_DICT) || ua.is(K_LIST) || ua.is(K_RANGE) || args.is(K_MEM) || (ua.is(K_BYTES) && !by) || (args.is(K_INST) && class_lookup(args, gi)));
     auto star = [&]() { V n = next(); if (!is_int(uw(n))) raise(E_TypeError, "* wants int"); return index_of(n); };
@@ -573,7 +591,7 @@ static V pct_format(const std::string& f, const V& args, bool by) {
             if (!is_num(uw(v)) && std::strchr("eEfFgG", c)) raise(E_TypeError, "must be real number, not " + tname(v));
             if (!is_num(uw(v))) raise(E_TypeError, std::string("%") + c + (std::strchr("xXo", c) ? " format: an integer is required, not " : " format: a real number is required, not ") + tname(v));
             if (std::strchr("xXo", c) && uw(v).t == FLOAT) raise(E_TypeError, std::string("%") + c + " format: an integer is required, not " + tname(v));
-            std::string sp2 = plus ? "+" : sp ? " " : ""; if (alt) sp2 += "#";
+            v = uw(v); std::string sp2 = plus ? "+" : sp ? " " : ""; if (alt) sp2 += "#";
             if (c == 'd' || c == 'i' || c == 'u') b = format(v.t == FLOAT ? int_from_double(v.f) : v, sp2 + "d"); else if (std::strchr("xXo", c)) b = format(v, sp2 + c); else b = format(v, sp2 + (pr >= 0 ? "." + std::to_string(pr) : "") + c);
         }
         if (pr > 0 && std::strchr("diouxX", c)) { size_t at = b.find_first_not_of("+- "); if (alt && std::strchr("oxX", c)) at += 2; if ((size_t)pr > b.size() - at) b.insert(at, pr - (b.size() - at), '0'); }
@@ -605,7 +623,7 @@ static V pct_bytes(const V& f, const V& args) {
     else if (args.is(K_TUPLE)) { std::vector<V> v = T(args); for (size_t i = 0; i < v.size() && i < conv.size(); ++i) v[i] = arg(v[i], conv[i]); given = tuple(v); }
     else if (!conv.empty()) given = tuple({arg(args, conv[0])});
     std::string text = latin(t); for (size_t i = 0; i < text.size(); ++i) if (text[i] == '%') { ++i; bool m = false; i = past(text, i, m); while (i < text.size() && std::strchr("-+ #0123456789.*", text[i])) ++i; if (i < text.size() && (text[i] == 'b' || text[i] == 'a' || text[i] == 'r')) text[i] = 's'; }
-    std::string out; for (uint32_t c : cps(S(pct_format(text, given, true)))) out += (char)c;
+    std::string out; for (uint32_t c : cps(S(uw(pct_format(text, given, true))))) out += (char)c;
     return bytes_like(f, out);
 }
 struct AutoNumber { int state = 0; int64_t n = 0; };       // state: 1 the fields have no numbers, 2 they have

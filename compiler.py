@@ -343,6 +343,7 @@ class Analyzer(ast.NodeVisitor):
     def visit_Attribute(self, n):
         if not isinstance(n.ctx, ast.Load):
             self.c.attr_stores.add(n.attr)
+            self.c.empty_cells |= n.attr == "cell_contents" and isinstance(n.ctx, ast.Del)
         if isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name) and n.value.id == "self" and n is not self.augmented:
             s = self.s
             while s.kind in ("comp", "genexp"):
@@ -765,8 +766,26 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
             ('if globals().get("__spec__") is not None:\n    __spec__.submodule_search_locations = []', "")],
     # exec is not available: the generated methods come from runtime/rt_data.inc.
     "dataclasses": [("import inspect\n", "import _viper\n"), ("inspect.get_annotations(cls)", "_annotations(cls)"),
-                    (re.compile(r"    if not getattr\(cls, '__doc__'\):.*?cls\.__name__ \+ text_sig\)\n", re.S), ""),
+                    (re.compile(r"    if not getattr\(cls, '__doc__'\):.*?cls\.__name__ \+ text_sig\)\n", re.S), "    if _viper.shows_docs() and not getattr(cls, '__do' 'c__', None):\n        _viper.class_put(cls, '__do' 'c__', _signature_text(cls, init, std_init_fields, kw_only_init_fields))\n"),
                     (re.compile(r"class _FuncBuilder:.*?(?=def _is_classvar)", re.S), '''
+def _signature_text(cls, init, fields, keywords):
+    """The docstring of a class that has none, None if only the signature of its own __init__ would tell."""
+    if not init:
+        return cls.__name__ + "()" if cls.__init__ is object.__init__ else None
+    def ann(t):
+        if getattr(t, "__module__", None) == "typing":
+            return repr(t).replace("typing.", "")
+        if isinstance(t, types.GenericAlias):
+            return str(t)
+        if isinstance(t, type):
+            return t.__qualname__ if t.__module__ == "builtins" else f"{t.__module__}.{t.__qualname__}"
+        return repr(t)
+    def one(f):
+        d = f.default
+        return f"{f.name}: {ann(f.type)}" + ("" if d is MISSING and f.default_factory is MISSING else f" = {'<factory>' if d is MISSING else repr(d)}")
+    return f"{cls.__name__}({', '.join([*map(one, fields), *['*'][:len(keywords)], *map(one, keywords)])})"
+
+
 def _annotations(cls):
     """The annotations of the class itself. Those that are text in quotes keep them when the program does not read annotations."""
     return {k: v[1:-1] if isinstance(v, str) and v[:1] in ("'", '"') and v[-1:] == v[:1] else v
@@ -1193,6 +1212,7 @@ class Compiler:
         self.modules, self.order = {}, []
         self.n = 0
         self.attr_stores = set()
+        self.empty_cells = False                   # does the program say `del cell.cell_contents`?
         self.consts, self.const_lines, self.name_ids = {}, [], {}
         self.protos, self.bodies, self.infos = [], [], []
         self.warnings = []
@@ -2039,6 +2059,10 @@ class Compiler:
             return v
         return f"ck({v}, {cstr(name)})" if d.owner is self.f.scope else f"ckf({v}, {cstr(name)})"
 
+    def can_go(self, d, name):
+        """Can a variable that has a value lose it?"""
+        return name in d.deleted or self.empty_cells and name in d.cells
+
     def store_name(self, name, val):
         d = resolve(self.scope, name)
         if d is None:
@@ -2047,7 +2071,7 @@ class Compiler:
             self.emit(f"ns_{d.uid}.put({self.nid(name)}, {val});")
         else:
             self.emit(f"{self.var(d, name)} = {val};")
-            if name not in d.deleted:
+            if not self.can_go(d, name):
                 self.f.sure.add((d, name))
 
     def lvalue(self, name):
@@ -2270,6 +2294,8 @@ class Compiler:
         return t
 
     def x_JoinedStr(self, n):
+        if len(n.values) == 1 and not isinstance(n.values[0], ast.Constant):
+            return self.tmp(self.fmt(n.values[0]).replace("format(", "format_v(", 1))
         s = f"s{self.uid()}"
         self.emit(f"std::string {s};")
         for p in n.values:
@@ -2282,9 +2308,9 @@ class Compiler:
     def fmt(self, p):
         v = self.expr(p.value)
         if p.conversion == 114:
-            v = self.tmp(f"str(repr({v}))")
+            v = self.tmp(f"repr_v({v})")
         elif p.conversion == 115:
-            v = self.tmp(f"str(to_str({v}))")
+            v = self.tmp(f"str_v({v})")
         elif p.conversion == 97:
             self.builtins_used.add("ascii")
             v = self.tmp(f"callv(b_ascii, {v})")
@@ -2312,8 +2338,29 @@ class Compiler:
         self.err(self.mod, n, "starred expression not allowed here")
 
     def x_Yield(self, n):
-        v = self.expr(n.value) if n.value else "Nil_"
-        return self.tmp(f"co_yield {self.own_value(v)}")
+        v = self.apart(lambda: self.own_value(self.expr(n.value) if n.value else "Nil_"), lambda v: f"pr_.cur = {v};")
+        return self.tmp(f"co_yield {v or 'Ready{}'}")
+
+    def apart(self, make, use):
+        """Evaluate something in a block of its own, so that nothing of it is left while the generator waits. None if use(it) is there; else the value."""
+        mark = len(self.f.lines)
+        self.emit("{")
+        self.f.ind += 1
+        v = make()
+        self.f.ind -= 1
+        if len(self.f.lines) == mark + 1:
+            self.f.lines.pop()
+            return v
+        self.f.ind += 1
+        self.emit(use(v))
+        self.f.ind -= 1
+        self.emit("}")
+        return None
+
+    def show_gc(self, values, cells=()):
+        """Show the collector these C++ variables of a generator."""
+        if self.f.scope.is_gen and (values or cells):
+            self.emit(f"GenVars<{len(values) + len(cells)}> k{self.uid()}(pr_.keep, {len(values)}, {', '.join('&' + x for x in [*values, *cells])});")
 
     def own_value(self, v):
         return f"agen_value({v})" if self.f.scope.kind_of_gen == 3 else v
@@ -2321,18 +2368,27 @@ class Compiler:
     def x_YieldFrom(self, n):
         node = getattr(self.scope, "node", None)
         coro = any(ast.unparse(d).rpartition(".")[2] == "coroutine" for d in getattr(node, "decorator_list", ()))      # types.coroutine
-        return self.delegate(f"yield_iter({self.expr(n.value)}, {str(coro).lower()})")
+        return self.suspend_in(lambda: f"yield_iter({self.expr(n.value)}, {str(coro).lower()})")
 
     def x_Await(self, n):
-        return self.awaited(self.expr(n.value))
+        return self.suspend_in(lambda: f"await_iter({self.expr(n.value)})")
+
+    def suspend_in(self, make):
+        it = f"t{self.uid()}"
+        self.emit(f"V {it};")
+        v = self.apart(make, lambda v: f"{it} = {v};")
+        if v:
+            self.f.lines.pop()
+        return self.delegate(v or it, not v)
 
     def awaited(self, v):
         return self.delegate(f"await_iter({v})")
 
-    def delegate(self, it):
-        it = self.tmp(it)
+    def delegate(self, it, ready=False):
+        it = it if ready else self.tmp(it)
         s, o, r, e = self.tmp("V::Nil()"), f"t{self.uid()}", f"t{self.uid()}", f"e{self.uid()}"
         self.emit(f"V {o}, {r}, {e};")
+        self.show_gc([it, o])
         self.emit(f"while (gen_step({it}, {s}, {e}, {o}, {r})) {s} = co_yield Inner{{{o}, &{e}}};")
         return r
 
@@ -2491,9 +2547,8 @@ class Compiler:
         if g.is_async:
             self.async_loop(it or self.tmp(f"async_iter({self.expr(g.iter)})"), one)
             return
-        it = it or self.tmp(self.expr(g.iter))
         f = f"it{self.uid()}"
-        self.emit(f"ForIter {f}({it});")
+        self.for_iter(f, lambda: it or self.expr(g.iter))
         x = f"x{self.uid()}"
         self.emit(f"V {x};")
         with self.block(f"while ({f}.next({x}))"):
@@ -2519,7 +2574,7 @@ class Compiler:
             self.comp_loops(n.generators, 0, "p_iter", lambda: self.emit(f"co_yield {self.own_value(self.expr(n.elt))};"))
         self.function(s, "genexpr", ["p_iter"], body)
         free = [self.cell_ref(d, x) for d, x in s.free]
-        return self.tmp(f"mkgen(f{s.uid}_genexpr({self.cell_array(free)}, &{first}), \"genexpr\", {s.kind_of_gen | (8 if s.kind_of_gen == 1 else 0)}, fn_ + {self.last_fn}, file_ | {n.lineno})")
+        return self.tmp(f"mkgen(f{s.uid}_genexpr({self.cell_array(free)}, &{first}), \"<genexpr>\", {s.kind_of_gen | (8 if s.kind_of_gen == 1 else 0)}, fn_ + {self.last_fn}, file_ | {n.lineno})")
 
     def cell_array(self, cells):
         if not cells:
@@ -2547,7 +2602,7 @@ class Compiler:
             if name in s.params and s.kind == "function":
                 if name in s.cells:
                     self.emit(f"Cell {v[2:-1]}(p_{cname(name)});")
-                if name not in s.deleted:
+                if not self.can_go(s, name):
                     self.f.sure.add((s, name))
             elif name in s.cells:
                 self.emit(f"Cell {v[2:-1]};")
@@ -2587,10 +2642,15 @@ class Compiler:
                 self.emit(f"Cell {c} = c_[{i}];")
             for i, p in enumerate(params):
                 self.emit(f"V {p} = a_[{i}];")
+            self.emit("[[maybe_unused]] auto& pr_ = co_await GenHere{};")
+            self.show_gc(params, cells)
             self.emit("co_await std::suspend_always{};")
         else:
             self.emit(f"Frame fr({self.f.fn});")
         self.declare(s)
+        if s.is_gen:
+            mine = [x for x in s.bound if x not in s.nonlocals and x not in s.globals and x not in s.params]
+            self.show_gc([self.var(s, x) for x in mine if x not in s.cells], [self.var(s, x)[2:-1] for x in [*mine, *s.params] if x in s.cells])
         if name == "lambda":
             self.f.line = s.node.lineno
             self.emit(f"cur_line = file_ | {s.node.lineno};")
@@ -2917,9 +2977,19 @@ class Compiler:
             return f"{f}, {{{', '.join(self.operands(n.args))}}}"
         return None
 
+    def for_iter(self, name, make):
+        if self.f.scope.is_gen:
+            self.emit(f"ForIter {name};")
+            v = self.apart(make, lambda v: f"{name}.start({v});")
+            if v:
+                self.f.lines[-1] = self.f.lines[-1][:-1] + f"({v});"
+            self.show_gc([name + ".src"])
+        else:
+            self.emit(f"ForIter {name}({make()});")
+
     def s_For(self, n):
         it = f"it{self.uid()}"
-        self.emit(f"ForIter {it}({self.loop_range(n.iter) or self.expr(n.iter)});")
+        self.for_iter(it, lambda: self.loop_range(n.iter) or self.expr(n.iter))
         lv = self.lvalue(self.mg(n.target.id)) if isinstance(n.target, ast.Name) else None
 
         def run():
@@ -2934,7 +3004,7 @@ class Compiler:
                     self.assign(n.target, x)
                 else:
                     d = resolve(self.scope, self.mg(n.target.id))
-                    if d is not None and self.mg(n.target.id) not in d.deleted:
+                    if d is not None and not self.can_go(d, self.mg(n.target.id)):
                         self.f.sure.add((d, self.mg(n.target.id)))
                 self.stmts(n.body)
                 self.f.sure = sure
@@ -3094,9 +3164,11 @@ class Compiler:
         cm = self.tmp(self.expr(item.context_expr))
         if is_async:
             en = self.delegate(f"async_enter({cm})")
+            self.show_gc([cm, en])
         else:
             xm = self.tmp(f"exit_of({cm})", "Meth")
             en = self.tmp(f"callm({cm}, {self.nid('__enter__')})")
+            self.show_gc([cm, f"{xm}.f", en])
 
         def leave(t, v):
             return self.delegate(f"async_exit({cm}, {t}, {v}, {'Nil_' if v == 'Nil_' else f'traceback_of({v})'})") if is_async else f"callmm({xm}, {cm}, {t}, {v}, {'Nil_' if v == 'Nil_' else f'traceback_of({v})'})"
@@ -3376,7 +3448,7 @@ class Compiler:
     @staticmethod
     def written_in_c(name):
         """The functions of a standard module that are written in C, None if all are."""
-        if name == "_viper_pickle":                # _pickle
+        if name in ("_viper_pickle", "_asyncgen"):      # _pickle, part of genobject.c
             return None
         if name.split(".")[0] not in sys.stdlib_module_names:
             return ()
@@ -3405,6 +3477,8 @@ class Compiler:
             isinstance(x, ast.Attribute) and x.attr in ("__doc__", "getdoc") and isinstance(x.ctx, ast.Load) or isinstance(x, ast.alias) and x.name == "getdoc"
             or isinstance(x, ast.Constant) and x.value == "__doc__" or isinstance(x, ast.Name) and x.id == "help"
             for m in self.order if not self.is_stdlib(m) for x in ast.walk(m.tree))
+        if self.uses_doc and not self.eval_ann and "dataclasses" in self.modules:      # their docstring shows the types of the fields
+            raise NeedAnnotations
         units = [self.compile_module(m) for m in self.order]
         exts = [x for x in sorted(EXTENSIONS) if any(f'native_module("{x}")' in u.code for u in units)]
         dynamic = any(x == "importlib" or x.startswith("encodings.") for x in self.modules) or "__import__" in self.mentioned
@@ -3412,7 +3486,7 @@ class Compiler:
         used = sorted({*used, self.imp(self.main)})
         out = ["namespace vpu { " + " ".join(f"const vp::V& {x}();" for x in used) + " }",
                "namespace vp { " + " ".join(f"V mod{x}();" for x in exts) + " }" if exts else "",
-               "static void program() {", f"    using namespace vp; using namespace vpu; python_version({', '.join(map(str, sys.version_info[:3]))});"]
+               "static void program() {", f"    using namespace vp; using namespace vpu; python_version({', '.join(map(str, sys.version_info[:3]))}); shows_docs = {str(self.uses_doc).lower()};"]
         out += [f'    add_native("{x}", mod{x});' for x in exts]
         if dynamic:
             out += [f"    add_compiled({cstr(m.name)}, {self.imp(m)}, {0 if not m.is_pkg else 1 if m.path.is_file() else 2});" for m in self.order]

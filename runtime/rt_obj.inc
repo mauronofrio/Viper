@@ -205,6 +205,7 @@ static void c_method_count(FuncObj* f, const Args& a) {
     if (fi->nposonly == fi->npos) raise(E_TypeError, n + " expected " + (lo == hi ? args(lo) : k < lo ? "at least " + args(lo) : "at most " + args(hi)) + ", got " + std::to_string(k));
     if (k > hi) raise(E_TypeError, n + "() takes " + (lo == hi ? "exactly " : "at most ") + args(hi) + " (" + std::to_string(k) + " given)"); raise(E_TypeError, n + "() missing required argument '" + name_str(fi->names[k + 1]) + "' (pos " + std::to_string(k + 1) + ")");
 }
+static void gen_made(const V& r, FuncObj* f);
 __attribute__((noinline)) static V call_args(FuncObj* f, const Args& a) {
     const FuncInfo* fi = f->fi;
     int total = fi->npos + fi->nkw; Room room(total + fi->vararg + fi->kwarg); V* s = room.v; auto fname = [&] { static int q = intern("__qualname__"); V* own = f->of(q).get(q); return (own ? to_str(*own) : std::string(fi->qual)) + "()"; };
@@ -229,11 +230,11 @@ __attribute__((noinline)) static V call_args(FuncObj* f, const Args& a) {
     if (!miss.empty()) raise(E_TypeError, fname() + " missing " + std::to_string(miss.size()) + " required positional argument" + (miss.size() == 1 ? "" : "s") + ": " + and_list(miss));
     for (int i = 0; i < fi->nkw; ++i) if (!s[fi->npos + i].set()) { if (i < (int)f->kwdefs.size() && f->kwdefs[i].set()) s[fi->npos + i] = f->kwdefs[i]; else miss.push_back(name_str(fi->names[fi->npos + i])); }
     if (!miss.empty()) raise(E_TypeError, fname() + " missing " + std::to_string(miss.size()) + " required keyword-only argument" + (miss.size() == 1 ? "" : "s") + ": " + and_list(miss));
-    return f->run(s);
+    if (fi->gen && f->code) { V r = f->run(s); gen_made(r, f); return r; } return f->run(s);
 }
 SMALL V call_func(FuncObj* f, const Args& a) {
     const FuncInfo* fi = f->fi; V keep(f);
-    if (__builtin_expect(a.n == fi->npos && !fi->nkw && !fi->vararg && !fi->kwarg && (!a.kw || a.kw->v.empty()), 1)) return f->run(a.a);
+    if (__builtin_expect(a.n == fi->npos && !fi->nkw && !fi->vararg && !fi->kwarg && (!a.kw || a.kw->v.empty()) && !fi->gen, 1)) return f->run(a.a);
     return call_args(f, a);
 }
 static std::vector<std::string> abstract_names(ClassObj* c) {
@@ -660,7 +661,7 @@ bool try_getattr(const V& o, int id, V& out) {
             if (NF f = object_method(id)) { out = V(new BoundObj(s->self, V(new NativeObj(name_str(id).c_str(), f)))); return true; }
             static int gt = intern("__get__"); if (id == gt) break; return false;
         }
-        case K_FUNC: { auto f = o.as<FuncObj>(); if (V* p = f->of(id).get(id)) { out = *p; return true; } static int gt = intern("__get__"); if (id == gt && f->nobind) return false; static int clo = intern("__closure__"); if (id == clo) { out = V::Nil(); return true; } if (id == nm || id == qn) { out = str(id == nm ? f->fi->name : f->fi->qual); return true; } if (id == doc) { out = V::Nil(); return true; } if (id == dc) { out = f->attrs.live(); return true; } if (id == mod) { out = str(f->fi->module); return true; } static int an = intern("__annotations__"), gl = intern("__globals__"), kd = intern("__kwdefaults__"), tp = intern("__type_params__"), co = intern("__code__"); if (id == an) { V d = dict(); f->own.put(id, d); out = d; return true; } if (id == tp) { out = tuple({}); return true; } if (id == gl) { V* m = modules().as<DictObj>()->get(str(f->fi->module)); if (!m) return false; out = module_dict(*m); return true; } if (id == kd) { V d = dict(); for (size_t i = 0; i < f->kwdefs.size(); ++i) if (f->kwdefs[i].set()) d.as<DictObj>()->put(name_val(f->fi->names[f->fi->npos + i]), f->kwdefs[i]); out = len(d) ? d : V::Nil(); return true; } if (id == co) { static int fv = intern("co_freevars"); V* names = f->own.get(fv); out = code_of(f->fi); out.as<InstObj>()->attrs.put(fv, names ? *names : tuple({})); f->own.put(id, out); return true; } static int df = intern("__defaults__"); if (id == df) { out = f->defs.empty() ? V::Nil() : tuple(f->defs); return true; } break; }
+        case K_FUNC: { auto f = o.as<FuncObj>(); if (V* p = f->of(id).get(id)) { out = *p; return true; } static int gt = intern("__get__"); if (id == gt && f->nobind) return false; static int clo = intern("__closure__"); if (id == clo) { out = V::Nil(); return true; } if (id == nm || id == qn) { out = str(id == nm ? f->fi->name : f->fi->qual); return true; } if (id == doc) { out = V::Nil(); return true; } if (id == dc) { out = f->attrs.live(); return true; } if (id == mod) { out = str(f->fi->module); return true; } static int an = intern("__annotations__"), gl = intern("__globals__"), kd = intern("__kwdefaults__"), tp = intern("__type_params__"), co = intern("__code__"); if (id == an) { V d = dict(); f->own.put(id, d); out = d; return true; } if (id == tp) { out = tuple({}); return true; } if (id == gl) { V* m = modules().as<DictObj>()->get(str(f->fi->module)); if (!m) return false; out = module_dict(*m); return true; } if (id == kd) { V d = dict(); for (size_t i = 0; i < f->kwdefs.size(); ++i) if (f->kwdefs[i].set()) d.as<DictObj>()->put(name_val(f->fi->names[f->fi->npos + i]), f->kwdefs[i]); out = len(d) ? d : V::Nil(); return true; } if (id == co) { static int fv = intern("co_freevars"); V* names = f->own.get(fv); out = code_of(f->fi); out.as<InstObj>()->attrs.put(fv, names ? *names : tuple({})); f->own.put(id, out); return true; } static int bu = intern("__builtins__"); if (id == bu) { out = module_dict(native_module("builtins")); return true; } static int df = intern("__defaults__"); if (id == df) { out = f->defs.empty() ? V::Nil() : tuple(f->defs); return true; } break; }
         case K_BOUND: { auto b = o.as<BoundObj>(); if (id == sf) { out = b->self; return true; } if (id == fu) { out = b->fn; return true; } static int gt = intern("__get__"), qn = intern("__qualname__"); if (id == gt && b->fn.is(K_NATIVE)) return false; if (id == gt) { out = V(new BoundObj(o, V(new NativeObj("__get__", [](const Args& a) -> V { return a[0]; })))); return true; } if (id == mod && slot_method(o)) return false; if (id == qn && b->fn.is(K_NATIVE)) { out = str((b->self.is(K_CLASS) ? b->self.as<ClassObj>()->name : tname(b->self)) + "." + b->fn.as<NativeObj>()->name); return true; } static int r1 = intern("__reduce_ex__"), r2 = intern("__reduce__"); if (id == r1 || id == r2) { out = V(new BoundObj(o, class_native(C_object, id, object_method(id)))); return true; } return try_getattr(b->fn, id, out); }
         case K_MEM: if (mem_attr(o, id, out)) return true; break;
         case K_VIEW: { static int mp = intern("mapping"); if (id == mp) { out = proxy(o.as<ViewObj>()->d); return true; } break; }
@@ -762,6 +763,7 @@ static void raw_setattr(const V& o, int id, const V& v) {
     if (o.is(K_FILE)) { if (!file_set(o, id, v)) file_attrs(o).put(id, v); return; }
     if (id == cl) raise(E_TypeError, v.is(K_CLASS) ? "__class__ assignment only supported for mutable types or ModuleType subclasses" : "__class__ must be set to a class, not '" + tname(v) + "' object");
     if (is_gen(o)) { static int nm = intern("__name__"), qn = intern("__qualname__"); if (id == nm || id == qn) { if (!v.set() || !uw(v).is(K_STR)) raise(E_TypeError, name_str(id) + " must be set to a string object"); gen_named(o, id == qn, v); return; } }
+    if (o.is(K_BOUND)) { const V& f = o.as<BoundObj>()->fn; if (f.is(K_FUNC) && f.as<FuncObj>()->attrs.get(id)) raise(E_AttributeError, "'method' object has no attribute '" + name_str(id) + "' and no __dict__ for setting new attributes"); }
     V t; if (try_getattr(o, id, t) && !t.is(K_BOUND) && !t.is(K_NATIVE) && !t.is(K_FUNC)) raise(E_AttributeError, "attribute '" + name_str(id) + "' of '" + tname(o) + "' objects is not writable");
     if (t.set()) raise(E_AttributeError, "'" + tname(o) + "' object attribute '" + name_str(id) + "' is read-only");
     no_dict(o, id);
@@ -1018,6 +1020,13 @@ struct DictIter : IterObj {
     V hint() override { auto m = v.as<DictObj>(); int64_t k = 0; if (m->live == n) for (size_t j = i; j < m->es.size(); ++j) k += m->es[j].k.set(); return V::Int(k); }
     V reduce() override { DictIter c(v, what); c.rc = 1; c.i = i; c.n = n; c.left = left; return again("iter", {list(rest_of(&c))}); }
 };
+struct DictBack : IterObj {                         // reversed(); i: just after the next one to give
+    V v; size_t i; int64_t n; int what;
+    DictBack(const V& d, int w) : v(d), i(d.as<DictObj>()->es.size()), n(d.as<DictObj>()->live), what(w) { static const char* N[] = {"dict_reversekeyiterator", "dict_reversevalueiterator", "dict_reverseitemiterator"}; tname = N[w]; gc_track(this); } void gc_visit(const Visitor& g) override { g(v); }
+    bool next(V& o) override { auto m = v.as<DictObj>(); if (n < 0 || m->live != n) { n = -1; raise(E_RuntimeError, "dictionary changed size during iteration"); } i = std::min(i, m->es.size()); while (i > m->head && !m->es[i - 1].k.set()) --i; if (i <= m->head) return false; auto& e = m->es[--i]; if (what == 0) o = e.k; else if (what == 1) o = e.v; else o = tuple({e.k, e.v}); return true; }
+    V hint() override { auto m = v.as<DictObj>(); int64_t k = 0; if (m->live == n) for (size_t j = std::min(i, m->es.size()); j-- > m->head;) k += m->es[j].k.set(); return V::Int(k); }
+    V reduce() override { DictBack c(v, what); c.rc = 1; c.i = i; c.n = n; return again("iter", {list(rest_of(&c))}); }
+};
 static V dict_iter(const V& d, int what) { return V(new DictIter(d, what)); }
 struct SetIter : IterObj {
     V v; size_t i = 0; int64_t n; explicit SetIter(const V& s) : v(s), n(s.as<SetObj>()->used) { tname = "set_iterator"; gc_track(this); } void gc_visit(const Visitor& g) override { g(v); }
@@ -1129,25 +1138,34 @@ void throw_in(const V& e) { throw PyExc(e.is(K_CLASS) ? new_exc(e) : e); }
 static bool warn_(const char* cat, const std::string& text) {      // warnings.warn(); false: the program has not loaded that module
     static int wn = intern("warn"); V* m = modules().as<DictObj>()->get(str("warnings")); V f; if (!m || !try_getattr(*m, wn, f)) return false; callv(f, str(text), builtins()[cat]); return true;
 }
-static void never_awaited(const char* name) {
-    std::string t = std::string("coroutine '") + name + "' was never awaited"; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); V keep = std::move(cur_exc); cur_exc = V();
+static void never_awaited(const std::string& name, const char* what = "coroutine") {
+    std::string t = std::string(what) + " '" + name + "' was never awaited"; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); V keep = std::move(cur_exc); cur_exc = V();
     try { if (!warn_("RuntimeWarning", t)) std::fprintf(stderr, "<sys>:0: RuntimeWarning: %s\n", t.c_str()); } catch (PyExc& e) { unraisable(caught(e, 0), str(name)); }
     cur_exc = std::move(keep);
 }
 static void gen_named(const V& o, bool qual, const V& v);
 struct GenObj; static GenObj* cur_gen = nullptr;      // the one that is running
 struct GenObj : IterObj {
-    GenCo g; int kind, fn, first = 0, line = 0; bool started = false, done = false, running = false, awaitable, awaited = false; V result = V::Nil(), exc; const char* name; V names[2]; Obj* inner = nullptr;      // names: __name__ and __qualname__ given by the program; inner: what `yield from` or `await` is stopped in
-    GenObj(GenCo c, const char* n, int k, int f) : g(c), kind(k), fn(f), awaitable(k == 2), name(n) { tname = k == 2 ? "coroutine" : "generator"; role = k == 2 ? 3 : 1; g.h.promise().sent = V::Nil(); }
+    GenCo g; int kind, fn, first = 0, line = 0; bool started = false, done = false, running = false, awaitable; V result = V::Nil(), exc; const char* name; V names[2]; Obj* inner = nullptr; V func, code, origin;      // func: the function that made it; names: __name__ and __qualname__ given by the program; inner: what `yield from` or `await` is stopped in
+    GenObj(GenCo c, const char* n, int k, int f) : g(c), kind(k), fn(f), awaitable(k == 2), name(n) { tname = k == 2 ? "coroutine" : "generator"; role = k == 2 ? 3 : 1; pr().sent = V::Nil(); gc_track(this); }
+    GenCo::promise_type& pr() const { static GenCo::promise_type none; return g.h ? g.h.promise() : none; }
+    void drop_frame() { if (!g.h) return; auto h = g.h; g.h = nullptr; V keep = std::move(cur_exc); cur_exc = V(); h.destroy(); cur_exc = std::move(keep); }
+    std::string shown() const { return names[1].set() ? to_str(names[1]) : fn ? function_names()[fn] : std::string(name); }
+    void gc_visit(const Visitor& v) override { if (running) return; v(result); v(exc); v(names[0]); v(names[1]); v(func); v(code); if (g.h) { auto& p = g.h.promise(); v(p.cur); v(p.sent); v(p.thrown); v(p.ret); for (auto k = p.keep; k; k = k->up) k->visit(v); } }
+    void gc_clear() override { if (running) return; done = true; inner = nullptr; drop_frame(); V r, e, f, c; std::swap(r, result); std::swap(e, exc); std::swap(f, func); std::swap(c, code); }
+    bool finalize() {                              // for the collector, before it takes things apart; false: nothing ran
+        if (done || running) return false; if (!started) { if (kind != 2) return false; never_awaited(shown()); done = true; return true; }
+        if (plain) return false; plain = true; V self(static_cast<Obj*>(this)); try { close(); } catch (PyExc& e) { unraisable(caught(e, 0), self); } return true;
+    }
     ~GenObj() override {
-        if (kind == 2 && !started && !done) never_awaited(name);
-        if (started && !done && !plain) { ++rc; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); try { close(); } catch (PyExc& e) { unraisable(caught(e, 0), V(static_cast<Obj*>(this))); } } g.h.destroy();
+        if (kind == 2 && !started && !done) never_awaited(shown());
+        if (started && !done && !plain) { ++rc; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); try { close(); } catch (PyExc& e) { unraisable(caught(e, 0), V(static_cast<Obj*>(this))); } } drop_frame();
     }
     bool plain = false;                            // no try, with or yield from: nothing in it can notice that it is closed
     const char* what() const { return kind == 2 ? "coroutine" : kind == 3 ? "async generator" : "generator"; }
     bool resume(V& out) {
         if (running) raise(E_ValueError, std::string(kind == 2 ? "coroutine" : "generator") + " already executing");
-        auto& p = g.h.promise();
+        auto& p = pr();
         if (done) { result = V::Nil(); if (kind == 2) { p.thrown = V(); raise(E_RuntimeError, "cannot reuse already awaited coroutine"); } if (p.thrown.set()) { V e = std::move(p.thrown); p.thrown = V(); throw_in(e); } return false; }
         if (!started && p.thrown.set()) { done = true; V e = std::move(p.thrown); p.thrown = V(); throw_in(e); }
         if (__builtin_expect(rec_depth >= rec_limit, 0)) { ++rec_depth; Frame::deep(); --rec_depth; }      // before anything changes
@@ -1159,47 +1177,51 @@ struct GenObj : IterObj {
             if (p.ex) {
                 auto ex = p.ex; p.ex = nullptr;
                 try { std::rethrow_exception(ex); }
-                catch (PyExc& e) { for (const V* t : {&E_StopIteration, kind == 3 ? &E_StopAsyncIteration : &E_StopIteration}) if (exc_match(e.v, *t)) raise_from(mkexc(E_RuntimeError, {str(std::string(what()) + " raised " + t->as<ClassObj>()->name)}), e.v); throw; }
+                catch (PyExc& e) { for (const V* t : {&E_StopIteration, kind == 3 ? &E_StopAsyncIteration : &E_StopIteration}) if (exc_match(e.v, *t)) { V x = mkexc(E_RuntimeError, {str(std::string(what()) + " raised " + t->as<ClassObj>()->name)}); vp::ex(x)->cause = vp::ex(x)->ctx = e.v; vp::ex(x)->hide = true; throw PyExc(x); } throw; }
             }
             result = p.ret; return false;
         }
         out = p.cur; p.cur = V(); return true;
     }
-    bool next(V& out) override { g.h.promise().sent = V::Nil(); return resume(out); }
-    V send(const V& v) { if (!started && !done && !v.none()) raise(E_TypeError, std::string("can't send non-None value to a just-started ") + what()); g.h.promise().sent = v; V o; if (!resume(o)) stop(); return o; }
+    bool next(V& out) override { pr().sent = V::Nil(); return resume(out); }
+    V send(const V& v) { if (!started && !done && !v.none()) raise(E_TypeError, std::string("can't send non-None value to a just-started ") + what()); pr().sent = v; V o; if (!resume(o)) stop(); return o; }
     V throw_(const V& t, const V& v = V()) {
         V e = t; if (t.is(K_CLASS) && t.as<ClassObj>()->is_exc) e = !v.set() || v.none() ? t : is_exc_inst(v) && v.as<InstObj>()->c()->subof(t.as<ClassObj>()) ? v : v.is(K_TUPLE) ? call(t, Args{T(v).data(), (int)T(v).size(), nullptr}) : callv(t, v); else if (is_exc_inst(t) && v.set() && !v.none()) raise(E_TypeError, "instance exception may not have a separate value");
         if (!is_exc_inst(e) && !(e.is(K_CLASS) && e.as<ClassObj>()->is_exc)) raise(E_TypeError, "exceptions must be classes or instances deriving from BaseException, not " + vp::tname(t));
-        g.h.promise().thrown = e; V o; if (!resume(o)) stop(); return o; }
+        pr().thrown = e; V o; if (!resume(o)) stop(); return o; }
     [[noreturn]] void stop() { throw PyExc(mkexc(E_StopIteration, result.none() || !result.set() ? std::vector<V>{} : std::vector<V>{result})); }
-    V close() { if (done) return V::Nil(); if (!started) { done = true; return V::Nil(); } g.h.promise().thrown = callv(E_GeneratorExit); V o; bool y = false; try { y = resume(o); } catch (PyExc& e) { if (exc_match(e.v, E_GeneratorExit) || exc_match(e.v, E_StopIteration)) return V::Nil(); throw; } if (y) raise(E_RuntimeError, std::string(what()) + " ignored GeneratorExit"); return kind == 1 && result.set() ? result : V::Nil(); }
+    V close() { if (done) return V::Nil(); if (!started) { done = true; drop_frame(); return V::Nil(); } pr().thrown = callv(E_GeneratorExit); V o; bool y = false; try { y = resume(o); } catch (PyExc& e) { if (exc_match(e.v, E_GeneratorExit) || exc_match(e.v, E_StopIteration)) return V::Nil(); throw; } if (y) raise(E_RuntimeError, std::string(what()) + " ignored GeneratorExit"); return kind == 1 && result.set() ? result : V::Nil(); }
 };
+static int64_t origin_depth = 0; static V coro_origin();      // sys.set_coroutine_origin_tracking_depth()
 static V agen_class;                               // async_generator of pylib/_asyncgen.py
-V mkgen(GenCo g, const char* n, int kind, int fn, int line) { bool plain = kind & 8; kind &= 7; V r(new GenObj(g, n, kind, fn)); r.as<GenObj>()->plain = plain; r.as<GenObj>()->first = r.as<GenObj>()->line = line; return kind == 3 ? callv(agen_class, r, str(n)) : r; }
-struct CoroIter : IterObj { V co; explicit CoroIter(const V& c) : co(c) { tname = "coroutine_wrapper"; role = 2; } bool next(V& o) override { return co.as<IterObj>()->next(o); } };      // what coroutine.__await__() gives
+V mkgen(GenCo g, const char* n, int kind, int fn, int line) { bool plain = kind & 8; kind &= 7; V r(new GenObj(g, n, kind, fn)); r.as<GenObj>()->plain = plain; r.as<GenObj>()->first = r.as<GenObj>()->line = line; if (kind == 2 && origin_depth) r.as<GenObj>()->origin = coro_origin(); return kind == 3 ? callv(agen_class, r, str(n)) : r; }
+struct CoroIter : IterObj { V co; explicit CoroIter(const V& c) : co(c) { tname = "coroutine_wrapper"; role = 2; gc_track(this); } void gc_visit(const Visitor& g) override { g(co); } bool next(V& o) override { return co.as<IterObj>()->next(o); } };      // what coroutine.__await__() gives
 static GenObj* as_gen(const V& v) { if (!v.is(K_ITER)) return nullptr; auto i = v.as<IterObj>(); return i->role & 1 ? static_cast<GenObj*>(i) : i->role == 2 ? as_gen(static_cast<CoroIter*>(i)->co) : nullptr; }
 template <class F> static bool step_result(F f, V& out, V& res) {
     static int v = intern("value"); try { out = f(); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_StopIteration)) throw; res = getattr(e.v, v); return false; }
 }
 static bool gen_step_(const V& it, const V& sent, V& exc, V& out, V& res);
 bool gen_step(const V& it, const V& sent, V& exc, V& out, V& res) { GenObj* me = cur_gen; if (me) me->inner = nullptr; if (!gen_step_(it, sent, exc, out, res)) return false; if (me) me->inner = it.o; return true; }
+template <class F> static bool chained(F f) {       // what an exception thrown into an inner generator becomes follows what this one is handling
+    try { return f(); } catch (PyExc& x) { if (cur_exc.t != OBJ || cur_exc.o == x.v.o) throw; throw_exc(x.v); }
+}
 static bool gen_step_(const V& it, const V& sent, V& exc, V& out, V& res) {
     auto g = as_gen(it);
     if (exc.set()) {
         V e = std::move(exc), m; exc = V(); static int cid = intern("close"), tid = intern("throw");
-        if (e.is(K_CLASS) ? e.as<ClassObj>()->subof(E_GeneratorExit.as<ClassObj>()) : exc_match(e, E_GeneratorExit)) { if (g) g->close(); else if (!it.is(K_ITER) && try_getattr(it, cid, m)) callv(m); throw_in(e); }
-        if (g) { g->g.h.promise().thrown = e; if (g->resume(out)) return true; res = g->result; return false; }
+        if (e.is(K_CLASS) ? e.as<ClassObj>()->subof(E_GeneratorExit.as<ClassObj>()) : exc_match(e, E_GeneratorExit)) { if (g) chained([&] { g->close(); return true; }); else if (!it.is(K_ITER)) { try { if (!try_getattr(it, cid, m)) m = V(); } catch (PyExc& x) { unraisable(caught(x, 0), it); m = V(); } if (m.set()) callv(m); } throw_in(e); }
+        if (g) { g->pr().thrown = e; if (chained([&] { return g->resume(out); })) return true; res = g->result; return false; }
         if (it.is(K_ITER) || !try_getattr(it, tid, m)) throw_in(e);
-        return step_result([&] { return callv(m, e); }, out, res);
+        return chained([&] { return step_result([&] { return callv(m, e); }, out, res); });
     }
-    if (g) { g->g.h.promise().sent = sent; if (g->resume(out)) return true; res = g->result; return false; }
+    if (g) { g->pr().sent = sent; if (g->resume(out)) return true; res = g->result; return false; }
     res = V::Nil(); static int sid = intern("send"), nid = intern("__next__");
     if (!sent.none()) return step_result([&] { return callm(it, sid, sent); }, out, res);
     if (it.is(K_ITER) || it.is(K_FILE)) return iter_next(it, out);
     return step_result([&] { return callm(it, nid); }, out, res);
 }
 V await_iter(const V& v) {
-    if (auto g = as_gen(v)) if (g->awaitable) { if (g->kind == 2) { if (g->awaited && !g->done) raise(E_RuntimeError, "coroutine is being awaited already"); g->awaited = true; } return v; }
+    if (auto g = as_gen(v)) if (g->awaitable) { if (g->kind == 2) { if (g->inner && !g->done) raise(E_RuntimeError, "coroutine is being awaited already"); } return v; }
     static int aw = intern("__await__"), nx = intern("__next__"); const V* f = v.is(K_INST) ? class_lookup(v, aw) : nullptr;
     if (!f) raise(E_TypeError, "object " + tname(v) + " can't be used in 'await' expression");
     V r = call_unbound(*f, v); if (is_coro(r)) raise(E_TypeError, "__await__() returned a coroutine");
@@ -1225,13 +1247,17 @@ static V cm_awaitable(const V& r, const char* from) { static int aw = intern("__
 V async_enter(const V& cm) { static int en = intern("__aenter__"), ex = intern("__aexit__"); V f = async_cm(cm, en); async_cm(cm, ex); return cm_awaitable(call_unbound(f, cm), "__aenter__"); }
 V async_exit(const V& cm, const V& t, const V& v, const V& tb) { static int ex = intern("__aexit__"); V f = async_cm(cm, ex); return cm_awaitable(call_unbound(f, cm, t, v, tb), "__aexit__"); }
 static V gen_frame(GenObj* g); static V gen_code(GenObj* g);
+static void gen_made(const V& r, FuncObj* f) {       // a call of f gave r: its names and its code are those of f
+    static int own = intern("_g"), nm = intern("__name__"), qn = intern("__qualname__"); const V* v = r.is(K_INST) ? r.as<InstObj>()->attrs.get(own) : &r; auto g = v ? as_gen(*v) : nullptr; if (!g) return;
+    g->func = V(f); for (int i = 0; i < 2; ++i) if (const V* p = f->of(i ? qn : nm).get(i ? qn : nm)) g->names[i] = *p;
+}
 static bool is_gen(const V& v) { return as_gen(v); }
 static void gen_named(const V& o, bool qual, const V& v) { as_gen(o)->names[qual] = v; }
 static bool gen_attr(const V& o, int id, V& out) {
     static int nm = intern("__name__"), qn = intern("__qualname__"), aw = intern("__await__"); static const int run[] = {intern("gi_running"), intern("cr_running")}, frame[] = {intern("gi_frame"), intern("cr_frame")}, inner[] = {intern("gi_yieldfrom"), intern("cr_await")};
     auto g = as_gen(o); if (!g) return false; int k = g->kind == 2;
     if (id == nm || id == qn) { if (g->names[id == qn].set()) { out = g->names[id == qn]; return true; } out = str(id == nm || !g->fn ? g->name : function_names()[g->fn]); return true; }
-    static const int susp[] = {intern("gi_suspended"), intern("cr_suspended")}, code[] = {intern("gi_code"), intern("cr_code")}; if (id == susp[k]) { out = V::Bool(g->started && !g->done && !g->running); return true; } if (id == code[k]) { out = gen_code(g); return true; }
+    static const int susp[] = {intern("gi_suspended"), intern("cr_suspended")}, code[] = {intern("gi_code"), intern("cr_code")}; if (id == susp[k]) { out = V::Bool(g->started && !g->done && !g->running); return true; } if (id == code[k]) { static int co = intern("__code__"); if (!g->code.set()) g->code = g->func.set() ? getattr(g->func, co) : gen_code(g); out = g->code; return true; } static int og = intern("cr_origin"); if (k && id == og) { out = g->origin.set() ? g->origin : V::Nil(); return true; }
     if (id == run[k]) { out = V::Bool(g->running); return true; } if (id == frame[k]) { out = g->done ? V::Nil() : gen_frame(g); return true; } if (id == inner[k]) { out = g->inner && !g->running && !g->done ? V(g->inner) : V::Nil(); return true; }
     if (id == aw && g->awaitable) { V self = o; out = V(new BoundObj(o, V(new NativeObj("__await__", [](const Args& a) -> V { return is_coro(a[0]) ? V(new CoroIter(a[0])) : a[0]; })))); return true; }
     return false;

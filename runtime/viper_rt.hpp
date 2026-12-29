@@ -356,13 +356,15 @@ bool exc_match(const V& exc, const V& spec);
 V current_exc();                                   // the exception being handled, or an unset value
 // memoryview: a window on a bytes or bytearray
 struct MemObj : Obj {
-    V base, snap; int64_t off, n, step; bool ro, open = true, native = false, counted;     // n: number of items, step: bytes from one to the next, native: the format was written with @
+    V base, snap, hashed /* the bytes that gave the hash: it stays after release() */; int64_t off, n, step; bool ro, open = true, native = false, counted;     // n: number of items, step: bytes from one to the next, native: the format was written with @
     char fmt = 'B'; int64_t size1 = 1; std::vector<int64_t> dims;                          // format and size of an item; dims: only when there is not exactly one dimension
     bool flat = true;                                           // one dimension
     char* raw = nullptr; int64_t size = 0; V owner;             // memory of someone else, alive as long as `base` is
-    MemObj(const V& b, int64_t o, int64_t k, int64_t s, bool r) : Obj(K_MEM), base(b), off(o), n(k), step(s), ro(r), counted(b.is(K_BYTES)) { if (counted) ++b.as<BytesObj>()->views; }
+    MemObj(const V& b, int64_t o, int64_t k, int64_t s, bool r) : Obj(K_MEM), base(b), off(o), n(k), step(s), ro(r), counted(b.is(K_BYTES)) { if (counted) ++b.as<BytesObj>()->views; gc_track(this); }
     MemObj(const MemObj& m, int64_t o, int64_t k, int64_t s, bool r) : MemObj(m.base, o, k, s, r) { raw = m.raw; size = m.size; owner = m.owner; native = m.native; fmt = m.fmt; size1 = m.size1; dims = m.dims; flat = m.flat; }
     ~MemObj() { uncount(); }
+    void gc_visit(const Visitor& g) override { g(base); g(owner); }
+    void gc_clear() override { release(); V b, o; std::swap(b, base); std::swap(o, owner); }
     void uncount() { if (counted) { --base.as<BytesObj>()->views; counted = false; } }
     void release() { open = false; uncount(); if (raw) { base = V(); owner = V(); } }
     char* item(int64_t i) {
@@ -445,7 +447,7 @@ inline bool truth(const V& v) {
 std::string to_str(const V& v);
 std::string repr(const V& v);
 std::string format(const V& v, const std::string& spec);
-V fstr(std::initializer_list<V> parts);
+V fstr(std::initializer_list<V> parts); V repr_v(const V& v); V str_v(const V& v); V format_v(const V& v, const std::string& spec);      // the text as the object gives it, which may be of a subclass of str
 int64_t hash_slow(const V& v);
 inline int64_t hash(const V& v) { if (v.is(K_STR) && v.as<StrObj>()->hashed) return v.as<StrObj>()->h; return hash_slow(v); }
 bool eq(const V& a, const V& b);
@@ -559,8 +561,10 @@ V call(const V& f, const Args& a);
 bool str_next(const V& s, int64_t& byte, V& out);   // next character
 struct ForIter {
     int mode; int64_t cur = 0, step = 0, left = 0; V src;
+    ForIter() : mode(0) {}
     explicit ForIter(const V& v) { start(v); }
-    ForIter(const V& range, std::initializer_list<V> a) {      // for ... in range(...), without building the range
+    ForIter(const V& range, std::initializer_list<V> a) { start(range, a); }
+    void start(const V& range, std::initializer_list<V> a) {      // for ... in range(...), without building the range
         const V* p = a.begin(); bool ints = true; for (auto& x : a) ints &= x.t == INT;
         mode = 0; if (ints && !(a.size() == 3 && !p[2].i)) { cur = a.size() > 1 ? p[0].i : 0; step = a.size() > 2 ? p[2].i : 1; left = range_len(cur, a.size() > 1 ? p[1].i : p[0].i, step); if (left >= 0) return; cur = 0; }
         start(call(range, Args{p, (int)a.size(), nullptr}));
@@ -633,6 +637,7 @@ void bind_submodule(const V& m);                       // a.b becomes the attrib
 bool star_has(const V& m, int id);                     // whether __all__ has that name
 bool from_replaced(const V& m, int id, V& out);        // `from m import x` when the module put something else in sys.modules
 V virtual_path(const char* rel);                       // the path a source or data file would have next to the executable
+extern bool shows_docs;                                // may something in the program show docstrings?
 void python_version(int major, int minor, int micro);   // version whose standard library was translated
 V complex_(double re, double im);
 V module_dict(const V& m);                         // globals()
@@ -652,12 +657,28 @@ V map_rest(const V& m, std::initializer_list<V> keys);
 void merge_dict(const V& d, const V& src);
 
 // ---------- generators ----------
+// The variables of a suspended generator, for the cycle collector: every GenVars in its frame joins a list that starts in the promise.
+struct GenKeep {
+    GenKeep** head; GenKeep* up; int nv, nc;
+    GenKeep(GenKeep*& h, int v, int c) : head(&h), up(h), nv(v), nc(c) { h = this; }
+    ~GenKeep() { *head = up; }
+    GenKeep(const GenKeep&) = delete;
+    inline void visit(const Visitor& g) const;
+};
+template <int N> struct GenVars : GenKeep {        // the places of nv values, then of cells
+    const void* p[N];
+    template <class... A> GenVars(GenKeep*& h, int v, const A*... a) : GenKeep(h, v, N - v), p{a...} {}
+};
+void GenKeep::visit(const Visitor& g) const { auto p = static_cast<const GenVars<1>*>(this)->p; for (int i = 0; i < nv; ++i) g(*static_cast<const V*>(p[i])); for (int i = 0; i < nc; ++i) g(*static_cast<const Cell*>(p[nv + i])); }
+struct GenHere {}; struct Ready {};                // co_await GenHere{}: the head of the list; co_yield Ready{}: what is in `cur` already
 struct Inner { const V& v; V* exc; };              // a value on its way out of an inner iterator
 [[noreturn]] void throw_here(const V& e);         // as raise: what is being handled becomes its context
 [[noreturn]] void throw_in(const V& e);            // e: exception instance or class
 struct GenCo {
     struct promise_type {
-        V cur, sent, thrown, ret; std::exception_ptr ex;
+        V cur, sent, thrown, ret; std::exception_ptr ex; GenKeep* keep = nullptr;
+        struct Here { promise_type* p; bool await_ready() noexcept { return true; } void await_suspend(std::coroutine_handle<>) noexcept {} promise_type& await_resume() noexcept { return *p; } };
+        Here await_transform(GenHere) noexcept { return {this}; } std::suspend_always await_transform(std::suspend_always s) noexcept { return s; }
         GenCo get_return_object() { return GenCo{std::coroutine_handle<promise_type>::from_promise(*this)}; }
         // Bodies start by copying their arguments, then suspend explicitly. Passing many
         // V parameters to a coroutine by value crashes with GCC on Windows.
@@ -675,6 +696,7 @@ struct GenCo {
             }
         };
         Y yield_value(const V& v) { cur = v; return Y{this}; }
+        Y yield_value(Ready) { return Y{this}; }
         struct D : Y {                             // inside `yield from` and `await` the inner iterator gets the exception
             V* exc;
             V await_resume() { if (this->p->thrown.set()) { *exc = std::move(this->p->thrown); this->p->thrown = V(); return V::Nil(); } return Y::await_resume(); }

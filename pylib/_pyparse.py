@@ -496,15 +496,16 @@ class Parser:
         n.lineno, n.col_offset, n.end_lineno, n.end_col_offset = self.sl[first], self.sc[first], self.el[k], self.ec[k]
         return n
 
-    def fail(self, msg="invalid syntax", k=None, kind=SyntaxError):
+    def fail(self, msg="invalid syntax", k=None, kind=SyntaxError, last=None):
         k = self.i if k is None else k
+        last = k if last is None else last      # the error goes from one token to the other
         line, col = self.sl[k], self.sc[k]
         lines = self.lexer.s.split("\n")
         text = lines[line - 1] if line <= len(lines) else ""
         if not self.lexer.ascii:
             col = len(text.encode("utf-8", "surrogatepass")[:col].decode("utf-8", "replace"))
-        same = self.el[k] == line
-        e = kind(msg, (self.lexer.filename, line, col + 1, text + "\n" if line < len(lines) else text, self.el[k], self.ec[k] + 1 if same else 0))
+        same = self.el[last] == line
+        e = kind(msg, (self.lexer.filename, line, col + 1, text + "\n" if line < len(lines) else text, self.el[last], self.ec[last] + 1 if same else 0))
         e.incomplete = all([op in (NEWLINE, INDENT, DEDENT, END) for op in self.ops[k:]]) and (kind is IndentationError or self.ops[k] != NEWLINE)
         raise e
 
@@ -625,6 +626,8 @@ class Parser:
             return self.at(AugAssign(n, _AUGMENTED[op](), self.yield_expr() if self.ops[self.i] == "yield" else self.expressions()), i)
         if op == ":":
             if not isinstance(n, (Name, Attribute, Subscript)):
+                if self.ops[self.i + 1] == NEWLINE:
+                    self.fail()
                 self.fail(f"only single target (not {'tuple' if isinstance(n, Tuple) else 'list'}) can be annotated" if isinstance(n, (Tuple, List)) else "illegal target for annotation", i)
             self.i += 1
             n.ctx = Store()
@@ -986,7 +989,7 @@ class Parser:
         if self.ops[self.i] != end:
             self.fail()
         seen = set()
-        for a in po + args + ([var] if var else []) + ko + ([kw] if kw else []):
+        for a in po + args + ko + ([var] if var else []) + ([kw] if kw else []):
             if a.arg in seen:
                 raise SyntaxError(f"duplicate argument '{a.arg}' in function definition", (self.lexer.filename, a.lineno, a.col_offset + 1, None, a.end_lineno, a.end_col_offset + 1))
             seen.add(a.arg)
@@ -1009,12 +1012,14 @@ class Parser:
             return None
         try:
             subject = self.expressions(self.named)
-            if not (self.take(":") and self.take(NEWLINE) and self.take(INDENT) and self.soft("case")):
+            if not (self.take(":") and self.take(NEWLINE)):
                 self.i = i
                 return None
         except SyntaxError:
             self.i = i
             return None
+        if not self.take(INDENT):
+            self.fail(f"expected an indented block after 'match' statement on line {self.sl[i]}", kind=IndentationError)
         cases = []
         while not self.take(DEDENT):
             k = self.i
@@ -1023,6 +1028,8 @@ class Parser:
             self.i += 1
             p = self.patterns()
             guard = self.named() if self.take("if") else None
+            if self.ops[self.i] not in (":", NEWLINE):
+                self.fail()
             body = self.block(("'case' statement", k))
             cases.append(match_case(p, guard, body))
         return self.upto(Match(subject, cases), i)
@@ -1057,6 +1064,10 @@ class Parser:
                 items.append(self.closed())
             p = self.at(MatchOr(items), i)
         if self.take("as"):
+            if self.kinds[self.i] != "N":
+                k = self.i
+                self.expression()
+                self.fail("invalid pattern target", k, last=self.i - 1)
             name = self.name()
             if name == "_":
                 self.fail("cannot use '_' as a target", self.i - 1)
@@ -1079,15 +1090,17 @@ class Parser:
         if kind == "1" or op == "-":
             n = self.signed()
             if self.ops[self.i] in ("+", "-"):
+                if isinstance(self.vals[self.i - 1], complex):
+                    self.fail("real number required in complex literal", self.i - 1)
                 o = Add() if self.ops[self.i] == "+" else Sub()
                 self.i += 1
                 if self.kinds[self.i] != "1":
                     self.fail()
+                if not isinstance(self.vals[self.i], complex):
+                    self.fail("imaginary number required in complex literal")
                 n = self.at(BinOp(n, o, self.atom()), i)
             return self.at(MatchValue(n), i)
         if kind == "S" or kind == "F":
-            if kind == "F":
-                self.fail("patterns may only match literals and attribute lookups")
             return self.at(MatchValue(self.strings()), i)
         if kind == "N":
             name = self.name()
@@ -1120,16 +1133,23 @@ class Parser:
                 comma = self.take(",")
                 if not comma:
                     break
-            self.need(end)
-            if op == "(" and len(items) == 1 and not comma and not isinstance(items[0], MatchStar):
+            if op == "(" and len(items) == 1 and not comma:
+                if isinstance(items[0], MatchStar):
+                    self.fail()
+                self.need(end)
                 return items[0]
+            self.need(end)
             return self.at(MatchSequence(items), i)
         if op == "{":
             self.i += 1
             keys, ps, rest = [], [], None
             while self.ops[self.i] != "}":
                 if self.take("**"):
+                    if self.vals[self.i] == "_":
+                        self.fail()
                     rest = self.name()
+                    self.take(",")
+                    break
                 else:
                     k = self.i
                     if self.ops[k] in ("None", "True", "False"):
@@ -1137,7 +1157,7 @@ class Parser:
                     else:
                         v = self.closed()
                         if not isinstance(v, MatchValue):
-                            self.fail("mapping pattern keys may only match literals and attribute lookups", k)
+                            self.fail(k=k + 1 if isinstance(v, (MatchAs, MatchClass)) else k)
                         keys.append(v.value)
                     self.need(":")
                     ps.append(self.pattern())

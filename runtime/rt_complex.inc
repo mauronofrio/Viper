@@ -60,8 +60,8 @@ static V complex_new(const Args& a) {
         if (!ok) raise(E_ValueError, "complex() arg is a malformed string"); return cv(c); }
     if (r.set() && !i.set() && r.is(K_CPLX)) return r;
     if (i.set() && uw(i).is(K_STR)) raise(E_TypeError, "complex() second arg can't be a string");
-    auto part = [&](const V& v, bool first) { Cx c{0, 0}; if (!v.set() || cx_of(uw(v), c)) return c; static int cm = intern("__complex__"), fl = intern("__float__"), ix = intern("__index__"); V x;
-        if (first && has_class(v)) if (const V* f = class_lookup(v, cm)) { x = call_unbound(*f, v); if (!uw(x).is(K_CPLX)) raise(E_TypeError, tname(v) + ".__complex__() must return a complex, not " + tname(x)); cx_of(uw(x), c); return c; }
+    auto part = [&](const V& v, bool first) { Cx c{0, 0}; static int cm = intern("__complex__"); if (!v.set() || (!(first && has_class(v) && class_lookup(v, cm)) && cx_of(uw(v), c))) return c; static int fl = intern("__float__"), ix = intern("__index__"); V x;
+        if (first && has_class(v)) if (const V* f = class_lookup(v, cm)) { x = call_unbound(*f, v); if (!uw(x).is(K_CPLX)) raise(E_TypeError, "__complex__ returned non-complex (type " + tname(x) + ")"); if (!x.is(K_CPLX)) warn_("DeprecationWarning", "__complex__ returned non-complex (type " + tname(x) + ").  The ability to return an instance of a strict subclass of complex is deprecated, and may be removed in a future version of Python."); cx_of(uw(x), c); return c; }
         if (has_class(v) && (class_lookup(v, fl) || class_lookup(v, ix))) { c.re = num(v); return c; }
         raise(E_TypeError, first ? "complex() first argument must be a string or a number, not '" + tname(v) + "'" : "complex() second argument must be a number, not '" + tname(v) + "'"); return c; };
     Cx x = part(r, true), y = part(i, false); if (i.set()) { x.re -= y.im; x.im = r.set() && !is_num(uw(r)) ? x.im + y.re : y.re; } return cv(x);

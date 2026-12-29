@@ -43,8 +43,8 @@ class HASHXOF(HASH):
     def digest(self, length, /):
         if length < 0:
             raise SystemError("Negative size passed to PyBytes_FromStringAndSize")
-        if length >= 1 << 29:
-            raise ValueError("length is too large")
+        if length >= 1 << 63:
+            raise OverflowError("Python int too large to convert to C ssize_t")
         return _hash.digest(self._h, length)
 
     def hexdigest(self, length, /): return self.digest(length).hex()

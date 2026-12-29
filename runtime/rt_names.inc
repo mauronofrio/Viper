@@ -20,6 +20,7 @@ static const std::pair<const char*, const char*> BUILTIN_NAMES[] = {
     {"NoneType", "__bool__ __doc__ __eq__ __ge__ __gt__ __hash__ __le__ __lt__ __ne__ __new__ __repr__"},
     {"function", "__annotations__ __call__ __closure__ __code__ __defaults__ __dict__ __doc__ __get__ __globals__ __kwdefaults__ __module__ __name__ __new__ __qualname__ __repr__ __type_params__"},
     {"generator", "__class_getitem__ __del__ __doc__ __iter__ __name__ __next__ __qualname__ __repr__ __sizeof__ close gi_code gi_frame gi_running gi_suspended gi_yieldfrom send throw"},
+    {"coroutine_wrapper", "__iter__ __next__ close send throw"},
     {"coroutine", "__await__ __class_getitem__ __del__ __doc__ __name__ __qualname__ __repr__ __sizeof__ close cr_await cr_code cr_frame cr_origin cr_running cr_suspended send throw"},
     {"method_descriptor", "__call__ __doc__ __get__ __name__ __objclass__ __qualname__ __reduce__ __repr__ __text_signature__"},
     {"method-wrapper", "__call__ __doc__ __eq__ __ge__ __gt__ __hash__ __le__ __lt__ __name__ __ne__ __objclass__ __qualname__ __reduce__ __repr__ __self__ __text_signature__"},
