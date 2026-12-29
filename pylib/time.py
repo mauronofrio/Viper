@@ -27,7 +27,7 @@ def mktime(t):
 
 
 def strftime(fmt, t=None):
-    return _time.strftime(fmt, tuple(localtime() if t is None else t))
+    return _time.strftime(fmt, localtime() if t is None else t)
 
 
 def asctime(t=None):

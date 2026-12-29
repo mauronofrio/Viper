@@ -142,6 +142,8 @@ def unpack_from(fmt, buffer, offset=0):
     lay = _layout(fmt)
     total = lay[2]
     if offset < 0:
+        if offset + total > 0:
+            raise error(f"not enough data to unpack {total} bytes at offset {offset}")
         if offset + len(buffer) < 0:
             raise error(f"offset {offset} out of range for {len(buffer)}-byte buffer")
         offset += len(buffer)
@@ -168,6 +170,11 @@ def iter_unpack(fmt, buffer):
     if len(buffer) % n:
         raise error(f"iterative unpacking requires a buffer of a multiple of {n} bytes")
     return _each(_native(lay), buffer if isinstance(buffer, bytes) else bytes(buffer), n)
+
+
+def _format_of(fmt):
+    lay = _layout(fmt)
+    return _native(lay) if lay[3] <= 10000 else None       # with more values the list of them would take too much room
 
 
 def _each(native, buffer, n):
@@ -203,10 +210,14 @@ def _clearcache():
 
 class Struct:
     def __init__(self, format):
-        self.format, self.size = format, calcsize(format)
+        self.size = calcsize(format)
+        self.format = format.decode("ascii") if isinstance(format, bytes) else format
 
     def pack(self, *a): return pack(self.format, *a)
     def unpack(self, b): return unpack(self.format, b)
     def unpack_from(self, b, offset=0): return unpack_from(self.format, b, offset)
     def pack_into(self, b, offset, *a): return pack_into(self.format, b, offset, *a)
     def iter_unpack(self, b): return iter_unpack(self.format, b)
+
+
+pack, unpack, unpack_from, calcsize = _accel.struct_setup(Struct, pack, unpack, unpack_from, calcsize, _format_of)

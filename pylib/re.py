@@ -1,5 +1,6 @@
 import _re
 import enum
+from operator import index as _index
 
 
 class error(Exception):
@@ -59,6 +60,10 @@ class Match:
             if g not in self.re.groupindex:
                 raise IndexError("no such group")
             return self.re.groupindex[g]
+        try:
+            g = _index(g)
+        except TypeError:
+            raise IndexError("no such group") from None
         if not 0 <= g <= self.re.groups:
             raise IndexError("no such group")
         return g
@@ -244,6 +249,14 @@ class Pattern:
     def subn(self, repl, string, count=0):
         string = self._subject(string)
         if not callable(repl):
+            if type(repl) is str and not self._bytes and "\\" not in repl:
+                return _re.sub(self._p, [repl] if repl else [], string, count)
+            if isinstance(repl, str) is self._bytes or not isinstance(repl, (str, bytes, bytearray)):
+                if isinstance(repl, (str, bytes, bytearray)):
+                    if self.search(string) is None:
+                        return string, 0
+                    raise TypeError("sequence item 0: expected " + ("a bytes-like object, str" if self._bytes else "str instance, bytes") + " found")
+                raise TypeError(f"decoding to str: need a bytes-like object, {type(repl).__name__} found")
             parts = _template(self, _text(repl))
             return _re.sub(self._p, [p.encode("latin-1") if isinstance(p, str) else p for p in parts] if self._bytes else parts, string, count)
         out, last, n = [], 0, 0
@@ -275,11 +288,22 @@ class Pattern:
             (2, "IGNORECASE"), (8, "MULTILINE"), (16, "DOTALL"), (64, "VERBOSE"), (256, "ASCII")) if self.flags & v][:1]) + ")"
 
 
+_re.setup(Pattern, Match)
 _cache = {}
+_plain = {}         # the patterns that are exactly str and came without flags
 
 
 def compile(pattern, flags=0):
+    if flags == 0 and type(pattern) is str:
+        p = _plain.get(pattern)
+        if p is None:
+            if len(_plain) > 512:
+                _plain.clear()
+            p = _plain[pattern] = Pattern(pattern, flags)
+        return p
     if isinstance(pattern, Pattern):
+        if flags:
+            raise ValueError("cannot process flags argument with a compiled pattern")
         return pattern
     key = (type(pattern), pattern, int(flags))
     p = _cache.get(key)
@@ -330,3 +354,4 @@ def escape(s):
 
 def purge():
     _cache.clear()
+    _plain.clear()

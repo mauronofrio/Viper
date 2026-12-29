@@ -132,6 +132,60 @@ struct Field { char c; int64_t off, size; };
 struct Format : Obj { bool big = false; std::vector<Field> f; int64_t total = 0; Format() : Obj(K_ELLIPSIS) {} };
 double half(uint16_t h) { int e = h >> 10 & 31, m = h & 1023; double v = e == 31 ? (m ? NAN : INFINITY) : e ? std::ldexp(1024 + m, e - 25) : std::ldexp(m, -24); return h >> 15 ? -v : v; }
 Format& fmt_of(const V& v) { return *static_cast<Format*>(v.o); }
+V read_values(const Format& f, const unsigned char* p) {
+        auto o = TupleObj::make(f.f.size()); V r(o); size_t at = 0; auto put = [&](V x) { o->v[at++] = std::move(x); };
+        for (auto& x : f.f) {
+            auto q = p + x.off; if (x.c == 's' || x.c == 'c') { put(bytes(std::string((const char*)q, x.size))); continue; }
+            if (x.c == 'p') { put(bytes(x.size ? std::string((const char*)q + 1, std::min<int64_t>(q[0], x.size - 1)) : std::string())); continue; }
+            uint64_t u = 0; for (int k = 0; k < x.size; ++k) u |= (uint64_t)q[f.big ? x.size - 1 - k : k] << 8 * k;
+            switch (x.c) {
+                case 'd': { double d; std::memcpy(&d, &u, 8); put(V::Flt(d)); break; } case 'f': { float d; uint32_t w = (uint32_t)u; std::memcpy(&d, &w, 4); put(V::Flt(d)); break; } case 'e': put(V::Flt(half((uint16_t)u))); break;
+                case '?': put(V::Bool(u)); break;
+                case 'b': case 'h': case 'i': case 'l': case 'q': case 'n': { int sh = 64 - 8 * (int)x.size; put(V::Int((int64_t)(u << sh) >> sh)); break; }
+                default: put(u >> 63 ? bigint(std::to_string(u).c_str()) : V::Int((int64_t)u));
+            }
+        }
+        return r;
+}
+V write_values(const Format& f, const V* v, size_t n) {      // None: the Python version decides
+        if (n != f.f.size()) return V::Nil(); std::string o((size_t)f.total, '\0');
+        for (size_t i = 0; i < n; ++i) {
+            auto& x = f.f[i]; const V& w = v[i]; uint64_t u; if (x.size > 8 || x.c == 's' || x.c == 'p' || x.c == 'e' || x.c == 'c') { if (x.c == 's' && w.is(K_BYTES)) { auto& b = w.as<BytesObj>()->s; std::memcpy(&o[x.off], b.data(), std::min<size_t>(b.size(), x.size)); continue; } if (x.c == 'c' && w.is(K_BYTES) && w.as<BytesObj>()->s.size() == 1) { o[x.off] = w.as<BytesObj>()->s[0]; continue; } return V::Nil(); }
+            if (x.c == 'd' || x.c == 'f') { if (w.t != FLOAT && w.t != INT) return V::Nil(); double d = w.t == FLOAT ? w.f : (double)w.i; if (x.c == 'd') std::memcpy(&u, &d, 8); else { float g = (float)d; if (std::isinf(g) && !std::isinf(d)) return V::Nil(); uint32_t k; std::memcpy(&k, &g, 4); u = k; } }
+            else if (x.c == '?') { if (w.t != BOOL) return V::Nil(); u = w.b; }
+            else { int64_t n; if (w.t == INT) n = w.i; else if (w.t == BOOL) n = w.b; else return V::Nil(); int bits = 8 * (int)x.size; bool sg = std::strchr("bhilqn", x.c); if (sg ? bits < 64 && (n < -(1LL << (bits - 1)) || n >= 1LL << (bits - 1)) : n < 0 || (bits < 64 && n >= 1LL << bits)) return V::Nil(); u = (uint64_t)n; }
+            for (int k = 0; k < x.size; ++k) o[x.off + (f.big ? x.size - 1 - k : k)] = (char)(u >> 8 * k);
+        }
+        return bytes(std::move(o));
+}
+// The functions of the module and the methods of Struct. slow: the Python versions, for errors and unusual arguments.
+enum { PACK, UNPACK, UNPACK_FROM, CALCSIZE, KINDS }; V *slow[2][KINDS], *layout; std::unordered_map<std::string, V>* formats;
+V* format_of(const V& v) {                         // null: not a str, or a wrong format
+    static V last_text, last; if (v.t == OBJ && v.o == last_text.o && last_text.set()) return &last;
+    if (!v.is(K_STR)) return nullptr; auto& s = v.as<StrObj>()->s; auto i = formats->find(s);
+    if (i == formats->end()) { V f = callv(*layout, v); if (formats->size() >= 200) formats->clear(); i = formats->emplace(s, f).first; } if (i->second.none()) return nullptr; last = i->second; last_text = v; return &last;
+}
+const std::string* plain_bytes(const V& v) { return v.is(K_BYTES) ? &v.as<BytesObj>()->s : nullptr; }
+template <int kind, bool method> V fast(const Args& a) {
+    static const int id = intern("format"); const int least = kind == PACK || kind == CALCSIZE ? 1 : 2;
+    if (a.n >= least && !a.named()) {
+        const V* t = &a[0]; if (method) { t = a[0].is(K_INST) ? a[0].as<InstObj>()->attrs.get(id) : nullptr; if (!t) return call(*slow[1][kind], a); }
+        if (V* h = format_of(*t)) {
+            V hold = *h; auto& f = fmt_of(hold); V r = V::Nil();
+            if (kind == PACK) r = write_values(f, a.a + 1, (size_t)(a.n - 1)); else if (kind == CALCSIZE) r = V::Int(f.total);
+            else if (auto s = plain_bytes(a[1]); s && a.n <= (kind == UNPACK_FROM ? 3 : 2)) {
+                int64_t at = a.n == 3 ? a[2].t == INT ? a[2].i : -1 : 0, n = (int64_t)s->size(); if (at >= 0 && at <= n && (kind == UNPACK_FROM ? n - at >= f.total : n == f.total)) r = read_values(f, (const unsigned char*)s->data() + at);
+            }
+            if (!r.none()) return r;
+        }
+    }
+    if (!method && kind == PACK && !a.n) raise(E_TypeError, "missing format argument"); if (!method && kind == UNPACK && a.n != 2 && !a.named()) raise(E_TypeError, "unpack expected 2 arguments, got " + std::to_string(a.n));
+    return call(*slow[method][kind], a);
+}
+template <int kind> V hook_struct(const V& cls, const V& function, const char* name) {      // the function that takes the place of the Python version
+    slow[0][kind] = new V(function); if (kind != CALCSIZE) { auto& at = cls.as<ClassObj>()->attrs; int id = intern(name); V* p = at.get(id); if (p) { slow[1][kind] = new V(*p); auto n = new NativeObj(name, fast<kind, true>); n->meth = true; at.put(id, V(n)); } }
+    return V(new NativeObj(name, fast<kind, false>));
+}
 }
 V mod_accel() {
     V m = new_module("_accel", {});
@@ -166,29 +220,10 @@ V mod_accel() {
     def(m, "struct_format", FN { auto f = new Format; V r(f); f->big = truth(a[0]); f->total = integer(a[2]); for (auto& x : to_vec(a[1])) { auto t = to_vec(x); f->f.push_back({data(t[0])[0], integer(t[1]), integer(t[2])}); } return r; });
     def(m, "struct_unpack", FN {                   // (format, data, offset)
         auto& f = fmt_of(a[0]); const V& b = unwrapped(a[1]); std::string copy; const std::string* s; if (b.is(K_BYTES)) s = &b.as<BytesObj>()->s; else { copy = data(a[1]); s = &copy; }
-        int64_t at = integer(a[2]); std::vector<V> o; o.reserve(f.f.size()); if (at < 0 || at + f.total > (int64_t)s->size()) raise(E_ValueError, "buffer too small"); auto p = (const unsigned char*)s->data() + at;
-        for (auto& x : f.f) {
-            auto q = p + x.off; if (x.c == 's' || x.c == 'c') { o.push_back(bytes(std::string((const char*)q, x.size))); continue; }
-            if (x.c == 'p') { o.push_back(bytes(x.size ? std::string((const char*)q + 1, std::min<int64_t>(q[0], x.size - 1)) : std::string())); continue; }
-            uint64_t u = 0; for (int k = 0; k < x.size; ++k) u |= (uint64_t)q[f.big ? x.size - 1 - k : k] << 8 * k;
-            switch (x.c) {
-                case 'd': { double d; std::memcpy(&d, &u, 8); o.push_back(V::Flt(d)); break; } case 'f': { float d; uint32_t w = (uint32_t)u; std::memcpy(&d, &w, 4); o.push_back(V::Flt(d)); break; } case 'e': o.push_back(V::Flt(half((uint16_t)u))); break;
-                case '?': o.push_back(V::Bool(u)); break;
-                case 'b': case 'h': case 'i': case 'l': case 'q': case 'n': { int sh = 64 - 8 * (int)x.size; o.push_back(V::Int((int64_t)(u << sh) >> sh)); break; }
-                default: o.push_back(u >> 63 ? bigint(std::to_string(u).c_str()) : V::Int((int64_t)u));
-            }
-        }
-        return tuple(std::move(o)); });
-    def(m, "struct_pack", FN {                     // (format, values) -> bytes, or None: let the Python version decide
-        auto& f = fmt_of(a[0]); auto v = to_vec(a[1]); if (v.size() != f.f.size()) return V::Nil(); std::string o((size_t)f.total, '\0');
-        for (size_t i = 0; i < v.size(); ++i) {
-            auto& x = f.f[i]; const V& w = v[i]; uint64_t u; if (x.size > 8 || x.c == 's' || x.c == 'p' || x.c == 'e' || x.c == 'c') { if (x.c == 's' && w.is(K_BYTES)) { auto& b = w.as<BytesObj>()->s; std::memcpy(&o[x.off], b.data(), std::min<size_t>(b.size(), x.size)); continue; } if (x.c == 'c' && w.is(K_BYTES) && w.as<BytesObj>()->s.size() == 1) { o[x.off] = w.as<BytesObj>()->s[0]; continue; } return V::Nil(); }
-            if (x.c == 'd' || x.c == 'f') { if (w.t != FLOAT && w.t != INT) return V::Nil(); double d = w.t == FLOAT ? w.f : (double)w.i; if (x.c == 'd') std::memcpy(&u, &d, 8); else { float g = (float)d; if (std::isinf(g) && !std::isinf(d)) return V::Nil(); uint32_t k; std::memcpy(&k, &g, 4); u = k; } }
-            else if (x.c == '?') { if (w.t != BOOL) return V::Nil(); u = w.b; }
-            else { int64_t n; if (w.t == INT) n = w.i; else if (w.t == BOOL) n = w.b; else return V::Nil(); int bits = 8 * (int)x.size; bool sg = std::strchr("bhilqn", x.c); if (sg ? bits < 64 && (n < -(1LL << (bits - 1)) || n >= 1LL << (bits - 1)) : n < 0 || (bits < 64 && n >= 1LL << bits)) return V::Nil(); u = (uint64_t)n; }
-            for (int k = 0; k < x.size; ++k) o[x.off + (f.big ? x.size - 1 - k : k)] = (char)(u >> 8 * k);
-        }
-        return bytes(o); });
+        int64_t at = integer(a[2]); if (at < 0 || at + f.total > (int64_t)s->size()) raise(E_ValueError, "buffer too small"); return read_values(f, (const unsigned char*)s->data() + at); });
+    def(m, "struct_pack", FN { auto v = to_vec(a[1]); return write_values(fmt_of(a[0]), v.data(), v.size()); });      // (format, values) -> bytes, or None: let the Python version decide
+    def(m, "struct_setup", FN {                    // (Struct, pack, unpack, unpack_from, calcsize, format -> struct_format) -> native pack, unpack, unpack_from, calcsize
+        formats = new std::unordered_map<std::string, V>; layout = new V(a[5]); V p = hook_struct<PACK>(a[0], a[1], "pack"), u = hook_struct<UNPACK>(a[0], a[2], "unpack"), f = hook_struct<UNPACK_FROM>(a[0], a[3], "unpack_from"), c = hook_struct<CALCSIZE>(a[0], a[4], "calcsize"); ++class_ver; return tuple({p, u, f, c}); });
     return m;
 }
 }

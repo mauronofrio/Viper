@@ -105,7 +105,7 @@ struct ReParser {
             else if (c == '<') err("unknown extension ?<");
             else { bool on = true; int add = 0, del = 0; for (;; c = more() ? p[i++] : 0) { if (c == '-') { on = false; continue; } int b = c == 'i' ? RF_I : c == 'm' ? RF_M : c == 's' ? RF_S : c == 'x' ? RF_X : c == 'a' ? RF_A : c == 'u' ? 32 : c == 'L' ? 4 : 0; if (!b) break; (on ? add : del) |= b; } if (c == ')') { if (at != 0) err("global flags not at the start of the expression", (int64_t)at); fl |= add; return one(mk(R_NOP), 0); } if (c != ':') err("unknown extension"); fl = (fl | add) & ~del; auto f = close(alt(), at); fl = old; return f; }
         }
-        std::string nm; if (g == -1) { size_t b = i; nm = name('>'); if (nm.empty()) err("missing group name", (int64_t)b); if (std::any_of(nm.begin(), nm.end(), [](unsigned char c) { return c < 128 && c != '_' && !std::isalnum(c); }) || std::isdigit((unsigned char)nm[0])) err("bad character in group name " + repr(str(nm)), (int64_t)b); } g = pr->groups++; if (!nm.empty()) { for (auto& n : pr->names) if (n.first == nm) err("redefinition of group name '" + nm + "'"); pr->names.push_back({nm, g}); }
+        std::string nm; if (g == -1) { size_t b = i; nm = name('>'); if (nm.empty()) err("missing group name", (int64_t)b); if (std::any_of(nm.begin(), nm.end(), [](unsigned char c) { return c < 128 && c != '_' && !std::isalnum(c); }) || std::isdigit((unsigned char)nm[0])) err("bad character in group name " + repr(str(nm)), (int64_t)b); } g = pr->groups++; if (!nm.empty()) { for (auto& n : pr->names) if (n.first == nm) err("redefinition of group name '" + nm + "' as group " + std::to_string(g) + "; was group " + std::to_string(n.second), (int64_t)(i - 1 - cps(nm).size())); pr->names.push_back({nm, g}); }
         open.resize(g + 1); gw.resize(g + 1); open[g] = true; auto a = mk(R_GS), z = mk(R_GE); a->g = z->g = g; auto f = close(alt(), at); open[g] = false; gw[g] = f.w; a->next = f.a; f.z->next = z; fl = old; return {a, z, f.w};
     }
     ReFrag look(bool ng, bool bh, size_t at) { int old = fl; auto n = mk(R_LOOK); n->neg = ng; n->behind = bh; auto f = close(alt(), at); if (bh && f.w < 0) throw_exc(mkexc(E_ValueError, {str("look-behind requires fixed-width pattern"), V::Nil()})); n->w = (int)f.w; f.z->next = mk(R_DONE); n->body = f.a; fl = old; return one(n, 0); }
@@ -309,5 +309,38 @@ static V re_sub(const Args& a) {
     });
     if (!n && !(t.bytes && t.own.as<BytesObj>()->mut)) return tuple({t.own, V::Int(0)});
     out += t.cut(last, t.size); return tuple({t.make(std::move(out)), V::Int(n)});
+}
+// The methods of Pattern and Match that programs call most. re_slow: the Python versions, for wrong and unusual arguments.
+static V *re_slow[8], *re_match_class;
+enum { RE_MATCH = 1, RE_FULL = 2 };
+template <int mode> static V pattern_run(const Args& a) {       // search, match, fullmatch
+    static const int P = intern("_p"), B = intern("_bytes"), re = intern("re"), string = intern("string"), t_ = intern("_t"), s_ = intern("_s"), pos_ = intern("pos"), endpos_ = intern("endpos");
+    if (a.n >= 2 && a.n <= 4 && !a.named() && a[0].is(K_INST) && (a.n < 3 || a[2].t == INT) && (a.n < 4 || a[3].t == INT)) {
+        auto& at = a[0].as<InstObj>()->attrs; V *p = at.get(P), *b = at.get(B); const V& text = uw(a[1]);
+        if (p && b && b->t == BOOL && text.is(b->b ? K_BYTES : K_STR)) {
+            V from = a.n > 2 ? a[2] : V::Int(0), to = a.n > 3 ? a[3] : V::Int(INT64_C(1) << 62), way = V::Int(mode), v[] = {*p, a[1], from, to, way}, spans = re_run(Args{v, 5, nullptr}); if (spans.none()) return spans;
+            int64_t n = len(text); auto o = new InstObj; V r(o); o->cls = *re_match_class; o->attrs.start({re, string, t_, s_, pos_, endpos_}, {a[0], a[1], a[1], spans, V::Int(std::max<int64_t>(0, std::min(from.i, n))), V::Int(std::max<int64_t>(0, std::min(to.i, n)))}); return r;
+        }
+    }
+    return call(*re_slow[mode], a);
+}
+struct MatchView { const V *text = nullptr, *spans = nullptr; int64_t groups = 0;
+    explicit MatchView(const Args& a) { static const int t_ = intern("_t"), s_ = intern("_s"); if (a.named() || !a.n || !a[0].is(K_INST)) return; auto& at = a[0].as<InstObj>()->attrs; V *t = at.get(t_), *s = at.get(s_); if (!t || !s || !s->is(K_TUPLE)) return; text = t; spans = s; groups = (int64_t)T(*s).size() / 2; }
+    bool has(const V& g) const { return text && g.t == INT && g.i >= 0 && g.i < groups; }
+    V group(const ReText& t, int64_t g, const V& none) const { auto& s = T(*spans); return s[2 * g].i < 0 ? none : t.part(s[2 * g].i, s[2 * g + 1].i); }
+};
+static V match_group(const Args& a) {
+    MatchView m(a); if (m.text && a.n == 1) return m.group(ReText(*m.text), 0, V::Nil()); if (m.text && a.n == 2 && m.has(a[1])) return m.group(ReText(*m.text), a[1].i, V::Nil()); return call(*re_slow[3], a);
+}
+static V match_groups(const Args& a) {
+    MatchView m(a); if (!m.text || a.n > 2) return call(*re_slow[4], a); ReText t(*m.text); V none = a.n == 2 ? a[1] : V::Nil(); auto o = TupleObj::make((size_t)m.groups - 1); V r(o); for (int64_t g = 1; g < m.groups; ++g) o->v[g - 1] = m.group(t, g, none); return r;
+}
+template <int kind> static V match_place(const Args& a) {       // 0 start, 1 end, 2 span
+    MatchView m(a); V g = a.n == 2 ? a[1] : V::Int(0); if (a.n > 2 || !m.has(g)) return call(*re_slow[5 + kind], a); auto& s = T(*m.spans); return kind == 2 ? tuple({s[2 * g.i], s[2 * g.i + 1]}) : s[2 * g.i + kind];
+}
+static V re_setup(const Args& a) {                 // (Pattern, Match)
+    auto hook = [](const V& c, int slot, const char* name, NF f) { auto& at = c.as<ClassObj>()->attrs; int id = intern(name); V* p = at.get(id); if (!p) return; re_slow[slot] = new V(*p); auto n = new NativeObj(name, f); n->meth = true; at.put(id, V(n)); };
+    re_match_class = new V(a[1]); hook(a[0], 0, "search", pattern_run<0>); hook(a[0], RE_MATCH, "match", pattern_run<RE_MATCH>); hook(a[0], RE_FULL, "fullmatch", pattern_run<RE_FULL>);
+    hook(a[1], 3, "group", match_group); hook(a[1], 4, "groups", match_groups); hook(a[1], 5, "start", match_place<0>); hook(a[1], 6, "end", match_place<1>); hook(a[1], 7, "span", match_place<2>); ++class_ver; return V::Nil();
 }
 static V re_slice(const Args& a) { return ReText(a[0]).part(index_of(a[1]), index_of(a[2])); }

@@ -5,6 +5,7 @@
 #include <coroutine>
 #include <cstdint>
 #include <cmath>
+#include <ctime>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -94,6 +95,7 @@ struct Args {
     __attribute__((always_inline)) void need(int lo, int hi, const char* fname) const { if (__builtin_expect(n < lo || (hi >= 0 && n > hi), 0)) bad_count(lo, hi, fname); }
     [[noreturn]] void bad_count(int lo, int hi, const char* fname) const;
     void nokw(const char* fname) const;
+    bool named() const { return kw && !kw->v.empty(); }      // f(*a, **{}) has an empty kw
 };
 typedef V (*NF)(const Args&);
 
@@ -222,6 +224,10 @@ struct AttrMap {
         Attr* e = new (p->at() + p->n) Attr{std::move(x)}; e->v.aux = (uint32_t)id; ++p->n; p->seen |= uint64_t(1) << (id & 63);
     }
     void put(int id, const V& x) { if (__builtin_expect(has_dict(), 0)) live_put(id, x); else if (V* q = get(id)) *q = x; else add(id, x); }
+    template <size_t N> void start(const int (&ids)[N], V (&&x)[N]) {      // the first attributes, all at once
+        reserve(N); uint64_t s = 0; Attr* e = p->at(); for (size_t i = 0; i < N; ++i) { new (e + i) Attr{std::move(x[i])}; e[i].v.aux = (uint32_t)ids[i]; s |= uint64_t(1) << (ids[i] & 63); } p->n = N; p->seen = s;
+    }
+    V* get(int id, size_t place) const { if (p && place < p->n && p->at()[place].id() == id) return &p->at()[place].v; return get(id); }      // place: where it nearly always is
     void reserve(size_t cap);                      // not after has_dict()
     void set_dict(const V& x);                     // from now on x holds the attributes
     const V& live();                               // the object's __dict__
@@ -515,6 +521,7 @@ void delattr(const V& o, int id);
 V iter(const V& v);
 bool iter_next(const V& it, V& out);
 std::vector<V> to_vec(const V& v);
+std::string format_time(const std::string& f, const std::tm& t);       // strftime
 std::vector<V> star_vec(const V& v);               // for [*v]
 V call(const V& f, const Args& a);
 bool str_next(const V& s, int64_t& byte, V& out);   // next character

@@ -644,6 +644,65 @@ static std::wstring to_wide(const std::string& s) {
 static std::string from_wide(const std::wstring& w) { std::string r; for (size_t i = 0; i < w.size(); ++i) { uint32_t c = (uint32_t)w[i]; if (c >= 0xD800 && c < 0xDC00 && i + 1 < w.size()) c = 0x10000 + ((c - 0xD800) << 10) + ((uint32_t)w[++i] - 0xDC00); put_u8(r, c); } return r; }
 static std::string from_locale(const char* s) { std::wstring w(std::strlen(s) + 1, 0); size_t n = std::mbstowcs(&w[0], s, w.size()); if (n == (size_t)-1) return latin(s); w.resize(n); return from_wide(w); }
 static std::tm tm_of(const V& v) { auto x = to_vec(v); if (x.size() < 9) raise(E_TypeError, "Tuple or struct_time argument required"); std::tm t{}; auto g = [&](int i) { return (int)index_of(x[i]); }; t.tm_year = g(0) - 1900; t.tm_mon = std::max(g(1), 1) - 1; t.tm_mday = std::max(g(2), 1); t.tm_hour = g(3); t.tm_min = g(4); t.tm_sec = g(5); t.tm_wday = (g(6) + 1) % 7; t.tm_yday = std::max(g(7), 1) - 1; t.tm_isdst = g(8); return t; }
+static std::tm tm_checked(const V& v) {           // for strftime
+    if (!uw(v).is(K_TUPLE)) raise(E_TypeError, "Tuple or struct_time argument required"); if (len(v) < 9) raise(E_TypeError, "strftime(): illegal time tuple argument"); std::tm t = tm_of(v);
+    auto need = [](bool ok, const char* what) { if (!ok) raise(E_ValueError, std::string(what) + " out of range"); }; need(t.tm_mon <= 11 && index_of(T(uw(v))[1]) >= 0, "month"); need(t.tm_mday <= 31 && index_of(T(uw(v))[2]) >= 0, "day of month");
+    need(t.tm_hour >= 0 && t.tm_hour <= 23, "hour"); need(t.tm_min >= 0 && t.tm_min <= 59, "minute"); need(t.tm_sec >= 0 && t.tm_sec <= 61, "seconds"); need(t.tm_wday >= 0, "day of week"); need(t.tm_yday <= 365 && index_of(T(uw(v))[7]) >= 0, "day of year");
+#ifdef _WIN32
+    if (t.tm_year < -1899 || t.tm_year > 8099) raise(E_ValueError, "strftime() requires year in [1; 9999]");
+#endif
+    return t;
+}
+// strftime. The codes that depend on nothing but the numbers are done here, alike on every system (the C library that goes
+// into the programs on Windows knows only those of 1989); the names of days and months come from the locale, if the program chose one.
+std::string format_time(const std::string& f, const std::tm& t) {
+    static const char *DAYS[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}, *MONTHS[] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
+    std::string o; const bool plain = locale_name() == "C"; const int64_t y = (int64_t)t.tm_year + 1900;
+    auto num = [&](int64_t x, int width, char pad = '0') { std::string s = std::to_string(x < 0 ? -x : x); if (x < 0) o += '-'; if ((int)s.size() < width) o.append(width - s.size(), pad); o += s; };
+    auto year = [&](int64_t x) {
+#ifdef _WIN32
+        num(x, 4);
+#else
+        num(x, 0);
+#endif
+    };
+    auto system = [&](const std::string& code) {
+        char b[512]; if (plain) { o.append(b, std::strftime(b, sizeof b, code.c_str(), &t)); return; }
+        LocaleOn on; std::wstring w(512, 0); w.resize(std::wcsftime(&w[0], w.size(), to_wide(code).c_str(), &t)); o += from_wide(w); };
+    auto leap = [](int64_t x) { return x % 4 == 0 && (x % 100 || x % 400 == 0); }; const int wd = (t.tm_wday + 6) % 7;       // Monday: 0
+    auto iso = [&](int64_t& iy) { iy = y; int w = (t.tm_yday - wd + 10) / 7; auto weeks = [&](int64_t x, int first) { return first == 3 || (first == 2 && leap(x)) ? 53 : 52; }; int first = ((wd - t.tm_yday) % 7 + 7) % 7;
+        if (w < 1) { --iy; return weeks(iy, ((first - (leap(iy) ? 366 : 365)) % 7 + 7) % 7); } if (w > weeks(y, first)) { ++iy; return 1; } return w; };
+    for (size_t i = 0; i < f.size(); ++i) {
+        if (f[i] != '%') { o += f[i]; continue; }
+        size_t start = i++; char c = i < f.size() ? f[i] : 0; int64_t iy; size_t from = o.size(); bool sharp = false;
+#ifdef _WIN32
+        if (c == '#') { sharp = true; c = ++i < f.size() ? f[i] : 0; }
+#endif
+        if (!sharp && (c == 'E' || c == 'O') && i + 1 < f.size() && std::strchr(c == 'E' ? "cCxXyY" : "deHImMSuUVwWy", f[i + 1]) && (plain || c == 'O')) c = f[++i];
+        if (plain) switch (c) {
+            case 'a': o.append(DAYS[t.tm_wday], 3); continue; case 'A': o += DAYS[t.tm_wday]; continue; case 'b': case 'h': o.append(MONTHS[t.tm_mon], 3); continue; case 'B': o += MONTHS[t.tm_mon]; continue; case 'p': o += t.tm_hour < 12 ? "AM" : "PM"; continue;
+            case 'c': o += format_time(sharp ? "%A, %B %d, %Y %H:%M:%S" : "%a %b %e %H:%M:%S %Y", t); continue; case 'x': o += format_time(sharp ? "%A, %B %d, %Y" : "%m/%d/%y", t); continue; case 'X': o += format_time("%H:%M:%S", t); continue; case 'r': o += format_time("%I:%M:%S %p", t); continue;
+        }
+        switch (c) {
+            case '%': o += '%'; break; case 'n': o += '\n'; break; case 't': o += '\t'; break;
+            case 'd': num(t.tm_mday, 2); break; case 'e': num(t.tm_mday, 2, ' '); break; case 'H': num(t.tm_hour, 2); break; case 'I': num((t.tm_hour + 11) % 12 + 1, 2); break; case 'j': num(t.tm_yday + 1, 3); break;
+            case 'm': num(t.tm_mon + 1, 2); break; case 'M': num(t.tm_min, 2); break; case 'S': num(t.tm_sec, 2); break; case 'y': num(((y % 100) + 100) % 100, 2); break; case 'Y': year(y); break; case 'C': num(y / 100, 2); break;
+            case 'u': num(wd + 1, 1); break; case 'w': num(t.tm_wday, 1); break; case 'U': num((t.tm_yday + 7 - t.tm_wday) / 7, 2); break; case 'W': num((t.tm_yday + 7 - wd) / 7, 2); break;
+            case 'V': num(iso(iy), 2); break; case 'G': iso(iy); year(iy); break; case 'g': iso(iy); num(((iy % 100) + 100) % 100, 2); break;
+            case 'D': o += format_time("%m/%d/%y", t); break; case 'F': o += format_time("%Y-%m-%d", t); break; case 'R': o += format_time("%H:%M", t); break; case 'T': o += format_time("%H:%M:%S", t); break;
+#ifdef _WIN32
+            case 'h': system("%b"); break; case 'a': case 'A': case 'b': case 'B': case 'c': case 'p': case 'x': case 'X': case 'z': case 'Z': system(std::string(sharp ? "%#" : "%") + c); continue; case 'r': o += format_time("%I:%M:%S %p", t); break;
+            default: raise(E_ValueError, "Invalid format string");
+#else
+            default: {                             // flags and widths of glibc, unknown codes
+                i = start + 1; while (i < f.size() && std::strchr("_-0^#+", f[i])) ++i; while (i < f.size() && f[i] >= '0' && f[i] <= '9') ++i; if (i + 1 < f.size() && (f[i] == 'E' || f[i] == 'O')) ++i;
+                if (i >= f.size()) { o.append(f, start, std::string::npos); return o; } size_t q = i; while (q + 1 < f.size() && (f[q + 1] & 0xC0) == 0x80) ++q; i = q; if (f[start + 1] & 0x80) o.append(f, start, i + 1 - start); else system(f.substr(start, i + 1 - start)); }
+#endif
+        }
+        if (sharp && c != '%') { size_t k = from; while (k + 1 < o.size() && (o[k] == '0' || o[k] == ' ')) ++k; o.erase(from, k - from); }
+    }
+    return o;
+}
 static V tm_tuple(const std::tm& t, std::time_t s) { char z[64]; std::strftime(z, 64, "%Z", &t); std::vector<V> r; for (int x : {t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, (t.tm_wday + 6) % 7, t.tm_yday + 1, t.tm_isdst}) r.push_back(V::Int(x)); r.push_back(str(z)); r.push_back(V::Int(utc_off(t, s))); return tuple(r); }
 static std::vector<V> atexit_fns; static V shutdown_fn;     // shutdown_fn waits for the threads
 static V find_module(const std::string& n) {                            // by name, at run time
@@ -837,7 +896,11 @@ static V mod_time() {
 #else
         timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return V::Flt(t.tv_sec + t.tv_nsec * 1e-9); });
 #endif
-    mfn(m, "sleep", FN { std::fflush(stdout); double s = num(a[0]); if (s < 0) raise(E_ValueError, "sleep length must be non-negative"); wait_seconds(s); return V::Nil(); }); mfn(m, "strftime", FN { std::tm t = tm_of(a[1]); std::string f = S(a[0]); if (f.empty()) return str(""); if (locale_name() != "C") { LocaleOn on; std::wstring wf = to_wide(f), w(wf.size() * 40 + 256, 0); w.resize(std::wcsftime(&w[0], w.size(), wf.c_str(), &t)); return str(from_wide(w)); } std::vector<char> b(f.size() * 40 + 256); size_t n = std::strftime(b.data(), b.size(), f.c_str(), &t); return str(std::string(b.data(), n)); });
+    mfn(m, "sleep", FN { std::fflush(stdout); double s = num(a[0]); if (s < 0) raise(E_ValueError, "sleep length must be non-negative"); wait_seconds(s); return V::Nil(); }); mfn(m, "strftime", FN { if (!uw(a[0]).is(K_STR)) raise(E_TypeError, "strftime() argument 1 must be str, not " + tname(a[0])); std::tm t = tm_checked(a[1]); const std::string& f = S(a[0]);
+#ifdef _WIN32
+        if (size_t p = f.find("%y"); t.tm_year < 0 && p != std::string::npos) raise(E_ValueError, "format %y requires year >= 1900 on Windows");
+#endif
+        return str(format_time(f, t)); });
     mfn(m, "localtime", FN { std::time_t t = (std::time_t)std::floor(num(a[0])); std::tm* p = std::localtime(&t); if (!p) raise(E_OSError, "[Errno 22] Invalid argument"); return tm_tuple(*p, t); });
     mfn(m, "gmtime", FN { std::time_t t = (std::time_t)std::floor(num(a[0])); std::tm* p = std::gmtime(&t); if (!p) raise(E_OSError, "[Errno 22] Invalid argument"); return tm_tuple(*p, t); });
     mfn(m, "mktime", FN { std::tm t = tm_of(a[0]); auto r = std::mktime(&t); if (r == (std::time_t)-1) raise(E_OverflowError, "mktime argument out of range"); return V::Flt((double)r); });
@@ -1116,7 +1179,7 @@ struct MT { uint32_t s[624]; int i = 625;                       // Mersenne Twis
     uint32_t next() { if (i > 624) { std::random_device r; arr({r(), r(), r(), r()}); } if (i >= 624) { for (int k = 0; k < 624; ++k) { uint32_t y = (s[k] & 0x80000000u) | (s[(k + 1) % 624] & 0x7fffffffu); s[k] = s[(k + 397) % 624] ^ (y >> 1) ^ (y & 1 ? 0x9908b0dfu : 0); } i = 0; } uint32_t y = s[i++]; y ^= y >> 11; y ^= (y << 7) & 0x9d2c5680u; y ^= (y << 15) & 0xefc60000u; return y ^ (y >> 18); }
 };
 struct MTObj : Obj { MT mt; MTObj() : Obj(K_ELLIPSIS) {} };
-static V mod_re() { V m = new_module("_re", {}); mfn(m, "compile", re_compile); mfn(m, "run", re_run); mfn(m, "findall", re_findall); mfn(m, "split", re_split); mfn(m, "sub", re_sub); mfn(m, "slice", re_slice); return m; }
+static V mod_re() { V m = new_module("_re", {}); mfn(m, "compile", re_compile); mfn(m, "run", re_run); mfn(m, "setup", re_setup); mfn(m, "findall", re_findall); mfn(m, "split", re_split); mfn(m, "sub", re_sub); mfn(m, "slice", re_slice); return m; }
 static V mod_random() {                                               // every function takes the generator first
     V m = new_module("_mt", {}); mfn(m, "new", FN { return V(new MTObj); });
 #define MT_ MT& mt = static_cast<MTObj*>(a[0].o)->mt

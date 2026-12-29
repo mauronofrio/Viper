@@ -24,14 +24,14 @@ Seconds, lower is better. The Python source is the same for the first three colu
 
 | Program | CPython 3.13 | **Viper** | Nuitka 4.4 | Node.js 24 | Go 1.25 | C++ `-O2` |
 |---|---:|---:|---:|---:|---:|---:|
-| `fib`: recursive calls | 0.82 | **0.17** | 0.91 | 0.10 | 0.04 | 0.01 |
-| `loops`: integer arithmetic | 1.53 | **0.09** | 1.41 | 0.48 | 0.07 | 0.07 |
+| `fib`: recursive calls | 0.86 | **0.17** | 0.91 | 0.10 | 0.04 | 0.01 |
+| `loops`: integer arithmetic | 1.49 | **0.09** | 1.41 | 0.47 | 0.07 | 0.07 |
 | `nbody`: objects and floats | 0.56 | **0.18** | 0.89 | 0.04 | 0.02 | 0.01 |
 | `words`: strings and dicts | 0.35 | **0.16** | 0.35 | 0.21 | 0.07 | 0.10 |
 
 Ryzen 9 7950X, Windows 11, best of 10 runs, start-up included; the Nuitka column comes from an earlier run on the same machine. Repeat with `python benchmarks/run.py`.
 Numeric code gains the most; code made of objects, strings and dicts runs 1.5 to 3 times as fast as in CPython.
-Some of what CPython has in C is slower here: `Decimal`, `datetime`, `struct`, `list.pop(0)` and regular expressions on very short strings take 2 to 5 times as long.
+Some of what CPython has in C is slower here: arithmetic with `Decimal` and `datetime`, `list.pop(0)` and raising exceptions take 2 to 3 times as long. Objects take 1.2 to 1.6 times the memory; those with `__slots__` take as much as the others.
 
 ### Flask and Django
 
@@ -39,12 +39,12 @@ Some of what CPython has in C is slower here: `Decimal`, `datetime`, `struct`, `
 
 | | Flask, CPython | **Flask, Viper** | Django, CPython | **Django, Viper** |
 |---|---:|---:|---:|---:|
-| HTML page with 50 rows, no network | 4116 | **3169** | 993 | **665** |
-| JSON with 20 rows, no network | 9328 | **5230** | 4285 | **2981** |
-| HTML page, development server | 468 | **451** | 509 | **388** |
-| JSON, development server | 475 | **461** | 778 | **690** |
-| Start, first two answers, exit | 0.23 s | **0.06 s** | 0.47 s | **0.09 s** |
-| Memory after 3000 requests | 26 MB | **36 MB** | 43 MB | **54 MB** |
+| HTML page with 50 rows, no network | 4410 | **3680** | 1107 | **806** |
+| JSON with 20 rows, no network | 9938 | **6452** | 4796 | **3610** |
+| HTML page, development server | 449 | **446** | 578 | **487** |
+| JSON, development server | 456 | **444** | 846 | **770** |
+| Start, first two answers, exit | 0.20 s | **0.05 s** | 0.36 s | **0.08 s** |
+| Memory after 3000 requests | 26 MB | **34 MB** | 46 MB | **51 MB** |
 
 Django reads its rows from SQLite; the server gets 8 requests at a time. After 60000 requests Django still takes less than 61 MB.
 Jinja templates known while building (files in `templates/`, texts in the program) become C++; those made while the program runs are interpreted, several times slower. Repeat with `python benchmarks/web.py`.
@@ -74,7 +74,7 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
   `click`, `tqdm`, `attrs`, `pluggy`, `tenacity`, `cachetools`, `PyYAML`, `tomlkit`, `toml`, `python-dotenv`, `python-dateutil`, `packaging`, `rsa`,
   `m3u8`, `segno`, `narwhals`, `tabulate`, `humanize`, `python-slugify`, `inflection`, `more-itertools`, `sortedcontainers`.
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
-  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 81 MB (Flask: 53).
+  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 80 MB (Flask: 52).
   See their [speed](#flask-and-django).
 - **Standard library**: most of it, often CPython's own Python files translated (`typing`, `enum`, `dataclasses`, `decimal`, `asyncio`, `email`,
   `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `bz2`, `lzma`, `hashlib`, `mmap`, `winreg`...).

@@ -15,8 +15,8 @@ const Names& N() { static Names n; return n; }
 const int64_t DAY = 86400, MAXDAY = 3652059;       // 9999-12-31
 struct Moment { int64_t day = 0, sec = 0, us = 0; V tz; int64_t fold = 0; };     // day 1: 0001-01-01
 struct Span { int64_t day, sec, us; };
-V* field(const V& o, int id) { return o.as<InstObj>()->attrs.get(id); }
-bool whole(const V& o, int id, int64_t& x) { V* p = field(o, id); if (!p || p->t != INT) return false; x = p->i; return true; }
+V* field(const V& o, int id, size_t place = 0) { return o.as<InstObj>()->attrs.get(id, place); }
+bool whole(const V& o, int id, int64_t& x, size_t place = 0) { V* p = field(o, id, place); if (!p || p->t != INT) return false; x = p->i; return true; }
 int64_t ordinal(int64_t y, int64_t m, int64_t d) { y -= m <= 2; int64_t era = y / 400, k = y - era * 400, n = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1; return era * 146097 + k * 365 + k / 4 - k / 100 + n - 305; }
 void civil(int64_t n, int64_t& y, int64_t& m, int64_t& d) {
     n += 305; int64_t era = n / 146097, e = n - era * 146097, k = (e - e / 1460 + e / 36524 - e / 146096) / 365, t = e - (365 * k + k / 4 - k / 100), p = (5 * t + 2) / 153;
@@ -24,10 +24,10 @@ void civil(int64_t n, int64_t& y, int64_t& m, int64_t& d) {
 }
 bool exact(const V& v, V* cls) { return v.is(K_INST) && v.as<InstObj>()->c() == cls->as<ClassObj>(); }
 bool read(const V& v, Moment& r) {
-    if (!exact(v, cls_dt)) return false; int64_t p[7]; for (int i = 0; i < 7; ++i) if (!whole(v, N().part[i], p[i])) return false; V* tz = field(v, N().tz); if (!tz || !whole(v, N().fold, r.fold)) return false;
+    if (!exact(v, cls_dt)) return false; int64_t p[7]; for (int i = 0; i < 7; ++i) if (!whole(v, N().part[i], p[i], (size_t)i)) return false; V* tz = field(v, N().tz, 7); if (!tz || !whole(v, N().fold, r.fold, 9)) return false;
     r.day = ordinal(p[0], p[1], p[2]); r.sec = p[3] * 3600 + p[4] * 60 + p[5]; r.us = p[6]; r.tz = *tz; return true;
 }
-bool read(const V& v, Span& r) { return exact(v, cls_td) && whole(v, N().days, r.day) && whole(v, N().secs, r.sec) && whole(v, N().us, r.us); }
+bool read(const V& v, Span& r) { return exact(v, cls_td) && whole(v, N().days, r.day) && whole(v, N().secs, r.sec, 1) && whole(v, N().us, r.us, 2); }
 void carry(int64_t& hi, int64_t& lo, int64_t unit) { int64_t q = lo / unit; if (lo % unit < 0) --q; hi += q; lo -= q * unit; }
 // Comparisons. slow: the Python versions, for subclasses, other types and different time zones.
 bool order(int kind, const V& a, const V& b, int& r) {
@@ -58,11 +58,11 @@ template <int kind> V text_(const Args& a) {
 template <int kind> void put_text(const V& cls, const char* name) { auto& at = cls.as<ClassObj>()->attrs; int id = intern(name); V* p = at.get(id); if (!p) return; slow_text[kind] = new V(*p); auto n = new NativeObj(name, text_<kind>); n->meth = true; at.put(id, V(n)); }
 V span(int64_t day, int64_t sec, int64_t us) {
     carry(sec, us, 1000000); carry(day, sec, DAY); if (day > 999999999 || day < -999999999) return V::Nil();
-    auto i = new InstObj; V r(i); i->cls = *cls_td; auto& v = i->attrs; v.reserve(4); v.add(N().days, V::Int(day)); v.add(N().secs, V::Int(sec)); v.add(N().us, V::Int(us)); v.add(N().hash, V::Int(-1)); return r;
+    auto i = new InstObj; V r(i); i->cls = *cls_td; i->attrs.start({N().days, N().secs, N().us, N().hash}, {V::Int(day), V::Int(sec), V::Int(us), V::Int(-1)}); return r;
 }
 V moment(int64_t day, int64_t sec, int64_t us, const V& tz, int64_t fold = 0) {
     carry(sec, us, 1000000); carry(day, sec, DAY); if (day < 1 || day > MAXDAY) return V::Nil(); int64_t y, m, d; civil(day, y, m, d); int64_t p[7] = {y, m, d, sec / 3600, sec / 60 % 60, sec % 60, us};
-    auto i = new InstObj; V r(i); i->cls = *cls_dt; auto& v = i->attrs; v.reserve(10); for (int k = 0; k < 7; ++k) v.add(N().part[k], V::Int(p[k])); v.add(N().tz, tz); v.add(N().hash, V::Int(-1)); v.add(N().fold, V::Int(fold)); return r;
+    auto i = new InstObj; V r(i); i->cls = *cls_dt; auto& n = N(); i->attrs.start({n.part[0], n.part[1], n.part[2], n.part[3], n.part[4], n.part[5], n.part[6], n.tz, n.hash, n.fold}, {V::Int(p[0]), V::Int(p[1]), V::Int(p[2]), V::Int(p[3]), V::Int(p[4]), V::Int(p[5]), V::Int(p[6]), tz, V::Int(-1), V::Int(fold)}); return r;
 }
 // Seconds since 0001-01-01 (day 0) on the local clock.
 bool local(int64_t t, int64_t& out) { std::time_t u = (std::time_t)t; std::tm* p = std::localtime(&u); if (!p) return false; int64_t y = p->tm_year + 1900; if (y < 1 || y > 9999) return false; out = ordinal(y, p->tm_mon + 1, p->tm_mday) * DAY + p->tm_hour * 3600 + p->tm_min * 60 + std::min(p->tm_sec, 59); return true; }
@@ -95,13 +95,59 @@ bool iso_time(const std::string& s, int64_t* o, int64_t* z, bool& zone) {
     size_t n = s.size(), k = s.find_first_of("+-Z"); if (k == std::string::npos) k = n; int r = clock(s, 0, k, o); if (r < 0) return false; if (k == n) return !r; zone = true;
     if (s[k] == 'Z') return k + 1 == n; int64_t t[4] = {0, 0, 0, 0}; if (clock(s, k + 1, n, t)) return false; int64_t g = s[k] == '-' ? -1 : 1; z[0] = g * (t[0] * 3600 + t[1] * 60 + t[2]); z[1] = g * t[3]; return true;
 }
+// + and - of datetime and timedelta; slow_op: the Python versions.
+V* slow_op[4];
+V shift(const V& a, const V& b, int64_t s) { Moment x; Span d; if (!read(a, x) || !read(b, d)) return V::Nil(); return moment(x.day + s * d.day, x.sec + s * d.sec, x.us + s * d.us, x.tz); }
+V sum(const V& a, const V& b, int64_t s) { Span x, y; if (!read(a, x) || !read(b, y)) return V::Nil(); return span(x.day + s * y.day, x.sec + s * y.sec, x.us + s * y.us); }
+V minus(const V& a, const V& b) { Moment x, y; if (!read(a, x) || !read(b, y) || !is_(x.tz, y.tz)) return V::Nil(); return span(x.day - y.day, x.sec - y.sec, x.us - y.us); }
+template <int kind> V operation(const Args& a) {   // 0 datetime +, 1 datetime -, 2 timedelta +, 3 timedelta -
+    if (a.n == 2 && !a.named()) {
+        V r = kind < 2 ? shift(a[0], a[1], kind ? -1 : 1) : sum(a[0], a[1], kind == 3 ? -1 : 1); if (kind == 1 && r.none()) r = minus(a[0], a[1]); if (!r.none()) return r;
+        if (!(a[0].is(K_INST) && a[0].as<InstObj>()->c()->subof((kind < 2 ? cls_dt : cls_td)->as<ClassObj>()))) raise(E_TypeError, std::string("descriptor '") + (kind % 2 ? "__sub__" : "__add__") + "' requires a 'datetime." + (kind < 2 ? "datetime" : "timedelta") + "' object but received a '" + type_name(a[0]) + "'");
+    }
+    return call(*slow_op[kind], a);
+}
+template <int kind> void put_op(const V& cls, const char* name) { auto& at = cls.as<ClassObj>()->attrs; int id = intern(name); V* p = at.get(id); if (!p) return; slow_op[kind] = new V(*p); auto n = new NativeObj(name, operation<kind>); n->meth = true; at.put(id, V(n)); }
+bool leap(int64_t y) { return y % 4 == 0 && (y % 100 || y % 400 == 0); }
+int64_t month_days(int64_t y, int64_t m) { static const int len[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}; return len[m - 1] + (m == 2 && leap(y)); }
+// strptime for the codes Y y m d H M S f and what is not a code. Like the regular expression of the Python version it takes
+// the longest number at every place; where that leads nowhere it gives up, and the Python version tries again and explains.
+bool parse_time(const std::string& s, const std::string& f, int64_t* o) {      // o: year month day hour minute second fraction
+    size_t p = 0; unsigned seen = 0; auto space = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }; auto dig = [&](size_t i) { return i < s.size() && s[i] >= '0' && s[i] <= '9' ? s[i] - '0' : -1; };
+    for (size_t i = 0; i < f.size(); ++i) {
+        char c = f[i]; if ((c & 0x80) || (p < s.size() && (s[p] & 0x80))) return false;
+        if (space(c)) { while (i + 1 < f.size() && space(f[i + 1])) ++i; if (p >= s.size() || !space(s[p])) return false; while (p < s.size() && space(s[p])) ++p; continue; }
+        if (c != '%') { if (p >= s.size() || s[p] != c) return false; ++p; continue; }
+        if (++i >= f.size()) return false; c = f[i]; if (c == '%') { if (p >= s.size() || s[p] != '%') return false; ++p; continue; }
+        const char* k = std::strchr("YymdHMSf", c); if (!k) return false; unsigned bit = c == 'y' ? 1 : 1u << (k - "YymdHMSf"); if (seen & bit) return false; seen |= bit; int a = dig(p), b = dig(p + 1); if (a < 0) return false;
+        auto two = [&](int64_t lo, int64_t hi, int64_t& v) { if (b >= 0 && a * 10 + b >= lo && a * 10 + b <= hi) { v = a * 10 + b; p += 2; return true; } if (a < lo) return false; v = a; ++p; return true; };
+        switch (c) {
+            case 'Y': if (!digits(s, p, 4, o[0])) return false; p += 4; break; case 'y': if (b < 0) return false; o[0] = a * 10 + b; o[0] += o[0] <= 68 ? 2000 : 1900; p += 2; break;
+            case 'm': if (!two(1, 12, o[1])) return false; break; case 'd': if (!two(1, 31, o[2])) return false; break; case 'H': if (!two(0, 23, o[3])) return false; break;
+            case 'M': if (!two(0, 59, o[4])) return false; break; case 'S': if (!two(0, 61, o[5])) return false; break;
+            case 'f': { int n = 0; int64_t v = 0; for (; n < 6 && dig(p) >= 0; ++n) v = v * 10 + dig(p++); for (; n < 6; ++n) v *= 10; o[6] = v; }
+        }
+    }
+    return p == s.size() && o[0] >= 1 && o[2] <= month_days(o[0], o[1]);
+}
 }
 V mod_dt() {
     V m = new_module("_dt", {});
-    def(m, "setup", FN { cls_dt = new V(a[0]); cls_td = new V(a[1]); cls_d = new V(a[2]); put_orders<0>(a[0]); put_orders<1>(a[2]); put_orders<2>(a[1]); put_text<0>(a[0], "isoformat"); put_text<1>(a[2], "isoformat"); put_text<2>(a[0], "__str__"); return V::Nil(); });
-    def(m, "shift", FN { Moment x; Span d; if (!read(a[0], x) || !read(a[1], d)) return V::Nil(); int64_t s = a[2].i; return moment(x.day + s * d.day, x.sec + s * d.sec, x.us + s * d.us, x.tz); });
-    def(m, "minus", FN { Moment x, y; if (!read(a[0], x) || !read(a[1], y) || !is_(x.tz, y.tz)) return V::Nil(); return span(x.day - y.day, x.sec - y.sec, x.us - y.us); });
-    def(m, "sum", FN { Span x, y; if (!read(a[0], x) || !read(a[1], y)) return V::Nil(); int64_t s = a[2].i; return span(x.day + s * y.day, x.sec + s * y.sec, x.us + s * y.us); });
+    def(m, "setup", FN { cls_dt = new V(a[0]); cls_td = new V(a[1]); cls_d = new V(a[2]); put_orders<0>(a[0]); put_orders<1>(a[2]); put_orders<2>(a[1]); put_text<0>(a[0], "isoformat"); put_text<1>(a[2], "isoformat"); put_text<2>(a[0], "__str__"); put_op<0>(a[0], "__add__"); put_op<0>(a[0], "__radd__"); put_op<1>(a[0], "__sub__"); put_op<2>(a[1], "__add__"); put_op<2>(a[1], "__radd__"); put_op<3>(a[1], "__sub__"); ++class_ver; return V::Nil(); });
+    def(m, "strptime", FN {                        // (datetime or None, text, format) -> a datetime, or what _strptime._strptime returns
+        if (!a[1].is(K_STR) || !a[2].is(K_STR)) return V::Nil(); int64_t o[7] = {1900, 1, 1, 0, 0, 0, 0}; if (!parse_time(a[1].as<StrObj>()->s, a[2].as<StrObj>()->s, o)) return V::Nil(); int64_t day = ordinal(o[0], o[1], o[2]);
+        if (!a[0].none()) { if (!is_(a[0], *cls_dt) || o[5] > 59) return V::Nil(); return moment(day, o[3] * 3600 + o[4] * 60 + o[5], o[6], V::Nil()); }
+        std::vector<V> r; for (int i = 0; i < 6; ++i) r.push_back(V::Int(o[i])); r.push_back(V::Int((day + 6) % 7)); r.push_back(V::Int(day - ordinal(o[0], 1, 1) + 1)); r.push_back(V::Int(-1)); r.push_back(V::Nil()); r.push_back(V::Nil());
+        return tuple({tuple(std::move(r)), V::Int(o[6]), V::Int(0)}); });
+    def(m, "strftime", FN {                        // (date or datetime, format)
+        bool d = exact(a[0], cls_d); if ((!d && !exact(a[0], cls_dt)) || !a[1].is(K_STR)) return V::Nil(); int64_t p[7] = {0, 0, 0, 0, 0, 0, 0}; for (int i = 0; i < (d ? 3 : 7); ++i) if (!whole(a[0], N().part[i], p[i])) return V::Nil();
+        const std::string& f = a[1].as<StrObj>()->s; std::string g; V* tz = d ? nullptr : field(a[0], N().tz);
+        for (size_t i = 0; i < f.size(); ++i) {
+            char c = i + 1 < f.size() ? f[i + 1] : 0; if (f[i] != '%') { g += f[i]; continue; } ++i;
+            if (c == 'f') { std::string u = std::to_string(p[6]); g.append(6 - u.size(), '0'); g += u; } else if (c == 'z' || c == 'Z' || c == ':') { if (tz && !tz->none()) return V::Nil(); if (c == ':' && (++i >= f.size() || f[i] != 'z')) return V::Nil(); } else { g += '%'; if (c) g += c; }
+        }
+        if (p[0] < 1900 && g.find("%y") != std::string::npos) return V::Nil(); int64_t n = ordinal(p[0], p[1], p[2]);
+        std::tm t{}; t.tm_year = (int)p[0] - 1900; t.tm_mon = (int)p[1] - 1; t.tm_mday = (int)p[2]; t.tm_hour = (int)p[3]; t.tm_min = (int)p[4]; t.tm_sec = (int)p[5]; t.tm_wday = (int)(n % 7); t.tm_yday = (int)(n - ordinal(p[0], 1, 1)); t.tm_isdst = -1; return str(format_time(g, t)); });
     def(m, "from_timestamp", FN {                  // (class, seconds, timezone): only the local clock
         if (!is_(a[0], *cls_dt) || !a[2].none() || (a[1].t != FLOAT && a[1].t != INT)) return V::Nil(); double v = a[1].t == FLOAT ? a[1].f : (double)a[1].i, w; if (!(std::fabs(v) < 1e12)) return V::Nil();
         double frac = std::modf(v, &w); int64_t t = (int64_t)w, us = (int64_t)std::nearbyint(frac * 1e6); if (us >= 1000000) { ++t; us -= 1000000; } else if (us < 0) { --t; us += 1000000; }
@@ -117,7 +163,7 @@ V mod_dt() {
         if (n != 10 && n != 16 && n != 19 && n != 23 && n != 26) return V::Nil(); if (!digits(s, 0, 4, y) || s[4] != '-' || !digits(s, 5, 2, mo) || s[7] != '-' || !digits(s, 8, 2, d)) return V::Nil();
         if (n > 10 && ((s[10] != 'T' && s[10] != ' ') || !digits(s, 11, 2, h) || s[13] != ':' || !digits(s, 14, 2, mi))) return V::Nil(); if (n > 16 && (s[16] != ':' || !digits(s, 17, 2, sec))) return V::Nil();
         if (n > 19) { if (s[19] != '.' || !digits(s, 20, (int)n - 20, us)) return V::Nil(); if (n == 23) us *= 1000; }
-        static const int len[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}; if (y < 1 || mo < 1 || mo > 12 || d < 1 || d > len[mo - 1] + (mo == 2 && y % 4 == 0 && (y % 100 || y % 400 == 0)) || h > 23 || mi > 59 || sec > 59) return V::Nil();
+        if (y < 1 || mo < 1 || mo > 12 || d < 1 || d > month_days(y, mo) || h > 23 || mi > 59 || sec > 59) return V::Nil();
         return moment(ordinal(y, mo, d), h * 3600 + mi * 60 + sec, us, V::Nil()); });
     // (kind, text): the ISO formats, as the C version of datetime reads them. kind 0 date, 1 time, 2 datetime. None: wrong; else the numbers, and the offset in seconds and microseconds or None
     def(m, "iso", FN {
