@@ -1,5 +1,5 @@
 """What collections takes from C. deque and the constructor of named tuples are in the runtime."""
-from _viper import od_move as _od_move, od_popitem as _od_popitem, deque, nt_new as _nt_new, tuplegetter as _tuplegetter, showing as _showing
+from _viper import od_move as _od_move, od_view as _od_view, od_popitem as _od_popitem, deque, nt_new as _nt_new, tuplegetter as _tuplegetter, showing as _showing
 
 
 class defaultdict(dict):
@@ -22,7 +22,8 @@ class defaultdict(dict):
     def __reduce__(self):
         return type(self), () if self.default_factory is None else (self.default_factory,), None, None, iter(self.items())
 
-    def __repr__(self): return f"{type(self).__name__}({self.default_factory!r}, {dict.__repr__(self)})"
+    def __repr__(self): return f"{type(self).__name__}({_factory(self, self.default_factory)}, {dict.__repr__(self)})"
+    __str__ = __repr__
 
     def __or__(self, other):
         if not isinstance(other, dict):
@@ -31,12 +32,21 @@ class defaultdict(dict):
         new.update(other)
         return new
 
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
     def __ror__(self, other):
         if not isinstance(other, dict):
             return NotImplemented
         new = type(self)(self.default_factory, other)
         new.update(self)
         return new
+
+
+def _factory(self, f):
+    "The text of the factory; one that shows the dictionary itself is not followed again."
+    return "..." if f is not None and _showing(self) and getattr(f, "__self__", None) is self else repr(f)
 
 
 def _od_update(self, other, kwds):
@@ -53,12 +63,24 @@ def _od_update(self, other, kwds):
         self[k] = v
 
 
+_missing = object()
+
+
 class OrderedDict(dict):
     def __init__(self, other=(), /, **kwds):
         _od_update(self, other, kwds)
 
     def update(self, other=(), /, **kwds):
         _od_update(self, other, kwds)
+
+    def keys(self, /): return _od_view(self, 0)
+    def values(self, /): return _od_view(self, 1)
+    def items(self, /): return _od_view(self, 2)
+
+    def pop(self, key, default=_missing):
+        "Remove the key and return its value, the default if the key is not there."
+        hash(key)
+        return dict.pop(self, key) if default is _missing else dict.pop(self, key, default)
 
     def move_to_end(self, key, last=True):
         "Move an existing element to the end (or beginning if last is false)."
@@ -99,6 +121,8 @@ class OrderedDict(dict):
         if _showing(self):
             return "..."
         return f"{self.__class__.__name__}({dict(self.items())!r})" if self else f"{self.__class__.__name__}()"
+
+    __str__ = __repr__
 
     def __ior__(self, other):
         self.update(other)

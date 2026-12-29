@@ -8,7 +8,7 @@ static std::unordered_map<std::string, V>& builtins() { static auto* m = new std
 static ClassObj* C_complex; static ClassObj* C_deque; static V deque_iter(const V& v, bool rev); static void deque_init(DequeObj* d, const Args& a); 
 static ClassObj* file_class(const V& f); static bool file_attr(const V& f, int id, V& out); static AttrMap& file_attrs(const V& f); static bool file_method(const V& f, int id); static bool file_set(const V& f, int id, const V& v);
 static void builtin_changed(int id, const V& v); static bool builtin_now(int id, V& out); static bool mod_erase(const V& m, const V& k);
-static ClassObj *C_object, *C_type, *C_int, *C_float, *C_bool, *C_str, *C_bytes, *C_bytearray, *C_list, *C_tuple, *C_dict, *C_set, *C_frozenset, *C_range, *C_slice, *C_none, *C_func, *C_native, *C_method, *C_prop, *C_static, *C_classm, *C_super, *C_module, *C_iter, *C_gen, *C_coro, *C_file, *C_notimpl, *C_ellipsis, *C_mem, *C_view[3], *C_methd, *C_slotd, *C_slotm;
+static ClassObj *C_object, *C_type, *C_int, *C_float, *C_bool, *C_str, *C_bytes, *C_bytearray, *C_list, *C_tuple, *C_dict, *C_set, *C_frozenset, *C_range, *C_slice, *C_none, *C_func, *C_native, *C_method, *C_prop, *C_static, *C_classm, *C_super, *C_module, *C_iter, *C_gen, *C_coro, *C_file, *C_notimpl, *C_ellipsis, *C_mem, *C_view[6], *C_methd, *C_slotd, *C_slotm;
 static ClassObj* class_of(const V& v);
 static bool slot_name(const char* name, const ClassObj* c) {     // int.__add__ is a slot of the type, int.__format__ a method
     if (std::strncmp(name, "__", 2) || !std::strcmp(name, "__new__")) return false; std::string n = name;
@@ -37,7 +37,7 @@ static ClassObj* class_of(const V& v) {
         case K_STR: return C_str; case K_BIG: return C_int; case K_BYTES: return v.as<BytesObj>()->mut ? C_bytearray : C_bytes; case K_LIST: return C_list; case K_TUPLE: return C_tuple; case K_DICT: return C_dict;
         case K_SET: return v.as<SetObj>()->frozen ? C_frozenset : C_set; case K_RANGE: return C_range; case K_SLICE: return C_slice; case K_FUNC: return v.as<FuncObj>()->nobind ? C_native : C_func; case K_NATIVE: { int d = descriptor(v.as<NativeObj>()); return d == 2 ? C_slotd : d ? C_methd : C_native; } case K_BOUND: { const V& f = v.as<BoundObj>()->fn; return f.is(K_NATIVE) ? slot_method(v) ? C_slotm : C_native : C_method; }
         case K_CLASS: return v.as<ClassObj>()->meta.set() ? v.as<ClassObj>()->meta.as<ClassObj>() : C_type; case K_INST: return v.as<InstObj>()->c(); case K_ITER: { const char* n = v.as<IterObj>()->tname; return !std::strcmp(n, "generator") ? C_gen : !std::strcmp(n, "coroutine") ? C_coro : iter_class(n); }
-        case K_DEQUE: return C_deque; case K_CPLX: return C_complex; case K_MODULE: return C_module; case K_PROP: return C_prop; case K_STATICM: return C_static; case K_CLASSM: return C_classm; case K_SUPER: return C_super; case K_NOTIMPL: return C_notimpl; case K_ELLIPSIS: return C_ellipsis; case K_FILE: return file_class(v); case K_MEM: return C_mem; case K_VIEW: return C_view[v.as<ViewObj>()->what];
+        case K_DEQUE: return C_deque; case K_CPLX: return C_complex; case K_MODULE: return C_module; case K_PROP: return C_prop; case K_STATICM: return C_static; case K_CLASSM: return C_classm; case K_SUPER: return C_super; case K_NOTIMPL: return C_notimpl; case K_ELLIPSIS: return C_ellipsis; case K_FILE: return file_class(v); case K_MEM: return C_mem; case K_VIEW: return C_view[v.as<ViewObj>()->what + (v.as<ViewObj>()->od ? 3 : 0)];
         default: return C_object;
     }
 }
@@ -172,12 +172,24 @@ static void c_count(FuncObj* f, const Args& a) {
     if (hi == 1 && lo == 1) raise(E_TypeError, m + "." + n + "() takes exactly one argument (" + std::to_string(a.n) + " given)");
     raise(E_TypeError, n + " expected " + (lo == hi ? args(lo) : a.n < lo ? "at least " + args(lo) : "at most " + args(hi)) + ", got " + std::to_string(a.n));
 }
+// The same for the methods of classes that are written in C there. named: positional parameters can have names in the call
+static bool line_in_c(int line); static std::string tname_none(const V& v);
+static void c_method_count(FuncObj* f, const Args& a) {
+    auto fi = f->fi; std::string n = fi->name; int k = a.n - 1, hi = fi->npos - 1, lo = hi - (int)f->defs.size(); if (k < 0 || !std::strchr(fi->qual, '.') || std::strchr(fi->qual, '<') || !line_in_c(fi->line)) return;
+    static const std::unordered_set<std::string> PLAIN = {"__init__", "__new__", "__copy__", "__deepcopy__", "__missing__", "__reversed__", "__sizeof__", "__reduce__", "__reduce_ex__", "__getstate__", "__setstate__", "__enter__", "__exit__", "__format__", "__round__", "__ceil__", "__floor__", "__trunc__", "__complex__", "__bytes__", "__dir__", "__replace__", "__class_getitem__"};
+    auto args = [](int x) { return std::to_string(x) + " argument" + (x == 1 ? "" : "s"); }; bool slot = n.size() > 4 && n.compare(0, 2, "__") == 0 && !PLAIN.count(n); std::string own = a[0].is(K_CLASS) ? a[0].as<ClassObj>()->name : tname(a[0]); own = own.substr(own.rfind('.') + 1);
+    if (slot && lo == hi) raise(E_TypeError, "expected " + args(lo) + ", got " + std::to_string(k)); if (n == "__init__" || n == "__new__") return;
+    if (hi == 0) raise(E_TypeError, own + "." + n + "() takes no arguments (" + std::to_string(k) + " given)"); if (hi == 1 && lo == 1) raise(E_TypeError, own + "." + n + "() takes exactly one argument (" + std::to_string(k) + " given)");
+    if (fi->nposonly == fi->npos) raise(E_TypeError, n + " expected " + (lo == hi ? args(lo) : k < lo ? "at least " + args(lo) : "at most " + args(hi)) + ", got " + std::to_string(k));
+    if (k > hi) raise(E_TypeError, n + "() takes " + (lo == hi ? "exactly " : "at most ") + args(hi) + " (" + std::to_string(k) + " given)"); raise(E_TypeError, n + "() missing required argument '" + name_str(fi->names[k + 1]) + "' (pos " + std::to_string(k + 1) + ")");
+}
 __attribute__((noinline)) static V call_args(FuncObj* f, const Args& a) {
     const FuncInfo* fi = f->fi;
     int total = fi->npos + fi->nkw; Room room(total + fi->vararg + fi->kwarg); V* s = room.v; auto fname = [&] { static int q = intern("__qualname__"); V* own = f->attrs.get(q); return (own ? to_str(*own) : std::string(fi->qual)) + "()"; };
     if (f->nobind && fi->nposonly == fi->npos && !fi->nkw && !fi->vararg && !fi->kwarg) c_count(f, a);
     for (int i = 0; i < a.n && i < fi->npos; ++i) s[i] = a.a[i];
     if (a.n > fi->npos && !fi->vararg) {
+        c_method_count(f, a);
         int lo = fi->npos - (int)f->defs.size(); std::string t = lo == fi->npos ? std::to_string(lo) : "from " + std::to_string(lo) + " to " + std::to_string(fi->npos);
         raise(E_TypeError, fname() + " takes " + t + " positional argument" + (fi->npos == 1 && lo == 1 ? "" : "s") + " but " + std::to_string(a.n) + kwgiven(fi, a) + (a.n == 1 ? " was given" : " were given"));
     }
@@ -190,6 +202,7 @@ __attribute__((noinline)) static V call_args(FuncObj* f, const Args& a) {
     }
     std::vector<std::string> miss; int nd = (int)f->defs.size();
     for (int i = 0; i < fi->npos; ++i) if (!s[i].set()) { int d = i - (fi->npos - nd); if (d >= 0) s[i] = f->defs[d]; else miss.push_back(name_str(fi->names[i])); }
+    if (!miss.empty() && !a.named()) c_method_count(f, a);
     if (!miss.empty()) raise(E_TypeError, fname() + " missing " + std::to_string(miss.size()) + " required positional argument" + (miss.size() == 1 ? "" : "s") + ": " + and_list(miss));
     for (int i = 0; i < fi->nkw; ++i) if (!s[fi->npos + i].set()) { if (i < (int)f->kwdefs.size() && f->kwdefs[i].set()) s[fi->npos + i] = f->kwdefs[i]; else miss.push_back(name_str(fi->names[fi->npos + i])); }
     if (!miss.empty()) raise(E_TypeError, fname() + " missing " + std::to_string(miss.size()) + " required keyword-only argument" + (miss.size() == 1 ? "" : "s") + ": " + and_list(miss));

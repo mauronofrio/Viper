@@ -39,7 +39,7 @@ void store(char c, char* p, const V& v0) {         // checks one item and writes
         case 'i': small(INT_MIN, INT_MAX, "signed integer"); put((int32_t)x); return; case 'l': put((long)x); return;
     }
 }
-int64_t place(const Array& t, const V& k, const char* error) { int64_t i = integer(k); if (i < 0) i += t.n(); if (i < 0 || i >= t.n()) raise(E_IndexError, error); return i; }
+int64_t place(const Array& t, const V& k, const char* error) { const V w = is_int(k) ? k : callm(k, intern("__index__")); if (w.is(K_BIG)) raise(E_IndexError, "cannot fit 'int' into an index-sized integer"); int64_t i = integer(w); if (i < 0) i += t.n(); if (i < 0 || i >= t.n()) raise(E_IndexError, error); return i; }
 bool index_like(const V& k) { return is_int(k) || (k.is(K_INST) && has(k, "__index__")); }
 V iter_fn;                                         // the function iter
 struct ArrayIter : IterObj {
@@ -50,28 +50,31 @@ struct ArrayIter : IterObj {
 };
 V slow_get, slow_set;
 int64_t bound(const Args& a, int i, int64_t none) { return a.n > i ? integer(a[i]) : none; }
+int64_t edge(const Args& a, int i, int64_t none) {        // the ends of a search: any number will do
+    if (a.n <= i) return none; if (!index_like(a[i])) raise(E_TypeError, "slice indices must be integers or have an __index__ method"); const V w = is_int(a[i]) ? a[i] : callm(a[i], intern("__index__")); return w.is(K_BIG) ? compare(LT, w, V::Int(0)).i ? INT64_MIN : INT64_MAX : integer(w);
+}
 int64_t find(const Array& t, const V& self, const V& x, int64_t from, int64_t to) { for (int64_t i = from; i < to && i < items(self).n(); ++i) if (eq(mem_value(t.code, items(self).at(i)), x)) return i; return -1; }
 }
 V mod_array() {
     ID_b = intern("_b"); ID_code = intern("_code"); V m = new_module("_array", {}); auto method = [&](const char* n, NF f) { auto x = new NativeObj(n, f); x->meth = true; def(m, n, V(x)); };
     def(m, "difference", FN { Array x = items(a[0]), y = items(a[1]); for (int64_t i = 0; i < items(a[0]).n() && i < items(a[1]).n(); ++i) if (!eq(mem_value(x.code, items(a[0]).at(i)), mem_value(y.code, items(a[1]).at(i)))) return V::Int(i); return V::Int(-1); });      // the first items that are not equal
     def(m, "setup", FN { slow_get = a[0]; slow_set = a[1]; iter_fn = a[2]; return V::Nil(); });
-    method("__len__", FN { return V::Int(items(a[0]).n()); });
-    method("__getitem__", FN { a.need(2, 2, "__getitem__"); if (!index_like(a[1])) { if (!a[1].is(K_SLICE)) raise(E_TypeError, "array indices must be integers"); return callv(slow_get, a[0], a[1]); } Array t = items(a[0]); return mem_value(t.code, t.at(place(t, a[1], "array index out of range"))); });
-    method("__setitem__", FN { a.need(3, 3, "__setitem__"); if (!index_like(a[1])) { if (!a[1].is(K_SLICE)) raise(E_TypeError, "array indices must be integers"); return callv(slow_set, a[0], a[1], a[2]); } char b[8]; Array t = items(a[0]); place(t, a[1], "array assignment index out of range"); store(t.code, b, a[2]); t = items(a[0]); std::memcpy(t.at(place(t, a[1], "array assignment index out of range")), b, (size_t)t.size); return V::Nil(); });
-    method("append", FN { a.need(2, 2, "append"); char b[8]; Array t = items(a[0]); store(t.code, b, a[1]); t = items(a[0]); t.resizing(); t.b->s.append(b, (size_t)t.size); return V::Nil(); });
-    method("insert", FN { a.need(3, 3, "insert"); int64_t i = integer(a[1]); char b[8]; Array t = items(a[0]); store(t.code, b, a[2]); t = items(a[0]); t.resizing(); int64_t n = t.n(); i = i < 0 ? std::max<int64_t>(0, i + n) : std::min(i, n); t.b->s.insert((size_t)(i * t.size), b, (size_t)t.size); return V::Nil(); });
-    method("pop", FN { a.need(1, 2, "pop"); int64_t i = bound(a, 1, -1); Array t = items(a[0]); if (!t.n()) raise(E_IndexError, "pop from empty array"); V k = V::Int(i); i = place(t, k, "pop index out of range"); t.resizing(); V r = mem_value(t.code, t.at(i)); t.b->s.erase((size_t)(i * t.size), (size_t)t.size); return r; });
-    method("tolist", FN { a.need(1, 1, "tolist"); Array t = items(a[0]); std::vector<V> r; int64_t n = t.n(); r.reserve((size_t)n); for (int64_t i = 0; i < n; ++i) r.push_back(mem_value(t.code, t.at(i))); return list(std::move(r)); });
-    method("tobytes", FN { a.need(1, 1, "tobytes"); return bytes(items(a[0]).b->s); });
-    method("reverse", FN { a.need(1, 1, "reverse"); Array t = items(a[0]); for (int64_t i = 0, j = t.n() - 1; i < j; ++i, --j) std::swap_ranges(t.at(i), t.at(i) + t.size, t.at(j)); return V::Nil(); });
-    method("byteswap", FN { a.need(1, 1, "byteswap"); Array t = items(a[0]); for (int64_t i = 0; i < t.n(); ++i) std::reverse(t.at(i), t.at(i) + t.size); return V::Nil(); });
-    method("count", FN { a.need(2, 2, "count"); int64_t k = 0; for (int64_t i = 0; i < items(a[0]).n(); ++i) { Array t = items(a[0]); k += eq(mem_value(t.code, t.at(i)), a[1]); } return V::Int(k); });
-    method("__contains__", FN { Array t = items(a[0]); return V::Bool(find(t, a[0], a[1], 0, INT64_MAX) >= 0); });
-    method("index", FN { a.need(2, 4, "index"); Array t = items(a[0]); int64_t n = t.n(), lo = bound(a, 2, 0), hi = bound(a, 3, INT64_MAX); if (lo < 0) lo = std::max<int64_t>(0, lo + n); if (hi < 0) hi += n; int64_t i = find(t, a[0], a[1], lo, hi); if (i < 0) raise(E_ValueError, "array.index(x): x not in array"); return V::Int(i); });
-    method("remove", FN { a.need(2, 2, "remove"); Array t = items(a[0]); int64_t i = find(t, a[0], a[1], 0, INT64_MAX); if (i < 0) raise(E_ValueError, "array.remove(x): x not in array"); t = items(a[0]); t.resizing(); t.b->s.erase((size_t)(i * t.size), (size_t)t.size); return V::Nil(); });
-    method("clear", FN { a.need(1, 1, "clear"); Array t = items(a[0]); if (t.n()) t.resizing(); t.b->s.clear(); return V::Nil(); });
-    method("__iter__", FN { return V(new ArrayIter(a[0])); });
+    method("__len__", FN { a.method(0, 0, "__len__"); return V::Int(items(a[0]).n()); });
+    method("__getitem__", FN { a.method(1, 1, "__getitem__"); if (!index_like(a[1])) { if (!a[1].is(K_SLICE)) raise(E_TypeError, "array indices must be integers"); return callv(slow_get, a[0], a[1]); } Array t = items(a[0]); return mem_value(t.code, t.at(place(t, a[1], "array index out of range"))); });
+    method("__setitem__", FN { a.method(2, 2, "__setitem__"); if (!index_like(a[1])) { if (!a[1].is(K_SLICE)) raise(E_TypeError, "array indices must be integers"); return callv(slow_set, a[0], a[1], a[2]); } char b[8]; Array t = items(a[0]); place(t, a[1], "array assignment index out of range"); store(t.code, b, a[2]); t = items(a[0]); std::memcpy(t.at(place(t, a[1], "array assignment index out of range")), b, (size_t)t.size); return V::Nil(); });
+    method("append", FN { a.method(1, 1, "append"); char b[8]; Array t = items(a[0]); store(t.code, b, a[1]); t = items(a[0]); t.resizing(); t.b->s.append(b, (size_t)t.size); return V::Nil(); });
+    method("insert", FN { a.method(2, 2, "insert"); int64_t i = integer(a[1]); char b[8]; Array t = items(a[0]); store(t.code, b, a[2]); t = items(a[0]); t.resizing(); int64_t n = t.n(); i = i < 0 ? std::max<int64_t>(0, i + n) : std::min(i, n); t.b->s.insert((size_t)(i * t.size), b, (size_t)t.size); return V::Nil(); });
+    method("pop", FN { a.method(0, 1, "pop"); int64_t i = bound(a, 1, -1); Array t = items(a[0]); if (!t.n()) raise(E_IndexError, "pop from empty array"); V k = V::Int(i); i = place(t, k, "pop index out of range"); t.resizing(); V r = mem_value(t.code, t.at(i)); t.b->s.erase((size_t)(i * t.size), (size_t)t.size); return r; });
+    method("tolist", FN { a.method(0, 0, "tolist"); Array t = items(a[0]); std::vector<V> r; int64_t n = t.n(); r.reserve((size_t)n); for (int64_t i = 0; i < n; ++i) r.push_back(mem_value(t.code, t.at(i))); return list(std::move(r)); });
+    method("tobytes", FN { a.method(0, 0, "tobytes"); return bytes(items(a[0]).b->s); });
+    method("reverse", FN { a.method(0, 0, "reverse"); Array t = items(a[0]); for (int64_t i = 0, j = t.n() - 1; i < j; ++i, --j) std::swap_ranges(t.at(i), t.at(i) + t.size, t.at(j)); return V::Nil(); });
+    method("byteswap", FN { a.method(0, 0, "byteswap"); Array t = items(a[0]); for (int64_t i = 0; i < t.n(); ++i) std::reverse(t.at(i), t.at(i) + t.size); return V::Nil(); });
+    method("count", FN { a.method(1, 1, "count"); int64_t k = 0; for (int64_t i = 0; i < items(a[0]).n(); ++i) { Array t = items(a[0]); k += eq(mem_value(t.code, t.at(i)), a[1]); } return V::Int(k); });
+    method("__contains__", FN { a.method(1, 1, "__contains__"); Array t = items(a[0]); return V::Bool(find(t, a[0], a[1], 0, INT64_MAX) >= 0); });
+    method("index", FN { a.method(1, 3, "index"); Array t = items(a[0]); int64_t n = t.n(), lo = edge(a, 2, 0), hi = edge(a, 3, INT64_MAX); if (lo < 0) lo = std::max<int64_t>(0, lo + n); if (hi < 0) hi += n; int64_t i = find(t, a[0], a[1], lo, hi); if (i < 0) raise(E_ValueError, "array.index(x): x not in array"); return V::Int(i); });
+    method("remove", FN { a.method(1, 1, "remove"); Array t = items(a[0]); int64_t i = find(t, a[0], a[1], 0, INT64_MAX); if (i < 0) raise(E_ValueError, "array.remove(x): x not in array"); t = items(a[0]); t.resizing(); t.b->s.erase((size_t)(i * t.size), (size_t)t.size); return V::Nil(); });
+    method("clear", FN { a.method(0, 0, "clear"); Array t = items(a[0]); if (t.n()) t.resizing(); t.b->s.clear(); return V::Nil(); });
+    method("__iter__", FN { a.method(0, 0, "__iter__"); return V(new ArrayIter(a[0])); });
     method("__buffer__", FN { Array t = items(a[0]); V* b = a[0].as<InstObj>()->attrs.get(ID_b); auto r = new MemObj(*b, 0, t.n(), t.size, false); r->fmt = t.code; r->size1 = t.size; r->owner = a[0]; return V(r); });
     method("_resizing", FN { items(a[0]).resizing(); return V::Nil(); });
     def(m, "size", FN { return V::Int(mem_size(a[0].as<StrObj>()->s[0])); });

@@ -18,8 +18,8 @@ struct DequeIter : IterObj {
     V reduce() override { if (rev) return V(); DequeIter c(v, false); c.rc = 1; c.i = i; c.st = st; return again("iter", {list(rest_of(&c))}); }
 };
 static V deque_iter(const V& v, bool rev) { return V(new DequeIter(v, rev)); }
-static int64_t deque_index(const V& v, const V& k, const char* msg = "deque index out of range") {
-    if (!is_int(k) && !has_class(k)) raise(E_TypeError, "sequence index must be integer, not '" + tname(k) + "'"); int64_t i = item_of(k), n = len_deque(v); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, msg); return i;
+static int64_t deque_index(const V& v, const V& k, const char* msg = "deque index out of range", bool method = false) {
+    if (!method && !is_int(k) && !has_class(k)) raise(E_TypeError, "sequence index must be integer, not '" + tname(k) + "'"); if (method && as_int(k).is(K_BIG)) raise(E_OverflowError, "cannot fit 'int' into an index-sized integer"); int64_t i = item_of(k), n = len_deque(v); if (i < 0) i += n; if (i < 0 || i >= n) raise(E_IndexError, msg); return i;
 }
 static V deque_get(const V& v, const V& k) { return v.as<DequeObj>()->at(deque_index(v, k)); }
 static void deque_set(const V& v, const V& k, const V& x) { v.as<DequeObj>()->at(deque_index(v, k)) = x; }

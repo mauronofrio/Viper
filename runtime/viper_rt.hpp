@@ -93,6 +93,8 @@ struct Args {
     [[noreturn]] void missing(int i) const;
     V kwget(const char* name) const;               // UNDEF if absent
     V opt(int i, const char* name) const;          // positional or keyword
+    [[noreturn]] void bad_method(int lo, int hi, const char* fname) const;      // the same for a method: a.a[0] is the object, which does not count
+    __attribute__((always_inline)) void method(int lo, int hi, const char* fname) const { if (__builtin_expect(n - 1 < lo || n - 1 > hi || named(), 0)) bad_method(lo, hi, fname); }
     __attribute__((always_inline)) void need(int lo, int hi, const char* fname) const { if (__builtin_expect(n < lo || (hi >= 0 && n > hi), 0)) bad_count(lo, hi, fname); }
     [[noreturn]] void bad_count(int lo, int hi, const char* fname) const;
     void nokw(const char* fname) const;
@@ -298,7 +300,7 @@ struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std:
 struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) { gc_track(this); } void gc_visit(const Visitor& g) override { g(get); g(set); g(del); g(doc); g(name); } };
 struct WrapObj : Obj { V fn, dict; WrapObj(Kind k, const V& f) : Obj(k), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(fn); g(dict); } };       // dict: attributes of its own, once it has some
 struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); g(self); } };
-struct ViewObj : Obj { V d; int what; ViewObj(const V& x, int w) : Obj(K_VIEW), d(x), what(w) { gc_track(this); } void gc_visit(const Visitor& g) override { g(d); } };
+struct ViewObj : Obj { V d; int what; bool od = false;      /* of an OrderedDict */ ViewObj(const V& x, int w) : Obj(K_VIEW), d(x), what(w) { gc_track(this); } void gc_visit(const Visitor& g) override { g(d); } };
 
 // ---------- exceptions ----------
 extern int cur_line;                               // module index << 20 | line

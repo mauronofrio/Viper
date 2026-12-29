@@ -25,12 +25,16 @@ static const std::string& SA(const V& v0, const char* what = "argument") { const
 static void reg(Kind k, const char* n, NF f) { int id = intern(n); if ((int)mtab[k].size() <= id) mtab[k].resize(id + 64); mtab[k][id] = f; }
 // How many arguments a method takes, as CPython says it: none, one, by position only, or also by name.
 [[noreturn]] static void args_bad(const Args& a, const char* n, int lo, int hi, int how) {
-    std::string own = a.n && a[0].is(K_CLASS) ? a[0].as<ClassObj>()->name : a.n ? tname(a[0]) : "object"; int k = a.n - 1; auto plural = [](int x) { return x == 1 ? " argument" : " arguments"; }; std::string g = std::to_string(k), f = n;
+    std::string own = a.n && a[0].is(K_CLASS) ? a[0].as<ClassObj>()->name : a.n ? tname(a[0]) : "object"; own = own.substr(own.rfind('.') + 1); int k = a.n - 1; auto plural = [](int x) { return x == 1 ? " argument" : " arguments"; }; std::string g = std::to_string(k), f = n;
     if (how < 3 && a.named()) raise(E_TypeError, own + "." + f + "() takes no keyword arguments");
     if (how < 2) raise(E_TypeError, own + "." + f + (how ? "() takes exactly one argument (" : "() takes no arguments (") + g + " given)");
     if (how == 2) raise(E_TypeError, f + " expected " + (lo == hi ? "" : k < lo ? "at least " : "at most ") + std::to_string(k < lo ? lo : hi) + plural(k < lo ? lo : hi) + ", got " + g);
     if (k < lo) raise(E_TypeError, f + "() takes at least " + std::to_string(lo) + " positional" + plural(lo) + " (" + g + " given)");
     raise(E_TypeError, f + "() takes at most " + std::to_string(hi) + plural(hi) + " (" + std::to_string(k + (a.kw ? (int)a.kw->v.size() : 0)) + " given)");
+}
+void Args::bad_method(int lo, int hi, const char* fname) const {
+    if (std::strncmp(fname, "__", 2) == 0) raise(E_TypeError, std::string(!std::strcmp(fname, "__setitem__") ? " " : "") + "expected " + std::to_string(lo) + (lo == 1 ? " argument" : " arguments") + ", got " + std::to_string(n - 1));
+    args_bad(*this, fname, lo, hi, hi == 0 ? 0 : hi == 1 && lo == 1 ? 1 : 2);
 }
 static inline void args_none(const Args& a, const char* n) { if (__builtin_expect(a.n != 1 || a.named(), 0)) args_bad(a, n, 0, 0, 0); }
 static inline void args_one(const Args& a, const char* n) { if (__builtin_expect(a.n != 2 || a.named(), 0)) args_bad(a, n, 1, 1, 1); }
@@ -81,7 +85,7 @@ static V mkbytes(const Args& a, bool mut) { std::string s;
     if (a.n) s = a[0].is(K_STR) && (a.n > 1 || (a.kw && !a.kw->v.empty())) ? codec_encode(a[0], enc_arg(a, 1), err_arg(a, 2)).as<BytesObj>()->s : to_bytes(a[0], mut ? "byte" : "bytes"); return V(new BytesObj(std::move(s), mut)); }
 static V mkrange(const Args& a) { a.need(1, 3, "range"); V x = V::Int(0), y, z = V::Int(1); if (a.n == 1) y = as_int(a[0]); else { x = as_int(a[0]); y = as_int(a[1]); if (a.n == 3) z = as_int(a[2]); } if (!truth(z)) raise(E_ValueError, "range() arg 3 must not be zero"); return range_v(x, y, z); }
 static V deque_new(const Args& a) { auto d = new DequeObj; V r(d); deque_init(d, a); return r; }
-#define DM(name, lo, hi, body) reg(K_DEQUE, name, [](const Args& a) -> V { a.need(lo + 1, hi + 1, name); auto d = DQ(a[0]); (void)d; body; })
+#define DM(name, lo, hi, body) reg(K_DEQUE, name, [](const Args& a) -> V { if (hi == 0) args_none(a, name); else if (hi == 1 && lo == 1) args_one(a, name); else args_pos(a, lo, hi, name); auto d = DQ(a[0]); (void)d; body; })
 static void init_deque() {
     DM("append", 1, 1, d->push(a[1]); return V::Nil()); DM("appendleft", 1, 1, d->pushleft(a[1]); return V::Nil());
     DM("pop", 0, 0, if (!d->n) raise(E_IndexError, "pop from an empty deque"); return d->pop()); DM("popleft", 0, 0, if (!d->n) raise(E_IndexError, "pop from an empty deque"); return d->popleft());
@@ -92,7 +96,7 @@ static void init_deque() {
     DM("insert", 2, 2, int64_t n = (int64_t)d->n; int64_t i = index_of(a[1]); if (n == d->maxlen) raise(E_IndexError, "deque already at its maximum size"); if (i >= n) { d->push(a[2]); return V::Nil(); } if (i <= -n || i == 0) { d->pushleft(a[2]); return V::Nil(); }
         if (i < 0) i += n; d->push(V()); for (int64_t j = n; j > i; --j) d->at(j) = std::move(d->at(j - 1)); d->at(i) = a[2]; return V::Nil());
     DM("remove", 1, 1, uint64_t st = d->state; for (size_t i = 0; i < d->n; ++i) { V x = d->at(i); bool e = is_same(x, a[1]) || eq(x, a[1]); if (d->state != st) raise(E_IndexError, "deque mutated during iteration"); if (e) { deque_del(uw(a[0]), V::Int((int64_t)i)); return V::Nil(); } } raise(E_ValueError, repr(a[1]) + " is not in deque"); return V());
-    DM("index", 1, 3, int64_t n = (int64_t)d->n; int64_t i = a.n > 2 ? clamp_of(a[2]) : 0; int64_t e = a.n > 3 ? clamp_of(a[3]) : n; if (i < 0) i = std::max<int64_t>(0, i + n); if (e < 0) e += n; e = std::min(e, n);
+    DM("index", 1, 3, int64_t n = (int64_t)d->n; static const char* W = "slice indices must be integers or have an __index__ method"; int64_t i = a.n > 2 ? clamp_of(a[2], W) : 0; int64_t e = a.n > 3 ? clamp_of(a[3], W) : n; if (i < 0) i = std::max<int64_t>(0, i + n); if (e < 0) e += n; e = std::min(e, n);
         uint64_t st = d->state; for (; i < e; ++i) { V x = d->at(i); bool s = is_same(x, a[1]) || eq(x, a[1]); if (d->state != st) raise(E_RuntimeError, "deque mutated during iteration"); if (s) return V::Int(i); } raise(E_ValueError, repr(a[1]) + " is not in deque"); return V());
     DM("__reversed__", 0, 0, return deque_iter(uw(a[0]), true));
     DM("__reduce__", 0, 0, V st = V::Nil(); static int di = intern("__dict__"); if (a[0].is(K_INST)) { V q; if (try_getattr(a[0], di, q) && truth(q)) st = q; } return tuple({type_of(a[0]), d->maxlen < 0 ? tuple({}) : tuple({tuple({}), V::Int(d->maxlen)}), st, deque_iter(uw(a[0]), false)}));
@@ -253,7 +257,7 @@ static void init_builtins() {
             raise(E_TypeError, "super(type, obj): obj (" + (a[1].is(K_CLASS) ? "type " + a[1].as<ClassObj>()->name : "instance of " + tname(a[1])) + ") is not an instance or subtype of type (" + c->name + ").");
         return super_(a[0], a[1]); });
     C_none = mkcls("NoneType", {O}); C_func = mkcls("function", {O}); C_native = mkcls("builtin_function_or_method", {O}); C_methd = mkcls("method_descriptor", {O}); C_slotd = mkcls("wrapper_descriptor", {O}); C_slotm = mkcls("method-wrapper", {O}); C_method = mkcls("method", {O}, K_NONOBJ, FN { if (a.n != 2) raise(E_TypeError, "method expected 2 arguments, got " + std::to_string(a.n)); if (a[1].none()) raise(E_TypeError, "instance must not be None"); return V(new BoundObj(a[1], a[0])); }); C_module = mkcls("module", {O}, K_MODULE, FN { a.need(1, 2, "module"); auto m = new ModuleObj; V r(m); m->name = S(a[0]); m->attrs.put(intern("__name__"), a[0]); V d = a.opt(1, "doc"); m->attrs.put(intern("__doc__"), d.set() ? d : V::Nil()); return r; }); C_iter = mkcls("iterator", {O}); C_gen = mkcls("generator", {O}); C_coro = mkcls("coroutine", {O}); C_file = mkcls("TextIOWrapper", {O}, K_FILE), C_raw = mkcls("FileIO", {O}, K_FILE), C_reader = mkcls("BufferedReader", {O}, K_FILE), C_writer = mkcls("BufferedWriter", {O}, K_FILE), C_random = mkcls("BufferedRandom", {O}, K_FILE); for (auto c : {C_file, C_raw, C_reader, C_writer, C_random}) c->module = str("_io"); C_notimpl = mkcls("NotImplementedType", {O}); C_ellipsis = mkcls("ellipsis", {O});
-    C_view[0] = mkcls("dict_keys", {O}); C_view[1] = mkcls("dict_values", {O}); C_view[2] = mkcls("dict_items", {O});
+    C_view[0] = mkcls("dict_keys", {O}); C_view[1] = mkcls("dict_values", {O}); C_view[2] = mkcls("dict_items", {O}); C_view[3] = mkcls("odict_keys", {V(C_view[0])}); C_view[4] = mkcls("odict_values", {V(C_view[1])}); C_view[5] = mkcls("odict_items", {V(C_view[2])});
     for (auto c : {C_object, C_type, C_int, C_float, C_bool, C_str, C_bytes, C_bytearray, C_list, C_tuple, C_dict, C_set, C_frozenset, C_range, C_slice, C_prop, C_static, C_classm, C_super}) builtins()[c->name] = V(c);
 #define X(n, p) { auto c = mkcls(#n, {builtins().count(#p) ? builtins()[#p] : O}); c->is_exc = true; E_##n = V(c); builtins()[#n] = E_##n; }
     VP_EXC(X)
@@ -518,7 +522,7 @@ static void init_coll() {
     for (Kind k : {K_FUNC, K_NATIVE, K_STATICM, K_CLASSM}) reg(k, "__get__", FN {
         a.need(2, 3, "__get__"); V owner = a.n > 2 ? a[2] : V::Nil(); if (a[1].none() && owner.none()) raise(E_TypeError, "__get__(None, None) is invalid");
         return a[0].is(K_CLASSM) ? bind_attr(a[0], owner.none() ? type_of(a[1]) : owner) : a[1].none() && !a[0].is(K_STATICM) ? a[0] : bind_attr(a[0], a[1]); });
-    reg(K_VIEW, "isdisjoint", FN { a.need(2, 2, "isdisjoint"); ForIter it(a[1]); V x; while (it.next(x)) if (contains(a[0], x)) return V::Bool(false); return V::Bool(true); });
+    reg(K_VIEW, "isdisjoint", FN { args_one(a, "isdisjoint"); ForIter it(a[1]); V x; while (it.next(x)) if (contains(a[0], x)) return V::Bool(false); return V::Bool(true); });
     for (auto c : {C_static, C_classm}) {                               // for the classes derived from them
         auto x = new NativeObj("__get__", FN {
             a.need(2, 3, "__get__"); V f = uw(a[0]), owner = a.n > 2 ? a[2] : V::Nil(); if (a[1].none() && owner.none()) raise(E_TypeError, "__get__(None, None) is invalid");
@@ -568,6 +572,7 @@ static void init_coll() {
 }
 #include "rt_dunder.inc"
 static bool plain_class(ClassObj* c) { for (auto k : c->mro) if (k->builtin && k != C_object) return false; return true; }        // nothing but classes of the program and object
+static void slot_count(const Args& a, int n) { if (a.n - 1 != n) raise(E_TypeError, "expected " + std::to_string(n) + " argument" + (n == 1 ? "" : "s") + ", got " + std::to_string(a.n - 1)); }
 static NF object_method(int id) {
     static std::unordered_map<int, NF>* m = nullptr;
     if (!m) { m = new std::unordered_map<int, NF>(); auto d = [&](const char* n, NF f) { (*m)[intern(n)] = f; };
@@ -580,11 +585,11 @@ static NF object_method(int id) {
         d("__new__", FN { if (!a.n) raise(E_TypeError, "object.__new__(): not enough arguments"); if ( !a[0].is(K_CLASS)) raise(E_TypeError, "object.__new__(X): X is not a type object (" + tname(a[0]) + ")"); auto c = a[0].as<ClassObj>();
             if ((a.n > 1 || (a.kw && !a.kw->v.empty())) && plain_class(c)) { if (c->core().neu) raise(E_TypeError, "object.__new__() takes exactly one argument (the type to instantiate)"); if (!c->core().init) raise(E_TypeError, c->name + "() takes no arguments"); } if (c->subof(C_type)) { AttrMap ns; if (a.n != 4) raise(E_TypeError, "type.__new__() takes exactly 3 arguments (" + std::to_string(a.n - 1) + " given)"); if (!uw(a[3]).is(K_DICT)) raise(E_TypeError, "type.__new__() argument 3 must be dict, not " + tname(a[3])); ns.set_dict(a[3]); return type_new(to_str(a[1]), to_vec(a[2]), ns, c == C_type ? V() : a[0], a.kw); } if (c->builtin && c->ctor && !c->is_exc && c != C_object && c->native != K_PROP && c->native != K_DEQUE) return c->ctor(Args{a.a + 1, a.n - 1, a.kw}); return obj_new(c, Args{a.a + 1, a.n - 1, a.kw}); });
         d("__setattr__", FN { raw_setattr(a[0], id_of(a[1]), a[2]); return V::Nil(); }); d("__getattribute__", FN { int id = id_of(a[1]); plain_get = a[0].is(K_INST) && a[0].as<InstObj>()->c()->own_get; return getattr(a[0], id); }); d("__delattr__", FN { raw_delattr(a[0], id_of(a[1])); return V::Nil(); });
-        d("__eq__", FN { return is_same(a[0], a[1]) ? V::Bool(true) : NotImplemented; }); d("__ne__", FN { return is_same(a[0], a[1]) ? V::Bool(false) : NotImplemented; }); d("__hash__", FN { return V::Int((int64_t)((uintptr_t)a[0].o >> 4)); });
-        d("__repr__", FN { if (a[0].is(K_INST)) { auto i = a[0].as<InstObj>(); if (i->c()->is_exc) return str(i->c()->name + "(" + join_repr(T(i->payload)) + ")"); if (i->payload.set()) return str(repr(i->payload)); return str("<" + (i->c()->module.set() ? to_str(i->c()->module) : std::string(main_name)) + "." + (i->c()->qual.empty() ? i->c()->name : i->c()->qual) + " object at " + addr(a[0]) + ">"); } return str(repr(a[0])); });
-        d("__str__", FN { return str(repr(a[0])); }); { auto x = new NativeObj("__str__", FN { a.need(1, 1, "__str__"); if (!is_exc_inst(a[0])) raise(E_TypeError, "descriptor '__str__' requires a 'BaseException' object but received a '" + tname(a[0]) + "'"); return str(exc_str(a[0])); }); x->meth = true; E_BaseException.as<ClassObj>()->attrs.put(intern("__str__"), V(x)); } d("__format__", FN { return str(format(str(to_str(a[0])), S(a[1]))); });
+        d("__eq__", FN { slot_count(a, 1); return is_same(a[0], a[1]) ? V::Bool(true) : NotImplemented; }); d("__ne__", FN { slot_count(a, 1); static int eqi = intern("__eq__"); if (a[0].is(K_INST)) if (const V *f = class_lookup(a[0], eqi), *own = C_object->attrs.get(eqi); f && (!own || f->o != own->o)) { V r = call_unbound(*f, a[0], a[1]); return is_same(r, NotImplemented) ? r : V::Bool(!truth(r)); } return is_same(a[0], a[1]) ? V::Bool(false) : NotImplemented; }); d("__hash__", FN { return V::Int((int64_t)((uintptr_t)a[0].o >> 4)); });
+        d("__repr__", FN { slot_count(a, 0); if (a[0].is(K_INST)) { auto i = a[0].as<InstObj>(); if (i->c()->is_exc) return str(i->c()->name + "(" + join_repr(T(i->payload)) + ")"); if (i->payload.set()) return str(repr(i->payload)); return str("<" + (i->c()->module.set() ? to_str(i->c()->module) : std::string(main_name)) + "." + (i->c()->qual.empty() ? i->c()->name : i->c()->qual) + " object at " + addr(a[0]) + ">"); } return str(repr(a[0])); });
+        d("__str__", FN { slot_count(a, 0); return str(repr(a[0])); }); { auto x = new NativeObj("__str__", FN { a.need(1, 1, "__str__"); if (!is_exc_inst(a[0])) raise(E_TypeError, "descriptor '__str__' requires a 'BaseException' object but received a '" + tname(a[0]) + "'"); return str(exc_str(a[0])); }); x->meth = true; E_BaseException.as<ClassObj>()->attrs.put(intern("__str__"), V(x)); } d("__format__", FN { args_one(a, "__format__"); str_arg(a[1], "__format__", 0); if (!S(uw(a[1])).empty()) { std::string n = tname(a[0]); if (a[0].is(K_INST)) if (auto c = a[0].as<InstObj>()->c(); c->in_c && c->module.set()) n = to_str(c->module) + "." + c->name; raise(E_TypeError, "unsupported format string passed to " + n + ".__format__"); } return str(to_str(a[0])); });
         d("__call__", FN { if (a[0].is(K_CLASS)) return instantiate(a[0].as<ClassObj>(), Args{a.a + 1, a.n - 1, a.kw}); raise(E_TypeError, "object is not callable"); }); d("with_traceback", FN { a.need(2, 2, "with_traceback"); if (is_exc_inst(a[0])) exc_set(a[0], exc_ids().tb, a[1]); return a[0]; }); d("add_note", FN { static int nid = intern("__notes__"); if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "note must be a str, not '" + tname(a[1]) + "'"); auto& at = a[0].as<InstObj>()->attrs; V* l = at.get(nid); if (!l) { at.put(nid, list({a[1]})); } else L(*l).push_back(a[1]); return V::Nil(); });
-        #define CMPN(n) d(n, FN { a.need(2, 2, n); return NotImplemented; })
+        #define CMPN(n) d(n, FN { slot_count(a, 1); return NotImplemented; })
         CMPN("__lt__"); CMPN("__le__"); CMPN("__gt__"); CMPN("__ge__"); d("__sizeof__", FN { static V sz = getattr(native_module("sys"), intern("getsizeof")); return callv(sz, a[0]); });
         #undef CMPN
         { auto x = new NativeObj("__setstate__", FN { a.need(2, 2, "__setstate__"); if (!a[1].none() && !uw(a[1]).is(K_DICT)) raise(E_TypeError, "state is not a dictionary"); if (!a[1].none()) for (auto& e : uw(a[1]).as<DictObj>()->es) if (e.k.set()) setattr(a[0], id_of(e.k), e.v); return V::Nil(); }); x->meth = true; E_BaseException.as<ClassObj>()->attrs.put(intern("__setstate__"), V(x)); }
@@ -887,7 +892,8 @@ static V mod_viper() {                                                 // hooks 
     mfn(m, "new_code", FN { static std::deque<std::string> keep; keep.push_back(to_str(a[0])); keep.push_back(to_str(a[1])); return code_object(keep[keep.size() - 2].c_str(), keep.back().c_str(), (int)index_of(a[2]), nullptr); });
     mfn(m, "is_module_dict", FN { return V::Bool(a[0].is(K_INST) && a[0].as<InstObj>()->c() == C_modict); });
     mfn(m, "od_move", FN {                             // OrderedDict.move_to_end
-        auto d = uw(a[0]).as<DictObj>(); int64_t j = d->find(a[1], hash(a[1])); if (j < 0) { if (uw(a[1]).is(K_TUPLE)) throw_exc(mkexc(E_KeyError, T(uw(a[1])))); raise_key(a[1]); } if (truth(a[2])) d->to_back(j); else d->to_front(j); return V::Nil(); });
+        auto d = uw(a[0]).as<DictObj>(); int64_t j = d->live ? d->find(a[1], hash(a[1])) : -1; if (j < 0) { if (uw(a[1]).is(K_TUPLE)) throw_exc(mkexc(E_KeyError, T(uw(a[1])))); raise_key(a[1]); } if (truth(a[2])) d->to_back(j); else d->to_front(j); return V::Nil(); });
+    mfn(m, "od_view", FN { auto w = new ViewObj(uw(a[0]), (int)index_of(a[1])); w->od = true; return V(w); });
     mfn(m, "od_popitem", FN {                          // of an OrderedDict that is not of a subclass
         auto d = uw(a[0]).as<DictObj>(); if (!d->live) throw_exc(mkexc(E_KeyError, {str("dictionary is empty")})); auto& e = truth(a[1]) ? d->es.back() : d->es[d->head]; V k = e.k, r = tuple({e.k, e.v}); d->erase(k); return r; });
     mfn(m, "new_function", FN {                        // pylib/_pyexec.py: name, qualname, parameters, npos, nposonly, nkw, *args, **kwargs, kind, defaults, keyword defaults, what stands for no default, f(list)

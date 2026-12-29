@@ -223,7 +223,7 @@ V mod_dec() {
         hook(d, M_HASH, "__hash__", FN { if (a.n == 1 && decimal(a[0])) { V r = hashed(a[0]); if (!r.none()) return r; } return rest(M_HASH, a); });
         hook(d, M_ROUND, "__round__", FN {
             Num p; if (!a.n || a.n > 2 || a.kw || !decimal(a[0]) || !read(a[0], p)) return rest(M_ROUND, a);
-            if (a.n == 1 || a[1].none()) { if (p.e < 0) cut(p.c, -p.e, p.neg, EVEN); else if (!lift(p, 0)) return rest(M_ROUND, a); if (p.c <= (U)INT64_MAX) return V::Int(p.neg ? -(int64_t)p.c : (int64_t)p.c); return rest(M_ROUND, a); }
+            if (a.n == 1) { if (p.e < 0) cut(p.c, -p.e, p.neg, EVEN); else if (!lift(p, 0)) return rest(M_ROUND, a); if (p.c <= (U)INT64_MAX) return V::Int(p.neg ? -(int64_t)p.c : (int64_t)p.c); return rest(M_ROUND, a); }
             if (a[1].t == INT && a[1].i < FAR_EXP && a[1].i > -FAR_EXP) { V c = context_of(V()); Context x(c); if (x.ok) { V r = quantize(p, -a[1].i, x.mode, x); if (!r.none()) return r; } } return rest(M_ROUND, a); });
         hook(d, M_QUANTIZE, "quantize", FN {
             if (a.n < 1 || a.n > 4 || !decimal(a[0])) return rest(M_QUANTIZE, a); V e = a.opt(1, "exp"), r = a.opt(2, "rounding"), c = context_of(a.opt(3, "context")); Num p, q; Context x(c); Mode mode = x.mode;

@@ -97,6 +97,7 @@ class array:
         return self._new(bytearray().join([b[k * n:k * n + n] for k in range(lo, hi, step)]))
 
     def _set_slice(self, i, v):
+        i.indices(len(self))
         if not isinstance(v, array):
             raise TypeError(f'can only assign array (not "{type(v).__name__}") to array slice')
         if v._code != self._code:
@@ -132,6 +133,8 @@ class array:
         if not hasattr(type(i), "__index__"):
             raise TypeError("array indices must be integers")
         i = i.__index__()
+        if not -_sys.maxsize <= i <= _sys.maxsize:
+            raise IndexError("cannot fit 'int' into an index-sized integer")
         if i < 0:
             i += size
         if not 0 <= i < size:
@@ -229,6 +232,9 @@ class array:
             f.write(bytes(self._b[i:i + 65536]))
 
     def fromfile(self, f, n, /):
+        n = _operator.index(n)
+        if not -_sys.maxsize <= n <= _sys.maxsize:
+            raise OverflowError("Python int too large to convert to C ssize_t")
         if n < 0:
             raise ValueError("negative count")
         data = f.read(n * self.itemsize)
@@ -242,7 +248,7 @@ class array:
 
     def fromunicode(self, s, /):
         if not isinstance(s, str):
-            raise TypeError(f"fromunicode() argument must be str, not {type(s).__name__}")
+            raise TypeError(f"fromunicode() argument must be str, not {"None" if s is None else type(s).__name__}")
         if self._code not in "uw":
             raise ValueError("fromunicode() may only be called on unicode type arrays ('u' or 'w')")
         self.frombytes(s.encode(self._encoding(), "surrogatepass"))

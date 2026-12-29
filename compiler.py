@@ -624,7 +624,25 @@ def _frozen_get_del_attr(cls, fields, func_builder):
 ''')],
     # Decimal has no limit on the digits of an int.
     "codeop": [("import __future__\n", "import __future__\nfrom _pyexec import _IncompleteInputError\n")],
-    "_pydecimal": [("##### crud for parsing strings", "_dec.setup(Decimal, Context, DefaultContext, _current_context_var, getcontext, Inexact, Rounded, FloatOperation, _signals)\n##### crud for parsing strings"),
+    "_pydecimal": [(re.compile(r"raise ValueError\('Invalid tuple size.*?'\)", re.S), "raise ValueError('argument must be a sequence of length 3')"), (re.compile(r"\"Invalid sign\..*?\"\)", re.S), "'sign must be an integer with the value 0 or 1')"),
+                   (re.compile(r"\"The second value in the tuple must .*?9\.\"\)", re.S), "'coefficient must be a tuple of digits')"), ("for digit in value[1]:", "for digit in value[1] if isinstance(value[1], (list, tuple)) else ('',):"),
+                   (re.compile(r"\"The third value in the tuple must .*?'N'\.\"\)", re.S), "\"string argument in the third position must be 'F', 'n' or 'N'\" if isinstance(value[2], str) else 'exponent must be an integer')"),
+                   ('"Cannot convert %r to Decimal" % value', 'f"conversion from {type(value).__name__} to Decimal is not supported"'), ("Cannot convert NaN to integer", "cannot convert NaN to integer"), ("Cannot convert infinity to integer", "cannot convert Infinity to integer"),
+                   ("Cannot convert signaling NaN to float", "cannot convert signaling NaN to float"),
+                   ("_signals = [Clamped, DivisionByZero, Inexact, Overflow, Rounded,\n            Underflow, InvalidOperation, Subnormal, FloatOperation]", "_signals = [Clamped, InvalidOperation, DivisionByZero, Inexact, FloatOperation, Overflow, Rounded, Subnormal, Underflow]"),
+                   (re.compile(r"            raise TypeError\(\"%s must be an integer\" % name\)\n.*?(?=        return object)", re.S), "            raise TypeError('an integer is required')\n        if not -2**63 <= value < 2**63:\n            raise OverflowError('Python int too large to convert to C ssize_t')\n"
+                    "        if vmin != '-inf' and value < vmin or vmax != 'inf' and value > vmax:\n            raise ValueError({'prec': 'valid range for prec is [1, MAX_PREC]', 'Emin': 'valid range for Emin is [MIN_EMIN, 0]', 'Emax': 'valid range for Emax is [0, MAX_EMAX]'}.get(name) or f'valid values for {name} are 0 or 1')\n"),
+                   ('"%s must be a signal dict" % d', "'argument must be a signal dict'"), ('"%s is not a valid signal dict" % d', "'invalid signal dict'"), ('"%s: invalid rounding mode" % value', "_ROUNDINGS"), ('"%s cannot be deleted" % name', "'context attributes cannot be deleted'"),
+                   (re.compile(r'"Unable to convert %s to Decimal" % (\w+)'), lambda m: f'f"conversion from {{type({m[1]}).__name__}} to Decimal is not supported"'), ('"Invalid format specifier: " + format_spec', "'invalid format string'"), ('"argument must be int or float."', "'argument must be int or float'"),
+                   ("    if context in (DefaultContext,", "    if not isinstance(context, Context):\n        raise TypeError('argument must be a context')\n    if context in (DefaultContext,"),
+                   (re.compile(r"(?<=    def __round__\(self, n)=None(?=\))"), "=_same"), ("        if n is not None:\n            # two-argument form", "        if n is not _same:\n            # two-argument form"), ("'Second argument to round should be integral'", "'optional arg must be an integer'"),
+                   ("import math as _math\n", "import math as _math\n_same = object()\n"),
+                   (re.compile(r"    def (?:compare|same_quantum|compare_signal|compare_total|compare_total_mag|copy_sign|to_eng_string)\(self[^\n]*context=None\):\n(?:        \"\"\".*?\"\"\"\n)?", re.S), lambda m: m[0] + "        if context is not None and not isinstance(context, Context):\n            raise TypeError('optional argument must be a context')\n"),
+                   ("        raise error(explanation)\n", "        raise error([condition])\n"),        # the signals, as the C version shows them
+                   (re.compile(r"( +)if context is None:\n +context = getcontext\(\)\n"), lambda m: f"{m[0]}{m[1]}elif not isinstance(context, Context):\n{m[1]}    raise TypeError('optional argument must be a context')\n"),
+                   (re.compile(r"( +)if rounding is None:\n +rounding = context\.rounding\n"), lambda m: f"{m[0]}{m[1]}elif rounding not in Decimal._pick_rounding_function:\n{m[1]}    raise TypeError(_ROUNDINGS)\n"),
+                   ("##### crud for parsing strings", "_ROUNDINGS = 'valid values for rounding are:\\n  [ROUND_CEILING, ROUND_FLOOR, ROUND_UP, ROUND_DOWN,\\n   ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_HALF_EVEN,\\n   ROUND_05UP]'\n##### crud for parsing strings"),
+                   ("##### crud for parsing strings", "_dec.setup(Decimal, Context, DefaultContext, _current_context_var, getcontext, Inexact, Rounded, FloatOperation, _signals)\n##### crud for parsing strings"),
                    ("        self.flags[error] = 1\n", "        self.flags[error] = True\n        if error is Overflow:                # both come with it\n            self.flags[Inexact] = self.flags[Rounded] = True\n"),
                    ("                return (context._raise_error(DivisionByZero, 'x // 0', sign),\n                        context._raise_error(InvalidOperation, 'x % 0'))",
                     "                r = context._raise_error(InvalidOperation, 'x % 0')\n                return (context._raise_error(DivisionByZero, 'x // 0', sign), r)"),
@@ -633,7 +651,21 @@ def _frozen_get_del_attr(cls, fields, func_builder):
     "zoneinfo._zoneinfo": [('f"{self.__class__.__name__}(', 'f"{self.__class__.__module__}.{self.__class__.__name__}('), ("class ZoneInfo(tzinfo):\n", "class ZoneInfo(tzinfo):\n    __module__ = 'zoneinfo'\n")],
     "gettext": [(re.compile(r"        ns = \{'_as_int'.*?        return ns\['func'\]\n", re.S), "        from _plural import compile_rule\n        return compile_rule(result, _as_int)\n")],
     "_strptime": [("import calendar\n", "import calendar\nimport _dt\n"), ("    for index, arg in enumerate([data_string, format]):\n", "    r = _dt.strptime(None, data_string, format)\n    if r is not None:\n        return r\n    for index, arg in enumerate([data_string, format]):\n")],
-    "_pydatetime": [(re.compile(r"def _get_class_module\(self\):\n(?:    .*\n)+"), "def _get_class_module(self): return 'datetime.' if self.__class__.__module__ == 'datetime' else ''\n"), (re.compile(r'"%s\.%s\('), '"%s%s('),
+    "_pydatetime": [("from operator import index as _index\n", "from operator import index as _to_int\n\n_same = object()\n\ndef _index(v):\n    v = _to_int(v)\n    if -2**31 <= v < 2**31:\n        return v\n    raise OverflowError('Python int too large to convert to C long')\n"),
+                    (re.compile(r"    def replace\(self.*?(?=\n    __replace__)", re.S), lambda m: m[0].replace("=None", "=_same").replace(" is None", " is _same")),
+                    ("        y, m, d = _ord2ymd(n)\n        return cls(y, m, d)\n", "        n = _index(n)\n        if n < 1:\n            raise ValueError('ordinal must be >= 1')\n        y, m, d = _ord2ymd(n)\n        return cls(y, m, d)\n"),
+                    ("    # Year is bounded this way because 9999-12-31 is (9999, 52, 5)\n", "    try:\n        year, week, day = _index(year), _index(week), _index(day)\n    except OverflowError:\n        raise ValueError('ISO calendar component out of range') from None\n"),
+                    ("Invalid weekday: {day}", "Invalid day: {day}"), ("        return (f'{self.__class__.__name__}'", "        return (f'datetime.{self.__class__.__name__}'"),
+                    ("        if isinstance(other, date):\n            days1", "        if isinstance(other, date) and not isinstance(other, datetime):\n            days1"),
+                    ("subclass\")\n", "subclass, not type '%s'\" % type(tz).__name__)\n"),
+                    (re.compile(r"(        if self\._tzinfo is not None:\n +assert s\[-1:\] == \"\)\"\n.*?\n)(        if self\._fold:\n.*?fold=1\)\"\n)", re.S), lambda m: m[2] + m[1]),
+                    ("    try:\n        fmt = specs[timespec]\n", "    if not isinstance(timespec, str):\n        raise TypeError(f'isoformat() argument 1 must be str, not {type(timespec).__name__}')\n    try:\n        fmt = specs[timespec]\n"),
+                    ("""        s = ("%04d-%02d-%02d%c" %""", """        if not isinstance(sep, str) or len(sep) != 1:
+            raise TypeError(f"isoformat() argument 1 must be a unicode character, not {type(sep).__name__}")
+        if not isinstance(timespec, str):
+            raise TypeError(f"isoformat() argument 2 must be str, not {type(timespec).__name__}")
+        s = ("%04d-%02d-%02d%c" %"""),
+                    (re.compile(r"def _get_class_module\(self\):\n(?:    .*\n)+"), "def _get_class_module(self): return 'datetime.' if self.__class__.__module__ == 'datetime' else ''\n"), (re.compile(r'"%s\.%s\('), '"%s%s('),
                     ('__all__ = ("date"', '__name__ = "datetime"\nimport _dt\n__all__ = ("date"'), (re.compile(r"\Z"), "\n_dt.setup(datetime, timedelta, date)\n"),
                     ("        import _strptime\n", "        for i, a in ((1, date_string), (2, format)):\n            if not isinstance(a, str):\n                raise TypeError(f'strptime() argument {i} must be str, not {type(a).__name__}')\n        r = _dt.strptime(cls, date_string, format)\n        if r is not None:\n            return r\n        import _strptime\n"),
                     ("        return _wrap_strftime(self, format, self.timetuple())\n", "        r = _dt.strftime(self, format)\n        if r is not None:\n            return r\n        if not isinstance(format, str):\n            raise TypeError(f'strftime() argument 1 must be str, not {type(format).__name__}')\n        return _wrap_strftime(self, format, self.timetuple())\n"),
@@ -1008,7 +1040,7 @@ class Compiler:
         try:
             src = self.written[name] if name in self.written else path.read_text(encoding="utf-8-sig") if path.is_file() or not is_pkg else ""
             for old, new in PATCHES.get(name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
-                src = src.replace(old, new) if isinstance(old, str) else old.sub(lambda m: new, src)
+                src = src.replace(old, new) if isinstance(old, str) else old.sub(new if callable(new) else lambda m: new, src)
             src = REPLACED.get(name, src)
             if name == "re._parser" and not self.char_names:
                 src = src.replace("import unicodedata", 'raise NotImplementedError("\\\\N{...} in a regular expression that the program makes while it runs is not supported by Viper")')

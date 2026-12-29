@@ -57,21 +57,37 @@ class SimpleNamespace:
 
 
 class MappingProxyType:
-    def __init__(self, m): self._m = m
-    def __getitem__(self, k): return self._m[k]
+    __slots__ = ("_m", "__weakref__")
+
+    def __new__(cls, /, mapping):
+        if not hasattr(type(mapping), "__getitem__") or isinstance(mapping, (list, tuple)):
+            raise TypeError(f"mappingproxy() argument must be a mapping, not {type(mapping).__name__}")
+        self = object.__new__(cls)
+        self._m = mapping
+        return self
+
+    def __getitem__(self, key, /): return self._m[key]
     def __iter__(self): return iter(self._m)
     def __len__(self): return len(self._m)
-    def __contains__(self, k): return k in self._m
-    def get(self, k, d=None): return self._m.get(k, d)
+    def __contains__(self, key, /): return key in self._m
+    def __reversed__(self): return self._m.__reversed__()
+    def __hash__(self): return hash(self._m)
+    def get(self, key, default=None, /): return self._m.get(key, default)
     def keys(self): return self._m.keys()
     def values(self): return self._m.values()
     def items(self): return self._m.items()
     def copy(self): return self._m.copy()
-    def __eq__(self, o): return self._m == (o._m if isinstance(o, MappingProxyType) else o)
-    def __lt__(self, o): return self._m < o
-    def __le__(self, o): return self._m <= o
-    def __gt__(self, o): return self._m > o
-    def __ge__(self, o): return self._m >= o
+    def __eq__(self, o, /): return self._m == (o._m if isinstance(o, MappingProxyType) else o)
+    def __ne__(self, o, /): return self._m != (o._m if isinstance(o, MappingProxyType) else o)
+    def __lt__(self, o, /): return self._m < o
+    def __le__(self, o, /): return self._m <= o
+    def __gt__(self, o, /): return self._m > o
+    def __ge__(self, o, /): return self._m >= o
+    def __or__(self, o, /): return self._m | (o._m if isinstance(o, MappingProxyType) else o)
+    def __ror__(self, o, /): return (o._m if isinstance(o, MappingProxyType) else o) | self._m
+    def __ior__(self, o, /): raise TypeError("'|=' is not supported by mappingproxy; use '|' instead")
+    def __class_getitem__(cls, item, /): return GenericAlias(cls, item)
+    def __str__(self): return str(self._m)
     def __repr__(self): return f"mappingproxy({self._m!r})"
 
 

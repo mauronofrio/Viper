@@ -421,7 +421,7 @@ std::string repr(const V& v) {
         case K_SUPER: { auto s = v.as<SuperObj>(); std::string n = s->self.is(K_CLASS) ? s->self.as<ClassObj>()->name : tname(s->self); return "<super: <class '" + s->cls.as<ClassObj>()->name + "'>, " + (s->self.none() ? "NULL>" : "<" + n + " object>>"); }
         case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); auto c = v.as<ClassObj>(); return "<class '" + ((c->builtin && !c->module.set()) || (c->module.is(K_STR) && to_str(c->module) == "builtins") ? "" : (c->module.set() ? to_str(c->module) : main_name) + ".") + (c->qual.empty() ? c->name : c->qual) + "'>"; }
         case K_NOTIMPL: return "NotImplemented"; case K_ELLIPSIS: return "Ellipsis"; case K_MODULE: { static int fi = intern("__file__"); V f; std::string s = "<module '" + v.as<ModuleObj>()->name + "'"; if (try_getattr(v, fi, f) && f.is(K_STR)) return s + " from " + repr(f) + ">"; const auto& n = v.as<ModuleObj>()->name; return s + (n == "sys" || n == "math" || n == "builtins" || n == "time" ? " (built-in)>" : ">"); }
-        case K_VIEW: { static const char* N[] = {"dict_keys([", "dict_values([", "dict_items(["}; return g.again ? "..." : N[v.as<ViewObj>()->what] + join_repr(to_vec(v)) + "])"; }
+        case K_VIEW: { static const char* N[] = {"dict_keys([", "dict_values([", "dict_items(["}; return g.again ? "..." : (v.as<ViewObj>()->od ? "o" : "") + std::string(N[v.as<ViewObj>()->what]) + join_repr(to_vec(v)) + "])"; }
         case K_INST: {
             V r; if (user_dunder(v, "__repr__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__repr__ returned non-string (type " + tname(r) + ")"); return S(uw(r)); }
             auto c = v.as<InstObj>()->c(); const V& p = v.as<InstObj>()->payload;

@@ -6,12 +6,14 @@ static bool int_like(const V& v) { return v.t == INT || v.t == BOOL || v.is(K_BI
 static bool operand_ok(const V& x, const V& y) {         // otherwise the method returns NotImplemented
     if (x.is(K_CPLX)) return y.is(K_CPLX) || is_num(y);
     if (int_like(x)) return int_like(y); if (x.t == FLOAT) return y.t == FLOAT || int_like(y);
-    if (x.is(K_VIEW)) return y.is(K_VIEW) || y.is(K_SET); return x.kind() == y.kind();
+    if (x.is(K_VIEW)) return x.as<ViewObj>()->what != 1 && (y.is(K_VIEW) ? y.as<ViewObj>()->what != 1 : y.is(K_SET)); return x.kind() == y.kind();
 }
 template <Op op, bool rev> static V slot_op(const Args& a) {
-    if (op == MUL && is_seqk(uw(a[0]))) slot_args_(a, 1); slot_args(a, 1); const V &x = uw(a[0]), &y = uw(a[1]); bool seq = x.is(K_STR) || x.is(K_BYTES) || x.is(K_LIST) || x.is(K_TUPLE);
+    if (op == MUL && (is_seqk(uw(a[0])) || uw(a[0]).is(K_DEQUE))) slot_args_(a, 1); slot_args(a, 1); const V &x = uw(a[0]), &y = uw(a[1]); bool seq = x.is(K_STR) || x.is(K_BYTES) || x.is(K_LIST) || x.is(K_TUPLE) || x.is(K_DEQUE);
+    if (x.is(K_VIEW) && x.as<ViewObj>()->what != 1 && (op == AND || op == OR || op == SUB || op == XOR) && !y.is(K_SET) && !y.is(K_VIEW)) { V z = mkset(iter(y), false); return rev ? binop(op, z, x) : binop(op, x, z); }      // the other side is anything iterable
     if (seq && op == MUL) return binop(MUL, x, V::Int(index_of(a[1])));
     if (x.is(K_BYTES) && op == ADD && !rev && !is_buffer(a[1])) raise(E_TypeError, "can't concat " + tname(a[1]) + " to " + tname(x));
+    if (x.is(K_DEQUE) && op == ADD && !rev && !y.is(K_DEQUE)) raise(E_TypeError, "can only concatenate deque (not \"" + tname(a[1]) + "\") to deque");
     if (seq && rev) return x.kind() == y.kind() ? binop(op, y, x) : NotImplemented; if (!seq && !operand_ok(x, y)) return NotImplemented; return rev ? binop(op, y, x) : binop(op, x, y);
 }
 template <bool rev> static V slot_pow(const Args& a) {
@@ -41,9 +43,11 @@ static void init_dunders() {
     all({K_MEM, K_BYTES}, "__buffer__", FN { slot_args(a, 1); if (!is_int(a[1])) raise(E_TypeError, "'" + tname(a[1]) + "' object cannot be interpreted as an integer"); return mem_new(Args{a.a, 1, nullptr}); }); all({K_MEM, K_BYTES}, "__release_buffer__", FN { slot_args(a, 1); if (!a[1].is(K_MEM)) raise(E_TypeError, "expected a memoryview object"); a[1].as<MemObj>()->release(); return V::Nil(); });
     all({K_LIST, K_TUPLE, K_DICT, K_RANGE, K_VIEW}, "__reversed__", FN { args_none(a, "__reversed__"); static V r = bi("reversed"); return callv(r, uw(a[0])); });
     all(VAL, "__repr__", FN { slot_args(a, 0); return str(repr(uw(a[0]))); }); all(VAL, "__str__", FN { slot_args(a, 0); return uw(a[0]).is(K_STR) ? uw(a[0]) : str(repr(a[0])); }); all(VAL, "__hash__", FN { slot_args(a, 0); return V::Int(hash(uw(a[0]))); });
-    all(VAL, "__format__", FN { if (a.n != 2) raise(E_TypeError, tname(uw(a[0])) + ".__format__() takes exactly one argument (" + std::to_string(a.n - 1) + " given)"); if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "__format__() argument must be str, not " + tname_none(a[1])); return str(format(uw(a[0]), S(a[1]))); });
+    all(VAL, "__format__", FN { if (a.n != 2) raise(E_TypeError, (uw(a[0]).is(K_DEQUE) ? "deque" : tname(uw(a[0]))) + ".__format__() takes exactly one argument (" + std::to_string(a.n - 1) + " given)"); if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "__format__() argument must be str, not " + tname_none(a[1])); if (uw(a[0]).is(K_DEQUE) && !S(uw(a[1])).empty()) raise(E_TypeError, "unsupported format string passed to collections.deque.__format__"); return str(format(uw(a[0]), S(a[1]))); });
     all(VAL, "__eq__", slot_cmp<0>); all(VAL, "__ne__", slot_cmp<1>); all(VAL, "__lt__", slot_cmp<2>); all(VAL, "__le__", slot_cmp<3>); all(VAL, "__gt__", slot_cmp<4>); all(VAL, "__ge__", slot_cmp<5>);
 #define DOP(n, op) all(VAL, "__" n "__", slot_op<op, false>); all(VAL, "__r" n "__", slot_op<op, true>)
+    reg(K_DEQUE, "__getitem__", FN { slot_args(a, 1); return DQ(a[0])->at(deque_index(uw(a[0]), a[1], "deque index out of range", true)); }); reg(K_DEQUE, "__setitem__", FN { slot_args_(a, 2); DQ(a[0])->at(deque_index(uw(a[0]), a[1], "deque index out of range", true)) = a[2]; return V::Nil(); });
+    reg(K_DEQUE, "__delitem__", FN { slot_args(a, 1); deque_del(uw(a[0]), V::Int(deque_index(uw(a[0]), a[1], "deque index out of range", true))); return V::Nil(); });
     DOP("add", ADD); DOP("sub", SUB); DOP("mul", MUL); DOP("truediv", DIV); DOP("floordiv", FDIV); DOP("mod", MOD); DOP("and", AND); DOP("or", OR); DOP("xor", XOR); DOP("lshift", LSH); DOP("rshift", RSH); DOP("pow", POW); all(NUM, "__pow__", slot_pow<false>); all(NUM, "__rpow__", slot_pow<true>);
     reg(K_BYTES, "__bytes__", FN { args_none(a, "__bytes__"); const V& v = uw(a[0]); return v.as<BytesObj>()->mut ? bytes(v.as<BytesObj>()->s) : v; }); reg(K_RANGE, "__bool__", FN { slot_args(a, 0); return V::Bool(truth(uw(a[0]))); }); reg(K_STATICM, "__call__", FN { return call(a[0].as<WrapObj>()->fn, Args{a.a + 1, a.n - 1, a.kw}); }); reg(K_NOTIMPL, "__bool__", FN { return V::Bool(truth(a[0])); });
     reg(K_STR, "__mod__", FN { slot_args(a, 1); return binop(MOD, uw(a[0]), a[1]); }); reg(K_BYTES, "__mod__", FN { slot_args(a, 1); return binop(MOD, uw(a[0]), a[1]); }); reg(K_BYTES, "__rmod__", FN { slot_args(a, 1); const V &x = uw(a[0]), &y = uw(a[1]); return y.is(K_BYTES) && !a[1].is(K_MEM) && y.as<BytesObj>()->mut == x.as<BytesObj>()->mut ? binop(MOD, y, x) : NotImplemented; });
