@@ -19,7 +19,7 @@ def _kind(code, itemsize):
 
 
 class array:
-    __slots__ = ("_b", "_code")
+    __slots__ = ("_b", "_code", "__weakref__")
     __hash__ = None
 
     def __new__(cls, *args, **kwargs):

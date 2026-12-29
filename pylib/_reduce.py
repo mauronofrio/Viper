@@ -60,8 +60,12 @@ def reduce(o, proto, plain):
         args = o.args
         if isinstance(o, OSError) and len(args) == 2 and o.filename is not None:
             args = (*args, o.filename) if o.filename2 is None else (*args, o.filename, None, o.filename2)
-        state = getattr(o, "__dict__", None)
-        return (t, args, dict(state)) if state else (t, args)
+        state = dict(getattr(o, "__dict__", None) or {})
+        if isinstance(o, ImportError):
+            state.update({n: v for n in ("name", "path", "name_from") if (v := getattr(o, n)) is not None})
+        elif isinstance(o, AttributeError):
+            state.update({"args": args} if o.name is None else {"name": o.name, "args": args})
+        return (t, args, state) if state else (t, args)
     if isinstance(o, (set, frozenset)):
         return t, (list(o),), _state(o)
     if isinstance(o, bytearray):

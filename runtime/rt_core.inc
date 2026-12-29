@@ -374,9 +374,9 @@ int64_t hash_slow(const V& v) {
         default: break;
     }
     switch (v.kind()) {
-        case K_STR: { auto s = v.as<StrObj>(); if (!s->hashed) { s->h = (int64_t)std::hash<std::string>()(s->s); if (s->h == -1) s->h = -2; s->hashed = true; } return s->h; }
+        case K_STR: { auto s = v.as<StrObj>(); if (!s->hashed) { s->h = s->s.empty() ? 0 : (int64_t)std::hash<std::string>()(s->s); if (s->h == -1) s->h = -2; s->hashed = true; } return s->h; }
         case K_MEM: return hash(mem_hash(v)); case K_CPLX: return cplx_hash(v);
-        case K_BYTES: if (v.as<BytesObj>()->mut) break; return (int64_t)std::hash<std::string>()(v.as<BytesObj>()->s);
+        case K_BYTES: if (v.as<BytesObj>()->mut) break; if (v.as<BytesObj>()->s.empty()) return 0; return (int64_t)std::hash<std::string>()(v.as<BytesObj>()->s);
         case K_BIG: { Big b = to_big(v); uint64_t r = 0; for (size_t i = b.d.size(); i--;) r = (uint64_t)(((__uint128_t)r << 32 | b.d[i]) % HM); int64_t x = b.neg ? -(int64_t)r : (int64_t)r; return x == -1 ? -2 : x; }
         case K_TUPLE: {
             const uint64_t P1 = 11400714785074694791ull, P2 = 14029467366897019727ull, P5 = 2870177450012600261ull; uint64_t a = P5;
@@ -385,7 +385,8 @@ int64_t hash_slow(const V& v) {
         }
         case K_SET: if (!v.as<SetObj>()->frozen) break; { uint64_t h = 0; for (auto& e : v.as<SetObj>()->tab) if (e.k.set()) h ^= ((uint64_t)e.h ^ 89869747ull ^ ((uint64_t)e.h << 16)) * 3644798167ull; h ^= (v.as<SetObj>()->used + 1) * 1927868237ull; h ^= (h >> 11) ^ (h >> 25); h = h * 69069ull + 907133923ull; return (int64_t)h; }
         case K_RANGE: { auto r = v.as<RangeObj>(); return hash(tuple({r_len(r), r->n ? r_start(r) : V::Nil(), r->n > 1 || r->n < 0 ? r_step(r) : V::Nil()})); }
-        case K_LIST: case K_DICT: case K_SLICE: case K_DEQUE: break;
+        case K_LIST: case K_DICT: case K_DEQUE: break; case K_VIEW: if (v.as<ViewObj>()->what != 1) break; return (int64_t)((uintptr_t)v.o >> 4);
+        case K_SLICE: { auto s = v.as<SliceObj>(); uint64_t a = 2870177450012600261ull; for (const V* x : {&s->a, &s->b, &s->s}) { a += (uint64_t)hash(x->set() ? *x : V::Nil()) * 14029467366897019727ull; a = a << 31 | a >> 33; a *= 11400714785074694791ull; } return a == (uint64_t)-1 ? 1546275796 : (int64_t)a; }
         case K_INST: {
             V r; auto c = v.as<InstObj>()->c(); auto& core = c->core(); if (core.hashed == 1) return (int64_t)((uintptr_t)v.o >> 4); if (core.hashed == 3) goto bad;
             if (core.hashed == 2) { V f = *core.hash; r = callv(f, v); if (r.t == INT) return r.i == -1 ? -2 : r.i; if (!r.is(K_BIG) && r.t != BOOL && !r.is(K_INST)) raise(E_TypeError, "__hash__ method should return an integer"); return hash(r); }

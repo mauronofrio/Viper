@@ -175,3 +175,10 @@ def file_digest(fileobj, digest, /, *, _bufsize=2 ** 18):
     while size := fileobj.readinto(buf):
         h.update(view[:size])
     return h
+
+
+def __get_builtin_constructor(name):
+    n = name.lower()
+    if n not in _SIZES and n not in ("blake2b", "blake2s"):
+        raise ValueError("unsupported hash type " + name)
+    return globals()[n]

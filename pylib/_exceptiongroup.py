@@ -1,12 +1,23 @@
 """BaseExceptionGroup and ExceptionGroup; the compiler loads this module when a program names them."""
 import builtins
+from types import GenericAlias
+import _viper
+
+
+def _is_sequence(x):
+    return hasattr(type(x), "__getitem__") and not isinstance(x, (dict, set, frozenset))
 
 
 class BaseExceptionGroup(BaseException):
-    def __new__(cls, message, exceptions, /):
+    def __new__(cls, *args, **kwargs):
+        if len(args) != 2:
+            raise TypeError(f"BaseExceptionGroup.__new__() takes exactly 2 arguments ({len(args)} given)")
+        message, given = args
         if not isinstance(message, str):
-            raise TypeError(f"argument 1 must be str, not {type(message).__name__}")
-        given, exceptions = exceptions, tuple(exceptions)
+            raise TypeError(f"BaseExceptionGroup.__new__() argument 1 must be str, not {type(message).__name__}")
+        if not _is_sequence(given):
+            raise TypeError("second argument (exceptions) must be a sequence")
+        exceptions = tuple(given)
         if not exceptions:
             raise ValueError("second argument (exceptions) must be a non-empty sequence")
         for i, e in enumerate(exceptions):
@@ -15,57 +26,78 @@ class BaseExceptionGroup(BaseException):
         plain = all(isinstance(e, Exception) for e in exceptions)
         if cls is BaseExceptionGroup and plain:
             cls = ExceptionGroup
-        if issubclass(cls, Exception) and not plain:
+        if not plain and issubclass(cls, Exception):
             raise TypeError("Cannot nest BaseExceptions in an ExceptionGroup" if cls is ExceptionGroup
                             else f"Cannot nest BaseExceptions in {cls.__name__!r}")
-        self = BaseException.__new__(cls, message, given)
-        self.message, self.exceptions = message, exceptions
+        self = BaseException.__new__(cls, *args)
+        _viper.group_fields(self, message, exceptions)
         return self
-
-    def __init__(self, message, exceptions, /):
-        BaseException.__init__(self, message, exceptions)
 
     def __str__(self):
         n = len(self.exceptions)
         return f"{self.message} ({n} sub-exception{'s' if n != 1 else ''})"
 
-    def __repr__(self):
-        return f"{type(self).__name__}({self.message!r}, {self.args[1]!r})"
+    __class_getitem__ = classmethod(GenericAlias)
 
-    def derive(self, excs):
+    def derive(self, excs, /):
         return BaseExceptionGroup(self.message, excs)
 
-    def split(self, condition):
-        test = condition if callable(condition) and not isinstance(condition, type) else lambda e: isinstance(e, condition)
-        if test(self):
-            return self, None
-        yes, no = [], []
-        for e in self.exceptions:
-            if isinstance(e, BaseExceptionGroup):
-                a, b = e.split(condition)
-                if a is not None:
-                    yes.append(a)
-                if b is not None:
-                    no.append(b)
-            else:
-                (yes if test(e) else no).append(e)
-        return self._part(yes), self._part(no)
+    def split(self, matcher_value, /):
+        return _split(self, _matcher(matcher_value), True)
 
-    def _part(self, excs):
-        if not excs:
-            return None
-        g = self.derive(excs)
-        g.__cause__, g.__context__, g.__suppress_context__ = self.__cause__, self.__context__, self.__suppress_context__
-        if hasattr(self, "__notes__"):
-            g.__notes__ = list(self.__notes__)
-        return g
-
-    def subgroup(self, condition):
-        return self.split(condition)[0]
+    def subgroup(self, matcher_value, /):
+        return _split(self, _matcher(matcher_value), False)[0]
 
 
 class ExceptionGroup(BaseExceptionGroup, Exception):
     pass
+
+
+BaseExceptionGroup.__module__ = ExceptionGroup.__module__ = "builtins"
+_viper.group_class(BaseExceptionGroup)
+
+
+def _is_exc_class(t):
+    return isinstance(t, type) and issubclass(t, BaseException)
+
+
+def _matcher(value):
+    if callable(value) and not isinstance(value, type):
+        return value
+    if _is_exc_class(value) or type(value) is tuple and all(_is_exc_class(t) for t in value):
+        return lambda e: isinstance(e, value)
+    raise TypeError("expected an exception type, a tuple of exception types, or a callable (other than a class)")
+
+
+def _split(exc, test, want_rest):
+    if test(exc):
+        return exc, None
+    if not isinstance(exc, BaseExceptionGroup):
+        return None, exc if want_rest else None
+    yes, no = [], []
+    for e in exc.exceptions:
+        a, b = _split(e, test, want_rest)
+        if a is not None:
+            yes.append(a)
+        if b is not None:
+            no.append(b)
+    return _part(exc, yes), _part(exc, no)
+
+
+def _part(orig, excs):
+    if not excs:
+        return None
+    g = orig.derive(excs)
+    if not isinstance(g, BaseExceptionGroup):
+        raise TypeError("derive must return an instance of BaseExceptionGroup")
+    if (tb := orig.__traceback__) is not None:
+        g.__traceback__ = tb
+    g.__context__ = orig.__context__
+    g.__cause__ = orig.__cause__
+    notes = getattr(orig, "__notes__", None)
+    if notes is not None and _is_sequence(notes):
+        g.__notes__ = list(notes)
+    return g
 
 
 class _Star:
@@ -102,7 +134,7 @@ class _Star:
             for e in kept:
                 _leaves(e, leaves)
             if self.rest is not self.orig:
-                kept = [self.orig.split(lambda e: id(e) in leaves)[0]]
+                kept = [_split(self.orig, lambda e: id(e) in leaves, False)[0]]
         out = self.new + kept
         return None if not out else out[0] if len(out) == 1 else BaseExceptionGroup("", out)
 

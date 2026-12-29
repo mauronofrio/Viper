@@ -20,6 +20,9 @@ _array_cache = {}
 _new = object.__new__
 
 
+CTYPES_MAX_ARGCOUNT = 1024
+
+
 class ArgumentError(Exception): pass
 
 
@@ -491,26 +494,30 @@ def _layout(cls, fields, union):
                 type.__setattr__(cls, deep, _Anonymous(outer, getattr(outer._t, deep)))
 
 
-class _Record(_CData):
-    def __new__(cls, *args, **kw):
-        i = _need(cls)
-        i.final = True
-        return _make(cls, bytearray(i.size), 0)
-
-    def __init__(self, *args, **kw):
-        names = self._vi_.fields
-        for n, v in enumerate(args):
-            if n == len(names):
-                raise TypeError("too many initializers")
-            if names[n] in kw:
-                raise TypeError(f"duplicate values for field {names[n]!r}")
-            setattr(self, names[n], v)
-        for k, v in kw.items():
-            setattr(self, k, v)
+def _record_new(cls, *args, **kw):
+    i = _need(cls)
+    i.final = True
+    return _make(cls, bytearray(i.size), 0)
 
 
-class Structure(_Record, _CData, metaclass=PyCStructType): pass
-class Union(_Record, _CData, metaclass=UnionType): pass
+def _record_init(self, *args, **kw):
+    names = self._vi_.fields
+    for n, v in enumerate(args):
+        if n == len(names):
+            raise TypeError("too many initializers")
+        if names[n] in kw:
+            raise TypeError(f"duplicate values for field {names[n]!r}")
+        setattr(self, names[n], v)
+    for k, v in kw.items():
+        setattr(self, k, v)
+
+
+class Structure(_CData, metaclass=PyCStructType):
+    __new__, __init__ = _record_new, _record_init
+
+
+class Union(_CData, metaclass=UnionType):
+    __new__, __init__ = _record_new, _record_init
 
 
 # ---------- arrays ----------

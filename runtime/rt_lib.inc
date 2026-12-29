@@ -8,6 +8,7 @@ static std::vector<const char*>& file_names() { static std::vector<const char*> 
 int add_file(const char* n) { file_names().push_back(n); return (int)file_names().size() - 1; }
 struct FileModule { V m; bool in_c = false; }; static std::vector<FileModule>& file_modules() { static auto* v = new std::vector<FileModule>; return *v; }      // by index in file_names()
 static V module_of(int line) { auto& v = file_modules(); size_t f = (size_t)(line >> 20); return f < v.size() ? v[f].m : V(); }
+static bool line_in_c(int line) { auto& v = file_modules(); size_t f = (size_t)(line >> 20); return f < v.size() && v[f].in_c; }
 static V frame_at(int64_t depth); static std::shared_ptr<std::vector<TbEntry>> calls_now(int64_t skip, size_t most);
 // Constant displays written by the compiler: N T F i<int>; f<float>; s<size>;<text> b<size>;<bytes> t/l/e/d<count>;<items>
 static V lit_value(const char*& p) {
@@ -96,6 +97,7 @@ static void need_reducer() { if (!reduce_fn.set()) raise(E_NotImplementedError, 
 static V reduce_of(const V& v, int64_t proto) {              // object.__reduce_ex__
     static int nm = intern("__name__"); V n, s;
     if (v.is(K_NATIVE) && descriptor(v.as<NativeObj>())) return tuple({bi("getattr"), tuple({V(static_cast<ClassObj*>(v.as<NativeObj>()->owner)), str(v.as<NativeObj>()->name)})});
+    if (v.is(K_NATIVE) && !std::strcmp(v.as<NativeObj>()->name, "__new__") && try_getattr(v, intern("__self__"), s) && s.is(K_CLASS)) return tuple({bi("getattr"), tuple({s, str("__new__")})});
     if ((v.is(K_NATIVE) || (v.is(K_FUNC) && v.as<FuncObj>()->nobind)) && try_getattr(v, nm, n)) return n;    // a global, found by name
     if (v.is(K_BOUND) && try_getattr(v, nm, n) && try_getattr(v, intern("__self__"), s)) return s.none() || s.is(K_MODULE) ? n : tuple({bi("getattr"), tuple({s, n})});
     if (is_same(v, EllipsisV)) return str("Ellipsis"); if (v.is(K_ELLIPSIS)) raise(E_TypeError, "cannot pickle '" + tname(v) + "' object"); if (v.is(K_NOTIMPL)) return str("NotImplemented");
@@ -219,7 +221,7 @@ static void init_builtins() {
     C_object = mkcls("object", {}, K_NONOBJ, FN { if (a.n || (a.kw && !a.kw->v.empty())) raise(E_TypeError, "object() takes no arguments"); auto o = new InstObj; o->cls = V(C_object); return V(o); }); C_object->slotted = true; V O(C_object);
     C_type = mkcls("type", {O}, K_NONOBJ, FN { if (a.n == 1) return type_of(a[0]); if (a.n != 3) raise(E_TypeError, "type() takes 1 or 3 arguments"); if (!uw(a[2]).is(K_DICT)) raise(E_TypeError, "type.__new__() argument 3 must be dict, not " + tname(a[2])); AttrMap m; m.set_dict(a[2]); return make_class(to_str(a[0]).c_str(), to_vec(a[1]), m, nullptr, a.kw ? *a.kw : KW()); });
     C_int = mkcls("int", {O}, K_NONOBJ, to_int); C_int->native_scalar = true; C_float = mkcls("float", {O}, K_NONOBJ, to_float); C_float->native_scalar = true;
-    C_bool = mkcls("bool", {V(C_int)}, K_NONOBJ, FN { a.need(0, 1, "bool"); return V::Bool(a.n && truth(a[0])); });
+    C_bool = mkcls("bool", {V(C_int)}, K_NONOBJ, FN { if (a.n > 1) raise(E_TypeError, "bool expected at most 1 argument, got " + std::to_string(a.n)); return V::Bool(a.n && truth(a[0])); });
     C_str = mkcls("str", {O}, K_STR, FN { V ob = a.n ? V() : a.kwget("object"); if (ob.set()) { std::vector<V> v{ob}; KW k; for (auto& p : a.kw->v) if (name_str(p.first) != "object") k.v.push_back(p); return call(V(C_str), Args{v.data(), 1, k.v.empty() ? nullptr : &k}); } if (!a.n) return str(""); if (uw(a[0]).is(K_BYTES) && (a.n > 1 || a.kw)) return codec_decode(uw(a[0]), enc_arg(a, 1), err_arg(a, 2)); if (a.n > 1 || (a.kw && a.n && !a.kw->v.empty())) raise(E_TypeError, uw(a[0]).is(K_STR) ? "decoding str is not supported" : "decoding to str: need a bytes-like object, " + tname(a[0]) + " found"); if (V r; a[0].is(K_INST) && user_dunder(a[0], "__str__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__str__ returned non-string (type " + tname(r) + ")"); return r; } return a[0].is(K_STR) ? a[0] : str(to_str(a[0])); });
     C_bytes = mkcls("bytes", {O}, K_BYTES, FN { return mkbytes(a, false); }); C_bytearray = mkcls("bytearray", {O}, K_BYTES, FN { return mkbytes(a, true); });
     C_list = mkcls("list", {O}, K_LIST, FN { a.need(0, 1, "list"); return list(a.n ? to_vec(a[0]) : std::vector<V>()); });
@@ -228,7 +230,7 @@ static void init_builtins() {
     C_set = mkcls("set", {O}, K_SET, FN { a.need(0, 1, "set"); return a.n ? mkset(uw(a[0]), false) : set_(); }); C_frozenset = mkcls("frozenset", {O}, K_SET, FN { a.need(0, 1, "frozenset"); return a.n ? mkset(uw(a[0]), true) : set_(true); });
     C_range = mkcls("range", {O}, K_RANGE, mkrange); C_slice = mkcls("slice", {O}, K_SLICE, FN { a.need(1, 3, "slice"); V N = V::Nil(); return a.n == 1 ? slice(N, a[0], N) : slice(a[0], a[1], a.n > 2 ? a[2] : N); });
     C_prop = mkcls("property", {O}, K_PROP, FN { auto p = new PropObj; V r(p); p->get = a.opt(0, "fget"); p->set = a.opt(1, "fset"); p->del = a.opt(2, "fdel"); V dc = a.opt(3, "doc"); if (dc.set() && !dc.none()) p->doc = dc; return r; });
-    C_static = mkcls("staticmethod", {O}, K_STATICM, FN { return V(new WrapObj(K_STATICM, a[0])); }); C_classm = mkcls("classmethod", {O}, K_CLASSM, FN { return V(new WrapObj(K_CLASSM, a[0])); });
+    C_static = mkcls("staticmethod", {O}, K_STATICM, FN { a.need(1, 1, "staticmethod"); if (a.named()) raise(E_TypeError, "staticmethod() takes no keyword arguments"); return V(new WrapObj(K_STATICM, a[0])); }); C_classm = mkcls("classmethod", {O}, K_CLASSM, FN { a.need(1, 1, "classmethod"); if (a.named()) raise(E_TypeError, "classmethod() takes no keyword arguments"); return V(new WrapObj(K_CLASSM, a[0])); });
     C_deque = mkcls("deque", {O}, K_DEQUE, deque_new); C_deque->module = str("collections"); init_deque();
     C_complex = mkcls("complex", {O}, K_CPLX, complex_new); builtins()["complex"] = V(C_complex);
     C_mem = mkcls("memoryview", {O}, K_MEM, mem_new); builtins()["memoryview"] = V(C_mem);
@@ -249,7 +251,6 @@ static void init_builtins() {
 #ifdef _WIN32
     builtins()["WindowsError"] = E_OSError;
 #endif
-    ID_ctx = intern("__context__"); ID_cause = intern("__cause__");
     NotImplemented = V(new Obj(K_NOTIMPL)); EllipsisV = V(new Obj(K_ELLIPSIS)); builtins()["NotImplemented"] = NotImplemented; builtins()["Ellipsis"] = EllipsisV;
     def("print", FN { only_kw(a, "print", {"sep", "end", "file", "flush"}); V sep = a.kwget("sep"), end = a.kwget("end"), f = a.kwget("file"), fl = a.kwget("flush"); std::string s, sp = sep.is(K_STR) ? S(sep) : " "; for (int i = 0; i < a.n; ++i) { if (i) s += sp; s += to_str(a[i]); } s += end.is(K_STR) ? S(end) : "\n"; if (!f.set() || f.none()) { static V sysm = native_module("sys"); static int so = intern("stdout"); f = getattr(sysm, so); if (f.none()) return V::Nil(); } if (f.is(K_FILE)) { Turn turn(f.as<FileObj>()->c.get()); f.as<FileObj>()->chk(true); f.as<FileObj>()->write(s); if (fl.set() && truth(fl)) f.as<FileObj>()->c->flush(); } else { static int w = intern("write"), fs = intern("flush"); for (int i = 0; i < a.n; ++i) { if (i) callm(f, w, str(sp)); callm(f, w, str(to_str(a[i]))); } callm(f, w, end.is(K_STR) ? end : str("\n")); if (fl.set() && truth(fl)) callm(f, fs); } return V::Nil(); });
     def("len", FN { a.need(1, 1, "len"); return V::Int(len(a[0])); });
@@ -263,10 +264,10 @@ static void init_builtins() {
     builtins()["filter"] = V(mkcls("filter", {V(C_object)}, K_ITER, FN { a.need(2, 2, "filter"); V f = a[0]; return over({ForIter(a[1])}, f, [](std::vector<ForIter>& it, V& f, V& o) { V x; while (it[0].next(x)) if (f.none() ? truth(x) : truth(callv(f, x))) { o = x; return true; } return false; }, "filter"); }));
     def("any", FN { ForIter it(a[0]); V x; while (it.next(x)) if (truth(x)) return V::Bool(true); return V::Bool(false); }); def("all", FN { ForIter it(a[0]); V x; while (it.next(x)) if (!truth(x)) return V::Bool(false); return V::Bool(true); });
     def("input", FN { if (a.n) { py_stdout.as<FileObj>()->write(to_str(a[0])); } std::string s; if (!py_stdin.as<FileObj>()->line(s)) raise(E_EOFError, "EOF when reading a line"); if (!s.empty() && s.back() == '\n') s.pop_back(); return str(s); });
-    def("pow", FN { a.need(2, 3, "pow"); V m = a.opt(2, "mod"); if (m.set() && !m.none()) for (int i = 0; i < 2; ++i) if (uw(a[i]).is(K_CPLX)) raise(E_ValueError, "complex modulo"); return m.set() && !m.none() ? powmod(a[0], a[1], m) : binop(POW, a[0], a[1]); }); def("divmod", FN { a.need(2, 2, "divmod"); static int id = intern("__divmod__"), rid = intern("__rdivmod__"); auto user = [](const V& x) { return x.is(K_INST) || (x.is(K_CLASS) && x.as<ClassObj>()->meta.set()); };
+    def("pow", FN { a.need(2, 3, "pow"); V m = a.opt(2, "mod"); if (m.set() && !m.none()) for (int i = 0; i < 2; ++i) if (uw(a[i]).is(K_CPLX)) raise(E_ValueError, "complex modulo"); if (m.set() && !m.none() && has_class(a[0])) { static int pw = intern("__pow__"); if (const V* f = class_lookup(a[0], pw)) { V g = *f, r = call_unbound(g, a[0], a[1], m); if (!r.is(K_NOTIMPL)) return r; raise(E_TypeError, "unsupported operand type(s) for ** or pow(): '" + tname(a[0]) + "', '" + tname(a[1]) + "', '" + tname(m) + "'"); } } return m.set() && !m.none() ? powmod(a[0], a[1], m) : binop(POW, a[0], a[1]); }); def("divmod", FN { a.need(2, 2, "divmod"); static int id = intern("__divmod__"), rid = intern("__rdivmod__"); auto user = [](const V& x) { return x.is(K_INST) || (x.is(K_CLASS) && x.as<ClassObj>()->meta.set()); };
         if (user(a[0]) || user(a[1])) {
             V r; auto ask = [&](const V& x, int i, const V& y) { if (!user(x)) return false; const V* f = class_lookup(x, i); if (!f) return false; V g = *f; r = call_unbound(g, x, y); return !r.is(K_NOTIMPL); };
-            bool same = a[0].is(K_INST) && a[1].is(K_INST) && a[0].as<InstObj>()->c() == a[1].as<InstObj>()->c(), first = !same && a[1].is(K_INST) && class_of(a[1])->subof(class_of(a[0]));
+            bool same = a[0].is(K_INST) && a[1].is(K_INST) && a[0].as<InstObj>()->c() == a[1].as<InstObj>()->c(), first = !same && a[1].is(K_INST) && class_of(a[1])->subof(class_of(a[0])); if (first && a[0].is(K_INST)) { const V *p = class_lookup(a[1], rid), *q = class_lookup(a[0], rid); first = p && (!q || !is_same(*p, *q)); }
             if (first && ask(a[1], rid, a[0])) return r; if (ask(a[0], id, a[1])) return r; if (!same && !first && ask(a[1], rid, a[0])) return r;
         }
         if (!(is_num(uw(a[0])) && is_num(uw(a[1])))) raise(E_TypeError, "unsupported operand type(s) for divmod(): '" + tname(a[0]) + "' and '" + tname(a[1]) + "'"); if ((uw(a[0]).t == FLOAT || uw(a[1]).t == FLOAT) && !truth(a[1])) raise(E_ZeroDivisionError, "float divmod()"); return tuple({binop(FDIV, a[0], a[1]), binop(MOD, a[0], a[1])}); });
@@ -277,7 +278,7 @@ static void init_builtins() {
     def("format", FN { return str(format(a[0], a.n > 1 ? S(a[1]) : "")); });
     def("isinstance", FN { a.need(2, 2, "isinstance"); return V::Bool(isinstance(a[0], a[1])); });
     def("issubclass", FN { a.need(2, 2, "issubclass"); if (!a[0].is(K_CLASS)) raise(E_TypeError, "issubclass() arg 1 must be a class"); return V::Bool(issubclass(a[0], a[1])); });
-    def("breakpoint", FN { return call(getattr(native_module("sys"), intern("breakpointhook")), a); });
+    def("breakpoint", FN { V h; if (!try_getattr(native_module("sys"), intern("breakpointhook"), h)) raise(E_RuntimeError, "lost sys.breakpointhook"); return call(h, a); });
     def("callable", FN { a.need(1, 1, "callable"); return V::Bool(callable(a[0])); });
     def("getattr", FN { a.need(2, 3, "getattr"); int id = id_of(a[1]); if (a.n == 2) return getattr(a[0], id); V r; try { if (try_getattr(a[0], id, r)) return r; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; } return a[2]; });
     def("hasattr", FN { a.need(2, 2, "hasattr"); V r; try { return V::Bool(try_getattr(a[0], id_of(a[1]), r)); } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; return V::Bool(false); } });
@@ -296,8 +297,9 @@ enum { U_ALPHA = 1, U_DIGIT = 2, U_DECIMAL = 4, U_NUMERIC = 8, U_UPPER = 16, U_L
 static inline const UniRec& urec(uint32_t c) { static const UniRec none{0, -1, 0, 0, 0, 0}; return c < 0x110000 ? uni_recs[uni_blocks[uni_index[c >> 7] << 7 | (c & 127)]] : none; }
 static inline bool uis(uint32_t c, int f) { return urec(c).flags & f; }
 int cdecimal(uint32_t c) { return urec(c).decimal; }
-uint32_t cup(uint32_t c) { return c + (uint32_t)urec(c).up; }
-uint32_t clow(uint32_t c) { return c + (uint32_t)urec(c).low; }
+static const UniFull& ufull(uint32_t c) { return *std::lower_bound(std::begin(uni_full), std::end(uni_full), c, [](const UniFull& x, uint32_t y) { return x.c < y; }); }
+uint32_t cup(uint32_t c) { auto& r = urec(c); return r.flags & U_SPECIAL ? cps(ufull(c).up)[0] : c + (uint32_t)r.up; }          // the first character, if they are more
+uint32_t clow(uint32_t c) { auto& r = urec(c); return r.flags & U_SPECIAL ? cps(ufull(c).low)[0] : c + (uint32_t)r.low; }
 bool calpha(uint32_t c) { return uis(c, U_ALPHA); }
 bool calnum(uint32_t c) { return uis(c, U_ALPHA | U_DIGIT | U_DECIMAL | U_NUMERIC); }
 static bool cupper(uint32_t c) { return uis(c, U_UPPER); } static bool clower(uint32_t c) { return uis(c, U_LOWER); }
@@ -310,7 +312,7 @@ static void put_case(std::string& o, const std::vector<uint32_t>& u, size_t i, C
         put_u8(o, a > 0 && uis(u[a - 1], U_CASED) && !(b < u.size() && uis(u[b], U_CASED)) ? 0x3C2 : 0x3C3); return;
     }
     auto& r = urec(c);
-    if (r.flags & U_SPECIAL) { auto f = std::lower_bound(std::begin(uni_full), std::end(uni_full), c, [](const UniFull& x, uint32_t y) { return x.c < y; }); o += k == TO_UPPER ? f->up : k == TO_TITLE ? f->title : k == TO_LOWER ? f->low : f->fold; return; }
+    if (r.flags & U_SPECIAL) { auto f = &ufull(c); o += k == TO_UPPER ? f->up : k == TO_TITLE ? f->title : k == TO_LOWER ? f->low : f->fold; return; }
     put_u8(o, c + (uint32_t)(k == TO_UPPER ? r.up : k == TO_TITLE ? r.title : k == TO_LOWER ? r.low : r.fold));
 }
 static std::string casemap(const std::string& s, Casing k) {
@@ -520,12 +522,12 @@ static NF object_method(int id) {
         d("__getstate__", FN { need_reducer(); return callv(state_fn, a[0]); });
         d("__subclasshook__", FN { return NotImplemented; }); d("__instancecheck__", FN { a.need(2, 2, "__instancecheck__"); return V::Bool(issub(class_of(a[1]), a[0].as<ClassObj>())); }); d("__subclasscheck__", FN { a.need(2, 2, "__subclasscheck__"); if (!a[1].is(K_CLASS)) raise(E_TypeError, "issubclass() arg 1 must be a class"); return V::Bool(issub(a[1].as<ClassObj>(), a[0].as<ClassObj>())); });
         d("__new__", FN { if (!a.n) raise(E_TypeError, "object.__new__(): not enough arguments"); if ( !a[0].is(K_CLASS)) raise(E_TypeError, "object.__new__(X): X is not a type object (" + tname(a[0]) + ")"); auto c = a[0].as<ClassObj>();
-            if ((a.n > 1 || (a.kw && !a.kw->v.empty())) && plain_class(c)) { if (c->core().neu) raise(E_TypeError, "object.__new__() takes exactly one argument (the type to instantiate)"); if (!c->core().init) raise(E_TypeError, c->name + "() takes no arguments"); } if (c->subof(C_type)) { AttrMap ns; if (a.n != 4) raise(E_TypeError, "type.__new__() takes exactly 3 arguments (" + std::to_string(a.n - 1) + " given)"); if (!uw(a[3]).is(K_DICT)) raise(E_TypeError, "type.__new__() argument 3 must be dict, not " + tname(a[3])); ns.set_dict(a[3]); return type_new(to_str(a[1]), to_vec(a[2]), ns, c == C_type ? V() : a[0], a.kw); } return obj_new(c, Args{a.a + 1, a.n - 1, a.kw}); });
+            if ((a.n > 1 || (a.kw && !a.kw->v.empty())) && plain_class(c)) { if (c->core().neu) raise(E_TypeError, "object.__new__() takes exactly one argument (the type to instantiate)"); if (!c->core().init) raise(E_TypeError, c->name + "() takes no arguments"); } if (c->subof(C_type)) { AttrMap ns; if (a.n != 4) raise(E_TypeError, "type.__new__() takes exactly 3 arguments (" + std::to_string(a.n - 1) + " given)"); if (!uw(a[3]).is(K_DICT)) raise(E_TypeError, "type.__new__() argument 3 must be dict, not " + tname(a[3])); ns.set_dict(a[3]); return type_new(to_str(a[1]), to_vec(a[2]), ns, c == C_type ? V() : a[0], a.kw); } if (c->builtin && c->ctor && !c->is_exc && c != C_object && c->native != K_PROP && c->native != K_DEQUE) return c->ctor(Args{a.a + 1, a.n - 1, a.kw}); return obj_new(c, Args{a.a + 1, a.n - 1, a.kw}); });
         d("__setattr__", FN { raw_setattr(a[0], id_of(a[1]), a[2]); return V::Nil(); }); d("__getattribute__", FN { int id = id_of(a[1]); plain_get = a[0].is(K_INST) && a[0].as<InstObj>()->c()->own_get; return getattr(a[0], id); }); d("__delattr__", FN { raw_delattr(a[0], id_of(a[1])); return V::Nil(); });
         d("__eq__", FN { return is_same(a[0], a[1]) ? V::Bool(true) : NotImplemented; }); d("__ne__", FN { return is_same(a[0], a[1]) ? V::Bool(false) : NotImplemented; }); d("__hash__", FN { return V::Int((int64_t)((uintptr_t)a[0].o >> 4)); });
         d("__repr__", FN { if (a[0].is(K_INST)) { auto i = a[0].as<InstObj>(); if (i->c()->is_exc) return str(i->c()->name + "(" + join_repr(T(i->payload)) + ")"); if (i->payload.set()) return str(repr(i->payload)); return str("<" + (i->c()->module.set() ? to_str(i->c()->module) : std::string(main_name)) + "." + (i->c()->qual.empty() ? i->c()->name : i->c()->qual) + " object at " + addr(a[0]) + ">"); } return str(repr(a[0])); });
-        d("__str__", FN { return str(repr(a[0])); }); { auto x = new NativeObj("__str__", FN { return str(exc_str(a[0])); }); x->meth = true; E_BaseException.as<ClassObj>()->attrs.put(intern("__str__"), V(x)); } d("__format__", FN { return str(format(str(to_str(a[0])), S(a[1]))); });
-        d("__call__", FN { if (a[0].is(K_CLASS)) return instantiate(a[0].as<ClassObj>(), Args{a.a + 1, a.n - 1, a.kw}); raise(E_TypeError, "object is not callable"); }); d("with_traceback", FN { static int id = intern("__traceback__"); a[0].as<InstObj>()->attrs.put(id, a[1]); return a[0]; }); d("add_note", FN { static int nid = intern("__notes__"); if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "note must be a str, not '" + tname(a[1]) + "'"); auto& at = a[0].as<InstObj>()->attrs; V* l = at.get(nid); if (!l) { at.put(nid, list({a[1]})); } else L(*l).push_back(a[1]); return V::Nil(); });
+        d("__str__", FN { return str(repr(a[0])); }); { auto x = new NativeObj("__str__", FN { a.need(1, 1, "__str__"); if (!is_exc_inst(a[0])) raise(E_TypeError, "descriptor '__str__' requires a 'BaseException' object but received a '" + tname(a[0]) + "'"); return str(exc_str(a[0])); }); x->meth = true; E_BaseException.as<ClassObj>()->attrs.put(intern("__str__"), V(x)); } d("__format__", FN { return str(format(str(to_str(a[0])), S(a[1]))); });
+        d("__call__", FN { if (a[0].is(K_CLASS)) return instantiate(a[0].as<ClassObj>(), Args{a.a + 1, a.n - 1, a.kw}); raise(E_TypeError, "object is not callable"); }); d("with_traceback", FN { a.need(2, 2, "with_traceback"); if (is_exc_inst(a[0])) exc_set(a[0], exc_ids().tb, a[1]); return a[0]; }); d("add_note", FN { static int nid = intern("__notes__"); if (!uw(a[1]).is(K_STR)) raise(E_TypeError, "note must be a str, not '" + tname(a[1]) + "'"); auto& at = a[0].as<InstObj>()->attrs; V* l = at.get(nid); if (!l) { at.put(nid, list({a[1]})); } else L(*l).push_back(a[1]); return V::Nil(); });
         #define CMPN(n) d(n, FN { a.need(2, 2, n); return NotImplemented; })
         CMPN("__lt__"); CMPN("__le__"); CMPN("__gt__"); CMPN("__ge__"); d("__sizeof__", FN { static V sz = getattr(native_module("sys"), intern("getsizeof")); return callv(sz, a[0]); });
         #undef CMPN
@@ -598,15 +600,19 @@ static int py_ver[3] = {3, 12, 0};
 void python_version(int a, int b, int c) { py_ver[0] = a; py_ver[1] = b; py_ver[2] = c; }
 static V record(const char* name, std::vector<std::pair<const char*, V>> fields) {      // tuple with named fields, such as sys.version_info
     static std::map<std::string, V> made; V& cls = made[name];
-    if (!cls.set()) { AttrMap ns; cls = make_class(name, {V(C_tuple)}, ns, nullptr, KW()); cls.as<ClassObj>()->module = str("sys"); }
+    if (!cls.set()) {
+        auto rp = new NativeObj("__repr__", FN { auto o = uw(a[0]).is(K_TUPLE) && a[0].is(K_INST) ? a[0].as<InstObj>() : nullptr; if (!o) raise(E_TypeError, "a record is needed"); auto c = o->cls.as<ClassObj>();
+            std::string r = (S(c->module) == "sys" ? "sys." : "") + c->name + "("; size_t i = 0, n = (size_t)len(o->payload); for (auto& e : o->attrs) { if (i == n) break; r += (i++ ? ", " : "") + name_str(e.id()) + "=" + repr(e.v); } return str(r + ")"); }); rp->meth = true;
+        auto sa = new NativeObj("__setattr__", FN { a.need(3, 3, "__setattr__"); raise(E_AttributeError, "readonly attribute"); return V::Nil(); }); sa->meth = true;
+        AttrMap ns; ns.put(intern("__repr__"), V(rp)); ns.put(intern("__setattr__"), V(sa)); cls = make_class(name, {V(C_tuple)}, ns, nullptr, KW()); cls.as<ClassObj>()->module = str(std::strcmp(name, "asyncgen_hooks") ? "sys" : "builtins"); }
     auto o = new InstObj; V r(o); o->cls = cls; std::vector<V> v; for (auto& f : fields) { o->attrs.put(intern(f.first), f.second); v.push_back(f.second); }
     o->payload = tuple(std::move(v)); return r;
 }
 static V mod_sys() {
     V m = new_module("sys", {});
-    { V h = new_module("hash_info", {}); mset(h, "modulus", V::Int(((int64_t)1 << 61) - 1)); mset(h, "inf", V::Int(314159)); mset(h, "nan", V::Int(0)); mset(h, "imag", V::Int(1000003)); mset(h, "width", V::Int(64)); mset(h, "algorithm", str("siphash13")); mset(h, "hash_bits", V::Int(64)); mset(h, "seed_bits", V::Int(128)); mset(h, "cutoff", V::Int(0)); mset(m, "hash_info", h);
-      V f = new_module("float_info", {}); mset(f, "max", V::Flt(DBL_MAX)); mset(f, "min", V::Flt(DBL_MIN)); mset(f, "epsilon", V::Flt(DBL_EPSILON)); mset(f, "dig", V::Int(15)); mset(f, "mant_dig", V::Int(53)); mset(f, "max_exp", V::Int(1024)); mset(f, "min_exp", V::Int(-1021)); mset(f, "radix", V::Int(2)); mset(f, "max_10_exp", V::Int(308)); mset(f, "min_10_exp", V::Int(-307)); mset(f, "rounds", V::Int(1)); mset(m, "float_info", f);
-      V g = new_module("flags", {}); for (auto n : {"bytes_warning", "debug", "dev_mode", "ignore_environment", "interactive", "optimize", "utf8_mode", "verbose", "warn_default_encoding", "inspect", "no_user_site", "no_site", "isolated", "safe_path", "quiet", "dont_write_bytecode", "hash_randomization"}) mset(g, n, V::Int(0)); mset(m, "flags", g);
+    { mset(m, "hash_info", record("hash_info", {{"width", V::Int(64)}, {"modulus", V::Int(((int64_t)1 << 61) - 1)}, {"inf", V::Int(314159)}, {"nan", V::Int(0)}, {"imag", V::Int(1000003)}, {"algorithm", str("siphash13")}, {"hash_bits", V::Int(64)}, {"seed_bits", V::Int(128)}, {"cutoff", V::Int(0)}}));
+      mset(m, "float_info", record("float_info", {{"max", V::Flt(DBL_MAX)}, {"max_exp", V::Int(1024)}, {"max_10_exp", V::Int(308)}, {"min", V::Flt(DBL_MIN)}, {"min_exp", V::Int(-1021)}, {"min_10_exp", V::Int(-307)}, {"dig", V::Int(15)}, {"mant_dig", V::Int(53)}, {"epsilon", V::Flt(DBL_EPSILON)}, {"radix", V::Int(2)}, {"rounds", V::Int(1)}}));
+      { V z = V::Int(0), no = V::Bool(false); mset(m, "flags", record("flags", {{"debug", z}, {"inspect", z}, {"interactive", z}, {"optimize", z}, {"dont_write_bytecode", z}, {"no_user_site", z}, {"no_site", z}, {"ignore_environment", z}, {"verbose", z}, {"bytes_warning", z}, {"quiet", z}, {"hash_randomization", V::Int(1)}, {"isolated", z}, {"dev_mode", no}, {"utf8_mode", z}, {"warn_default_encoding", z}, {"safe_path", no}, {"int_max_str_digits", V::Int(4300)}})); }
       V i = new_module("implementation", {}); mset(i, "name", str("viper")); mset(i, "cache_tag", V::Nil()); mset(m, "implementation", i); mset(m, "warnoptions", list({})); mfn(m, "excepthook", FN { std::fflush(stdout); std::vector<Obj*> seen; print_error(a[1], seen); return V::Nil(); }); { V h = getattr(m, intern("excepthook")); mset(m, "__excepthook__", h); } mset(m, "executable", str(exe_path())); mset(m, "_xoptions", dict()); mset(m, "maxunicode", V::Int(0x10ffff)); mset(m, "prefix", str("")); mset(m, "stdlib_module_names", tuple({}));
       NF u = FN { return str("utf-8"); }; mfn(m, "getfilesystemencoding", u); mfn(m, "getdefaultencoding", u); mfn(m, "getfilesystemencodeerrors", FN { return str("strict"); }); static auto* hooks = new std::vector<V>;             // called for the events that translated code raises, not for those of the runtime
       mfn(m, "audit", FN { if (!a.n) raise(E_TypeError, "audit() missing 1 required positional argument: 'event'"); if (!uw(a[0]).is(K_STR)) raise(E_TypeError, "expected str for argument 'event', not " + tname(a[0])); if (hooks->empty()) return V::Nil();
@@ -650,26 +656,29 @@ static V mod_sys() {
     mset(m, "__breakpointhook__", getattr(m, intern("breakpointhook")));
     {
 #ifdef _WIN32
-      constexpr bool on_windows = true;
+      constexpr bool on_windows = true; V lib = V::Nil();
 #else
       constexpr bool on_windows = false;
+      V lib = V::Nil(); char lv[64]; if (size_t k = confstr(_CS_GNU_LIBPTHREAD_VERSION, lv, sizeof lv); k > 1 && k <= sizeof lv) lib = str(lv);
 #endif
-      V t = new_module("sys.thread_info", {}); mset(t, "name", str(on_windows ? "nt" : "pthread")); mset(t, "lock", on_windows ? V::Nil() : str("semaphore")); mset(t, "version", V::Nil()); mset(m, "thread_info", t); }
+      mset(m, "thread_info", record("thread_info", {{"name", str(on_windows ? "nt" : "pthread")}, {"lock", on_windows ? V::Nil() : str("semaphore")}, {"version", lib}})); }
     mfn(m, "_getframe", FN { a.need(0, 1, "_getframe"); return frame_at(a.n ? index_of(a[0]) : 0); });
     mfn(m, "_getframemodulename", FN { static int nm = intern("__name__"); V d = a.opt(0, "depth"), r; try { return try_getattr(module_of(calls_now(d.set() ? index_of(d) : 0, 1)->at(0).line), nm, r) ? r : V::Nil(); } catch (PyExc&) { return V::Nil(); } });
     mset(m, "hexversion", V::Int(py_ver[0] << 24 | py_ver[1] << 16 | py_ver[2] << 8 | 0xf0)); mset(m, "exec_prefix", str("")); mset(m, "base_prefix", str("")); mset(m, "base_exec_prefix", str("")); mset(m, "dont_write_bytecode", V::Bool(true));
     mset(m, "float_repr_style", str("short")); mset(m, "api_version", V::Int(1013)); mset(m, "meta_path", list({})); mset(m, "path_hooks", list({})); mset(m, "path_importer_cache", dict()); mset(m, "copyright", str(""));
-    { V t = new_module("sys.int_info", {}); mset(t, "bits_per_digit", V::Int(30)); mset(t, "sizeof_digit", V::Int(4)); mset(t, "default_max_str_digits", V::Int(4300)); mset(t, "str_digits_check_threshold", V::Int(640)); mset(m, "int_info", t); }
+    mset(m, "int_info", record("int_info", {{"bits_per_digit", V::Int(30)}, {"sizeof_digit", V::Int(4)}, {"default_max_str_digits", V::Int(4300)}, {"str_digits_check_threshold", V::Int(640)}}));
     { NF none = FN { return V::Nil(); }; mfn(m, "gettrace", none); mfn(m, "getprofile", none); mfn(m, "settrace", none); mfn(m, "setprofile", none); } mfn(m, "getrefcount", FN { return V::Int(a[0].t == OBJ ? a[0].o->rc : 1); });
     mset(m, "exit", bi("exit")); mfn(m, "setrecursionlimit", FN { rec_limit = user_rec_limit = std::min<int64_t>(index_of(a[0]), 200000); return V::Nil(); }); mfn(m, "getrecursionlimit", FN { return V::Int(user_rec_limit); }); mfn(m, "getsizeof", FN { return V::Int(16 + (a[0].t == OBJ ? 48 : 0)); }); mfn(m, "intern", FN { return a[0]; });
     mfn(m, "exc_info", FN { V h = handled(); if (h.t != OBJ) return tuple({V::Nil(), V::Nil(), V::Nil()}); return tuple({type_of(h), h, traceback_of(h)}); }); mfn(m, "exception", FN { V h = handled(); return h.t == OBJ ? h : V::Nil(); });
-    mfn(m, "get_asyncgen_hooks", FN { return tuple({agen_hooks[0], agen_hooks[1]}); }); mfn(m, "set_asyncgen_hooks", FN { V f = a.opt(0, "firstiter"), z = a.opt(1, "finalizer"); if (f.set()) agen_hooks[0] = f; if (z.set()) agen_hooks[1] = z; return V::Nil(); }); return m;
+    mfn(m, "get_asyncgen_hooks", FN { return record("asyncgen_hooks", {{"firstiter", agen_hooks[0]}, {"finalizer", agen_hooks[1]}}); }); mfn(m, "set_asyncgen_hooks", FN { V f = a.opt(0, "firstiter"), z = a.opt(1, "finalizer"); if (f.set()) agen_hooks[0] = f; if (z.set()) agen_hooks[1] = z; return V::Nil(); }); return m;
 }
 static int64_t civil(int64_t y, int m, int d) { y -= m <= 2; int64_t e = (y >= 0 ? y : y - 399) / 400; int64_t yoe = y - e * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1; return e * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468; }
 static int64_t utc_off(const std::tm& t, std::time_t s) { return civil(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday) * 86400 + t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec - (int64_t)s; }
 // The program's locale: the C library stays in "C" (numbers must not change), except while a LocaleOn is alive.
 static std::string& locale_name() { static std::string s = "C"; return s; }
 struct LocaleOn { LocaleOn() { std::setlocale(LC_ALL, locale_name().c_str()); } ~LocaleOn() { std::setlocale(LC_ALL, "C"); std::setlocale(LC_CTYPE, ""); } LocaleOn(const LocaleOn&) = delete; };
+ReLocale::ReLocale(ReProg* p) : on(p->locale) { if (on) { std::setlocale(LC_ALL, locale_name().c_str()); ReSets{p}.run(); } }
+ReLocale::~ReLocale() { if (on) { std::setlocale(LC_ALL, "C"); std::setlocale(LC_CTYPE, ""); } }
 static std::wstring to_wide(const std::string& s) {
 #ifdef _WIN32
     return wide_name(s);
@@ -679,15 +688,30 @@ static std::wstring to_wide(const std::string& s) {
 }
 static std::string from_wide(const std::wstring& w) { std::string r; for (size_t i = 0; i < w.size(); ++i) { uint32_t c = (uint32_t)w[i]; if (c >= 0xD800 && c < 0xDC00 && i + 1 < w.size() && ((uint32_t)w[i + 1] & 0xFC00) == 0xDC00) c = 0x10000 + ((c - 0xD800) << 10) + ((uint32_t)w[++i] - 0xDC00); put_u8(r, c); } return r; }
 static std::string from_locale(const char* s) { std::wstring w(std::strlen(s) + 1, 0); size_t n = std::mbstowcs(&w[0], s, w.size()); if (n == (size_t)-1) return latin(s); w.resize(n); return from_wide(w); }
-static std::tm tm_of(const V& v) { auto x = to_vec(v); if (x.size() < 9) raise(E_TypeError, "Tuple or struct_time argument required"); std::tm t{}; auto g = [&](int i) { return (int)index_of(x[i]); }; t.tm_year = g(0) - 1900; t.tm_mon = std::max(g(1), 1) - 1; t.tm_mday = std::max(g(2), 1); t.tm_hour = g(3); t.tm_min = g(4); t.tm_sec = g(5); t.tm_wday = (g(6) + 1) % 7; t.tm_yday = std::max(g(7), 1) - 1; t.tm_isdst = g(8); return t; }
-static std::tm tm_checked(const V& v) {           // for strftime
-    if (!uw(v).is(K_TUPLE)) raise(E_TypeError, "Tuple or struct_time argument required"); if (len(v) < 9) raise(E_TypeError, "strftime(): illegal time tuple argument"); std::tm t = tm_of(v);
-    auto need = [](bool ok, const char* what) { if (!ok) raise(E_ValueError, std::string(what) + " out of range"); }; need(t.tm_mon <= 11 && index_of(T(uw(v))[1]) >= 0, "month"); need(t.tm_mday <= 31 && index_of(T(uw(v))[2]) >= 0, "day of month");
-    need(t.tm_hour >= 0 && t.tm_hour <= 23, "hour"); need(t.tm_min >= 0 && t.tm_min <= 59, "minute"); need(t.tm_sec >= 0 && t.tm_sec <= 61, "seconds"); need(t.tm_wday >= 0, "day of week"); need(t.tm_yday <= 365 && index_of(T(uw(v))[7]) >= 0, "day of year");
-#ifdef _WIN32
-    if (t.tm_year < -1899 || t.tm_year > 8099) raise(E_ValueError, "strftime() requires year in [1; 9999]");
-#endif
+static std::tm tm_of(const V& v0, const char* fn) {      // a time tuple; the month, the day of the week and that of the year as C counts them
+    const V& v = uw(v0); if (!v.is(K_TUPLE)) raise(E_TypeError, "Tuple or struct_time argument required"); auto& x = T(v); if (x.size() < 9 || (x.size() > 9 && !v0.is(K_INST))) raise(E_TypeError, std::string(fn) + "(): illegal time tuple argument");
+    auto g = [&](int i) { const V& n = uw(x[i]); if (!is_int(n) && !n.is(K_INST)) raise(E_TypeError, "'" + tname(x[i]) + "' object cannot be interpreted as an integer"); int64_t r = 0; bool big = n.is(K_BIG); if (!big) r = index_of(n); if (big || (sizeof(long) == 4 && (r > INT32_MAX || r < INT32_MIN))) raise(E_OverflowError, "Python int too large to convert to C long"); if (r > INT32_MAX) raise(E_OverflowError, "signed integer is greater than maximum"); if (r < INT32_MIN) raise(E_OverflowError, "signed integer is less than minimum"); return (int)r; };
+    std::tm t{}; int y = g(0); t.tm_mon = g(1) - 1; t.tm_mday = g(2); t.tm_hour = g(3); t.tm_min = g(4); t.tm_sec = g(5); t.tm_wday = (int)(((int64_t)g(6) + 1) % 7); t.tm_yday = g(7) - 1; t.tm_isdst = g(8);
+    if (y < INT32_MIN + 1900) raise(E_OverflowError, "year out of range"); t.tm_year = y - 1900; return t;
+}
+static std::tm tm_checked(const V& v, const char* fn) {      // for strftime and asctime
+    std::tm t = tm_of(v, fn); auto need = [](bool ok, const char* what) { if (!ok) raise(E_ValueError, std::string(what) + " out of range"); };
+    if (t.tm_mon == -1) t.tm_mon = 0; need(t.tm_mon >= 0 && t.tm_mon <= 11, "month"); if (!t.tm_mday) t.tm_mday = 1; need(t.tm_mday > 0 && t.tm_mday <= 31, "day of month");
+    need(t.tm_hour >= 0 && t.tm_hour <= 23, "hour"); need(t.tm_min >= 0 && t.tm_min <= 59, "minute"); need(t.tm_sec >= 0 && t.tm_sec <= 61, "seconds"); need(t.tm_wday >= 0, "day of week"); if (t.tm_yday == -1) t.tm_yday = 0; need(t.tm_yday >= 0 && t.tm_yday <= 365, "day of year");
     return t;
+}
+static std::time_t time_arg(const V& v0) {        // seconds since the epoch, rounded down
+    const V& v = uw(v0); if (v.t != FLOAT) { if (!is_int(v) && !v0.is(K_INST)) raise(E_TypeError, "'" + tname(v0) + "' object cannot be interpreted as an integer"); if (v.is(K_BIG)) raise(E_OverflowError, "timestamp out of range for platform time_t"); return (std::time_t)index_of(v0); }
+    if (std::isnan(v.f)) raise(E_ValueError, "Invalid value NaN (not a number)"); double d = std::floor(v.f); if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) raise(E_OverflowError, "timestamp out of range for platform time_t"); return (std::time_t)d;
+}
+static std::tm tm_at(std::time_t t, bool local) {
+    std::tm r{};
+#ifdef _WIN32
+    bool ok = !(local ? localtime_s(&r, &t) : gmtime_s(&r, &t));
+#else
+    bool ok = local ? localtime_r(&t, &r) : gmtime_r(&t, &r);
+#endif
+    if (!ok) throw_exc(mkexc(E_OSError, {V::Int(22), str("Invalid argument")})); return r;
 }
 // strftime. The codes that depend on nothing but the numbers are done here, alike on every system (the C library that goes
 // into the programs on Windows knows only those of 1989); the names of days and months come from the locale, if the program chose one.
@@ -840,6 +864,8 @@ static V mod_viper() {                                                 // hooks 
     mfn(m, "file_buffer", FN { V r = file_over(a[0], L_BUF); r.as<FileObj>()->c->size = (size_t)index_of(a[1]); return r; });
     mfn(m, "file_text", FN {                 // buffer, encoding, errors, newline, line_buffering, write_through
         V r = file_over(a[0], L_TEXT); auto f = r.as<FileObj>(); f->set_newline(a[3]); f->set_encoding(S(a[1])); f->errs = S(a[2]); f->line_buf = truth(a[4]); f->through = truth(a[5]); return r; });
+    mfn(m, "group_class", FN { E_Group = a[0]; return V::Nil(); }); mfn(m, "group_fields", FN { static int ms = intern("message"), es = intern("exceptions"); exc_put(a[0], ms, a[1]); exc_put(a[0], es, a[2]); return V::Nil(); });
+    mfn(m, "abc_meta", FN { ++a[0].o->rc; abc_meta = a[0].as<ClassObj>(); return V::Nil(); }); mfn(m, "abc_token", FN { return V::Int((int64_t)abc_registry.size()); });
     mfn(m, "register", FN { a.need(2, 2, "register"); if (!a[1].is(K_CLASS)) raise(E_TypeError, "Can only register classes"); ++a[0].o->rc; ++a[1].o->rc; abc_registry.push_back({a[0].as<ClassObj>(), a[1].as<ClassObj>()}); return a[1]; });
     mfn(m, "weak_new", FN { if (a[0].t != OBJ) raise(E_TypeError, "cannot create weak reference to '" + class_of(a[0])->name + "' object"); Kind k = a[0].kind(); if (k == K_STR || k == K_BIG || k == K_BYTES || k == K_LIST || k == K_TUPLE || k == K_DICT || k == K_RANGE || k == K_SLICE || k == K_CPLX || (a[0].is(K_INST) && a[0].as<InstObj>()->c()->slotted && a[0].as<InstObj>()->c()->native == K_NONOBJ && !settable(a[0].as<InstObj>()->c(), intern("__weakref__")))) raise(E_TypeError, "cannot create weak reference to '" + tname(a[0]) + "' object");
         auto w = new WeakObj(a[0].o, a[1]); V r(w); if (a.n > 2) w->owner = a[2].o; weaks().insert({a[0].o, w}); a[0].o->state |= 4; ++weak_n; return r; });
@@ -942,21 +968,29 @@ static V mod_builtins() { V m = new_module("builtins", {}); for (auto& p : built
     return m; }
 static V mod_time() {
     V m = new_module("_time", {}); mfn(m, "time", FN { return V::Flt(std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count()); }); mfn(m, "time_ns", FN { return V::Int(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count()); });
-    NF pc = FN { return V::Flt(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()); }; mfn(m, "perf_counter", pc); mfn(m, "monotonic", pc); mfn(m, "process_time", FN { return V::Flt((double)std::clock() / CLOCKS_PER_SEC); }); mfn(m, "perf_counter_ns", FN { return V::Int(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); });
+    NF pc = FN { return V::Flt(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()); }; mfn(m, "perf_counter", pc); mfn(m, "monotonic", pc);  mfn(m, "perf_counter_ns", FN { return V::Int(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); });
+    mfn(m, "process_time", FN {
+#ifdef _WIN32
+        FILETIME c, e, k, u; GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u); auto t = [](FILETIME f) { return ((uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime) * 1e-7; }; return V::Flt(t(k) + t(u)); });
+#else
+        timespec t; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t); return V::Flt(t.tv_sec + t.tv_nsec * 1e-9); });
+#endif
     mfn(m, "thread_time", FN {
 #ifdef _WIN32
         FILETIME c, e, k, u; GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u); auto t = [](FILETIME f) { return ((uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime) * 1e-7; }; return V::Flt(t(k) + t(u)); });
 #else
         timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return V::Flt(t.tv_sec + t.tv_nsec * 1e-9); });
 #endif
-    mfn(m, "sleep", FN { std::fflush(stdout); double s = num(a[0]); if (s < 0) raise(E_ValueError, "sleep length must be non-negative"); wait_seconds(s); return V::Nil(); }); mfn(m, "strftime", FN { if (!uw(a[0]).is(K_STR)) raise(E_TypeError, "strftime() argument 1 must be str, not " + tname(a[0])); std::tm t = tm_checked(a[1]); const std::string& f = S(a[0]);
+    mfn(m, "sleep", FN { std::fflush(stdout); if (!is_num(uw(a[0])) && !a[0].is(K_INST)) raise(E_TypeError, "'" + tname(a[0]) + "' object cannot be interpreted as an integer"); double s = num(a[0]); if (std::isnan(s)) raise(E_ValueError, "Invalid value NaN (not a number)"); if (s < 0) raise(E_ValueError, "sleep length must be non-negative"); wait_seconds(s); return V::Nil(); }); mfn(m, "strftime", FN { if (!uw(a[0]).is(K_STR)) raise(E_TypeError, "strftime() argument 1 must be str, not " + tname(a[0])); std::tm t = tm_checked(a[1], "strftime"); const std::string& f = S(uw(a[0]));
 #ifdef _WIN32
+        if (t.tm_year < -1899 || t.tm_year > 8099) raise(E_ValueError, "strftime() requires year in [1; 9999]");
         if (size_t p = f.find("%y"); t.tm_year < 0 && p != std::string::npos) raise(E_ValueError, "format %y requires year >= 1900 on Windows");
 #endif
         return str(format_time(f, t)); });
-    mfn(m, "localtime", FN { std::time_t t = (std::time_t)std::floor(num(a[0])); std::tm* p = std::localtime(&t); if (!p) raise(E_OSError, "[Errno 22] Invalid argument"); return tm_tuple(*p, t); });
-    mfn(m, "gmtime", FN { std::time_t t = (std::time_t)std::floor(num(a[0])); std::tm* p = std::gmtime(&t); if (!p) raise(E_OSError, "[Errno 22] Invalid argument"); return tm_tuple(*p, t); });
-    mfn(m, "mktime", FN { std::tm t = tm_of(a[0]); auto r = std::mktime(&t); if (r == (std::time_t)-1) raise(E_OverflowError, "mktime argument out of range"); return V::Flt((double)r); });
+    mfn(m, "localtime", FN { std::time_t t = time_arg(a[0]); return tm_tuple(tm_at(t, true), t); });
+    mfn(m, "gmtime", FN { std::time_t t = time_arg(a[0]); return tm_tuple(tm_at(t, false), t); });
+    mfn(m, "asctime", FN { static const char *D[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}, *M[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}; std::tm t = tm_checked(a[0], "asctime"); char b[64]; std::snprintf(b, 64, "%s %s%3d %.2d:%.2d:%.2d %lld", D[t.tm_wday], M[t.tm_mon], t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, 1900 + (long long)t.tm_year); return str(b); });
+    mfn(m, "mktime", FN { std::tm t = tm_of(a[0], "mktime"); t.tm_wday = -1; auto r = std::mktime(&t); if (r == (std::time_t)-1 && t.tm_wday == -1) raise(E_OverflowError, "mktime argument out of range"); return V::Flt((double)r); });
     std::time_t j = 1704067200, u = 1719792000; int64_t oj = utc_off(*std::localtime(&j), j), ou = utc_off(*std::localtime(&u), u); mset(m, "timezone", V::Int(-std::min(oj, ou))); mset(m, "altzone", V::Int(-std::max(oj, ou))); mset(m, "daylight", V::Int(oj != ou));
     char z[2][64]; std::strftime(z[0], 64, "%Z", std::localtime(oj <= ou ? &j : &u)); std::strftime(z[1], 64, "%Z", std::localtime(oj <= ou ? &u : &j)); mset(m, "tzname", tuple({str(z[0]), str(z[1])})); return m;
 }
@@ -992,7 +1026,7 @@ static const V& os_class(int n) { auto c = errno_class(n); return c ? *c : E_OSE
 #ifdef _WIN32
     if (e.category() == std::system_category()) { SetLastError((DWORD)e.value()); win_err(p); }
 #endif
-    int n = e.default_error_condition().value(); V x = mkexc(os_class(n), {}); V v[] = {V::Int(n), str(n == 2 ? "No such file or directory" : n == 17 ? "File exists" : e.message()), str(p)}; exc_args(x.as<InstObj>(), Args{v, 3, nullptr}); throw_exc(x);
+    int n = e.default_error_condition().value(); V x = mkexc(os_class(n), {V::Int(n), str(n == 2 ? "No such file or directory" : n == 17 ? "File exists" : e.message()), str(p)}); throw_exc(x);
 }
 // os.stat(): (mode, ino, dev, nlink, uid, gid, size, 3 times in seconds, 3 as floats, 3 in nanoseconds, what only this system has...).
 static V stat_row(std::vector<V> v, const int64_t* t, int more) {
@@ -1248,7 +1282,7 @@ struct MT { uint32_t s[624]; int i = 625;                       // Mersenne Twis
     uint32_t next() { if (i > 624) { std::random_device r; arr({r(), r(), r(), r()}); } if (i >= 624) { for (int k = 0; k < 624; ++k) { uint32_t y = (s[k] & 0x80000000u) | (s[(k + 1) % 624] & 0x7fffffffu); s[k] = s[(k + 397) % 624] ^ (y >> 1) ^ (y & 1 ? 0x9908b0dfu : 0); } i = 0; } uint32_t y = s[i++]; y ^= y >> 11; y ^= (y << 7) & 0x9d2c5680u; y ^= (y << 15) & 0xefc60000u; return y ^ (y >> 18); }
 };
 struct MTObj : Obj { MT mt; MTObj() : Obj(K_ELLIPSIS) {} };
-static V mod_re() { V m = new_module("_re", {}); mfn(m, "compile", re_compile); mfn(m, "run", re_run); mfn(m, "setup", re_setup); mfn(m, "findall", re_findall); mfn(m, "split", re_split); mfn(m, "sub", re_sub); mfn(m, "slice", re_slice); return m; }
+static V mod_re() { V m = new_module("_re", {}); mfn(m, "compile", re_compile); mfn(m, "words", re_words); mfn(m, "lower", re_lower); mfn(m, "cased", re_cased); mfn(m, "run", re_run); mfn(m, "setup", re_setup); mfn(m, "findall", re_findall); mfn(m, "split", re_split); mfn(m, "sub", re_sub); mfn(m, "slice", re_slice); mfn(m, "finditer", re_finditer); return m; }
 static V mod_random() {                                               // every function takes the generator first
     V m = new_module("_mt", {}); mfn(m, "new", FN { return V(new MTObj); });
 #define MT_ MT& mt = static_cast<MTObj*>(a[0].o)->mt
@@ -1384,19 +1418,20 @@ static V gen_frame(GenObj* g) {
 static V frame_at(int64_t depth) { return new_frame(calls_now(depth, SIZE_MAX), 0, true); }
 V traceback_of(const V& e) {                       // objects with tb_frame, tb_lineno and tb_next
     const V& TB = inner_type(1);
-    auto t = trace_of(e); V next = V::Nil(); if (!t) return next;
-    auto obj = [](const V& c, std::initializer_list<std::pair<const char*, V>> at) { auto o = new InstObj; V r(o); o->cls = c; for (auto& a : at) o->attrs.put(intern(a.first), a.second); return r; };
-    for (auto& x : *t) {
-        V frame = new_frame(std::make_shared<std::vector<TbEntry>>(1, x), 0, false);
-        next = obj(TB, {{"tb_frame", frame}, {"tb_lineno", V::Int(x.line & 0xFFFFF)}, {"tb_lasti", V::Int(-1)}, {"tb_next", next}});
+    auto t = trace_of(e); V next = V::Nil(); if (!t) return next; auto x = ex(e); size_t from = 0;
+    static int fr = intern("tb_frame"), ln = intern("tb_lineno"), la = intern("tb_lasti"), nx = intern("tb_next");
+    if (x->tbn && x->tbn <= t->size() && x->tbv.is(K_INST)) if (auto top = dynamic_cast<TbInst*>(x->tbv.as<InstObj>()); top && top->e.line == (*t)[x->tbn - 1].line && top->e.fn == (*t)[x->tbn - 1].fn) { next = x->tbv; from = x->tbn; }      // grown since the last time
+    for (size_t i = from; i < t->size(); ++i) {
+        auto& at = (*t)[i]; auto o = new TbInst; V r(o); o->cls = TB; o->e = at;
+        o->attrs.put(fr, new_frame(std::make_shared<std::vector<TbEntry>>(1, at), 0, false)); o->attrs.put(ln, V::Int(at.line & 0xFFFFF)); o->attrs.put(la, V::Int(-1)); o->attrs.put(nx, next); next = r;
     }
+    x->tbn = t->size(); x->tbv = next.none() ? V() : next;
     return next;
 }
 static void print_error(const V& e, std::vector<Obj*>& seen) {      // as the interpreter does, but without the source lines
-    static int sup = intern("__suppress_context__"), ex = intern("exceptions"); auto o = e.as<InstObj>(); seen.push_back(o); auto fresh = [&](const V* p) { return p && p->is(K_INST) && std::find(seen.begin(), seen.end(), p->o) == seen.end(); };
-    const V *cause = o->attrs.get(ID_cause), *ctx = o->attrs.get(ID_ctx), *hide = o->attrs.get(sup);
-    if (fresh(cause)) { print_error(V(*cause), seen); std::fprintf(stderr, "\nThe above exception was the direct cause of the following exception:\n\n"); }
-    else if (!(hide ? truth(*hide) : cause != nullptr) && fresh(ctx)) { print_error(V(*ctx), seen); std::fprintf(stderr, "\nDuring handling of the above exception, another exception occurred:\n\n"); }
+    static int xs = intern("exceptions"); auto o = ex(e); seen.push_back(o); auto fresh = [&](const V& p) { return p.is(K_INST) && std::find(seen.begin(), seen.end(), p.o) == seen.end(); };
+    if (fresh(o->cause)) { print_error(V(o->cause), seen); std::fprintf(stderr, "\nThe above exception was the direct cause of the following exception:\n\n"); }
+    else if (!o->hide && fresh(o->ctx)) { print_error(V(o->ctx), seen); std::fprintf(stderr, "\nDuring handling of the above exception, another exception occurred:\n\n"); }
     auto t = trace_of(e);
     if (t && !t->empty()) {
         std::fprintf(stderr, "Traceback (most recent call last):\n"); int same = 0; auto rep = [&] { if (same > 3) std::fprintf(stderr, "  [Previous line repeated %d more time%s]\n", same - 3, same == 4 ? "" : "s"); };
@@ -1405,7 +1440,7 @@ static void print_error(const V& e, std::vector<Obj*>& seen) {      // as the in
     }
     std::fprintf(stderr, "%s\n", exc_text(e).c_str());
     static int nt = intern("__notes__"); if (const V* n = o->attrs.get(nt)) if (n->is(K_LIST)) for (auto& x : to_vec(*n)) std::fprintf(stderr, "%s\n", to_str(x).c_str());
-    V sub; static int sp = intern("split"); if (class_lookup(e, sp) && try_getattr(e, ex, sub) && sub.is(K_TUPLE)) { int k = 0; for (auto& x : to_vec(sub)) if (is_exc_inst(x)) { std::fprintf(stderr, "---------------- %d ----------------\n", ++k); print_error(x, seen); } }
+    V sub; static int sp = intern("split"); if (class_lookup(e, sp) && try_getattr(e, xs, sub) && sub.is(K_TUPLE)) { int k = 0; for (auto& x : to_vec(sub)) if (is_exc_inst(x)) { std::fprintf(stderr, "---------------- %d ----------------\n", ++k); print_error(x, seen); } }
 }
 static std::string exc_text(const V& v) { std::string n = v.as<InstObj>()->c()->name, s; try { s = to_str(v); } catch (PyExc&) { s = "<exception str() failed>"; } return s.empty() ? n : n + ": " + s; }
 #ifdef _WIN32
@@ -1416,7 +1451,7 @@ static const int KEYBOARD_EXIT = 130;
 static int body_guard(void (*body)(), const std::vector<const char*>& files) {
     int rc = 0; V v; int line = 0;
     auto show = [&](const V& x, int) { std::vector<Obj*> seen; print_error(x, seen); }; (void)files;
-    auto exits = [&](const V& x) { if (!exc_match(x, E_SystemExit)) return false; auto& a = T(x.as<InstObj>()->payload); if (a.empty() || a[0].none()) rc = 0; else if (is_int(a[0])) rc = (int)index_of(a[0]); else { std::fprintf(stderr, "%s\n", to_str(a[0]).c_str()); rc = 1; } return true; };
+    auto exits = [&](const V& x) { if (!exc_match(x, E_SystemExit)) return false; V c = getattr(x, intern("code")); if (c.none()) rc = 0; else if (is_int(c)) rc = (int)index_of(c); else { std::fprintf(stderr, "%s\n", to_str(c).c_str()); rc = 1; } return true; };
     try { body(); run_signals(); } catch (PyExc& e) { v = caught(e, 0); line = e.line; }
     if (v.set()) {
         std::fflush(stdout); rec_depth = 0; cur_exc = V();

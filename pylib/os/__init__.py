@@ -1,8 +1,10 @@
+import abc
 import sys
 import _structseq
 import _viper
 from _os import name, sep, linesep, getcwd, chdir, cpu_count
 import _os
+from _collections_abc import _check_methods
 from collections.abc import Mapping, MutableMapping
 
 curdir, pardir, extsep = ".", "..", "."
@@ -20,13 +22,22 @@ supports_follow_symlinks = supports_fd = supports_dir_fd = supports_effective_id
 supports_bytes_environ = False
 
 
-class PathLike:
-    __abstract__ = True
+class PathLike(abc.ABC):
+    """Abstract base class for implementing the file system path protocol."""
+    __slots__ = ()
+
+    @abc.abstractmethod
+    def __fspath__(self):
+        """Return the file system path representation of the object."""
+        raise NotImplementedError
 
     @classmethod
-    def register(cls, sub):
-        _viper.register(cls, sub)
-        return sub
+    def __subclasshook__(cls, subclass):
+        if cls is PathLike:
+            return _check_methods(subclass, "__fspath__")
+        return NotImplemented
+
+    __class_getitem__ = classmethod(type(list[int]))
 
 
 def fspath(p):

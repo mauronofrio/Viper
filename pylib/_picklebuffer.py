@@ -1,7 +1,7 @@
 class PickleBuffer:
     """A buffer that protocol 5 can leave out of the stream."""
     __module__ = "_pickle"
-    __slots__ = ("_view",)
+    __slots__ = ("_view", "__weakref__")
 
     def __init__(self, object, /): self._view = memoryview(object)
 

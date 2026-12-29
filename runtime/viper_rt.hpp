@@ -271,8 +271,9 @@ struct ClassObj : Obj {
     struct Fast { int id = -1; const V* p = nullptr; } fast[64];   // direct-mapped front of `cache`
     Kind native = K_NONOBJ;                        // builtin payload type for instances
     bool native_scalar = false;                    // payload is int/float
-    bool is_exc = false; bool builtin = false; bool own_get = false;     // own_get: defines __getattribute__
-    bool slotted = false; std::vector<int> slots;  // slotted: instances have no __dict__, only `slots` can be set
+    bool is_exc = false; int8_t exc_kind = -1; bool builtin = false; bool own_get = false;     // own_get: defines __getattribute__
+    bool slotted = false, own_slots = false, in_c = false;      // in_c: from a module that is written in C in CPython
+    std::vector<int> slots;  // slotted: instances have no __dict__, only `slots` can be set
     NF ctor = nullptr; V meta; V module;
     size_t nattr = 0;                              // attributes of the largest instance so far
     static std::vector<ClassObj*>& all() { static auto* v = new std::vector<ClassObj*>(); return *v; }   // for __subclasses__
@@ -295,7 +296,7 @@ struct IterObj : Obj { const char* tname = "iterator"; uint8_t role = 0; /* 1 ge
     virtual V hint() { return V(); } virtual V reduce() { return V(); } virtual void seek(const V&) {} };      // show: repr(), if it is not the usual one; __length_hint__, __reduce__ and __setstate__
 struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false; ModuleObj() : Obj(K_MODULE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(attrs); g(vars); } void gc_clear() override { attrs.drop(); V x = std::move(vars); vars = V(); } };
 struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) { gc_track(this); } void gc_visit(const Visitor& g) override { g(get); g(set); g(del); g(doc); g(name); } };
-struct WrapObj : Obj { V fn; WrapObj(Kind k, const V& f) : Obj(k), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(fn); } };
+struct WrapObj : Obj { V fn, dict; WrapObj(Kind k, const V& f) : Obj(k), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(fn); g(dict); } };       // dict: attributes of its own, once it has some
 struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); g(self); } };
 struct ViewObj : Obj { V d; int what; ViewObj(const V& x, int w) : Obj(K_VIEW), d(x), what(w) { gc_track(this); } void gc_visit(const Visitor& g) override { g(d); } };
 
@@ -634,7 +635,10 @@ V names_of(const V& d);                            // dir() without arguments
 V new_module(const char* name, std::vector<std::pair<const char*, V*>> vars);
 bool match_class(const V& subj, const V& cls);
 V match_args(const V& cls, int n);
-bool match_arg(const V& subj, const V& names, int i, V& out);
+bool match_arg(const V& subj, const V& cls, const V& names, int i, V& out);
+bool match_attr(const V& subj, const V& cls, const V& names, int npos, int id, V& out);
+void match_same_key(const V& key, std::initializer_list<V> before);
+V yield_iter(const V& v, bool coro);                 // what `yield from v` goes through; coro: in a function made with types.coroutine
 bool is_seq(const V& v); bool is_map(const V& v);
 bool map_get(const V& m, const V& k, V& out);
 V map_rest(const V& m, std::initializer_list<V> keys);

@@ -103,12 +103,6 @@ static void init_mem() {
 
 // ---------- codecs ----------
 [[noreturn]] static void bad_text(const V& cls, const std::string& enc, const V& obj, int64_t a, int64_t b, const std::string& why) { throw_exc(mkexc(cls, {str(enc), obj, V::Int(a), V::Int(b), str(why)})); }
-static std::string uni_err_str(const V& cls, const std::vector<V>& a) {
-    int64_t s = index_of(a[2]), e = index_of(a[3]); std::string h = "'" + to_str(a[0]) + "' codec can't "; bool one = e == s + 1; char t[16];
-    if (a[1].is(K_BYTES)) { std::snprintf(t, 16, "0x%02x", s >= 0 && s < len(a[1]) ? (unsigned char)a[1].as<BytesObj>()->s[s] : 0); h += one ? std::string("decode byte ") + t : "decode bytes"; }
-    else { if (one) { uint32_t c = cps(S(a[1]))[s]; std::snprintf(t, 16, c < 0x100 ? "\\x%02x" : c < 0x10000 ? "\\u%04x" : "\\U%08x", c); h += std::string("encode character '") + t + "'"; } else h += "encode characters"; }
-    return h + " in position " + std::to_string(s) + (one ? "" : "-" + std::to_string(e - 1)) + ": " + to_str(a[4]);
-}
 // Handlers of codecs.register_error. The answer: what to put in place of the characters from a to b, and where to go on.
 static std::unordered_map<std::string, V>& err_handlers() { static auto* m = new std::unordered_map<std::string, V>(); return *m; }
 static V handle_text(const V& f, bool dec, const std::string& enc, const V& obj, int64_t a, int64_t b, const std::string& why, int64_t n, int64_t& next) {

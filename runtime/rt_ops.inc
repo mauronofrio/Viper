@@ -127,7 +127,7 @@ static V builtin_op(Op op, const V& a, const V& b) {
         }
         V x = a, y = b; auto keys = [](const V& v) { return v.is(K_VIEW) && v.as<ViewObj>()->what != 1; };
         if (keys(a) && !b.is(K_SET) && !keys(b)) y = mkset(iter(b), false); else if (keys(b) && !a.is(K_SET) && !keys(a)) x = mkset(iter(a), false);     // the other side: anything iterable
-        if (keys(x)) x = mkset(x, false); if (keys(y)) y = mkset(y, false);
+        if (keys(x)) x = mkset(x, false); if (keys(y)) { y = mkset(y, false); if (x.is(K_SET) && x.as<SetObj>()->frozen) x = mkset(x, false); }
         if (x.is(K_SET) && y.is(K_SET)) return set_op(op, x, y);
     }
     return V();
@@ -153,7 +153,8 @@ static V try_binop(Op op, const V& a, const V& b) {
     if (!init) { for (int i = 0; i < 13; ++i) { ids[i] = intern(std::string("__") + OPN[i] + "__"); rids[i] = intern(std::string("__r") + OPN[i] + "__"); } init = true; }
     bool ia = has_class(a), ib = has_class(b); V r;
     if (ia || ib) {
-        bool rfirst = ia && ib && a.is(K_INST) && b.is(K_INST) && a.as<InstObj>()->c() != b.as<InstObj>()->c() && b.as<InstObj>()->c()->subof(a.as<InstObj>()->c()) && class_lookup(b, rids[op]) != nullptr;
+        bool rfirst = ia && ib && a.is(K_INST) && b.is(K_INST) && a.as<InstObj>()->c() != b.as<InstObj>()->c() && b.as<InstObj>()->c()->subof(a.as<InstObj>()->c());
+        if (rfirst) { const V *p = class_lookup(b, rids[op]), *q = class_lookup(a, rids[op]); rfirst = p && (!q || p == q ? !q : !is_same(*p, *q)); }      // only when the subclass has its own version
         if (rfirst && dunder2(b, rids[op], a, r)) return r;
         if (ia && dunder2(a, ids[op], b, r)) return r;
         if (!rfirst && ib && dunder2(b, rids[op], a, r)) return r;
@@ -220,7 +221,7 @@ static V builtin_cmp(Cmp op, const V& a, const V& b) {
     if (ka == kb) switch (ka) {
         case K_STR: { int c = S(a).compare(S(b)); return V::Bool(cmp_ok(op, c)); }
         case K_BYTES: return V::Bool(cmp_ok(op, a.as<BytesObj>()->s.compare(b.as<BytesObj>()->s)));
-        case K_LIST: { Nested n(" in comparison"); return seq_cmp(op, L(a), L(b)); }
+        case K_LIST: { Nested n(" in comparison"); return seq_cmp(op, L(a), L(b)); } case K_SLICE: { auto t = [](const V& v) { auto s = v.as<SliceObj>(); auto f = [](const V& x) { return x.set() ? x : V::Nil(); }; return std::vector<V>{f(s->a), f(s->b), f(s->s)}; }; return seq_cmp(op, t(a), t(b)); }
         case K_TUPLE: { Nested n(" in comparison"); return seq_cmp(op, T(a), T(b)); } case K_DEQUE: { Nested n(" in comparison"); return deque_cmp(op, a, b); }
         case K_DICT: if (op == EQ || op == NE) { Nested n(" in comparison"); auto x = a.as<DictObj>(), y = b.as<DictObj>(); bool e = x->live == y->live; if (e) for (size_t i = 0; i < x->es.size() && e; ++i) if (DictObj::E p = x->es[i]; p.k.set()) { int64_t j = y->find(p.k, p.h()); if (j < 0) { e = false; break; } V w = y->es[j].v; e = is_same(p.v, w) || eq(p.v, w); } return V::Bool(e == (op == EQ)); } break;
         case K_RANGE: if (op == EQ || op == NE) { auto x = a.as<RangeObj>(), y = b.as<RangeObj>(); bool e = x->n == y->n && (!x->n || (x->a == y->a && (x->n == 1 || x->s == y->s))); if (x->big() || y->big()) e = eq(r_len(x), r_len(y)) && (!x->n || (eq(r_start(x), r_start(y)) && (x->n == 1 || eq(r_step(x), r_step(y))))); return V::Bool(e == (op == EQ)); } break;
@@ -421,17 +422,7 @@ std::string repr(const V& v) {
         default: return "<" + tname(v) + " object at " + addr(v) + ">";
     }
 }
-static std::string exc_str(const V& v) {                                 // BaseException.__str__ and those of its subclasses
-    auto o = v.as<InstObj>(); auto& a = T(o->payload); if (a.empty()) return "";
-    if (o->c()->subof(E_SyntaxError.as<ClassObj>())) { static int ms = intern("msg"), fi = intern("filename"), li = intern("lineno"); V m = getattr(v, ms), f = getattr(v, fi), l = getattr(v, li); std::string r = to_str(m); if (f.is(K_STR)) { r += " (" + S(f).substr(S(f).find_last_of("/\\") + 1); if (is_int(l)) r += ", line " + to_str(l); r += ")"; } else if (is_int(l)) r += " (line " + to_str(l) + ")"; return r; }
-    if (a.size() == 4 && o->c()->subof(E_UnicodeTranslateError.as<ClassObj>())) {
-        std::string m = uni_err_str(o->cls, {str(""), a[0], a[1], a[2], a[3]}); return "can't translate" + m.substr(m.find("encode") + 6);
-    }
-    if (a.size() == 5 && o->c()->subof(E_UnicodeError.as<ClassObj>())) return uni_err_str(o->cls, a); if (a.size() == 1) return o->c()->subof(E_KeyError.as<ClassObj>()) ? repr(a[0]) : to_str(a[0]); if (a.size() >= 2 && a.size() <= 5 && o->c()->subof(E_OSError.as<ClassObj>())) {
-            static int fn = intern("filename"), f2 = intern("filename2"); V *f = o->attrs.get(fn), *g = o->attrs.get(f2); static int we = intern("winerror"); V* w = o->attrs.get(we); std::string s = (w ? "[WinError " + to_str(*w) : "[Errno " + to_str(a[0])) + "] " + to_str(a[1]);
-            if (f && !f->none()) { s += ": " + repr(*f); if (g && !g->none()) s += " -> " + repr(*g); } return s;
-        } return repr(o->payload);
-}
+static std::string exc_str(const V& v);
 std::string to_str(const V& v) {
     if (v.is(K_STR)) return S(v);
     if (v.is(K_INST)) {

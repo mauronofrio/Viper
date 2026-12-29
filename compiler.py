@@ -25,6 +25,8 @@ import templates
 ROOT = Path(__file__).resolve().parent
 PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builtins"}
+C_HALVES = {"_asyncio": "asyncio", "_contextvars": "contextvars", "_datetime": "datetime", "_decimal": "decimal", "_elementtree": "xml.etree.ElementTree", "_io": "io", "_pickle": "pickle", "_queue": "queue",
+            "_signal": "signal", "_statistics": "statistics", "_uuid": "uuid", "_warnings": "warnings", "_zoneinfo": "zoneinfo"}      # what a program that imports one of these gets
 OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
 EXTENSIONS = {"_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
@@ -520,8 +522,9 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
     "pickle": [("from _pickle import PickleBuffer", "from _picklebuffer import PickleBuffer"), ("    Pickler, Unpickler = _Pickler, _Unpickler\n    dump, dumps, load, loads = _dump, _dumps, _load, _loads\n", "    from _viper_pickle import Pickler, Unpickler, dump, dumps, load, loads\n"),
                ("        self.current_frame = io.BytesIO(self.file_read(frame_size))\n", "        frame = self.file_read(frame_size)\n        if len(frame) < frame_size:\n            raise UnpicklingError(\"pickle data was truncated\")\n        self.current_frame = io.BytesIO(frame)\n"),
                ("    def find_class(self, module, name):\n        # Subclasses", "    def _exactly(self, n):\n        d = self._unframer.read(n)\n        if len(d) < n:\n            raise UnpicklingError(\"pickle data was truncated\")\n        return d\n\n"
-                "    def _line(self):\n        d = self._unframer.readline()\n        if len(d) < 2 or d[-1] != 10:\n            raise UnpicklingError(\"pickle data was truncated\")\n        return d\n\n    def find_class(self, module, name):\n        # Subclasses"),
+                "    def _line(self, least=2):\n        d = self._unframer.readline()\n        if len(d) < least or d[-1] != 10:\n            raise UnpicklingError(\"pickle data was truncated\")\n        return d\n\n    def find_class(self, module, name):\n        # Subclasses"),
                ("        self.read = self._unframer.read\n", "        self.read = self._exactly\n"), ("        self.readline = self._unframer.readline\n", "        self.readline = self._line\n"),
+               ("        self.append(str(self.readline()[:-1], 'raw-unicode-escape'))", "        self.append(str(self._line(1)[:-1], 'raw-unicode-escape'))"),
                ("        read = self.read\n        dispatch = self.dispatch\n", "        read = self._unframer.read\n        dispatch = self.dispatch\n"),
                ("                    raise EOFError\n                assert isinstance(key, bytes_types)\n                dispatch[key[0]](self)\n",
                 "                    raise EOFError(\"Ran out of input\")\n                f = dispatch.get(key[0])\n                if f is None:\n                    raise UnpicklingError(f\"invalid load key, '{key.decode() if 32 <= key[0] < 127 else '\\\\x%02x' % key[0]}'.\")\n                f(self)\n"),
@@ -670,7 +673,7 @@ _fixup_main_from_name = _fixup_main_from_path
 
 """)],
     "multiprocessing.popen_spawn_win32": [("WINENV = not _path_eq(sys.executable, sys._base_executable)", "WINENV = False")],
-    "re._constants": [(re.compile(r"class PatternError\(Exception\):.*?(?=\n# Backward)", re.S), "from re import PatternError\n"),
+    "re._constants": [
                       ("    globals().update({item.name: item for item in items})\n", ""),
                       ("del OPCODES[-2:]", ", ".join(map(str, _sre_codes.OPCODES)) + ", MIN_REPEAT, MAX_REPEAT = OPCODES\ndel OPCODES[-2:]"),
                       ("\n# replacement operations", "\n" + "\n".join(f"{', '.join(map(str, getattr(_sre_codes, x)))} = {x}" for x in ("ATCODES", "CHCODES")) + "\n\n# replacement operations")],
@@ -841,6 +844,21 @@ class Renamer(ast.NodeTransformer):
     visit_FunctionDef = visit_Lambda = function
 
 
+class CHalves(ast.NodeTransformer):
+    """`import _io` gives the module that Viper has in its place."""
+
+    def visit_Import(self, n):
+        for a in n.names:
+            if a.name in C_HALVES:
+                a.name, a.asname = C_HALVES[a.name], a.asname or a.name
+        return n
+
+    def visit_ImportFrom(self, n):
+        if not n.level and n.module in C_HALVES:
+            n.module = C_HALVES[n.module]
+        return n
+
+
 class LibraryPrune(ast.NodeTransformer):
     """Prepare library modules: drop code for other platforms and `__main__` blocks."""
 
@@ -889,6 +907,10 @@ class SixMoves(ast.NodeTransformer):
         return out
 
 
+class NeedNames(Exception):
+    """The program has a \\N{...}: its regular expressions may need the names of the characters."""
+
+
 class NeedAnnotations(Exception):
     """The program reads annotations: start again, evaluating them."""
 
@@ -924,7 +946,7 @@ class Compiler:
         self.mentioned = {"keys", "write"}                       # the runtime itself calls these: dict(x), print(file=x)
         self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
         self.binary, self.dists, self.named, self.sites = {}, {}, set(), set()
-        self.failed, self.full_opt, self.eval_ann = {}, False, False
+        self.failed, self.full_opt, self.eval_ann, self.char_names = {}, False, False, False
         self.absent, self.lacking, self.evaluating = {}, set(), set()
         self.waiting_for_user, self.user_words = {}, set()      # as `waiting`, but for words of the user's program only
         self.preload, self.resources, self.optional, self.listings = [], {}, set(), {}
@@ -988,16 +1010,22 @@ class Compiler:
             for old, new in PATCHES.get(name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
                 src = src.replace(old, new) if isinstance(old, str) else old.sub(lambda m: new, src)
             src = REPLACED.get(name, src)
+            if name == "re._parser" and not self.char_names:
+                src = src.replace("import unicodedata", 'raise NotImplementedError("\\\\N{...} in a regular expression that the program makes while it runs is not supported by Viper")')
             if path.parent == PYLIB and "\n_host_constants_ = None" in src:
                 src = src.replace("_host_constants_ = None", host_constants(name), 1)
             mod = Module(name, path, src, is_pkg)
             mod.tree = AsyncToDef().visit(mod.tree)
             if TypeParams.needed(mod.tree):
                 mod.tree = TypeParams().module(mod.tree)
+            if (not self.is_stdlib(mod) or name == "_pyio") and any("import" in x and k in x for k in C_HALVES for x in src.splitlines()):
+                mod.tree = CHalves().visit(mod.tree)
             if not self.is_stdlib(mod):
                 self.asked |= {n.attr for n in ast.walk(mod.tree) if isinstance(n, ast.Attribute)} | {a.name for n in ast.walk(mod.tree) if isinstance(n, ast.ImportFrom) for a in n.names}
                 if not self.eval_ann and READS_ANNOTATIONS.search(src):
                     raise NeedAnnotations
+                if not self.char_names and "\\N{" in src:
+                    raise NeedNames
                 future = any(isinstance(s, ast.ImportFrom) and s.module == "__future__" and any(a.name == "annotations" for a in s.names)
                              for s in mod.tree.body)
                 mod.ann = 0 if not self.eval_ann else 1 if future else 2
@@ -1445,6 +1473,8 @@ class Compiler:
                     self.optional.add(name)
                 elif self.external_module(mod) and (not self.installed(name) or isinstance(n, ast.ImportFrom) and n.names[0].name == "*"):
                     pass          # ImportError when the module runs
+                elif name.split(".")[0] in OTHER_SYSTEM:
+                    pass          # as in Python: the import fails when the program gets there
                 elif self.external_module(mod) and name in ("_bz2", "_lzma", "greenlet._greenlet"):     # those who ask can do without
                     self.lacking.add(name)
                 elif self.external_module(mod):     # fails only if it is used
@@ -2024,7 +2054,9 @@ class Compiler:
         return f"agen_value({v})" if self.f.scope.kind_of_gen == 3 else v
 
     def x_YieldFrom(self, n):
-        return self.delegate(f"iter({self.expr(n.value)})")
+        node = getattr(self.scope, "node", None)
+        coro = any(ast.unparse(d).rpartition(".")[2] == "coroutine" for d in getattr(node, "decorator_list", ()))      # types.coroutine
+        return self.delegate(f"yield_iter({self.expr(n.value)}, {str(coro).lower()})")
 
     def x_Await(self, n):
         return self.awaited(self.expr(n.value))
@@ -2045,7 +2077,7 @@ class Compiler:
         with self.block("for (;;)"):
             self.emit(f"V {x}; bool {end} = false;")
             with self.block("try"):
-                self.emit(f"{x} = {self.awaited(f'async_next({it})')};")
+                self.emit(f"{x} = {self.delegate(f'async_next({it})')};")
             self.emit(f"catch (PyExc& e) {{ if (!exc_match(e.v, E_StopAsyncIteration)) throw; {end} = true; }}")
             self.emit(f"if ({end}) break;")
             body(x)
@@ -2791,13 +2823,13 @@ class Compiler:
         item = n.items[i]
         cm = self.tmp(self.expr(item.context_expr))
         if is_async:
-            en = self.awaited(f"async_enter({cm})")
+            en = self.delegate(f"async_enter({cm})")
         else:
             xm = self.tmp(f"exit_of({cm})", "Meth")
             en = self.tmp(f"callm({cm}, {self.nid('__enter__')})")
 
         def leave(t, v):
-            return self.awaited(f"async_exit({cm}, {t}, {v}, {'Nil_' if v == 'Nil_' else f'traceback_of({v})'})") if is_async else f"callmm({xm}, {cm}, {t}, {v}, {'Nil_' if v == 'Nil_' else f'traceback_of({v})'})"
+            return self.delegate(f"async_exit({cm}, {t}, {v}, {'Nil_' if v == 'Nil_' else f'traceback_of({v})'})") if is_async else f"callmm({xm}, {cm}, {t}, {v}, {'Nil_' if v == 'Nil_' else f'traceback_of({v})'})"
 
         def body():
             sure = set(self.f.sure)
@@ -2955,8 +2987,19 @@ class Compiler:
         elif isinstance(p, ast.MatchSequence):
             star = [i for i, q in enumerate(p.patterns) if isinstance(q, ast.MatchStar)]
             k = len(p.patterns)
-            self.test(ok, f"is_seq({v}) && len({v}) {'>=' if star else '=='} {k - len(star)}")
+            count = "" if star and k == 1 else f" && len({v}) {'>=' if star else '=='} {k - len(star)}"
+            self.test(ok, f"is_seq({v}){count}")
+            wild = [isinstance(q, ast.MatchStar if i in star else ast.MatchAs) and q.name is None and getattr(q, "pattern", None) is None for i, q in enumerate(p.patterns)]
+            if all(wild):
+                return
             with self.block(f"if ({ok})"):
+                if star and wild[star[0]]:          # nothing is unpacked: the others are asked for by index
+                    for i, q in enumerate(p.patterns):
+                        if not wild[i]:
+                            x = f"t{self.uid()}"
+                            self.emit(f"V {x}; if ({ok}) {x} = getitem({v}, V::Int({i if i < star[0] else f'len({v}) - {k - i}'}));")
+                            self.pattern(q, x, ok)
+                    return
                 u = self.tmp(f"unpack_star({v}, {star[0]}, {k - star[0] - 1})" if star else f"to_vec({v})", "auto")
                 for i, q in enumerate(p.patterns):
                     if isinstance(q, ast.MatchStar):
@@ -2965,13 +3008,16 @@ class Compiler:
                     else:
                         self.pattern(q, f"{u}[{i}]", ok)
         elif isinstance(p, ast.MatchMapping):
-            self.test(ok, f"is_map({v})")
+            self.test(ok, f"is_map({v})" + (f" && len({v}) >= {len(p.keys)}" if p.keys else ""))
             with self.block(f"if ({ok})"):
-                keys = [self.tmp(self.expr(k)) for k in p.keys]
-                for k, q in zip(keys, p.patterns):
-                    x = f"t{self.uid()}"
+                keys, found = [self.tmp(self.expr(k)) for k in p.keys], []
+                for i, k in enumerate(keys):
+                    found.append(x := f"t{self.uid()}")
                     self.emit(f"V {x};")
+                    if i and not all(isinstance(q, ast.Constant) for q in p.keys):
+                        self.emit(f"if ({ok}) match_same_key({k}, {{{', '.join(keys[:i])}}});")
                     self.test(ok, f"map_get({v}, {k}, {x})")
+                for x, q in zip(found, p.patterns):
                     self.pattern(q, x, ok)
                 if p.rest:
                     self.captured(p.rest, f"map_rest({v}, {{{', '.join(keys)}}})", ok)
@@ -2979,18 +3025,19 @@ class Compiler:
             with self.block(f"if ({ok})"):
                 c = self.tmp(self.expr(p.cls))
                 self.emit(f"{ok} = match_class({v}, {c});")
+                a, found = "Nil_", []
                 if p.patterns:
                     a = f"t{self.uid()}"
                     self.emit(f"V {a}; if ({ok}) {a} = match_args({c}, {len(p.patterns)});")
-                    for i, q in enumerate(p.patterns):
-                        x = f"t{self.uid()}"
-                        self.emit(f"V {x};")
-                        self.test(ok, f"match_arg({v}, {a}, {i}, {x})")
-                        self.pattern(q, x, ok)
-                for name, q in zip(p.kwd_attrs, p.kwd_patterns):
-                    x = f"t{self.uid()}"
+                for i in range(len(p.patterns)):
+                    found.append(x := f"t{self.uid()}")
                     self.emit(f"V {x};")
-                    self.test(ok, f"try_getattr({v}, {self.nid(name)}, {x})")
+                    self.test(ok, f"match_arg({v}, {c}, {a}, {i}, {x})")
+                for name in p.kwd_attrs:
+                    found.append(x := f"t{self.uid()}")
+                    self.emit(f"V {x};")
+                    self.test(ok, f"match_attr({v}, {c}, {a}, {len(p.patterns)}, {self.nid(name)}, {x})")
+                for x, q in zip(found, p.patterns + p.kwd_patterns):
                     self.pattern(q, x, ok)
         else:
             self.err(self.mod, p, f"{type(p).__name__} is not supported")
@@ -3110,12 +3157,12 @@ def translate(path, search=None, packages=None):
     try:
         c = Compiler(path, search, packages)
         try:
-            try:
-                return c.compile(), c.warnings
-            except NeedAnnotations:
-                c = Compiler(path, search, packages)
-                c.eval_ann = True
-                return c.compile(), c.warnings
+            while True:
+                try:
+                    return c.compile(), c.warnings
+                except (NeedAnnotations, NeedNames) as e:
+                    old_c, c = c, Compiler(path, search, packages)
+                    c.eval_ann, c.char_names = old_c.eval_ann or isinstance(e, NeedAnnotations), old_c.char_names or isinstance(e, NeedNames)
         except SyntaxError as e:
             raise CompileError(f"{e.filename}:{e.lineno}: {e.msg}") from e
     finally:
