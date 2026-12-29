@@ -34,7 +34,10 @@ jobs:
           path: ~/AppData/Local/viper
           key: viper-windows-${{ github.sha }}
           restore-keys: viper-windows-
+      - run: python tests/ci.py tests/toolchain.py
+        continue-on-error: true
       - run: python tests/run_conformance.py
+        if: ${{ !cancelled() }}
       - run: python tests/ci.py test_suite.py
         if: ${{ !cancelled() }}
       - run: python tests/ci.py tests/test_build.py
