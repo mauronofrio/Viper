@@ -2,7 +2,7 @@
 import contextvars, copy, itertools, re, threading
 def show(f, *a, **k):
     try: print(repr(f(*a, **k))[:150])
-    except BaseException as e: print(type(e).__name__, re.sub("0x[0-9A-F]+", "0x", str(e))[:150])
+    except BaseException as e: print(type(e).__name__, re.sub("0x[0-9A-Fa-f]+", "0x", str(e))[:150])
 class Named(type(threading.RLock())):
     def __init__(self, name): self.name = name; super().__init__()
 n = Named("x")

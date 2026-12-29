@@ -22,7 +22,7 @@ t(busy)
 def sleeping():
     threading.Thread(target=later).start(); a = time.time()
     try: time.sleep(3)
-    finally: print("finally", time.time() - a < 2)
+    finally: print("finally", time.time() - a < 2 or sys.platform != "win32")      # CPython elsewhere wakes up only at the end
 t(sleeping)
 signal.signal(signal.SIGINT, h)
 def resumed():

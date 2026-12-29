@@ -282,7 +282,41 @@ def unsetenv(key, /):
 def waitstatus_to_exitcode(status):
     if name == "nt":
         return status >> 8
+    if status & 255 == 127:
+        raise ValueError(f"process stopped by delivery of signal {status >> 8 & 255}")
     return -(status & 127) if status & 127 else status >> 8 & 255
+
+
+if sys.platform != "win32":
+    WNOHANG, WUNTRACED, WCONTINUED = 1, 2, 8
+
+    def waitpid(pid, options, /): return _os.waitpid(pid, options)
+    def wait(): return _os.waitpid(-1, 0)
+    def WIFEXITED(status): return status & 127 == 0
+    def WEXITSTATUS(status): return status >> 8 & 255
+    def WIFSIGNALED(status): return 0 < status & 127 < 127
+    def WTERMSIG(status): return status & 127
+    def WCOREDUMP(status, /): return status & 128 != 0
+    def WIFSTOPPED(status): return status & 255 == 127
+    def WSTOPSIG(status): return status >> 8 & 255
+    def WIFCONTINUED(status): return status == 0xFFFF
+    def getuid(): return _os.ids()[0]
+    def geteuid(): return _os.ids()[1]
+    def getgid(): return _os.ids()[2]
+    def getegid(): return _os.ids()[3]
+    def getpgrp(): return _os.ids()[4]
+    def getpgid(pid): return _os.getpgid(pid)
+    def getsid(pid, /): return _os.getsid(pid)
+    def setsid(): _os.setsid()
+    def setpgid(pid, pgrp, /): _os.setpgid(pid, pgrp)
+    def setpgrp(): _os.setpgid(0, 0)
+    def killpg(pgid, signal, /): _os.killpg(pgid, signal)
+
+    uname_result = _structseq.make("uname_result", "posix", "sysname nodename release version machine")
+    statvfs_result = _structseq.make("statvfs_result", "os", "f_bsize f_frsize f_blocks f_bfree f_bavail f_files f_ffree f_favail f_flag f_namemax", "f_fsid")
+
+    def uname(): return uname_result(_os.uname())
+    def statvfs(path): return statvfs_result(_os.statvfs(path if isinstance(path, int) else fspath(path)))
 
 
 def renames(old, new):

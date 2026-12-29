@@ -11,6 +11,13 @@
 #include <io.h>
 #include <sys/locking.h>
 #else
+#include <fcntl.h>
+#include <grp.h>
+#include <signal.h>
+#include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #define _read read
 #define _write write
@@ -53,6 +60,45 @@ static V create(const Args& a) {     // executable, command line, inherit, flags
     PROCESS_INFORMATION pi{}; int ok = CreateProcessW(has_app ? app.c_str() : nullptr, has_cmd ? &cmd[0] : nullptr, nullptr, nullptr, inherit, flags, a[4].none() ? nullptr : &env[0], has_dir ? dir.c_str() : nullptr, &si.StartupInfo, &pi);
     V r = ok ? tuple({vh(pi.hProcess), vh(pi.hThread), V::Int((int64_t)pi.dwProcessId), V::Int((int64_t)pi.dwThreadId)}) : failure(); if (si.lpAttributeList) DeleteProcThreadAttributeList(si.lpAttributeList); return r;
 }
+#else
+// The child between fork and exec, as CPython's child_exec. It must not allocate: another thread may have held the lock of malloc.
+struct Child {
+    std::vector<char*> argv, envp, files; std::vector<int> keep; const char* cwd = nullptr; int p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite, errpipe_read, errpipe_write; bool close_fds, signals, setsid; int64_t pgid, umask;
+    bool has_gid = false, has_uid = false, has_groups = false; gid_t gid = 0; uid_t uid = 0; std::vector<gid_t> groups; V before;
+    static bool inherit(int fd) { int f = fcntl(fd, F_GETFD); return f >= 0 && fcntl(fd, F_SETFD, f & ~FD_CLOEXEC) >= 0; }
+    static void close_range_(int from, int to) {        // to < 0: all
+#ifdef SYS_close_range
+        if (syscall(SYS_close_range, (unsigned)from, to < 0 ? ~0u : (unsigned)to, 0) == 0) return;
+#endif
+        long top = to < 0 ? sysconf(_SC_OPEN_MAX) : to + 1; if (top < 0 || top > 1 << 20) top = 1 << 20; for (long i = from; i < top; ++i) ::close((int)i);
+    }
+    const char* run() {                                 // returns only after a failure, with errno: what to tell the parent
+        for (int fd : keep) if (fd != errpipe_write && !inherit(fd)) return "noexec";
+        for (int fd : {p2cwrite, c2pread, errread, errpipe_read}) if (fd >= 0) ::close(fd);
+        if (c2pwrite == 0 && (c2pwrite = dup(c2pwrite)) < 0) return "noexec";
+        while (errwrite == 0 || errwrite == 1) if ((errwrite = dup(errwrite)) < 0) return "noexec";
+        int from[3] = {p2cread, c2pwrite, errwrite}; for (int i = 0; i < 3; ++i) if (from[i] == i) { if (!inherit(i)) return "noexec"; } else if (from[i] >= 0 && dup2(from[i], i) < 0) return "noexec";
+        if (cwd && chdir(cwd)) return "noexec:chdir";
+        if (umask >= 0) ::umask((mode_t)umask); if (signals) { signal(SIGPIPE, SIG_DFL); signal(SIGXFSZ, SIG_DFL); }
+        if (setsid) ::setsid(); if (pgid >= 0 && setpgid(0, (pid_t)pgid)) return "noexec";
+        if (has_groups && setgroups(groups.size(), groups.data())) return "noexec"; if (has_gid && setregid(gid, gid)) return "noexec"; if (has_uid && setreuid(uid, uid)) return "noexec";
+        if (!before.none()) { try { callv(before); } catch (PyExc&) { errno = 0; return "Exception occurred in preexec_fn."; } }
+        if (close_fds) { int at = 3; for (int fd : keep) if (fd >= at) { if (fd > at) close_range_(at, fd - 1); at = fd + 1; } close_range_(at, -1); }
+        int why = 0; for (char* f : files) if (f) { execve(f, argv.data(), envp.data()); if (errno != ENOENT && errno != ENOTDIR && !why) why = errno; } if (why) errno = why; return "";
+    }
+};
+static V fork_exec(const Args& a) {
+    std::vector<std::string> room[3]; std::string cwd; Child c; std::vector<char*>* to[3] = {&c.argv, &c.files, &c.envp}; int from[3] = {0, 1, 5};
+    for (int i = 0; i < 3; ++i) { for (auto& x : to_vec(a[from[i]])) room[i].push_back(data(x)); for (auto& x : room[i]) to[i]->push_back(&x[0]); to[i]->push_back(nullptr); }
+    c.close_fds = truth(a[2]); for (auto& x : to_vec(a[3])) c.keep.push_back((int)integer(x)); std::sort(c.keep.begin(), c.keep.end()); if (!a[4].none()) { cwd = data(a[4]); c.cwd = cwd.c_str(); }
+    auto f = to_vec(a[6]); int* fds[8] = {&c.p2cread, &c.p2cwrite, &c.c2pread, &c.c2pwrite, &c.errread, &c.errwrite, &c.errpipe_read, &c.errpipe_write}; for (int i = 0; i < 8; ++i) *fds[i] = (int)integer(f[i]);
+    c.signals = truth(a[7]); c.setsid = truth(a[8]); c.pgid = integer(a[9]); if (!a[10].none()) { c.has_gid = true; c.gid = (gid_t)integer(a[10]); }
+    if (!a[11].none()) { c.has_groups = true; for (auto& x : to_vec(a[11])) c.groups.push_back((gid_t)integer(x)); } if (!a[12].none()) { c.has_uid = true; c.uid = (uid_t)integer(a[12]); } c.umask = integer(a[13]); c.before = a[14];
+    pid_t pid = ::fork(); if (pid < 0) os_error(errno); if (pid) return V::Int((int64_t)pid);
+    const char* what = c.run(); int e = errno, fd = c.errpipe_write; char b[96]; int n = 0; auto put = [&](const char* s) { while (*s && n < (int)sizeof b) b[n++] = *s++; };
+    if (e) { put("OSError:"); char h[9]; int k = 8; h[8] = 0; for (unsigned x = (unsigned)e; x; x >>= 4) h[--k] = "0123456789abcdef"[x & 15]; put(h + k); put(":"); } else put("SubprocessError:0:");
+    put(what); ssize_t r = ::write(fd, b, (size_t)n); (void)r; ::_exit(255);
+}
 #endif
 V mod_proc() {
     V m = new_module("_proc", {});
@@ -81,6 +127,8 @@ V mod_proc() {
     def(m, "kbhit", FN { return V::Bool(_kbhit()); });
     def(m, "getch", FN { std::fflush(stdout); bool e = truth(a[0]); int c; { Unlocked u; c = e ? _getwche() : _getwch(); } return V::Int(c); });
     def(m, "putch", FN { std::wstring w = wide(a[0]); for (wchar_t c : w) _putwch(c); return V::Nil(); });
+#else
+    def(m, "fork_exec", fork_exec);
 #endif
     return m;
 }

@@ -617,7 +617,11 @@ def _frozen_get_del_attr(cls, fields, func_builder):
                  (re.compile(r"            import tracemalloc\n.*?(?=        if tb is not None)", re.S), "            suggest_tracemalloc, tb = True, None\n        except Exception:\n            pass\n\n")],
     # The version comes from sys.getwindowsversion, not from running `ver`.
     "platform": [("supported_platforms=('win32', 'win16', 'dos')", "supported_platforms=()")],
-    # Windows: _winapi and msvcrt come from pylib; communicate() reads the pipes with native threads. Elsewhere only the import works.
+    # Of Python's Makefile on Linux: there is no Python installation around a compiled program.
+    "sysconfig": [(re.compile(r"(?<=def _init_posix\(vars\):\n).*?(?=\ndef )", re.S), """    vars.update(TZPATH="/usr/share/zoneinfo:/usr/lib/zoneinfo:/usr/share/lib/zoneinfo:/etc/zoneinfo", EXT_SUFFIX=".so", SOABI="", Py_GIL_DISABLED=0)
+
+""")],
+    # _winapi, msvcrt and _posixsubprocess come from pylib; on Windows communicate() reads the pipes with native threads.
     "subprocess": [("                args = list2cmdline(args)\n", "                args = list2cmdline(os._once(executable or (args := list(args))[0], args) if args else args)\n"),
                    ("            else:\n                args = list(args)\n\n            if shell:", "            else:\n                args = list(args)\n                args = os._once(executable or args[0], args) if args else args\n\n            if shell:"),
                    ("""try:
@@ -627,7 +631,7 @@ except ModuleNotFoundError:
 else:
     _mswindows = True""", """_mswindows = sys.platform == "win32"
 if sys.platform == "win32":
-    import msvcrt"""), ("if _mswindows:\n    import _winapi", 'if sys.platform == "win32":\n    import _winapi, _viper_pipe'),
+    import msvcrt"""), ("if _mswindows:\n    import _winapi", 'import _viper_pipe\nif sys.platform == "win32":\n    import _winapi'),
                    ("io.open(p2cwrite, 'wb', bufsize)", "_viper_pipe.open_pipe(p2cwrite, 'w', bufsize)"),
                    ("io.open(c2pread, 'rb', bufsize)", "_viper_pipe.open_pipe(c2pread, 'r', bufsize)"),
                    ("io.open(errread, 'rb', bufsize)", "_viper_pipe.open_pipe(errread, 'r', bufsize)"),

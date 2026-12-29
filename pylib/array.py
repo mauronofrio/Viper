@@ -4,6 +4,7 @@ from _struct import calcsize as _calcsize, pack as _pack, unpack as _unpack
 
 typecodes = "bBuwhHiIlLqQfd"
 _SIZE = {c: _calcsize("@" + c) if c not in "uw" else 4 if c == "w" else 2 if _sys.platform == "win32" else 4 for c in typecodes}
+_LONG = 8 * _SIZE["l"]
 _NAME = {"b": "signed char", "B": "unsigned byte integer", "h": "signed short integer", "H": "unsigned short",
          "i": "signed integer", "l": "signed integer"}
 
@@ -44,12 +45,12 @@ def _checker(c):
                 v = _int(v)
             if lo <= v <= hi:
                 return v
-            if c in "qQ" or c in "IL" and v >= 1 << 32 or c in "il" and not -1 << 31 <= v < 1 << 31:
+            if c in "qQ" or c in "IL" and v >= 1 << _LONG or c in "il" and not -1 << _LONG - 1 <= v < 1 << _LONG - 1:
                 if v < 0 and c.isupper():
                     raise OverflowError("can't convert negative int to unsigned")
                 raise OverflowError("int too big to convert" if c in "qQ" else "Python int too large to convert to C " + ("unsigned long" if c.isupper() else "long"))
             if c in "IL":
-                raise OverflowError("can't convert negative value to unsigned int")
+                raise OverflowError("can't convert negative value to unsigned int" if v < 0 else "unsigned int is greater than maximum")
             low = {"b": "signed char", "h": "signed short integer"}.get(c, _NAME[c])
             high = {"b": "signed char", "h": "signed short integer"}.get(c, _NAME[c])
             raise OverflowError(f"{low} is less than minimum" if v < lo else f"{high} is greater than maximum")

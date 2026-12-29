@@ -464,7 +464,7 @@ std::string format(const V& v0, const std::string& spec) {
             if (prec >= 0) raise(E_ValueError, "Precision not allowed in integer format specifier"); if (coerce) raise(E_ValueError, "Negative zero coercion (z) not allowed in integer format specifier");
             if (ty == 'c') {
                 if (signs) raise(E_ValueError, "Sign not allowed with integer format specifier 'c'"); if (alt) raise(E_ValueError, "Alternate form (#) not allowed with integer format specifier 'c'");
-                if (v.is(K_BIG) || small(v) != (int32_t)small(v)) raise(E_OverflowError, "Python int too large to convert to C long"); if (small(v) < 0 || small(v) > 0x10FFFF) raise(E_OverflowError, "%c arg not in range(0x110000)");
+                if (v.is(K_BIG) || small(v) != (long)small(v)) raise(E_OverflowError, "Python int too large to convert to C long"); if (small(v) < 0 || small(v) > 0x10FFFF) raise(E_OverflowError, "%c arg not in range(0x110000)");
             }
             if (v.t == BOOL && !ty) body = std::to_string((int)v.b);
             else if (ty == 'c') put_u8(body, (uint32_t)index_of(v));

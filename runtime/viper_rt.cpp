@@ -4,6 +4,7 @@
 #include <csignal>
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <charconv>
 #include <chrono>
 #include <clocale>
@@ -41,6 +42,8 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;

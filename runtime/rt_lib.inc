@@ -1025,6 +1025,14 @@ static V mod_os() {
     mfn(m, "getppid", FN { return V::Int((int64_t)::getppid()); }); mfn(m, "getlogin", FN { const char* n = ::getlogin(); if (!n) fd_err(); return str(n); });
     mfn(m, "kill", FN { if (::kill((pid_t)index_of(a[0]), (int)index_of(a[1]))) fd_err(); return V::Nil(); });
     mfn(m, "get_inheritable", FN { int f = fcntl((int)index_of(a[0]), F_GETFD); if (f < 0) fd_err(); return V::Bool(!(f & FD_CLOEXEC)); });
+    mfn(m, "waitpid", FN { pid_t p = (pid_t)index_of(a[0]), r; int o = (int)index_of(a[1]), st = 0; for (;;) { { Unlocked u; r = ::waitpid(p, &st, o); } if (r >= 0) break; if (errno != EINTR) fd_err(); run_signals(); } return tuple({V::Int((int64_t)r), V::Int(st)}); });
+    mfn(m, "ids", FN { return tuple({V::Int((int64_t)::getuid()), V::Int((int64_t)::geteuid()), V::Int((int64_t)::getgid()), V::Int((int64_t)::getegid()), V::Int((int64_t)::getpgrp())}); });
+    mfn(m, "getpgid", FN { pid_t r = ::getpgid((pid_t)index_of(a[0])); if (r < 0) fd_err(); return V::Int((int64_t)r); }); mfn(m, "getsid", FN { pid_t r = ::getsid((pid_t)index_of(a[0])); if (r < 0) fd_err(); return V::Int((int64_t)r); });
+    mfn(m, "setsid", FN { if (::setsid() < 0) fd_err(); return V::Nil(); }); mfn(m, "setpgid", FN { if (::setpgid((pid_t)index_of(a[0]), (pid_t)index_of(a[1]))) fd_err(); return V::Nil(); });
+    mfn(m, "killpg", FN { if (::killpg((pid_t)index_of(a[0]), (int)index_of(a[1]))) fd_err(); return V::Nil(); });
+    mfn(m, "uname", FN { struct utsname u; if (::uname(&u)) fd_err(); return tuple({str(u.sysname), str(u.nodename), str(u.release), str(u.version), str(u.machine)}); });
+    mfn(m, "statvfs", FN { struct statvfs s; int r; std::string p; if (is_int(a[0])) r = ::fstatvfs((int)index_of(a[0]), &s); else { p = to_str(a[0]); r = ::statvfs(no_nul(p).c_str(), &s); } if (r) { if (is_int(a[0])) fd_err(); fs_err(std::error_code(errno, std::generic_category()), p); }
+        std::vector<V> v; for (uint64_t x : {(uint64_t)s.f_bsize, (uint64_t)s.f_frsize, (uint64_t)s.f_blocks, (uint64_t)s.f_bfree, (uint64_t)s.f_bavail, (uint64_t)s.f_files, (uint64_t)s.f_ffree, (uint64_t)s.f_favail, (uint64_t)s.f_flag, (uint64_t)s.f_namemax}) v.push_back(V::Int((int64_t)x)); return tuple(std::move(v)); });
     mfn(m, "set_inheritable", FN { if (fcntl((int)index_of(a[0]), F_SETFD, truth(a[1]) ? 0 : FD_CLOEXEC) < 0) fd_err(); return V::Nil(); });
 #endif
     // File descriptors
@@ -1046,7 +1054,7 @@ static V mod_os() {
     mfn(m, "fd_truncate", FN { int e = _chsize_s((int)index_of(a[0]), index_of(a[1])); if (e) { errno = e; fd_err(); } return V::Nil(); });
     mfn(m, "fd_sync", FN { if (_commit((int)index_of(a[0]))) fd_err(); return V::Nil(); });
 #else
-    mfn(m, "fd_pipe", FN { int f[2]; if (::pipe(f)) fd_err(); fcntl(f[0], F_SETFD, FD_CLOEXEC); fcntl(f[1], F_SETFD, FD_CLOEXEC); return tuple({V::Int(f[0]), V::Int(f[1])}); });
+    mfn(m, "fd_pipe", FN { int f[2]; if (::pipe2(f, O_CLOEXEC)) fd_err(); return tuple({V::Int(f[0]), V::Int(f[1])}); });
     mfn(m, "fd_seek", FN { int64_t r = ::lseek((int)index_of(a[0]), index_of(a[1]), (int)index_of(a[2])); if (r < 0) fd_err(); return V::Int(r); });
     mfn(m, "fd_truncate", FN { if (::ftruncate((int)index_of(a[0]), index_of(a[1]))) fd_err(); return V::Nil(); });
     mfn(m, "fd_sync", FN { if (::fsync((int)index_of(a[0]))) fd_err(); return V::Nil(); });
