@@ -66,7 +66,7 @@ static int64_t collect(bool all = true) {
         gc_freed += n;
     }
     forget_plain_tuples(gc_old); if (depth) gc_mid = gc_old; gc_old = gc_n; gc_next = gc_n + 20000; if (depth == 2) gc_grown = gc_mid + std::max<uint32_t>(20000, gc_mid / 2); gc_arm();
-    if (refs.capacity() > (size_t)gc_n * 4 + 100000) { std::vector<int64_t>().swap(refs); std::vector<uint8_t>().swap(seen); std::vector<uint32_t>().swap(todo); }
+    if (refs.capacity() > 50000) { std::vector<int64_t>().swap(refs); std::vector<uint8_t>().swap(seen); std::vector<uint32_t>().swap(todo); }
     return n;
 }
 }

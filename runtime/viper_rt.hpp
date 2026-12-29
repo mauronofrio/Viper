@@ -1,5 +1,6 @@
 // Viper runtime: Python object model for generated C++20 code.
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <coroutine>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -50,7 +52,7 @@ inline void gc_untrack(Obj* o) {                  // the last object of its part
 void Obj::gc_untrack(Obj* o) { vp::gc_untrack(o); }
 
 struct V {
-    Tag t;
+    Tag t; uint32_t aux;                           // aux: free for whoever owns the place (Attr, DictObj::E): copying and moving values never touch it
     union { bool b; int64_t i; double f; Obj* o; };
     // Inlined also where the code is compiled for size, as that of the libraries is.
     __attribute__((always_inline)) V() : t(UNDEF), i(0) {}
@@ -97,15 +99,17 @@ typedef V (*NF)(const Args&);
 
 // ---------- objects ----------
 struct StrObj : Obj {
-    std::string s; int64_t len; int64_t h = 0; bool hashed = false; int id = -1;       // id: intern(s), once asked
+    bool hashed = false; std::string s; int64_t len; int64_t h = 0;
     explicit StrObj(std::string x);
-    ~StrObj() override { delete marks; }
+    ~StrObj() override { if (!ascii()) delete marks; }
+    int id() const;                                // intern(s)
+    void know_id(int i) { if (ascii()) known = i + 1; }
     bool ascii() const { return len == (int64_t)s.size(); }
     size_t off(int64_t i) const;                   // character index -> byte offset
     int64_t chr_at(size_t p) const;                // byte offset -> character index
     void append(const StrObj& o);                  // only while nobody else holds this string
 private:
-    mutable std::vector<size_t>* marks = nullptr;  // byte offset of every 64th character, built on first use
+    union { mutable int64_t known = 0; mutable std::vector<size_t>* marks; };      // ASCII: id() + 1 once asked; otherwise the byte offset of every 64th character, built on first use
     const std::vector<size_t>& index() const;
 };
 struct BigObj : Obj {
@@ -114,26 +118,60 @@ struct BigObj : Obj {
 };
 struct BytesObj : Obj { std::string s; bool mut; BytesObj(std::string x, bool m = false) : Obj(K_BYTES), s(std::move(x)), mut(m) {} };
 struct ListObj : Obj { std::vector<V> v; ListObj() : Obj(K_LIST) { gc_track(this); } void gc_visit(const Visitor& g) override { g(v); } void gc_clear() override { std::vector<V> old; old.swap(v); } };
-struct TupleObj : Obj { std::vector<V> v; TupleObj() : Obj(K_TUPLE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(v); } };
+struct Items {                                     // the values of a tuple, that come right after this
+    size_t n; explicit Items(size_t n) : n(n) {} Items(const Items&) = delete; Items& operator=(const Items&) = delete;
+    V* data() const { return reinterpret_cast<V*>(const_cast<Items*>(this) + 1); }
+    size_t size() const { return n; } bool empty() const { return !n; }
+    V* begin() const { return data(); } V* end() const { return data() + n; }
+    V& operator[](size_t i) const { return data()[i]; } V& front() const { return *data(); } V& back() const { return data()[n - 1]; }
+    operator std::vector<V>() const { return {begin(), end()}; }
+};
+struct TupleObj : Obj {
+    Items v;
+    static TupleObj* make(size_t n) { return new (operator new(sizeof(TupleObj) + n * sizeof(V))) TupleObj(n); }       // n values, all UNDEF
+    void gc_visit(const Visitor& g) override { for (auto& x : v) g(x); }
+    ~TupleObj() override { for (auto& x : v) x.~V(); }
+private:
+    explicit TupleObj(size_t n) : Obj(K_TUPLE), v(n) { for (auto& x : v) new (&x) V; gc_track(this); }
+};
 struct DictObj : Obj {
-    struct E { V k, v; int64_t h; };
-    std::vector<E> es; std::vector<int32_t> idx; int64_t live = 0, fill = 0; size_t head = 0;   // fill: slots of idx in use, dead ones (-2) included; head: entries at the beginning that are gone, and that no slot of idx names
+    struct E {                                     // the hash is in the free space of the two values
+        V k, v;
+        E() { hash(0); } E(const V& k, const V& v, int64_t h) : k(k), v(v) { hash(h); }
+        E(const E& e) : k(e.k), v(e.v) { hash(e); } E(E&& e) noexcept : k(std::move(e.k)), v(std::move(e.v)) { hash(e); }
+        E& operator=(const E& e) { k = e.k; v = e.v; hash(e); return *this; } E& operator=(E&& e) noexcept { k = std::move(e.k); v = std::move(e.v); uint32_t a = e.k.aux, b = e.v.aux; e.k.aux = k.aux; e.v.aux = v.aux; k.aux = a; v.aux = b; return *this; }
+        int64_t h() const { return (int64_t)((uint64_t)k.aux << 32 | v.aux); }
+        bool has(int64_t h) const { return v.aux == (uint32_t)h && k.aux == (uint32_t)((uint64_t)h >> 32); }
+    private:
+        void hash(int64_t h) { k.aux = (uint32_t)((uint64_t)h >> 32); v.aux = (uint32_t)h; } void hash(const E& e) { k.aux = e.k.aux; v.aux = e.v.aux; }
+    };
+    struct Index {                                 // hash table of places in `es`: -1 free, -2 dead
+        int32_t* p = nullptr; uint32_t n = 0;
+        Index() {} Index(const Index& x) { *this = x; } ~Index() { std::free(p); }
+        Index& operator=(const Index& x) { if (&x != this) { clear(); if (x.n) { make(x.n); std::copy(x.p, x.p + n, p); } } return *this; }
+        void make(size_t size); void clear() { std::free(p); p = nullptr; n = 0; }
+        bool empty() const { return !n; } size_t size() const { return n; } int32_t& operator[](size_t i) const { return p[i]; }
+    };
+    static constexpr size_t FEW = 8;               // up to here there is no index: looking at every entry is as fast
+    std::vector<E> es; Index idx; int32_t live = 0, fill = 0; uint32_t head = 0;   // fill: slots of idx in use, dead ones included (without idx: entries added since rebuild()); head: entries at the beginning that are gone, and that no slot of idx names
     DictObj() : Obj(K_DICT) { gc_track(this); }
     void gc_visit(const Visitor& g) override { for (auto& e : es) { g(e.k); g(e.v); } }
-    void gc_clear() override { clear(); fill = 0; }
+    void gc_clear() override { clear(); }
     int64_t find(const V& k, int64_t h) const;     // entry index or -1
     V* get(const V& k) const;
     void put(const V& k, const V& v);
     bool erase(const V& k, V* old = nullptr);
+    bool full() const;                             // no room for one more entry
     void rebuild(size_t gap = 0);                  // gap: free entries to leave at the beginning
     void to_front(int64_t j);                      // moves an entry to one end
     void to_back(int64_t j);
-    void unname(size_t j);                         // frees the slot of idx that leads to entry j
-    void clear() { std::vector<E> old; old.swap(es); idx.clear(); live = 0; head = 0; }
+    void name(size_t j);                           // gives entry j a slot of idx
+    void unname(size_t j);                         // frees that slot
+    void clear() { std::vector<E> old; old.swap(es); idx.clear(); live = 0; head = 0; fill = 0; }
 };
 struct SetObj : Obj {                              // same probing as CPython: same order for ints
     struct E { V k; int64_t h = 0; };
-    std::vector<E> tab; int64_t used = 0, fill = 0, finger = 0; bool frozen = false;
+    bool frozen = false; std::vector<E> tab; int64_t used = 0, fill = 0, finger = 0;
     SetObj() : Obj(K_SET), tab(8) { gc_track(this); }
     void gc_visit(const Visitor& g) override { for (auto& e : tab) g(e.k); }
     void gc_clear() override { clear(); }
@@ -164,26 +202,37 @@ struct Cell {
     V& operator*() const { return p->v; }
     void drop() { if (--p->rc == 0) delete p; }
 };
-struct AttrMap {                                   // small, insertion ordered
-    std::vector<std::pair<int, V>> v;              // new entries only through add()
-    uint64_t seen = 0;                             // one bit for every id that was ever in v: most questions are about names that are not there
-    V d;                                           // set once __dict__ is taken: then the dict holds the attributes
-    V* get(int id) { if (__builtin_expect(d.set(), 0)) return live_get(id); if (!(seen >> (id & 63) & 1)) return nullptr; for (auto& e : v) if (e.first == id) return &e.second; return nullptr; }
-    void add(int id, const V& x) { v.emplace_back(id, x); seen |= uint64_t(1) << (id & 63); }      // id is not there
-    void put(int id, const V& x) { if (__builtin_expect(d.set(), 0)) live_put(id, x); else if (V* p = get(id)) *p = x; else add(id, x); }
-    V* live_get(int id); void live_put(int id, const V& x); bool live_erase(int id);
-    const V& live();                               // the object's __dict__
-    void drop() { std::vector<std::pair<int, V>> old; old.swap(v); V x = std::move(d); d = V(); }
-    bool erase(int id) {
-        if (d.set()) return live_erase(id);
-        for (size_t i = 0; i < v.size(); ++i)
-            if (v[i].first == id) { V keep = v[i].second; v.erase(v.begin() + i); return true; }
-        return false;
+struct Attr { V v; int id() const { return (int)v.aux; } };      // the id of the name is in the free space of the value
+// Attributes, in the order they were made. Most objects have few: a single block with only the room they need.
+struct AttrMap {
+    struct Block { uint32_t n, cap; uint64_t seen; Attr* at() { return reinterpret_cast<Attr*>(this + 1); } };      // seen: one bit for every id that was ever here: most questions are about names that are not there
+    Block* p = nullptr;                            // cap 0: __dict__ was taken; the only value is that dict, which holds the attributes, and n is 0
+    AttrMap() {}
+    AttrMap(const AttrMap& m) { copy(m); }
+    AttrMap& operator=(const AttrMap& m) { if (&m != this) { drop(); copy(m); } return *this; }
+    ~AttrMap() { if (p) drop(); }
+    size_t size() const { return p ? p->n : 0; }
+    Attr* begin() const { return p ? p->at() : nullptr; }
+    Attr* end() const { return p ? p->at() + p->n : nullptr; }
+    bool has_dict() const { return p && !p->cap; }
+    const V& d() const { return p->at()->v; }      // only if has_dict()
+    V* get(int id) const { if (!p || !(p->seen >> (id & 63) & 1)) return nullptr; for (Attr *e = p->at(), *z = e + p->n; e != z; ++e) if (e->id() == id) return &e->v; return __builtin_expect(!p->cap, 0) ? live_get(id) : nullptr; }
+    void add(int id, V x) {                        // id is not there
+        if (!p || p->n == p->cap) reserve(p ? p->n * 2 : 1);
+        Attr* e = new (p->at() + p->n) Attr{std::move(x)}; e->v.aux = (uint32_t)id; ++p->n; p->seen |= uint64_t(1) << (id & 63);
     }
+    void put(int id, const V& x) { if (__builtin_expect(has_dict(), 0)) live_put(id, x); else if (V* q = get(id)) *q = x; else add(id, x); }
+    void reserve(size_t cap);                      // not after has_dict()
+    void set_dict(const V& x);                     // from now on x holds the attributes
+    const V& live();                               // the object's __dict__
+    void drop();
+    bool erase(int id);
+private:
+    V* live_get(int id) const; void live_put(int id, const V& x); void copy(const AttrMap& m);
 };
 void Visitor::operator()(const V& v) const { if (v.t == OBJ) obj(v.o); }
 void Visitor::operator()(const std::vector<V>& v) const { for (auto& x : v) if (x.t == OBJ) obj(x.o); }
-void Visitor::operator()(const AttrMap& m) const { for (auto& x : m.v) if (x.second.t == OBJ) obj(x.second.o); (*this)(m.d); }
+void Visitor::operator()(const AttrMap& m) const { if (m.p) for (Attr *x = m.p->at(), *z = x + m.p->n + !m.p->cap; x != z; ++x) if (x->v.t == OBJ) obj(x->v.o); }
 void Visitor::operator()(const Cell& c) const { cell(c.p); }
 struct FuncInfo {
     const char* name; const int* names;            // positional params, then keyword-only
@@ -229,7 +278,7 @@ struct ClassObj : Obj {
 };
 struct TbEntry { int line, fn; };                  // one call in a traceback; fn: see add_functions
 struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); g(attrs); g(payload); } inline void gc_clear() override; virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
-void InstObj::gc_clear() { attrs.drop(); if (cls.set() && c()->is_exc) { V old = std::move(payload); payload = V(new TupleObj); } }
+void InstObj::gc_clear() { attrs.drop(); if (cls.set() && c()->is_exc) { V old = std::move(payload); payload = V(TupleObj::make(0)); } }
 struct IterObj : Obj { const char* tname = "iterator"; uint8_t role = 0; /* 1 generator, 2 coroutine_wrapper, 3 coroutine */ IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; virtual std::string show() { return {}; } };      // show: repr(), if it is not the usual one
 struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false; ModuleObj() : Obj(K_MODULE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(attrs); g(vars); } void gc_clear() override { attrs.drop(); V x = std::move(vars); vars = V(); } };
 struct PropObj : Obj { V get, set, del, doc, name; PropObj() : Obj(K_PROP) { gc_track(this); } void gc_visit(const Visitor& g) override { g(get); g(set); g(del); g(doc); g(name); } };
@@ -335,7 +384,7 @@ V str(std::string s);
 V bytes(std::string s);
 V bigint(const char* dec);
 V list(std::vector<V> v);
-V tuple(std::vector<V> v);
+V tuple(std::vector<V> v); V tuple(std::initializer_list<V> v);
 V dict();
 V set_(bool frozen = false);
 V set_const(std::vector<V> v);                     // literal made only of constants
@@ -453,8 +502,8 @@ V getattr_miss(const V& o, int id, Site& s);
 void setattr_miss(const V& o, int id, const V& v, Site& s);
 inline V* site_hit(const V& o, int id, const Site& s) {
     if (!o.is(K_INST)) return nullptr;
-    auto i = o.as<InstObj>(); if (i->cls.o != s.cls || s.ver != class_ver || s.slot >= i->attrs.v.size()) return nullptr;
-    auto& e = i->attrs.v[s.slot]; return e.first == id ? &e.second : nullptr;
+    auto i = o.as<InstObj>(); if (i->cls.o != s.cls || s.ver != class_ver || !i->attrs.p || s.slot >= i->attrs.p->n) return nullptr;
+    auto& e = i->attrs.p->at()[s.slot]; return e.id() == id ? &e.v : nullptr;
 }
 inline V getattr(const V& o, int id, Site& s) { if (V* p = site_hit(o, id, s)) return *p; return getattr_miss(o, id, s); }
 inline void setattr(const V& o, int id, const V& v, Site& s) { if (V* p = site_hit(o, id, s)) { V old = v; std::swap(*p, old); return; } setattr_miss(o, id, v, s); }
@@ -492,6 +541,10 @@ struct ForIter {
     }
 };
 std::vector<V> unpack(const V& v, int n);
+template <int N> struct Unpack {                   // the N values of x, for `a, b = x`
+    V v[N ? N : 1]; const V& operator[](int i) const { return v[i]; }
+    explicit Unpack(const V& x) { if (x.is(K_TUPLE) && x.as<TupleObj>()->v.size() == N) { auto p = x.as<TupleObj>()->v.data(); for (int i = 0; i < N; ++i) v[i] = p[i]; return; } auto r = unpack(x, N); for (int i = 0; i < N; ++i) v[i] = std::move(r[i]); }
+};
 std::vector<V> unpack_star(const V& v, int before, int after);
 
 // ---------- calling ----------

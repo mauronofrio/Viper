@@ -11,12 +11,12 @@ const std::string& name_str(int id) { return names()[id]; }
 V name_val(int id) {
     static std::vector<V>* c = new std::vector<V>();
     if ((int)c->size() <= id) c->resize(id + 64);
-    if (!(*c)[id].set()) { V s = str(names()[id]); s.as<StrObj>()->id = id; (*c)[id] = s; }
+    if (!(*c)[id].set()) { V s = str(names()[id]); s.as<StrObj>()->know_id(id); (*c)[id] = s; }
     return (*c)[id];
 }
 static int id_of(const V& s) {
     if (!s.is(K_STR)) raise(E_TypeError, "attribute name must be string, not '" + tname(s) + "'");
-    auto o = s.as<StrObj>(); if (o->id < 0) o->id = intern(o->s); return o->id;
+    return s.as<StrObj>()->id();
 }
 int name_id(const V& s) { return id_of(s.is(K_INST) ? uw(s) : s); }
 
@@ -28,12 +28,14 @@ static int64_t u8len(const std::string& s) {
     return r;
 }
 StrObj::StrObj(std::string x) : Obj(K_STR), s(std::move(x)), len(u8len(s)) {}
-void StrObj::append(const StrObj& o) { int64_t n = o.len; s += o.s; len += n; hashed = false; id = -1; delete marks; marks = nullptr; }
+int StrObj::id() const { if (!ascii()) return intern(s); if (!known) known = intern(s) + 1; return (int)known - 1; }
+void StrObj::append(const StrObj& o) { int64_t n = o.len; if (!ascii()) delete marks; known = 0; s += o.s; len += n; hashed = false; }
 V str(std::string s) { return V(new StrObj(std::move(s))); }
 V bytes(std::string s) { return V(new BytesObj(std::move(s))); }
 static V bytes_like(const V& v, std::string s) { return V(new BytesObj(std::move(s), v.as<BytesObj>()->mut)); }   // bytearray in, bytearray out
 V list(std::vector<V> v) { auto l = new ListObj; l->v = std::move(v); return V(l); }
-V tuple(std::vector<V> v) { auto l = new TupleObj; l->v = std::move(v); return V(l); }
+V tuple(std::vector<V> v) { auto t = TupleObj::make(v.size()); std::swap_ranges(v.begin(), v.end(), t->v.begin()); return V(t); }
+V tuple(std::initializer_list<V> v) { auto t = TupleObj::make(v.size()); std::copy(v.begin(), v.end(), t->v.begin()); return V(t); }
 V dict() { return V(new DictObj); }
 V set_(bool frozen) { auto s = new SetObj; s->frozen = frozen; return V(s); }
 V set_const(std::vector<V> v) {
@@ -64,7 +66,7 @@ static const V& unwrap(const V& v, Kind k, const char* want) { if (v.is(K_INST) 
 #define SMALL __attribute__((always_inline)) static inline       // a few instructions, everywhere: a call would cost more
 SMALL const std::string& S(const V& v) { return (__builtin_expect(v.is(K_STR), 1) ? v : unwrap(v, K_STR, "str")).as<StrObj>()->s; }
 SMALL std::vector<V>& L(const V& v) { return (__builtin_expect(v.is(K_LIST), 1) ? v : unwrap(v, K_LIST, "list")).as<ListObj>()->v; }
-SMALL std::vector<V>& T(const V& v) { return (__builtin_expect(v.is(K_TUPLE), 1) ? v : unwrap(v, K_TUPLE, "tuple")).as<TupleObj>()->v; }
+SMALL Items& T(const V& v) { return (__builtin_expect(v.is(K_TUPLE), 1) ? v : unwrap(v, K_TUPLE, "tuple")).as<TupleObj>()->v; }
 
 static void put_u8(std::string& o, uint32_t c) {
     if (c < 0x80) o += (char)c;
@@ -442,67 +444,73 @@ bool eq(const V& a, const V& b) {
 // eq() of numbers and bytes, that cannot run code of the program; -1 for the others
 static int eq_safe(const V& a, const V& b) { auto plain = [](const V& v) { return v.t != OBJ || v.o->kind == K_BIG || v.o->kind == K_STR || v.o->kind == K_BYTES; }; return plain(a) && plain(b) ? eq(a, b) : -1; }
 static inline size_t slot(int64_t h, size_t m) { return (size_t)h * 0x9E3779B97F4A7C15ull >> __builtin_clzll(m); }
+void DictObj::Index::make(size_t size) {
+    if (size != n) { auto q = (int32_t*)std::malloc(size * 4); if (!q) throw std::bad_alloc(); std::free(p); p = q; n = (uint32_t)size; }
+    std::memset(p, 0xFF, size * 4);
+}
+// Entry j has the hash of k. 1: it is the one; 0: it is not; -1: comparing changed the dict, look again.
+static int same_key(const DictObj* d, size_t j, const V& k) {
+    const V& e = d->es[j].k; if (is_same(e, k)) return 1; if (e.is(K_STR) && k.is(K_STR)) return S(e) == S(k); if (int r = eq_safe(e, k); r >= 0) return r;
+    V mine = e, key = k; auto p = d->es.data(); auto q = d->idx.p; size_t n = d->es.size(); bool same = eq(mine, key);
+    return d->es.data() != p || d->idx.p != q || d->es.size() != n || !is_same(d->es[j].k, mine) ? -1 : same;
+}
 int64_t DictObj::find(const V& k, int64_t h) const {
-    if (idx.empty()) return -1;
+    if (idx.empty()) {
+        for (size_t j = head, n = es.size(); j < n; ++j) if (const E& e = es[j]; e.has(h) && e.k.set()) { if (e.k.t == OBJ && k.t == OBJ && e.k.o == k.o) return (int64_t)j; V key; if (!k.is(K_STR)) key = k; int r = same_key(this, j, key.set() ? key : k); if (r > 0) return (int64_t)j; if (r < 0) return find(key, h); }
+        return -1;
+    }
     size_t m = idx.size() - 1, i = slot(h, m);
     if (k.is(K_STR)) {                             // nearly always, and then the keys are strings too: no code of the program runs
         const std::string& t = k.as<StrObj>()->s; const E* p = es.data();
         for (;; i = (i + 1) & m) {
-            int32_t j = idx[i]; if (j == -1) return -1; if (j < 0) continue; const E& e = p[j]; if (e.h != h || e.k.t != OBJ) continue;
+            int32_t j = idx[i]; if (j == -1) return -1; if (j < 0) continue; const E& e = p[j]; if (!e.has(h) || e.k.t != OBJ) continue;
             if (e.k.o == k.o) return j; if (e.k.o->kind != K_STR) break; if (e.k.as<StrObj>()->s == t) return j;
         }
     }
-    while (idx[i] != -1) {
-        if (idx[i] >= 0) {
-            int64_t j = idx[i]; const E& e = es[j];
-            if (e.h == h && e.k.set()) {
-                if (is_same(e.k, k)) return j; if (e.k.is(K_STR) && k.is(K_STR)) { if (S(e.k) == S(k)) return j; }
-                else if (int r = eq_safe(e.k, k); r >= 0) { if (r) return j; }
-                else {
-                    V mine = e.k, key = k; auto p = es.data(); auto q = idx.data(); size_t n = es.size(); bool same = eq(mine, key);
-                    if (es.data() != p || idx.data() != q || es.size() != n || !is_same(es[j].k, mine)) return find(key, h); if (same) return j;
-                }
-            }
-        }
-        i = (i + 1) & m;
+    for (; idx[i] != -1; i = (i + 1) & m) {
+        int64_t j = idx[i]; if (j < 0 || !es[j].has(h) || !es[j].k.set()) continue;
+        if (is_same(es[j].k, k)) return j; V key = k; int r = same_key(this, (size_t)j, key); if (r > 0) return j; if (r < 0) return find(key, h);
     }
     return -1;
 }
 V* DictObj::get(const V& k) const { int64_t h = hash(k), i = find(k, h); return i < 0 ? nullptr : const_cast<V*>(&es[i].v); }
 void DictObj::rebuild(size_t gap) {
-    if (gap) { std::vector<E> to(gap); to.reserve(gap + (size_t)live + 1); for (auto& e : es) if (e.k.set()) to.push_back(std::move(e)); es.swap(to); }
-    else { size_t w = 0; for (size_t r = 0; r < es.size(); ++r) if (es[r].k.set()) { if (w != r) es[w] = std::move(es[r]); ++w; } es.resize(w); }
-    head = gap; size_t w = es.size() - gap, n = 8; while (n * 2 < w * 4 + 4) n *= 2;
-    idx.assign(n, -1); fill = (int64_t)w;
-    for (size_t j = gap; j < es.size(); ++j) { size_t i = slot(es[j].h, n - 1); while (idx[i] != -1) i = (i + 1) & (n - 1); idx[i] = (int32_t)j; }
+    size_t w = (size_t)live, n = 8; while (n * 2 / 3 < w + w / 4) n *= 2; if (w < FEW) n = 0;      // without an index there is room for FEW entries
+    size_t room = gap + (n ? n * 2 / 3 : 0);
+    if (gap || room > es.capacity()) { std::vector<E> to; to.reserve(std::max(room, gap + w + 1)); to.resize(gap); for (auto& e : es) if (e.k.set()) to.push_back(std::move(e)); es.swap(to); }
+    else { size_t q = 0; for (size_t r = 0; r < es.size(); ++r) if (es[r].k.set()) { if (q != r) es[q] = std::move(es[r]); ++q; } es.resize(q); }
+    head = (uint32_t)gap; fill = 0; if (!n) { idx.clear(); fill = (int32_t)w; return; }
+    idx.make(n); fill = (int32_t)w;
+    for (size_t j = gap; j < es.size(); ++j) { size_t i = slot(es[j].h(), n - 1); while (idx[i] != -1) i = (i + 1) & (n - 1); idx[i] = (int32_t)j; }
 }
+bool DictObj::full() const { return idx.empty() ? fill >= (int32_t)FEW : (size_t)(fill + 1) * 3 > idx.size() * 2; }      // always leaves free slots, or find() would never stop
+void DictObj::name(size_t j) { ++fill; if (idx.empty()) return; size_t m = idx.size() - 1, i = slot(es[j].h(), m); while (idx[i] != -1) i = (i + 1) & m; idx[i] = (int32_t)j; }
+void DictObj::unname(size_t j) { if (idx.empty()) return; size_t m = idx.size() - 1, i = slot(es[j].h(), m); while (idx[i] != (int32_t)j) i = (i + 1) & m; idx[i] = -2; }
 void DictObj::put(const V& k, const V& v) {
     int64_t h = hash(k), j = find(k, h);
     if (j >= 0) { V keep = v; std::swap(es[j].v, keep); return; }
-    if (idx.empty() || (size_t)(fill + 1) * 3 > idx.size() * 2) rebuild();   // always leaves free slots, or find() would never stop
-    size_t m = idx.size() - 1, i = slot(h, m); while (idx[i] != -1) i = (i + 1) & m;
-    idx[i] = (int32_t)es.size(); es.push_back(E{k, v, h}); ++live; ++fill;
+    if (full()) rebuild();
+    es.emplace_back(k, v, h); ++live; name(es.size() - 1);
 }
 bool DictObj::erase(const V& k, V* old) {
     int64_t h = hash(k), j = find(k, h); if (j < 0) return false;
     V kk = es[j].k, vv = es[j].v; es[j].k = V(); es[j].v = V(); --live; if (old) *old = vv;
-    if (live == 0) { es.clear(); idx.clear(); head = 0; }
+    if (live == 0) { es.clear(); idx.clear(); head = 0; fill = 0; }
     else {                                                            // drop dead entries at the ends, so that popitem() stays fast
         while (!es.back().k.set()) { unname(es.size() - 1); es.pop_back(); }
         while (!es[head].k.set()) unname(head++);
     }
     return true;
 }
-void DictObj::unname(size_t j) { size_t m = idx.size() - 1, i = slot(es[j].h, m); while (idx[i] != (int32_t)j) i = (i + 1) & m; idx[i] = -2; }
 void DictObj::to_back(int64_t j) {
-    if ((size_t)j + 1 == es.size()) return; E e = es[j]; es[j].k = V(); es[j].v = V(); while (!es[head].k.set()) unname(head++);
-    if ((size_t)(fill + 1) * 3 > idx.size() * 2) rebuild();
-    size_t m = idx.size() - 1, i = slot(e.h, m); while (idx[i] != -1) i = (i + 1) & m; idx[i] = (int32_t)es.size(); ++fill; es.push_back(std::move(e));
+    if ((size_t)j + 1 == es.size()) return; E e = es[j]; es[j].k = V(); es[j].v = V(); --live; while (!es[head].k.set()) unname(head++);
+    if (full()) rebuild();
+    es.push_back(std::move(e)); ++live; name(es.size() - 1);
 }
 void DictObj::to_front(int64_t j) {
-    if ((size_t)j == head) return; E e = es[j]; es[j].k = V(); es[j].v = V(); while (!es.back().k.set()) { unname(es.size() - 1); es.pop_back(); }
-    if (!head || (size_t)(fill + 1) * 3 > idx.size() * 2) rebuild((size_t)std::max<int64_t>(8, live));
-    size_t m = idx.size() - 1, i = slot(e.h, m); while (idx[i] != -1) i = (i + 1) & m; idx[i] = (int32_t)--head; ++fill; es[head] = std::move(e);
+    if ((size_t)j == head) return; E e = es[j]; es[j].k = V(); es[j].v = V(); --live; while (!es.back().k.set()) { unname(es.size() - 1); es.pop_back(); }
+    if (!head || full()) rebuild((size_t)std::max<int64_t>(8, live));
+    es[--head] = std::move(e); ++live; name(head);
 }
 int64_t SetObj::find(const V& k, int64_t h) const {
     size_t m = tab.size() - 1, i = (size_t)h & m; uint64_t pt = (uint64_t)h;

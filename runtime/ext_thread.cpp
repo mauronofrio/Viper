@@ -47,8 +47,8 @@ V var_get(const Args& a) {
     static const int name = intern("name"), def = intern("_default"), data = intern("_data");
     if (a.n >= 1 && a.n <= 2 && (!a.kw || a.kw->v.empty()) && a[0].is(K_INST) && a[0].as<InstObj>()->cls.o == cls_var->o) {
         auto& at = a[0].as<InstObj>()->attrs; V& c = context(); auto& d = c.as<InstObj>()->attrs;
-        if (!at.d.set() && at.v.size() == 2 && at.v[0].first == name && at.v[1].first == def && !d.d.set() && !d.v.empty() && d.v[0].first == data && d.v[0].second.is(K_DICT)) {
-            if (V* x = d.v[0].second.as<DictObj>()->get(a[0])) return *x; if (a.n == 2) return a[1];
+        if (at.size() == 2 && at.begin()[0].id() == name && at.begin()[1].id() == def && d.size() && d.begin()->id() == data && d.begin()->v.is(K_DICT)) {
+            if (V* x = d.begin()->v.as<DictObj>()->get(a[0])) return *x; if (a.n == 2) return a[1];
         }
     }
     V f = *slow_get; return call(f, a);

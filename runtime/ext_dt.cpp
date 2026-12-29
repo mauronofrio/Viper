@@ -58,11 +58,11 @@ template <int kind> V text_(const Args& a) {
 template <int kind> void put_text(const V& cls, const char* name) { auto& at = cls.as<ClassObj>()->attrs; int id = intern(name); V* p = at.get(id); if (!p) return; slow_text[kind] = new V(*p); auto n = new NativeObj(name, text_<kind>); n->meth = true; at.put(id, V(n)); }
 V span(int64_t day, int64_t sec, int64_t us) {
     carry(sec, us, 1000000); carry(day, sec, DAY); if (day > 999999999 || day < -999999999) return V::Nil();
-    auto i = new InstObj; V r(i); i->cls = *cls_td; auto& v = i->attrs; v.v.reserve(4); v.add(N().days, V::Int(day)); v.add(N().secs, V::Int(sec)); v.add(N().us, V::Int(us)); v.add(N().hash, V::Int(-1)); return r;
+    auto i = new InstObj; V r(i); i->cls = *cls_td; auto& v = i->attrs; v.reserve(4); v.add(N().days, V::Int(day)); v.add(N().secs, V::Int(sec)); v.add(N().us, V::Int(us)); v.add(N().hash, V::Int(-1)); return r;
 }
 V moment(int64_t day, int64_t sec, int64_t us, const V& tz, int64_t fold = 0) {
     carry(sec, us, 1000000); carry(day, sec, DAY); if (day < 1 || day > MAXDAY) return V::Nil(); int64_t y, m, d; civil(day, y, m, d); int64_t p[7] = {y, m, d, sec / 3600, sec / 60 % 60, sec % 60, us};
-    auto i = new InstObj; V r(i); i->cls = *cls_dt; auto& v = i->attrs; v.v.reserve(10); for (int k = 0; k < 7; ++k) v.add(N().part[k], V::Int(p[k])); v.add(N().tz, tz); v.add(N().hash, V::Int(-1)); v.add(N().fold, V::Int(fold)); return r;
+    auto i = new InstObj; V r(i); i->cls = *cls_dt; auto& v = i->attrs; v.reserve(10); for (int k = 0; k < 7; ++k) v.add(N().part[k], V::Int(p[k])); v.add(N().tz, tz); v.add(N().hash, V::Int(-1)); v.add(N().fold, V::Int(fold)); return r;
 }
 // Seconds since 0001-01-01 (day 0) on the local clock.
 bool local(int64_t t, int64_t& out) { std::time_t u = (std::time_t)t; std::tm* p = std::localtime(&u); if (!p) return false; int64_t y = p->tm_year + 1900; if (y < 1 || y > 9999) return false; out = ordinal(y, p->tm_mon + 1, p->tm_mday) * DAY + p->tm_hour * 3600 + p->tm_min * 60 + std::min(p->tm_sec, 59); return true; }

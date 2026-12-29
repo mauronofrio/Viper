@@ -44,7 +44,7 @@ def _od_update(self, other, kwds):
         dict.update(self, other, **kwds)
         return
     if isinstance(other, dict) or hasattr(other, "keys"):
-        for k in other.keys():
+        for k in list(other.keys()):
             self[k] = other[k]
     else:
         for k, v in other:

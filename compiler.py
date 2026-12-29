@@ -1844,6 +1844,8 @@ class Compiler:
         return self.tmp(f"list({self.seq(n.elts)})")
 
     def x_Tuple(self, n):
+        if n.elts and not any(isinstance(e, ast.Starred) for e in n.elts):
+            return self.tmp("tuple({" + ", ".join(self.operands(n.elts)) + "})")
         return self.tmp(f"tuple({self.seq(n.elts)})")
 
     def x_Set(self, n):
@@ -2362,7 +2364,7 @@ class Compiler:
             if star:
                 u = self.tmp(f"unpack_star({v}, {star[0]}, {len(t.elts) - star[0] - 1})", "auto")
             else:
-                u = self.tmp(f"unpack({v}, {len(t.elts)})", "auto")
+                u = self.tmp(f"Unpack<{len(t.elts)}>({v})", "auto")
             for i, e in enumerate(t.elts):
                 self.assign(e.value if isinstance(e, ast.Starred) else e, f"{u}[{i}]")
         else:

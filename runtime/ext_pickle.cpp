@@ -82,7 +82,7 @@ struct Writer {
     bool easy_class(ClassObj* c) { auto p = easy.find(c); if (p != easy.end()) return p->second; auto& n = N(); return easy[c] = simple_class(c) && !defines_any(c, {n.reduce_ex, n.reduce, n.getstate, n.args, n.args_ex, n.getattribute, n.getattr_, n.cls, n.dict, n.slots}); }
     void instance(const V& v) {                    // what copyreg.__newobj__ and the attributes make
         save(v.as<InstObj>()->cls); save(tuple({})); op('\x81'); if (has(v)) { op('0'); known(v); } else remember(v);
-        auto& at = v.as<InstObj>()->attrs; V d = dict(); if (at.d.set()) merge_dict(d, at.d); else for (auto& e : at.v) d.as<DictObj>()->put(name_val(e.first), e.second);
+        auto& at = v.as<InstObj>()->attrs; V d = dict(); if (at.has_dict()) merge_dict(d, at.d()); else for (auto& e : at) d.as<DictObj>()->put(name_val(e.id()), e.v);
         if (d.as<DictObj>()->live) { save(d); op('b'); }
     }
     void tuple_(const V& v) {
@@ -110,7 +110,7 @@ struct Writer {
         alive.push_back(r); save(name_val(name_id(t[0]))); save(t[1]); op('\x93'); remember(v);
     }
     void result(const V& v, const V& r) {
-        if (r.is(K_STR)) return global(v, r); if (!unwrapped(r).is(K_TUPLE)) bad_out("__reduce__ must return a string or tuple"); alive.push_back(r); auto t = unwrapped(r).as<TupleObj>()->v;
+        if (r.is(K_STR)) return global(v, r); if (!unwrapped(r).is(K_TUPLE)) bad_out("__reduce__ must return a string or tuple"); alive.push_back(r); std::vector<V> t = unwrapped(r).as<TupleObj>()->v;
         if (t.size() < 2 || t.size() > 6) bad_out("tuple returned by __reduce__ must contain 2 through 6 elements"); while (t.size() < 6) t.push_back(V::Nil()); reduced(v, t[0], t[1], &t[2]);
     }
     void reduced(const V& v, const V& f, const V& args, const V* more = nullptr) {       // more: state, items, pairs, setter
@@ -132,7 +132,7 @@ struct Writer {
     }
     bool iterator(const V& v) { static int id = intern("__next__"); V f; return v.is(K_ITER) || try_getattr(v, id, f); }
     void batch(const V& it, bool pairs) {
-        auto one = [&](const V& x) { if (!pairs) { save(x); return; } if (!unwrapped(x).is(K_TUPLE) || len(x) != 2) raise(E_TypeError, "dict items iterator must return 2-tuples"); alive.push_back(x); auto p = unwrapped(x).as<TupleObj>()->v; save(p[0]); save(p[1]); };
+        auto one = [&](const V& x) { if (!pairs) { save(x); return; } if (!unwrapped(x).is(K_TUPLE) || len(x) != 2) raise(E_TypeError, "dict items iterator must return 2-tuples"); alive.push_back(x); auto& p = unwrapped(x).as<TupleObj>()->v; save(p[0]); save(p[1]); };
         for (size_t n = 0;;) { V first, second; n = 0; if (!iter_next(it, first)) return; if (!iter_next(it, second)) { one(first); op(pairs ? 's' : 'a'); return; }
             op('('); one(first); n = 1; for (;;) { one(second); if (++n == BATCH || !iter_next(it, second)) break; } op(pairs ? 'u' : 'e'); if (n != BATCH) return; }
     }
@@ -175,7 +175,7 @@ struct Reader {
         V state = pop(); V& o = top();
         if (o.is(K_INST) && state.is(K_DICT)) { auto c = o.as<InstObj>()->cls.as<ClassObj>(); auto& n = N();
             if (simple_class(c) && !defines_any(c, {n.setstate, n.getattribute, n.getattr_, n.dict}) && !o.as<InstObj>()->attrs.get(n.setstate)) { auto& at = o.as<InstObj>()->attrs; bool all = true; auto d = state.as<DictObj>(); for (auto& e : d->es) if (e.k.set() && !e.k.is(K_STR)) all = false;
-                if (all) { if (at.v.empty()) at.v.reserve((size_t)d->live); for (auto& e : d->es) if (e.k.set()) at.put(name_id(e.k), e.v); return; } } }
+                if (all) { if (!at.p) at.reserve((size_t)d->live); for (auto& e : d->es) if (e.k.set()) at.put(name_id(e.k), e.v); return; } } }
         V it = o; tool("build", {it, state});
     }
     V run() {
@@ -211,7 +211,7 @@ struct Reader {
                 case 'p': { std::string s = line(); need(1); int64_t i = std::strtoll(s.c_str(), nullptr, 10); if (i < 0) raise(E_ValueError, "negative PUT argument"); store((uint64_t)i); break; }
                 case '0': if (st.size() == floor() && !marks.empty()) marks.pop_back(); else pop(); break;
                 case '1': since_mark(); break; case '2': push(V(top())); break;
-                case 'R': { V args = pop(); V f = top(); if (!unwrapped(args).is(K_TUPLE)) raise(E_TypeError, "argument list must be a tuple"); auto t = unwrapped(args).as<TupleObj>()->v; V r = call(f, Args{t.data(), (int)t.size(), nullptr}); top() = r; break; }
+                case 'R': { V args = pop(); V f = top(); if (!unwrapped(args).is(K_TUPLE)) raise(E_TypeError, "argument list must be a tuple"); auto& t = unwrapped(args).as<TupleObj>()->v; V r = call(f, Args{t.data(), (int)t.size(), nullptr}); top() = r; break; }
                 case 0x81: { V args = pop(), cls = pop(); push(make(cls, args, V())); break; }
                 case 0x92: { V kw = pop(), args = pop(), cls = pop(); push(make(cls, args, kw)); break; }
                 case 'b': build(); break;

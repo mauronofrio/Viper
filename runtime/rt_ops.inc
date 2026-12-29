@@ -88,13 +88,18 @@ static V num_op(Op op, const V& a, const V& b) {
     }
 }
 // V can be moved as plain bytes: taking out and putting in without one assignment per element.
-static V cut1(std::vector<V>& l, size_t i) { V old = std::move(l[i]); size_t n = l.size(); std::memmove((void*)&l[i], (void*)(l.data() + i + 1), (n - i - 1) * sizeof(V)); new ((void*)&l[n - 1]) V(); l.pop_back(); return old; }
-static std::vector<V> cut(std::vector<V>& l, size_t a, size_t k) { std::vector<V> gone(std::make_move_iterator(l.begin() + a), std::make_move_iterator(l.begin() + a + k)); size_t n = l.size(); std::memmove((void*)(l.data() + a), (void*)(l.data() + a + k), (n - a - k) * sizeof(V)); for (size_t i = n - k; i < n; ++i) new ((void*)&l[i]) V(); l.resize(n - k); return gone; }
+// Moves n values to a lower place. The memmove of Windows is several times slower when the two areas overlap.
+#ifndef __clang__
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
+#endif
+static void slide(V* to, const V* from, size_t n) { struct Raw { uint64_t a, b; }; for (size_t i = 0; i < n; ++i) { Raw r; std::memcpy(&r, (const void*)(from + i), 16); std::memcpy((void*)(to + i), &r, 16); } }
+static V cut1(std::vector<V>& l, size_t i) { V old = std::move(l[i]); size_t n = l.size(); slide(&l[i], l.data() + i + 1, n - i - 1); new ((void*)&l[n - 1]) V(); l.pop_back(); return old; }
+static std::vector<V> cut(std::vector<V>& l, size_t a, size_t k) { std::vector<V> gone(std::make_move_iterator(l.begin() + a), std::make_move_iterator(l.begin() + a + k)); size_t n = l.size(); slide(l.data() + a, l.data() + a + k, n - a - k); for (size_t i = n - k; i < n; ++i) new ((void*)&l[i]) V(); l.resize(n - k); return gone; }
 static void put_in(std::vector<V>& l, size_t i, const V& x0) { V x = x0; l.emplace_back(); size_t n = l.size(); std::memmove((void*)(l.data() + i + 1), (void*)(l.data() + i), (n - 1 - i) * sizeof(V)); new ((void*)&l[i]) V(std::move(x)); }
 static V repeat(const V& s, int64_t n) {
     if (n < 0) n = 0; int64_t whole; if (__builtin_mul_overflow(len(s), n, &whole) || whole > INT64_MAX / 32) raise(E_MemoryError); if (n == 1 && (s.is(K_STR) || s.is(K_TUPLE) || (s.is(K_BYTES) && !s.as<BytesObj>()->mut))) return s;
     if (s.is(K_STR) || s.is(K_BYTES)) { const std::string& x = s.is(K_STR) ? S(s) : s.as<BytesObj>()->s; std::string r; r.reserve(x.size() * n); for (int64_t i = 0; i < n; ++i) r += x; return s.is(K_STR) ? str(r) : bytes_like(s, r); }
-    auto& v = s.is(K_LIST) ? L(s) : T(s); std::vector<V> r; r.reserve(v.size() * n); for (int64_t i = 0; i < n; ++i) r.insert(r.end(), v.begin(), v.end());
+    std::span<V> v = s.is(K_LIST) ? std::span<V>(L(s)) : std::span<V>(T(s).data(), T(s).size()); std::vector<V> r; r.reserve(v.size() * n); for (int64_t i = 0; i < n; ++i) r.insert(r.end(), v.begin(), v.end());
     return s.is(K_LIST) ? list(std::move(r)) : tuple(std::move(r));
 }
 static bool is_seqk(const V& v) { Kind k = v.kind(); return k == K_STR || k == K_BYTES || k == K_LIST || k == K_TUPLE; }
@@ -106,7 +111,7 @@ static V builtin_op(Op op, const V& a, const V& b) {
     if (op == ADD && a.kind() == b.kind()) {
         if (a.is(K_STR)) { std::string r; r.reserve(S(a).size() + S(b).size()); r += S(a); r += S(b); return str(std::move(r)); }
         if (a.is(K_LIST)) { std::vector<V> r; r.reserve(L(a).size() + L(b).size()); r = L(a); r.insert(r.end(), L(b).begin(), L(b).end()); return list(std::move(r)); }
-        if (a.is(K_TUPLE)) { std::vector<V> r = T(a); r.insert(r.end(), T(b).begin(), T(b).end()); return tuple(std::move(r)); }
+        if (a.is(K_TUPLE)) { auto &x = T(a), &y = T(b); auto r = TupleObj::make(x.size() + y.size()); std::copy(y.begin(), y.end(), std::copy(x.begin(), x.end(), r->v.begin())); return V(r); }
         if (a.is(K_BYTES)) return bytes_like(a, a.as<BytesObj>()->s + b.as<BytesObj>()->s);
     }
     if (op == MUL) {
@@ -195,7 +200,7 @@ V pos(const V& a) { if (a.is(K_CPLX)) return a; if (a.t == BOOL) return V::Int(a
 V invert(const V& a) { if (a.t == INT || a.t == BOOL) return V::Int(~small(a)); if (is_int(a)) return from_big(badd(bneg(to_big(a)), big_i(-1))); V r; if (user_dunder(a, "__invert__", r)) return r; if (&uw(a) != &a) return invert(uw(a)); raise(E_TypeError, "bad operand type for unary ~: '" + tname(a) + "'"); }
 
 static bool cmp_ok(Cmp op, int c) { switch (op) { case LT: return c < 0; case LE: return c <= 0; case EQ: return c == 0; case NE: return c != 0; case GT: return c > 0; default: return c >= 0; } }
-static V seq_cmp(Cmp op, const std::vector<V>& a, const std::vector<V>& b) {
+template <class C> static V seq_cmp(Cmp op, const C& a, const C& b) {
     if ((op == EQ || op == NE) && a.size() != b.size()) return V::Bool(op == NE);
     size_t i = 0; while (i < a.size() && i < b.size()) { V x = a[i], y = b[i]; if (!(is_same(x, y) || eq(x, y))) break; ++i; }
     if (i >= a.size() || i >= b.size()) return V::Bool(cmp_ok(op, a.size() < b.size() ? -1 : a.size() > b.size()));
@@ -213,7 +218,7 @@ static V builtin_cmp(Cmp op, const V& a, const V& b) {
         case K_BYTES: return V::Bool(cmp_ok(op, a.as<BytesObj>()->s.compare(b.as<BytesObj>()->s)));
         case K_LIST: return seq_cmp(op, L(a), L(b));
         case K_TUPLE: return seq_cmp(op, T(a), T(b)); case K_DEQUE: return deque_cmp(op, a, b);
-        case K_DICT: if (op == EQ || op == NE) { auto x = a.as<DictObj>(), y = b.as<DictObj>(); bool e = x->live == y->live; if (e) for (size_t i = 0; i < x->es.size() && e; ++i) if (DictObj::E p = x->es[i]; p.k.set()) { int64_t j = y->find(p.k, p.h); if (j < 0) { e = false; break; } V w = y->es[j].v; e = is_same(p.v, w) || eq(p.v, w); } return V::Bool(e == (op == EQ)); } break;
+        case K_DICT: if (op == EQ || op == NE) { auto x = a.as<DictObj>(), y = b.as<DictObj>(); bool e = x->live == y->live; if (e) for (size_t i = 0; i < x->es.size() && e; ++i) if (DictObj::E p = x->es[i]; p.k.set()) { int64_t j = y->find(p.k, p.h()); if (j < 0) { e = false; break; } V w = y->es[j].v; e = is_same(p.v, w) || eq(p.v, w); } return V::Bool(e == (op == EQ)); } break;
         case K_RANGE: if (op == EQ || op == NE) { auto x = a.as<RangeObj>(), y = b.as<RangeObj>(); bool e = x->n == y->n && (!x->n || (x->a == y->a && (x->n == 1 || x->s == y->s))); if (x->big() || y->big()) e = eq(r_len(x), r_len(y)) && (!x->n || (eq(r_start(x), r_start(y)) && (x->n == 1 || eq(r_step(x), r_step(y))))); return V::Bool(e == (op == EQ)); } break;
         case K_BOUND: if (op == EQ || op == NE) return V::Bool((is_same(a.as<BoundObj>()->self, b.as<BoundObj>()->self) && eq(a.as<BoundObj>()->fn, b.as<BoundObj>()->fn)) == (op == EQ)); break;
         default: break;
@@ -300,7 +305,7 @@ V getitem_slow(const V& c, const V& k0) {
         if (c.is(K_RANGE) && c.as<RangeObj>()->n < 0) return range_cut(c.as<RangeObj>(), k.as<SliceObj>());
         int64_t a, st, n, b; if (c.is(K_LIST)) slice_of(k.as<SliceObj>(), L(c), a, st, n); else if (c.is(K_BYTES)) slice_of(k.as<SliceObj>(), c.as<BytesObj>()->s, a, st, n); else slice_idx(k.as<SliceObj>(), len(c), a, st, n, &b);
         switch (c.kind()) {
-            case K_LIST: return list(pick(L(c), a, st, n)); case K_TUPLE: return tuple(pick(T(c), a, st, n)); case K_BYTES: return bytes_like(c, pick(c.as<BytesObj>()->s, a, st, n));
+            case K_LIST: return list(pick(L(c), a, st, n)); case K_TUPLE: { auto r = TupleObj::make((size_t)std::max<int64_t>(n, 0)); for (int64_t i = 0; i < n; ++i) r->v[i] = T(c)[a + i * st]; return V(r); } case K_BYTES: return bytes_like(c, pick(c.as<BytesObj>()->s, a, st, n));
             case K_RANGE: { auto r = c.as<RangeObj>(); return range_v(r_at(r, V::Int(a)), r_at(r, V::Int(b)), mul(r_step(r), V::Int(st))); }
             default: { auto s = c.as<StrObj>(); if (st == 1) return str(substr_u(s, a, a + n)); if (s->ascii()) return str(pick(s->s, a, st, n)); auto u = cps(s->s); std::string o; for (int64_t i = 0; i < n; ++i) put_u8(o, u[a + i * st]); return str(o); }
         }
@@ -374,7 +379,7 @@ bool contains(const V& c, const V& x) {
 
 // ---------- str / repr / format ----------
 struct ReprGuard { Obj* o; ReprGuard* up; bool again = false; static thread_local ReprGuard* top; explicit ReprGuard(Obj* x) : o(x), up(top) { for (auto g = up; g && !again; g = g->up) again = g->o == x; top = this; } ~ReprGuard() { top = up; } }; thread_local ReprGuard* ReprGuard::top = nullptr;      // what this thread is showing
-static std::string join_repr(const std::vector<V>& v) { std::string s; for (size_t i = 0; i < v.size(); ++i) { if (i) s += ", "; V k = v[i]; s += repr(k); } return s; }
+template <class C> static std::string join_repr(const C& v) { std::string s; for (size_t i = 0; i < v.size(); ++i) { if (i) s += ", "; V k = v[i]; s += repr(k); } return s; }
 static std::string addr(const V& v) { char b[32]; std::snprintf(b, 32, sizeof(long) == 4 ? "0x%016llX" : "0x%llx", (unsigned long long)(uintptr_t)v.o); return b; }      // as printf("%p") of the system
 static std::string file_repr(const V& f);
 std::string repr(const V& v) {

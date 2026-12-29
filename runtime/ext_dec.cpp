@@ -56,7 +56,7 @@ bool cut(U& c, int64_t n, bool neg, Mode m, bool more = false) {
     c = q + up; return lost;
 }
 V make(bool neg, U c, int64_t e) {
-    auto i = new InstObj; V r(i); i->cls = *cls_decimal; auto& v = i->attrs; v.v.reserve(4); static const V plain = V::Bool(false);
+    auto i = new InstObj; V r(i); i->cls = *cls_decimal; auto& v = i->attrs; v.reserve(4); static const V plain = V::Bool(false);
     v.add(N().sign, V::Int(neg)); v.add(N().coef, str(text(c))); v.add(N().exp, V::Int(e)); v.add(N().special, plain); return r;
 }
 bool fix(const Context& x, bool neg, U& c, int64_t& e) {      // Decimal._fix; false: not handled
@@ -105,7 +105,7 @@ bool scientific(const Digits& d, std::string& o) {  // Decimal.__str__
     return true;
 }
 V fill(const V& cls, bool neg, std::string c, int64_t e) {
-    auto i = new InstObj; V r(i); i->cls = cls; auto& v = i->attrs; v.v.reserve(4);
+    auto i = new InstObj; V r(i); i->cls = cls; auto& v = i->attrs; v.reserve(4);
     v.add(N().sign, V::Int(neg)); v.add(N().coef, str(std::move(c))); v.add(N().exp, V::Int(e)); v.add(N().special, V::Bool(false)); return r;
 }
 // Decimal(value) for a class that is Decimal or derives from it; unset: not handled.
@@ -170,15 +170,15 @@ V hashed(const V& a) {
 }
 // Context(...): self is a new instance of Context itself.
 bool context_init(const Args& a) {
-    if (!default_context || !a.n || a.n > 9 || !a[0].is(K_INST)) return false; auto self = a[0].as<InstObj>(); if (self->cls.o != cls_context->o || self->attrs.v.size() || self->attrs.d.set()) return false;
+    if (!default_context || !a.n || a.n > 9 || !a[0].is(K_INST)) return false; auto self = a[0].as<InstObj>(); if (self->cls.o != cls_context->o || self->attrs.p) return false;
     static const int ids[] = {N().prec, N().rounding, N().emin, N().emax, N().capitals, N().clamp, N().flags, N().traps, N().ignored}; V v[9]; for (int i = 1; i < a.n; ++i) v[i - 1] = a[i];
     if (a.kw) for (auto& p : a.kw->v) { int k = 0; while (k < 9 && ids[k] != p.first) ++k; if (k == 9 || v[k].set()) return false; v[k] = p.second; }
-    auto dc = default_context->as<InstObj>(); if (dc->attrs.d.set()) return false; for (int i = 0; i < 6; ++i) if (!v[i].set() || v[i].none()) { V* x = field(*default_context, ids[i]); if (!x) return false; v[i] = *x; }
+    auto dc = default_context->as<InstObj>(); if (dc->attrs.has_dict()) return false; for (int i = 0; i < 6; ++i) if (!v[i].set() || v[i].none()) { V* x = field(*default_context, ids[i]); if (!x) return false; v[i] = *x; }
     Mode m; for (int i : {0, 2, 3, 4, 5}) if (v[i].t != INT) return false; if (!mode_of(v[1], m) || v[0].i < 1 || v[2].i > 0 || v[3].i < 0 || (v[4].i | v[5].i) & ~1LL) return false;
     auto copy = [](const V& d) { auto n = new DictObj; V r(n); auto o = d.as<DictObj>(); n->es = o->es; n->idx = o->idx; n->live = o->live; n->fill = o->fill; n->head = o->head; return r; };
     for (int i : {6, 7}) if (!v[i].set() || v[i].none()) { V* x = i == 6 ? no_flags : field(*default_context, N().traps); if (!x || !x->is(K_DICT)) return false; v[i] = copy(*x); }
         else { if (!v[i].is(K_DICT)) return false; auto d = v[i].as<DictObj>(); if (d->live != no_flags->as<DictObj>()->live) return false; for (auto& e : no_flags->as<DictObj>()->es) if (!d->get(e.k)) return false; }
-    if (!v[8].set() || v[8].none()) v[8] = list({}); auto& at = self->attrs; at.v.reserve(9); for (int i : {0, 1, 2, 3, 4, 5, 8, 7, 6}) at.add(ids[i], v[i]); return true;
+    if (!v[8].set() || v[8].none()) v[8] = list({}); auto& at = self->attrs; at.reserve(9); for (int i : {0, 1, 2, 3, 4, 5, 8, 7, 6}) at.add(ids[i], v[i]); return true;
 }
 // Methods in the place of those of a class. `old` keeps the Python versions.
 enum Slot { M_NEW, M_INIT, M_STR, M_REPR, M_FORMAT, M_BOOL_, M_INT_, M_TRUNC, M_FLOAT_, M_HASH, M_ROUND, M_QUANTIZE, M_SCALEB, M_INTEGRAL, M_INTEGRAL2, M_NEG, M_POS, M_ABS, M_EQ, M_LT, M_LE, M_GT, M_GE, M_OPS, M_SLOTS = M_OPS + 24 };

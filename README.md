@@ -83,7 +83,7 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 - `threading`, `queue`, `concurrent.futures` with threads: one thread at a time runs Python code, as in CPython, so threads
   help programs that wait, not those that compute. `multiprocessing` does not work.
 - `asyncio`: tasks, streams, servers, UDP, child processes. On Windows every loop uses `select()`; named pipes are missing.
-- `subprocess` and `os.popen` work on Windows only, for now.
+- `subprocess` and `os.popen` work on Windows and Linux.
 - `ctypes`: types, structures, calls and callbacks on Windows x64; on Linux callbacks and structures passed by value are missing.
 - **Do not work**: `marshal`, `tkinter`, and packages made mostly of C such as `pandas` and `scipy`. If a library imports an
   unsupported module, the program is built with a warning and gets an `ImportError` only if it uses it.

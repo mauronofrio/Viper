@@ -95,8 +95,8 @@ static void init_generic() {
 static int ID_mod = intern("_module");
 static V mod_vars(const V& m) {                    // as a dict, in order of first appearance in the source
     V d = dict(); auto mo = m.as<ModuleObj>(); auto o = d.as<DictObj>(); static int nm = intern("__name__");
-    if (!mo->ext.count(nm)) o->put(name_val(nm), str(mo->name)); for (int id : mo->order) if (mo->ext[id]->set()) o->put(name_val(id), *mo->ext[id]); for (auto& e : mo->attrs.v) o->put(name_val(e.first), e.second);
-    if (mo->attrs.d.set()) for (auto& e : mo->attrs.d.as<DictObj>()->es) if (e.k.set()) o->put(e.k, e.v); return d;
+    if (!mo->ext.count(nm)) o->put(name_val(nm), str(mo->name)); for (int id : mo->order) if (mo->ext[id]->set()) o->put(name_val(id), *mo->ext[id]); for (auto& e : mo->attrs) o->put(name_val(e.id()), e.v);
+    if (mo->attrs.has_dict()) for (auto& e : mo->attrs.d().as<DictObj>()->es) if (e.k.set()) o->put(e.k, e.v); return d;
 }
 static V mod_of(const V& d) { return *d.as<InstObj>()->attrs.get(ID_mod); }
 V module_dict(const V& m) {
