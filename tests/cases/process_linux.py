@@ -33,7 +33,8 @@ s = os.statvfs("/"); print(len(s), s.f_bsize > 0, s.f_blocks >= s.f_bfree, s.f_n
 sys.stdout.flush(); fast = subprocess.run(["yes"], stdout=subprocess.PIPE, timeout=None) if False else subprocess.run("yes | head -1", shell=True, capture_output=True); print(fast)
 r, w = os.pipe(); print(os.get_blocking(r)); os.set_blocking(r, False); print(os.get_blocking(r)); show("would block", os.read, r, 5); os.close(r); os.close(w)
 print(os.sysconf("SC_PAGE_SIZE") >= 4096, os.sysconf("SC_NPROCESSORS_ONLN") > 0); show("sysconf", os.sysconf, "SC_NOTHING")
-print([(s.name, s.value, signal.strsignal(s)) for s in signal.Signals], len(signal.valid_signals()), signal.getsignal(signal.SIGPIPE))
+for s in signal.Signals: print(s.name, s.value, signal.strsignal(s))
+print(signal.strsignal(40), signal.strsignal(33), len(signal.valid_signals()), signal.getsignal(signal.SIGPIPE))
 def rang(n, f): raise TimeoutError("alarm")
 signal.signal(signal.SIGALRM, rang); print(signal.alarm(1)); show("alarm", time.sleep, 9)
 async def served():

@@ -111,7 +111,9 @@ def signal(signalnum, handler, /):
 
 
 def raise_signal(signalnum, /): _viper.sig_raise(signalnum)
-def strsignal(signalnum, /): return _WORDS.get(_check(signalnum))
+def strsignal(signalnum, /):
+    n = _check(signalnum)
+    return f"Real-time signal {n - 34}" if n >= 34 else _WORDS.get(n)
 
 
 def valid_signals():
