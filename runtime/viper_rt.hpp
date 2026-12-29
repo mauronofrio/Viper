@@ -217,7 +217,7 @@ struct Attr { V v; int id() const { return (int)v.aux; } };      // the id of th
 // Attributes, in the order they were made. Most objects have few: a single block with only the room they need.
 struct AttrMap {
     struct Block { uint32_t n, cap; uint64_t seen; Attr* at() { return reinterpret_cast<Attr*>(this + 1); } };      // seen: one bit for every id that was ever here: most questions are about names that are not there
-    Block* p = nullptr;                            // cap 0: __dict__ was taken; the only value is that dict, which holds the attributes, and n is 0
+    Block* p = nullptr;                            // cap 0: __dict__ was taken; after the n values, which are those of __slots__, there is that dict with the other attributes
     AttrMap() {}
     AttrMap(const AttrMap& m) { copy(m); }
     AttrMap& operator=(const AttrMap& m) { if (&m != this) { drop(); copy(m); } return *this; }
@@ -226,7 +226,7 @@ struct AttrMap {
     Attr* begin() const { return p ? p->at() : nullptr; }
     Attr* end() const { return p ? p->at() + p->n : nullptr; }
     bool has_dict() const { return p && !p->cap; }
-    const V& d() const { return p->at()->v; }      // only if has_dict()
+    const V& d() const { return p->at()[p->n].v; }      // only if has_dict()
     V* get(int id) const { if (!p || !(p->seen >> (id & 63) & 1)) return nullptr; for (Attr *e = p->at(), *z = e + p->n; e != z; ++e) if (e->id() == id) return &e->v; return __builtin_expect(!p->cap, 0) ? live_get(id) : nullptr; }
     void add(int id, V x) {                        // id is not there
         if (!p || p->n == p->cap) reserve(p ? p->n * 2 : 1);
@@ -238,8 +238,9 @@ struct AttrMap {
     }
     V* get(int id, size_t place) const { if (p && place < p->n && p->at()[place].id() == id) return &p->at()[place].v; return get(id); }      // place: where it nearly always is
     void reserve(size_t cap);                      // not after has_dict()
-    void set_dict(const V& x);                     // from now on x holds the attributes
-    const V& live();                               // the object's __dict__
+    void set_dict(const V& x, const std::vector<int>* slots = nullptr);      // from now on x holds the attributes, but for the slots
+    const V& live(const std::vector<int>* slots = nullptr);      // the object's __dict__
+    void put_slot(int id, const V& x);             // for a name of __slots__
     void drop();
     bool erase(int id);
 private:
@@ -259,12 +260,13 @@ typedef V (*FnCode)(const Cell* cells, const V* args);
 struct FuncObj : Obj {
     const FuncInfo* fi; FnCode code = nullptr; std::vector<Cell> cells; Body body;      // code with its cells: from Python; body: native
     V run(const V* a) { return code ? code(cells.data(), a) : body(a); }
-    void gc_visit(const Visitor& g) override { for (auto& c : cells) g(c); g(defs); g(kwdefs); g(attrs); }
-    void gc_clear() override { std::vector<Cell> c; c.swap(cells); std::vector<V> d, k; d.swap(defs); k.swap(kwdefs); attrs.drop(); }
-    std::vector<V> defs, kwdefs; AttrMap attrs; bool nobind = false;   // nobind: stands in for a C function
+    void gc_visit(const Visitor& g) override { for (auto& c : cells) g(c); g(defs); g(kwdefs); g(attrs); g(own); }
+    void gc_clear() override { own.drop(); std::vector<Cell> c; c.swap(cells); std::vector<V> d, k; d.swap(defs); k.swap(kwdefs); attrs.drop(); }
+    std::vector<V> defs, kwdefs; AttrMap attrs, own; bool nobind = false;   // nobind: stands in for a C function
+    AttrMap& of(int id);                                              // where the attribute is: own has those that every function has, which are not in its __dict__
     FuncObj() : Obj(K_FUNC) { gc_track(this); }
 };
-struct NativeObj : Obj { const char* name; NF fn; const char* mod = nullptr; Kind kind = K_NONOBJ; bool meth = false; int8_t lo = -1, hi = 0, most = 0;   /* the counts of arguments it takes, when they are checked before the call: see arity() */ Obj* owner = nullptr;   /* owner: the built-in class of a __new__; methods bind to the instance, builtin functions do not */
+struct NativeObj : Obj { const char* name; NF fn; const char* mod = nullptr; Kind kind = K_NONOBJ; bool meth = false, of_class = false;      /* of_class: a class method as vars(cls) shows it */ int8_t lo = -1, hi = 0, most = 0;   /* the counts of arguments it takes, when they are checked before the call: see arity() */ Obj* owner = nullptr;   /* owner: the built-in class of a __new__; methods bind to the instance, builtin functions do not */
     NativeObj(const char* n, NF f) : Obj(K_NATIVE), name(n), fn(f) {} };
 inline void c_function(const V& f) { if (f.is(K_FUNC)) f.as<FuncObj>()->nobind = true; }      // f is written in C in CPython: no method when found in a class
 struct BoundObj : Obj { V self, fn; BoundObj(const V& s, const V& f) : Obj(K_BOUND), self(s), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(self); g(fn); } };
@@ -625,7 +627,7 @@ void add_native(const char* name, V (*make)());     // modules of linked extensi
 void add_compiled(const char* name, const V& (*get)(), int package);   // translated modules, for importlib; package: 1 with an __init__.py, 2 without
 void add_resource(const char* name, std::string data);     // package data files
 V native_module(const char* name);                 // UNDEF if unknown
-void add_module(const V& m, int file, bool in_c);   // in sys.modules; file: from add_file, << 20; in_c: written in C in CPython, so without frames
+void forget_module(const V& m); void add_module(const V& m, int file, bool in_c);   // in sys.modules; file: from add_file, << 20; in_c: written in C in CPython, so without frames
 void bind_submodule(const V& m);                       // a.b becomes the attribute b of a, once loaded
 bool star_has(const V& m, int id);                     // whether __all__ has that name
 bool from_replaced(const V& m, int id, V& out);        // `from m import x` when the module put something else in sys.modules

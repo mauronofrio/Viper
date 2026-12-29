@@ -3,6 +3,8 @@ from _viper import od_move as _od_move, od_view as _od_view, od_popitem as _od_p
 
 
 class defaultdict(dict):
+    __slots__ = "default_factory",
+
     def __init__(self, default_factory=None, /, *args, **kwargs):
         if default_factory is not None and not callable(default_factory):
             raise TypeError("first argument must be callable or None")

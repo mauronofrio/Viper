@@ -514,6 +514,27 @@ REPLACED = {    # modules whose source only works with the interpreter's own imp
     "requests.packages": "from .compat import chardet\nimport urllib3, idna\nimport urllib3.exceptions, urllib3.util\n",
 }
 _sre_codes = importlib.import_module("re._constants")
+def host_definitions(src, names, edits):
+    """The top-level definitions of a CPython module with these names, in their order there; edits: (old, new) texts."""
+    names, out, lines = set(names), [], src.splitlines(True)
+    for n in ast.parse(src).body:
+        t = [getattr(x, "id", None) for x in ast.walk(n.targets[0])] if isinstance(n, ast.Assign) else [getattr(n, "name", None)]
+        if names.intersection(t):
+            names.difference_update(t)
+            out.append("".join(lines[min([n.lineno] + [d.lineno for d in getattr(n, "decorator_list", ())]) - 1:n.end_lineno]))
+    assert not names, names
+    out = "\n\n".join(out)
+    for old, new in edits:
+        assert old in out, old
+        out = out.replace(old, new)
+    return out
+
+
+HOST_EDITS = {
+    "inspect": [("eval(value, globals, locals)", "_annoteval.run(_annoteval.parse(value), globals, locals)")],
+}
+
+
 def io_layers(src):
     """The buffered and text layers of the io module, out of CPython's own version of them in Python, with the messages of the one in C."""
     def cls(name): return re.search(rf"^class {name}\b.*?(?=^class |\Z)", src, re.M | re.S)[0].rstrip() + "\n\n\n"
@@ -744,6 +765,16 @@ def _frozen_get_del_attr(cls, fields, func_builder):
 
 ''')],
     # Decimal has no limit on the digits of an int.
+    "dbm": [("                mod = __import__(name, fromlist=['open'])\n", """                if name == 'dbm.sqlite3':
+                    import dbm.sqlite3 as mod
+                elif name == 'dbm.gnu':
+                    import dbm.gnu as mod
+                elif name == 'dbm.ndbm':
+                    import dbm.ndbm as mod
+                else:
+                    import dbm.dumb as mod
+""")],
+    "xml.dom.domreg": [("        mod = __import__(mod, {}, {}, ['getDOMImplementation'])\n", "        import xml.dom.minidom as mod\n")],
     "codeop": [("import __future__\n", "import __future__\nfrom _pyexec import _IncompleteInputError\n")],
     "_pydecimal": [(re.compile(r"raise ValueError\('Invalid tuple size.*?'\)", re.S), "raise ValueError('argument must be a sequence of length 3')"), (re.compile(r"\"Invalid sign\..*?\"\)", re.S), "'sign must be an integer with the value 0 or 1')"),
                    (re.compile(r"\"The second value in the tuple must .*?9\.\"\)", re.S), "'coefficient must be a tuple of digits')"), ("for digit in value[1]:", "for digit in value[1] if isinstance(value[1], (list, tuple)) else ('',):"),
@@ -1167,6 +1198,8 @@ class Compiler:
                 src = src.replace("import unicodedata", 'raise NotImplementedError("\\\\N{...} in a regular expression that the program makes while it runs is not supported by Viper")')
             if name == "io" and path.parent == PYLIB:
                 src = src.replace("_layers_ = None\n", io_layers((self.external[-1] / "_pyio.py").read_text(encoding="utf-8")), 1)
+            if path.parent == PYLIB and (m := re.search(r'^_cpython_ = """(.*?)"""\n', src, re.M | re.S)):
+                src = src[:m.start()] + host_definitions((self.external[-1] / path.name).read_text(encoding="utf-8"), m[1].split(), HOST_EDITS.get(name, ())) + src[m.end():]
             if path.parent == PYLIB and "\n_host_constants_ = None" in src:
                 src = src.replace("_host_constants_ = None", host_constants(name), 1)
             mod = Module(name, path, src, is_pkg)
@@ -1631,7 +1664,7 @@ class Compiler:
                     self.optional.add(name)
                 elif self.external_module(mod) and (not self.installed(name) or isinstance(n, ast.ImportFrom) and n.names[0].name == "*"):
                     pass          # ImportError when the module runs
-                elif name.split(".")[0] in OTHER_SYSTEM:
+                elif (top := name.split(".")[0]) in OTHER_SYSTEM or top in ("_dbm", "_gdbm") or self.external_module(mod) and self.find(top) is None and importlib.util.find_spec(top) is None:
                     pass          # as in Python: the import fails when the program gets there
                 elif self.external_module(mod) and name in ("_bz2", "_lzma", "greenlet._greenlet"):     # those who ask can do without
                     self.lacking.add(name)
@@ -3251,13 +3284,15 @@ class Compiler:
         out += self.protos + [body, "static void init() {", *self.const_lines]
         out += [f"    b_{b} = bi(\"{b}\", &b_{b});" for b in sorted(self.builtins_used)]
         out += ["}", "static const V& imp() {", "    static V m;", "    if (!m.set()) {",
-                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m, file_, {str(m.path.is_relative_to(PYLIB) and self.written_in_c(m.name) is None).lower()});", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im;") + " run();" + ("" if m is self.main or "." not in m.name else " bind_submodule(m);"), "    }", "    return m;", "}", "}",
+                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m, file_, {str(m.path.is_relative_to(PYLIB) and self.written_in_c(m.name) is None).lower()});", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im;") + (" run();" if m is self.main else " try { run(); } catch (...) { forget_module(m); m = V(); throw; }") + ("" if m is self.main or "." not in m.name else " bind_submodule(m);"), "    }", "    return m;", "}", "}",
                 f"const vp::V& vpu::{me}() {{ return m_{me[4:]}::imp(); }}", ""]
         return Unit(m.name, "\n".join(out), self.external_module(m) and not self.full_opt)
 
     @staticmethod
     def written_in_c(name):
         """The functions of a standard module that are written in C, None if all are."""
+        if name == "_viper_pickle":                # _pickle
+            return None
         if name.split(".")[0] not in sys.stdlib_module_names:
             return ()
         try:

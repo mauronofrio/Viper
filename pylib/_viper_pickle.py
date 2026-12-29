@@ -1,5 +1,6 @@
 """What _pickle gives to pickle.py: protocols 4 and 5 are written and all are read by runtime/ext_pickle.cpp."""
 import codecs
+import io
 import sys
 import _picklert
 import pickle
@@ -25,20 +26,20 @@ class _Native:
         try:
             return table[t]
         except KeyError:
-            return None
+            return NotImplemented
 
     @staticmethod
     def odd_class(c):
         """The value whose type c is, for classes without a name in a module."""
-        return {type(None): (None,), type(NotImplemented): (NotImplemented,), type(...): (...,)}.get(c)
+        return (None,) if c is type(None) else (NotImplemented,) if c is type(NotImplemented) else (...,) if c is type(...) else None
 
     @staticmethod
     def reduce(o, proto):
-        f = getattr(o, "__reduce_ex__", None)
-        if f is not None:
+        f = getattr(o, "__reduce_ex__", _Last)
+        if f is not _Last:
             return f(proto)
-        f = getattr(o, "__reduce__", None)
-        if f is None:
+        f = getattr(o, "__reduce__", _Last)
+        if f is _Last:
             raise pickle.PicklingError(f"can't pickle '{type(o).__name__}' object: {o!r}")
         return f()
 
@@ -136,8 +137,8 @@ class _Native:
 
     @staticmethod
     def build(o, state):
-        f = getattr(o, "__setstate__", None)
-        if f is not None:
+        f = getattr(o, "__setstate__", _Last)
+        if f is not _Last:
             f(state)
             return
         slots = None
@@ -184,7 +185,19 @@ class Pickler(_Old):
             _Old.dump(self, obj)
             return
         pid = self.persistent_id if type(self).persistent_id is not _Old.persistent_id or "persistent_id" in self.__dict__ else None
-        self._file_write(_picklert.dump(self._seen, obj, self.proto, pid, getattr(self, "reducer_override", None), getattr(self, "dispatch_table", None)))
+        self._file_write(_picklert.dump(self._seen, obj, self.proto, pid, getattr(self, "reducer_override", NotImplemented), getattr(self, "dispatch_table", None)))
+
+    def save_reduce(self, func, args, state=None, listitems=None, dictitems=None, state_setter=None, *, obj=None):
+        if not callable(func):
+            raise pickle.PicklingError("first item of the tuple returned by __reduce__ must be callable")
+        if not isinstance(args, tuple):
+            raise pickle.PicklingError("second item of the tuple returned by __reduce__ must be a tuple")
+        for what, x in ("fourth", listitems), ("fifth", dictitems):
+            if x is not None and not hasattr(type(x), "__next__"):
+                raise pickle.PicklingError(f"{what} element of the tuple returned by __reduce__ must be an iterator, not {type(x).__name__}")
+        if state_setter is not None and not callable(state_setter):
+            raise pickle.PicklingError(f"sixth element of the tuple returned by __reduce__ must be a function, not {type(state_setter).__name__}")
+        _Old.save_reduce(self, func, args, state, listitems, dictitems, state_setter, obj=obj)
 
     def clear_memo(self):
         _Old.clear_memo(self)
@@ -230,8 +243,10 @@ def _version(protocol):
 def dumps(obj, protocol=None, *, fix_imports=True, buffer_callback=None):
     p = _version(protocol)
     if p < 4 or buffer_callback is not None:
-        return pickle._dumps(obj, p, fix_imports=fix_imports, buffer_callback=buffer_callback)
-    return _picklert.dump(_picklert.memo(), obj, p, None, None, None)
+        f = io.BytesIO()
+        Pickler(f, p, fix_imports, buffer_callback).dump(obj)
+        return f.getvalue()
+    return _picklert.dump(_picklert.memo(), obj, p, None, NotImplemented, None)
 
 
 def dump(obj, file, protocol=None, *, fix_imports=True, buffer_callback=None):

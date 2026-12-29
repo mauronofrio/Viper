@@ -1061,7 +1061,7 @@ class _Unit:
                 return run(_Frame(v, g, None))
             f = _viper.new_function(*info, tuple([d(fr) for d in defaults]), [_UNSET if d is None else d(fr) for d in kwdefaults], _UNSET, impl)
             f.__module__ = g.get("__name__", "builtins")
-            f.__globals__ = g
+            _viper.function_globals(f, g)
             if doc is not None:
                 f.__doc__ = doc
             if ann is not None:

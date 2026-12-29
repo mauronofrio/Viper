@@ -22,7 +22,7 @@ GeneratorType = type(_g())
 MethodType = type(_C()._m)
 BuiltinFunctionType = BuiltinMethodType = type(len)
 WrapperDescriptorType, MethodDescriptorType = type(int.__add__), type(str.upper)
-MethodWrapperType, ClassMethodDescriptorType = type((1).__add__), type(len)
+MethodWrapperType, ClassMethodDescriptorType = type((1).__add__), type(dict.__dict__["fromkeys"])
 ModuleType = type(sys)
 NoneType = type(None)
 NotImplementedType = type(NotImplemented)
@@ -225,4 +225,6 @@ def coroutine(func):
         r = func(*args, **kwargs)
         return _viper.mark_awaitable(r) if isinstance(r, GeneratorType) else r
     wrapped.__name__, wrapped.__qualname__, wrapped.__wrapped__ = func.__name__, func.__qualname__, func
+    if isinstance(func, FunctionType) and _viper.func_info(func)[6] == 1:
+        _viper.coroutine_code(wrapped, func.__code__)
     return wrapped

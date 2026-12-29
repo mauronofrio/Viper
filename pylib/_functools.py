@@ -24,25 +24,35 @@ def reduce(function, iterable, /, initial=_missing):
     return value
 
 
-def _extra(p): return {k: v for k, v in p.__dict__.items() if k not in ("func", "args", "keywords")} or None
+def _read_only(slot):
+    def refuse(self, value=None): raise AttributeError("readonly attribute")
+    return property(slot.__get__, refuse, refuse)
 
 
 class partial:
+    __slots__ = "_func", "_args", "_keywords", "__dict__", "__weakref__"
+
     def __new__(cls, func=_missing, /, *args, **keywords):
         if func is _missing:
             raise TypeError("type 'partial' takes at least one argument")
         if not callable(func):
             raise TypeError("the first argument must be callable")
         self = super().__new__(cls)
-        if isinstance(func, partial) and not _extra(func):
-            args = func.args + args
-            keywords = {**func.keywords, **keywords}
-            func = func.func
-        self.func, self.args, self.keywords = func, args, keywords
+        if isinstance(func, partial) and not func.__dict__:
+            args = func._args + args
+            keywords = {**func._keywords, **keywords}
+            func = func._func
+        self._func, self._args, self._keywords = func, args, keywords
         return self
 
     def __call__(self, /, *args, **keywords):
-        return self.func(*self.args, *args, **({**self.keywords, **keywords} if self.keywords else keywords))
+        return self._func(*self._args, *args, **({**self._keywords, **keywords} if self._keywords else keywords))
+
+    def __get__(self, instance, owner=None, /):
+        if instance is not None:
+            import warnings
+            warnings.warn("functools.partial will be a method descriptor in future Python versions; wrap it in staticmethod() if you want to preserve the old behavior", FutureWarning, 1)
+        return self
 
     @recursive_repr()
     def __repr__(self):
@@ -51,7 +61,7 @@ class partial:
         return f"{cls.__module__}.{cls.__qualname__}({', '.join(parts)})"
 
     def __reduce__(self):
-        return type(self), (self.func,), (self.func, self.args, self.keywords or None, _extra(self))
+        return type(self), (self._func,), (self._func, self._args, self._keywords, self.__dict__ or None)
 
     def __setstate__(self, state):
         if not isinstance(state, tuple) or len(state) != 4:
@@ -59,12 +69,14 @@ class partial:
         func, args, kwds, namespace = state
         if not callable(func) or not isinstance(args, tuple) or (kwds is not None and not isinstance(kwds, dict)) or (namespace is not None and not isinstance(namespace, dict)):
             raise TypeError("invalid partial state")
-        self.func, self.args, self.keywords = func, tuple(args), dict(kwds or {})
-        self.__dict__.update(namespace or {})
+        self._func, self._args = func, args if type(args) is tuple else tuple(args)
+        self._keywords = {} if kwds is None else kwds if type(kwds) is dict else dict(kwds)
+        self.__dict__ = {} if namespace is None else namespace
 
     __class_getitem__ = classmethod(GenericAlias)
 
 
+partial.func, partial.args, partial.keywords = map(_read_only, (partial._func, partial._args, partial._keywords))
 partial.__module__ = "functools"
 
 

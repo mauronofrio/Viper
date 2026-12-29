@@ -77,7 +77,7 @@ struct Writer {
         result(v, tool("reduce", {v, V::Int(proto)}));
     }
     V table_entry(const V& v) {
-        V t = type_of(v); if (table.set()) { V f = tool("entry", {table, t}); return f.none() ? V() : f; } static V* all = new V(getattr(*tools, intern("table"))); V* p = all->as<DictObj>()->live ? all->as<DictObj>()->get(t) : nullptr; return p ? *p : V();
+        V t = type_of(v); if (table.set()) { V f = tool("entry", {table, t}); return f.is(K_NOTIMPL) ? V() : f; } static V* all = new V(getattr(*tools, intern("table"))); V* p = all->as<DictObj>()->live ? all->as<DictObj>()->get(t) : nullptr; return p ? *p : V();
     }
     bool easy_class(ClassObj* c) { auto p = easy.find(c); if (p != easy.end()) return p->second; auto& n = N(); return easy[c] = simple_class(c) && !defines_any(c, {n.reduce_ex, n.reduce, n.getstate, n.args, n.args_ex, n.getattribute, n.getattr_, n.cls, n.dict, n.slots}); }
     void instance(const V& v) {                    // what copyreg.__newobj__ and the attributes make
@@ -218,7 +218,7 @@ struct Reader {
                 case 0x93: { V name = pop(), mod = pop(); if (!name.is(K_STR) || !mod.is(K_STR)) bad("STACK_GLOBAL requires str"); push(find(mod, name)); break; }
                 case 'c': { V mod = tool("utf8", {bytes(line())}); V name = tool("utf8", {bytes(line())}); push(find(mod, name)); break; }
                 case 'Q': { V id = pop(); static int pl = intern("persistent_load"); push(callm(self, pl, id)); break; }
-                case 'I': case 'L': case 'F': case 'S': case 'V': case 'P': push(tool("line", {self, V::Int(c), bytes(line(c == 'V'))})); break;
+                case 'I': case 'L': case 'F': case 'S': case 'V': case 'P': push(tool("line", {self, V::Int(c), bytes(line(c == 'V' || c == 'P'))})); break;
                 case 'T': { int64_t n = (int32_t)num(4); if (n < 0) bad("BINSTRING pickle has negative byte count"); push(tool("old_text", {self, bytes(chunk((uint64_t)n, "BINSTRING"))})); break; }
                 case 'U': push(tool("old_text", {self, bytes(chunk(num(1), "BINSTRING"))})); break;
                 case 0x82: push(tool("extension", {self, V::Int((int64_t)num(1))})); break; case 0x83: push(tool("extension", {self, V::Int((int64_t)num(2))})); break; case 0x84: push(tool("extension", {self, V::Int((int32_t)num(4))})); break;
@@ -244,7 +244,7 @@ V mod_picklert() {
     def(m, "seen", FN { return V(new Seen); });
     def(m, "clear", FN { auto& k = *static_cast<Memo*>(a[0].o); k.at.clear(); std::vector<V> old; old.swap(k.keep); return V::Nil(); });
     def(m, "dump", FN {                            // (memo, object, protocol, persistent_id, reducer_override, dispatch_table); None for what there is not
-        V keep = a[0]; Writer w((int)integer(a[2]), *static_cast<Memo*>(a[0].o)); if (!a[3].none()) w.pid = a[3]; if (!a[4].none()) w.override_ = a[4]; if (!a[5].none()) w.table = a[5];
+        V keep = a[0]; Writer w((int)integer(a[2]), *static_cast<Memo*>(a[0].o)); if (!a[3].none()) w.pid = a[3]; if (!a[4].is(K_NOTIMPL)) w.override_ = a[4]; if (!a[5].none()) w.table = a[5];
         w.op('\x80'); w.num((uint64_t)w.proto, 1); w.framing = true; w.save(a[1]); w.op('.'); w.close_frame(); return bytes(std::move(w.o)); });
     def(m, "load", FN {                            // (unpickler, memo, bytes) or (unpickler, memo, read, readline)
         V keep = a[1]; auto& memo = static_cast<Seen*>(a[1].o)->v; if (a.n == 3) { std::string s = data(a[2]); Reader r(&s, memo); r.self = a[0]; return r.run(); }

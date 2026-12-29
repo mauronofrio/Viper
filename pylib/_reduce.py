@@ -10,10 +10,9 @@ _DESCRIPTORS = type(str.upper), type(int.__add__)
 
 
 def _newargs(o):
-    t = type(o)
-    f = getattr(t, "__getnewargs_ex__", None)
+    f = _viper.special(o, "__getnewargs_ex__")
     if f is not None:
-        r = f(o)
+        r = f()
         if not isinstance(r, tuple):
             raise TypeError(f"__getnewargs_ex__ should return a tuple, not '{type(r).__name__}'")
         if len(r) != 2:
@@ -23,9 +22,9 @@ def _newargs(o):
         if not isinstance(r[1], dict):
             raise TypeError(f"second item of the tuple returned by __getnewargs_ex__ must be a dict, not '{type(r[1]).__name__}'")
         return r
-    f = getattr(t, "__getnewargs__", None)
+    f = _viper.special(o, "__getnewargs__")
     if f is not None:
-        r = f(o)
+        r = f()
         if not isinstance(r, tuple):
             raise TypeError(f"__getnewargs__ should return a tuple, not '{type(r).__name__}'")
         return r, None
@@ -36,7 +35,7 @@ def getstate(o):
     """The state as object.__getstate__ gives it."""
     state = getattr(o, "__dict__", None)
     names = copyreg._slotnames(type(o)) if not isinstance(o, type) else []
-    state = {k: v for k, v in state.items() if k not in names} or None if state else None
+    state = state or None
     slots = {n: getattr(o, n) for n in names if hasattr(o, n)}
     return (state, slots) if slots else state
 
