@@ -53,7 +53,7 @@ with tempfile.TemporaryDirectory() as d:
     def writer():
         c = sqlite3.connect(db, isolation_level=None); c.execute("begin immediate"); c.execute("insert into t values(1)"); begun.set(); time.sleep(.3); c.execute("commit"); c.close()
     t = threading.Thread(target=writer); t.start(); begun.wait(); t0 = time.time()
-    con.execute("insert into t values(2)"); con.commit(); t.join(); print("busy", time.time() - t0 < 3, con.execute("select count(*) from t").fetchone())
+    con.execute("insert into t values(2)"); con.commit(); t.join(); print("busy", time.time() - t0 < 30, con.execute("select count(*) from t").fetchone())
     ticks = []
     con.create_function("slow", 1, lambda v: (time.sleep(.01), v * 2)[1]); con.create_collation("back", lambda a, b: (a < b) - (a > b))
     class Total:

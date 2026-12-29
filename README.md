@@ -14,7 +14,9 @@ python viper.py app.py --fetch      # downloads imported packages that are not i
 ```
 
 **Requirements**: Python 3.10+ and g++ with C++20; development files of OpenSSL, zlib, bzip2 and xz for programs that use them.
-Developed with g++ 15 (MSYS2) and Python 3.13 on Windows. **Linux is untested.**
+Developed with g++ 15 (MSYS2) and Python 3.13 on Windows. Every change is also tested on GitHub with
+g++ 16 on Windows Server and g++ 14 on Ubuntu 24.04. On Linux install the development files of OpenSSL, zlib, bzip2 and lzma
+(`libssl-dev zlib1g-dev libbz2-dev liblzma-dev`) for the modules that need them. macOS is untested.
 
 ## Comparison
 
