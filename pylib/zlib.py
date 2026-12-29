@@ -1,4 +1,5 @@
 import _viper
+from _operator import index as _index
 import _zlib
 
 DEFLATED, MAX_WBITS, DEF_MEM_LEVEL, DEF_BUF_SIZE = 8, 15, 8, 16384
@@ -29,8 +30,8 @@ def _bytes(d):
     return _viper.buffer(d)
 
 
-def crc32(data, value=0, /): return _zlib.crc32(_bytes(data), value & 0xFFFFFFFF)
-def adler32(data, value=1, /): return _zlib.adler32(_bytes(data), value & 0xFFFFFFFF)
+def crc32(data, value=0, /): return _zlib.crc32(_bytes(data), _index(value) & 0xFFFFFFFF)
+def adler32(data, value=1, /): return _zlib.adler32(_bytes(data), _index(value) & 0xFFFFFFFF)
 
 
 def compress(data, /, level=-1, wbits=MAX_WBITS):
@@ -44,7 +45,11 @@ def compress(data, /, level=-1, wbits=MAX_WBITS):
 
 
 def decompress(data, /, wbits=MAX_WBITS, bufsize=DEF_BUF_SIZE):
-    code, msg, out, rest = _zlib.run(_open(_zlib.inflater(wbits, None)), _bytes(data), Z_SYNC_FLUSH, 0)
+    data = _bytes(data)
+    h = _zlib.inflater(wbits, None)
+    if isinstance(h, int):
+        _fail(h, "", "preparing to decompress data")
+    code, msg, out, rest = _zlib.run(h, data, Z_SYNC_FLUSH, 0)
     if code != _END:
         _fail(_BUF if code == _OK else code, msg if code not in (_OK, _BUF) else "", "decompressing data")
     return out

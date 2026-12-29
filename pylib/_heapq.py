@@ -2,6 +2,11 @@
 import _viper
 
 
+def _check(f, heap, first=" 1"):
+    t = type(heap)
+    raise TypeError(f"{f}() argument{first} must be list, not {'None' if heap is None else t.__name__ if t.__module__ in ('builtins', '__main__') else t.__module__ + '.' + t.__name__}")
+
+
 def _siftdown(heap, startpos, pos):
     newitem = heap[pos]
     while pos > startpos:
@@ -32,11 +37,15 @@ def _siftup(heap, pos):
 
 
 def heappush(heap, item):
+    if not isinstance(heap, list):
+        _check("heappush", heap)
     heap.append(item)
     _siftdown(heap, 0, len(heap) - 1)
 
 
 def heappop(heap):
+    if not isinstance(heap, list):
+        _check("heappop", heap, "")
     if not heap:
         raise IndexError("index out of range")
     lastelt = heap.pop()
@@ -49,6 +58,10 @@ def heappop(heap):
 
 
 def heapreplace(heap, item):
+    if not isinstance(heap, list):
+        _check("heapreplace", heap)
+    if not heap:
+        raise IndexError("index out of range")
     returnitem = heap[0]
     heap[0] = item
     _siftup(heap, 0)
@@ -56,6 +69,8 @@ def heapreplace(heap, item):
 
 
 def heappushpop(heap, item):
+    if not isinstance(heap, list):
+        _check("heappushpop", heap)
     if heap and heap[0] < item:
         item, heap[0] = heap[0], item
         _siftup(heap, 0)
@@ -63,6 +78,8 @@ def heappushpop(heap, item):
 
 
 def heapify(x):
+    if not isinstance(x, list):
+        _check("heapify", x, "")
     for i in reversed(range(len(x) // 2)):
         _siftup(x, i)
 

@@ -4,6 +4,12 @@ unidata_version = _ucd.version
 _missing = object()
 
 
+def _texts(f, *a):
+    for i, x in enumerate(a):
+        if not isinstance(x, str):
+            raise TypeError(f"{f}() argument {i + 1} must be str, not {'None' if x is None else type(x).__name__}")
+
+
 class UCD:
     def __init__(self, version, old):
         self.unidata_version, self._old = version, old
@@ -29,8 +35,8 @@ class UCD:
     def digit(self, c, default=_missing, /): return self._number(c, default, 6, "digit")
     def numeric(self, c, default=_missing, /): return self._number(c, default, 7, "numeric")
     def decomposition(self, c, /): return _ucd.decomposition(c, self._old)
-    def normalize(self, form, s, /): return _ucd.normalize(form, s, self._old)
-    def is_normalized(self, form, s, /): return _ucd.normalize(form, s, self._old) == s
+    def normalize(self, form, s, /): return _texts("normalize", form, s) or _ucd.normalize(form, s, self._old)
+    def is_normalized(self, form, s, /): return _texts("is_normalized", form, s) or _ucd.normalize(form, s, self._old) == s
 
     def name(self, c, default=_missing, /):
         n = "" if self._old and self.category(c) == "Cn" else _ucd.name(c)

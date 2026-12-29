@@ -1,5 +1,6 @@
 import _accel
 import _viper
+from _operator import index as _index
 
 
 class Error(ValueError):
@@ -10,6 +11,7 @@ class Incomplete(Exception):
     pass
 
 
+_none = object()
 _B64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 _REV = {c: i for i, c in enumerate(_B64)}
 
@@ -19,7 +21,10 @@ def _ascii(s):
         if not s.isascii():
             raise ValueError("string argument should contain only ASCII characters")
         return s.encode("ascii")
-    return _viper.buffer(s, "argument should be bytes, buffer or ASCII string, not '%s'")
+    try:
+        return _viper.buffer(s, "argument should be bytes, buffer or ASCII string, not '%s'")
+    except BufferError:
+        raise TypeError(f"argument should be bytes, buffer or ASCII string, not '{type(s).__name__}'") from None
 
 
 def b2a_base64(data, /, *, newline=True):
@@ -68,9 +73,9 @@ def a2b_base64(s, /, *, strict_mode=False):
     return bytes(out)
 
 
-def hexlify(data, sep=None, bytes_per_sep=1):
+def hexlify(data, sep=_none, bytes_per_sep=1):
     data = _viper.buffer(data)
-    return (data.hex() if sep is None else data.hex(sep, bytes_per_sep)).encode()
+    return (data.hex() if sep is _none else data.hex(sep, bytes_per_sep)).encode()
 
 
 def unhexlify(s, /):
@@ -83,15 +88,16 @@ def unhexlify(s, /):
     return r
 
 
-b2a_hex, a2b_hex = hexlify, unhexlify
+def b2a_hex(data, sep=_none, bytes_per_sep=1): return hexlify(data, sep, bytes_per_sep)
+def a2b_hex(hexstr, /): return unhexlify(hexstr)
 
 
-def crc32(data, crc=0, /): return _accel.crc32(_viper.buffer(data), crc & 0xFFFFFFFF)
+def crc32(data, crc=0, /): return _accel.crc32(_viper.buffer(data), _index(crc) & 0xFFFFFFFF)
 
 
 def crc_hqx(data, crc, /):
-    crc &= 0xFFFF
-    for b in _viper.buffer(data):
+    data, crc = _viper.buffer(data), _index(crc) & 0xFFFF
+    for b in data:
         crc ^= b << 8
         for _ in range(8):
             crc = (crc << 1 ^ (0x1021 if crc & 0x8000 else 0)) & 0xFFFF

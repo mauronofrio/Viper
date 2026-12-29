@@ -514,6 +514,126 @@ REPLACED = {    # modules whose source only works with the interpreter's own imp
     "requests.packages": "from .compat import chardet\nimport urllib3, idna\nimport urllib3.exceptions, urllib3.util\n",
 }
 _sre_codes = importlib.import_module("re._constants")
+def io_layers(src):
+    """The buffered and text layers of the io module, out of CPython's own version of them in Python, with the messages of the one in C."""
+    def cls(name): return re.search(rf"^class {name}\b.*?(?=^class |\Z)", src, re.M | re.S)[0].rstrip() + "\n\n\n"
+    out = "".join(map(cls, ("_BufferedIOMixin", "BufferedReader", "BufferedWriter", "BufferedRWPair", "BufferedRandom", "IncrementalNewlineDecoder", "TextIOWrapper")))
+    for old, new in IO_LAYERS:
+        assert re.search(old, out, re.M | re.S), old
+        out = re.sub(old, lambda m: new, out, flags=re.M | re.S)
+    return out
+
+
+NATIVE_LAYER = """
+    def __new__(cls, raw=None, buffer_size=DEFAULT_BUFFER_SIZE, *args, **kwargs):
+        if cls is %s and _viper.file_layer(raw) == 1 and raw.%s and buffer_size > 0:
+            return _viper.file_buffer(raw, buffer_size)
+        return super().__new__(cls)
+
+    __module__ = "_io"
+    _raw = None
+"""
+IO_LAYERS = [       # (pattern, text) for io_layers
+    (r"(?<=\()BufferedIOBase(?=\):)", "_BufferedIOBase"), (r"(?<=\()TextIOBase(?=\):)", "_TextIOBase"), (r"(?<=class IncrementalNewlineDecoder)\(codecs.IncrementalDecoder\)", ""),
+    (r"        codecs.IncrementalDecoder.__init__\(self, errors=errors\)\n", "        self.errors = errors\n"),
+    (r"(?<=class BufferedReader\(_BufferedIOMixin\):\n)", NATIVE_LAYER % ("BufferedReader", "readable()")),
+    (r"(?<=class BufferedWriter\(_BufferedIOMixin\):\n)", NATIVE_LAYER % ("BufferedWriter", "writable()")),
+    (r"(?<=class BufferedRandom\(BufferedWriter, BufferedReader\):\n)", NATIVE_LAYER % ("BufferedRandom", "readable() and raw.writable() and raw.seekable()")),
+    (r"(?<=class BufferedRWPair\(_BufferedIOBase\):\n)", "\n    __module__ = '_io'\n"), (r"(?<=class IncrementalNewlineDecoder:\n)", "\n    __module__ = '_io'\n"),
+    (r"(?<=class TextIOWrapper\(_TextIOBase\):\n)", """
+    def __new__(cls, buffer=None, encoding=None, errors=None, newline=None, line_buffering=False, write_through=False, *args, **kwargs):
+        if cls is TextIOWrapper and _viper.file_layer(buffer) == 2 and (newline is None or isinstance(newline, str)):
+            return _viper.file_text(buffer, "utf-8" if encoding in (None, "locale") else encoding, errors or "strict", newline, line_buffering, write_through)
+        return super().__new__(cls)
+
+    __module__ = "_io"
+"""),
+    # what a detached layer says
+    (r"        return self._raw\n", "        if self._raw is None:\n            raise ValueError('raw stream has been detached')\n        return self._raw\n"),
+    (r"        return self._buffer\n", "        if self._buffer is None:\n            raise ValueError('underlying buffer has been detached')\n        return self._buffer\n"),
+    (r"        if self.raw is None:\n            raise ValueError\(\"raw stream already detached\"\)\n        self.flush\(\)\n", "        self.flush()\n"),
+    (r"        if self.buffer is None:\n            raise ValueError\(\"buffer is already detached\"\)\n", ""),
+    (r"self.raw is not None and not self.closed", "not self.closed"), (r"self.buffer is not None and not self.closed", "not self.closed"), (r"self.raw is None or self.closed", "self.closed"),
+    (r"\"invalid buffer size\"", "'buffer size must be strictly positive'"), (r"\"invalid number of bytes to read\"", "'read length must be non-negative or -1'"), (r"\"invalid whence value\"", "f'whence value {whence} unsupported'"),
+    (r"\"can't write str to binary stream\"", "\"a bytes-like object is required, not 'str'\""),
+    (r"\"flush on closed file\"", "'flush of closed file'"),
+    (r"\"can't write %s to text stream\" %\n +s.__class__.__name__", "f'write() argument must be str, not {_name(s)}'"),
+    (r"\"illegal newline type: %r\" % \(type\(newline\),\)", "f\"TextIOWrapper() argument 'newline' must be str or None, not {_name(newline)}\""), (r"\"illegal newline value: %r\" % \(newline,\)", "f'illegal newline value: {newline}'"),
+    (r"f\"\{size!r\} is not an integer\"", "f\"argument should be integer or None, not '{type(size).__name__}'\""),
+    (r"\"tell on closed file\"|\"write to closed file\"(?=\)\n        if not isinstance\(s, str\))|\"read from closed file\"", "'I/O operation on closed file.'"),
+    # what comes from the raw stream is checked, and asked for with readinto
+    (r"avail = min\(len\(self\._read_buf\) - self\._read_pos, len\(buf\)\)", "avail = min(len(self._read_buf) - self._read_pos, len(buf) - written)"),      # a mistake there
+    (r"(?=        if size is not None and size < -1:)", "        self._checkClosed('read of closed file')\n"),
+    (r"(?=    def _reset_read_buf\(self\):\n)", """    def flush(self): return self.raw.flush()
+
+    def readline(self, size=-1):
+        self._checkClosed("readline of closed file")
+        return super().readline(size)
+
+    def _raw_read(self, n):
+        b = bytearray(n)
+        k = self.raw.readinto(b)
+        if k is None:
+            return None
+        try:
+            k = _index(k)
+        except TypeError as e:
+            raise OSError("raw readinto() failed") from e
+        if not 0 <= k <= n:
+            raise OSError(f"raw readinto() returned invalid length {k} (should have been between 0 and {n})")
+        return bytes(b) if k == n else bytes(memoryview(b)[:k])
+
+"""), (r"self\.raw\.read\((?=wanted|to_read)", "self._raw_read("),
+    (r"        except AttributeError:\n(?=            (?:return|pass))", "        except (AttributeError, ValueError):\n"),
+    (r"        _BufferedIOMixin.__init__\(self, raw\)\n        if buffer_size <= 0:\n            raise ValueError\((.*?)\)\n", "        self._raw = None\n        buffer_size = _index(buffer_size)\n        if buffer_size <= 0:\n            raise ValueError('buffer size must be strictly positive')\n        _BufferedIOMixin.__init__(self, raw)\n"),
+    # the sizes and positions
+    (r"        if size is not None and size < -1:", "        if size is not None:\n            size = _index(size)\n        if size is not None and size < -1:"),
+    (r"(?<=        self._checkClosed\(\"read of closed file\"\)\n)", "        size = _index(size)\n"), (r"(?<=        self._checkClosed\(\"peek of closed file\"\)\n)", "        size = _index(size)\n"),
+    (r"        if whence not in valid_seek_flags:", "        whence, pos = _index(whence), _index(pos)\n        if whence not in valid_seek_flags:"),
+    (r"        if whence == SEEK_CUR:\n", "        whence = _index(whence)\n        if whence == SEEK_CUR:\n"),
+    (r"    def readline\(self, size=None\):\n(.*?)        if size is None:\n            size = -1\n.*?                size = size_index\(\)\n", """    _finalizing = False
+
+    def readline(self, size=-1):
+        if self.closed:
+            raise ValueError("I/O operation on closed file.")
+        size = _index(size)
+"""),
+    (r"(?<=        self._raw = raw\n)", "\n    _finalizing = False\n\n    def _dealloc_warn(self, source): pass\n"),
+    # the order of the writes, and when the newlines seen are forgotten, are those of the C version too
+    (r"            # XXX we can implement some more tricks.*?            return written\n", """            view = memoryview(b).cast("B")
+            size, buf = len(view), self._write_buf
+            if len(buf) + size <= self.buffer_size:
+                buf += view
+                return size
+            try:
+                self._flush_unlocked()
+            except BlockingIOError as e:
+                room = self.buffer_size - len(buf)
+                buf += view[:room]
+                if size <= room:
+                    return size
+                raise BlockingIOError(errno.EAGAIN, "write could not complete without blocking", room)
+            written = 0
+            while size - written > self.buffer_size:
+                n = self.raw.write(view[written:])
+                if n is None:
+                    buf += view[written:written + self.buffer_size]
+                    raise BlockingIOError(errno.EAGAIN, "write could not complete without blocking", written + self.buffer_size)
+                if n < 0 or n > size - written:
+                    raise OSError(f"raw write() returned invalid length {n} (should have been between 0 and {size - written})")
+                written += n
+            buf += view[written:]
+            return size
+"""),
+    (r"                decoder.setstate\(\(b'', dec_flags\)\)\n", "                decoder.setstate((b'', dec_flags)) if position or dec_flags else decoder.reset()\n"),
+    (r"        if cookie == 0 and self._decoder:", "        if start_pos == 0 and dec_flags == 0 and self._decoder:"),
+    (r"_CHECK_ERRORS", "False"), (r"_CHUNK_SIZE = 2048", "_CHUNK_SIZE = 8192"),
+    (r"        if not codecs.lookup", "        import codecs\n        if not codecs.lookup"),
+    (r"        make_encoder = ", "        import codecs\n        make_encoder = "), (r"        make_decoder = ", "        import codecs\n        make_decoder = "),
+    (r"os\.linesep", "_linesep"),
+]
+
+
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
     "timeit": [("_globals = globals\n", "_globals = lambda: globals()\n")],
     "py_compile": [("import importlib._bootstrap_external\n", "")],
@@ -1044,6 +1164,8 @@ class Compiler:
             src = REPLACED.get(name, src)
             if name == "re._parser" and not self.char_names:
                 src = src.replace("import unicodedata", 'raise NotImplementedError("\\\\N{...} in a regular expression that the program makes while it runs is not supported by Viper")')
+            if name == "io" and path.parent == PYLIB:
+                src = src.replace("_layers_ = None\n", io_layers((self.external[-1] / "_pyio.py").read_text(encoding="utf-8")), 1)
             if path.parent == PYLIB and "\n_host_constants_ = None" in src:
                 src = src.replace("_host_constants_ = None", host_constants(name), 1)
             mod = Module(name, path, src, is_pkg)

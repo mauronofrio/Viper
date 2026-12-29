@@ -96,7 +96,7 @@ V choose(const Args& a, const char* full, const char* name, int kind) {
 }
 V mod_iter() {
     V m = new_module("_iter", {});
-    TYPE("count", FN { known(a, 2, "count", {"start", "step"}); V s = param(a, 0, "start", ""), d = param(a, 1, "step", ""); if (!s.set()) s = V::Int(0); if (!d.set()) d = V::Int(1); if (!number_(s) || !number_(d)) raise(E_TypeError, "a number is required"); return V(new Count(s, d)); });
+    TYPE("count", FN { known(a, 2, "count", {"start", "step"}); V s = param(a, 0, "start", ""), d = param(a, 1, "step", ""); if (!s.set()) s = V::Int(0); if (!d.set()) d = V::Int(1); if (!number_(s) || !number_(d)) raise(E_TypeError, "a number is required"); return V(new Count(s.t == BOOL ? V::Int(s.b) : s, d)); });
     TYPE("repeat", FN { known(a, 2, "repeat", {"object", "times"}); V o = param(a, 0, "object", "repeat", true), n = param(a, 1, "times", ""); return V(new Repeat(o, n.set() ? std::max<int64_t>(0, integer(n)) : -1)); });
     TYPE("cycle", FN { places(a, 1, 1, "cycle"); return V(new Cycle(iter(a[0]))); });
     TYPE("accumulate", FN { known(a, 2, "accumulate", {"iterable", "func", "initial"}); V s = iter(param(a, 0, "iterable", "accumulate", true)), f = param(a, 1, "func", ""), x = a.kwget("initial"); return V(new Accumulate(s, f.none() ? V() : f, x.none() ? V() : x)); });

@@ -8,7 +8,10 @@ namespace vp {
 using namespace ext;
 static std::vector<uint32_t> points(const std::string& s) { std::vector<uint32_t> r; for (size_t p = 0; p < s.size();) { unsigned char h = s[p]; int k = h < 0x80 ? 1 : h < 0xE0 ? 2 : h < 0xF0 ? 3 : 4; uint32_t u = k == 1 ? h : k == 2 ? h & 31 : k == 3 ? h & 15 : h & 7; for (int j = 1; j < k; ++j) u = u << 6 | (s[p + j] & 63); p += k; r.push_back(u); } return r; }
 static void put(std::string& o, uint32_t c) { if (c < 0x80) o += (char)c; else if (c < 0x800) { o += (char)(0xC0 | c >> 6); o += (char)(0x80 | (c & 63)); } else if (c < 0x10000) { o += (char)(0xE0 | c >> 12); o += (char)(0x80 | (c >> 6 & 63)); o += (char)(0x80 | (c & 63)); } else { o += (char)(0xF0 | c >> 18); o += (char)(0x80 | (c >> 12 & 63)); o += (char)(0x80 | (c >> 6 & 63)); o += (char)(0x80 | (c & 63)); } }
-static uint32_t one(const V& v, const char* f) { auto p = points(data(v)); if (p.size() != 1) raise(E_TypeError, std::string(f) + "() argument must be a unicode character, not str"); return p[0]; }
+static uint32_t one(const V& v, const char* f) {
+    const std::string n = f; const bool two = n == "decimal" || n == "digit" || n == "numeric" || n == "name"; std::vector<uint32_t> p; if (unwrapped(v).is(K_STR)) p = points(data(v));
+    if (p.size() != 1) raise(E_TypeError, std::string(f) + "() argument " + (two ? "1 " : "") + "must be a unicode character, not " + (v.none() ? "None" : type_name(v))); return p[0];
+}
 static const Rec& rec(uint32_t c) { size_t lo = 0, hi = std::size(RANGES); while (hi - lo > 1) { size_t m = (lo + hi) / 2; if (RANGES[m][0] <= c) lo = m; else hi = m; } return RECS[RANGES[lo][1]]; }
 typedef std::unordered_map<uint32_t, std::string> Text;
 static Text parse(const char* p) { Text t; while (*p) { char* e; uint32_t c = std::strtoul(p, &e, 16); const char* n = std::strchr(++e, '\n'); t.emplace(c, std::string(e, n - e)); p = n + 1; } return t; }
@@ -27,7 +30,7 @@ static void expand(uint32_t c, bool compat, bool old, std::vector<uint32_t>& o) 
     const char* p = i->second.c_str(); if (*p == '<') p = std::strchr(p, ' '); while (p && *p) { char* e; uint32_t x = std::strtoul(p, &e, 16); expand(x, compat, old, o); p = *e ? e + 1 : nullptr; }
 }
 static std::string normal(const std::string& form, const std::string& s, bool old) {
-    if (form != "NFC" && form != "NFD" && form != "NFKC" && form != "NFKD") raise(E_ValueError, "invalid normalization form");
+    if (s.empty()) return s; if (form != "NFC" && form != "NFD" && form != "NFKC" && form != "NFKD") raise(E_ValueError, "invalid normalization form");
     if (std::all_of(s.begin(), s.end(), [](char c) { return !(c & 0x80); })) return s;
     std::vector<uint32_t> u; for (auto c : points(s)) expand(c, form[2] == 'K', old, u);
     auto cc = [old](uint32_t c) { if (c < 0x300) return 0; const Rec& r = rec(c); return old ? r.ocomb : r.comb; };

@@ -92,6 +92,8 @@ def cmp_to_key(mycmp): return lambda obj: _Key(obj, mycmp)
 
 class _lru_cache_wrapper:
     def __init__(self, user_function, maxsize, typed, cache_info_type):
+        if not callable(user_function):
+            raise TypeError("the first argument must be callable")
         self._f, self._max, self._typed, self._info = user_function, maxsize, typed, cache_info_type
         self._cache, self._hits, self._misses = {}, 0, 0
 

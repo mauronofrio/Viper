@@ -110,9 +110,15 @@ def inv(a, /): return ~a
 def abs(a, /): return _abs(a)
 def countOf(a, b, /): return sum([1 for x in a if x is b or x == b])
 
+def _c_index(n):
+    n = index(n)
+    if not -2**63 <= n < 2**63:
+        raise OverflowError("Python int too large to convert to C ssize_t")
+    return +n
+
+
 def length_hint(o, default=0, /):
-    if not isinstance(default, int):
-        raise TypeError(f"'{type(default).__name__}' object cannot be interpreted as an integer")
+    default = _c_index(default)
     if hasattr(type(o), "__len__"):
         return len(o)
     hint = getattr(type(o), "__length_hint__", None)

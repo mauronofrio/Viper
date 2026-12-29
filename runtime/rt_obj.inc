@@ -65,6 +65,7 @@ const V* ClassObj::lookup_slow(int id) {
 void ClassObj::fill_core() {
     static int i = intern("__init__"), n = intern("__new__"), d = intern("__del__"), s = intern("__setattr__"), a = intern("__abstractmethods__");
     core_.init = lookup(i); core_.neu = lookup(n); core_.del = lookup(d); core_.seta = lookup(s);
+    static int gv = intern("getvalue"); if (V* own = core_.del ? attrs.get(gv) : nullptr; own && own->is(K_NATIVE)) core_.del = nullptr;       // these have nothing to write when they go: closing them would only take time
     // hashed: 0 the instance may hold a built-in value, 1 its address, 2 calls `hash`, 3 cannot be hashed
     static int h = intern("__hash__"), e = intern("__eq__"); core_.hash = nullptr; core_.hashed = native == K_NONOBJ && !native_scalar ? 1 : 0;
     if (core_.hashed) for (auto k : mro) { if (V* f = k->attrs.get(h)) { core_.hash = f; core_.hashed = f->none() ? 3 : 2; break; } if (k->attrs.get(e)) { core_.hashed = 3; break; } }
@@ -310,9 +311,21 @@ static V instantiate(ClassObj* c, const Args& a) {
 }
 __attribute__((noinline)) static V call_self(V g, const V& self, const Args& a) { V sb[8]; std::vector<V> hb; V* p = sb; if (a.n + 1 > 8) { hb.resize(a.n + 1); p = hb.data(); } p[0] = self; for (int i = 0; i < a.n; ++i) p[i + 1] = a.a[i]; return call(g, Args{p, a.n + 1, a.kw}); }
 __attribute__((noinline)) static V call_other(const V& f, const Args& a);
+// Functions of modules written in C, in the words of CPython. most: 0 one that takes a tuple of arguments, 1 METH_O and METH_NOARGS, more: the count with the keyword ones.
+__attribute__((noinline)) static void bad_arity(NativeObj* f, const Args& a) {
+    std::string n = f->name, got = std::to_string(a.n); std::string where = f->mod && std::strcmp(f->mod, "builtins") ? std::string(f->mod) + "." + n : n; int lo = f->lo, hi = f->hi, k = a.kw ? (int)a.kw->v.size() : 0;
+    if (f->most < 2) {
+        if (k) raise(E_TypeError, where + "() takes no keyword arguments");
+        if (f->most) raise(E_TypeError, where + (hi ? "() takes exactly one argument (" : "() takes no arguments (") + got + " given)");
+        int w = a.n < lo ? lo : hi; raise(E_TypeError, n + " expected " + (lo == hi ? "" : a.n < lo ? "at least " : "at most ") + std::to_string(w) + " argument" + (w == 1 ? "" : "s") + ", got " + got);
+    }
+    if (a.n + k > f->most) raise(E_TypeError, n + "() takes at most " + std::to_string((int)f->most) + " arguments (" + std::to_string(a.n + k) + " given)");
+    if (a.n > hi || (a.n < lo && !k)) { int w = a.n < lo ? lo : hi; raise(E_TypeError, n + "() takes " + (lo == hi ? "exactly " : a.n < lo ? "at least " : "at most ") + std::to_string(w) + " positional argument" + (w == 1 ? "" : "s") + " (" + got + " given)"); }
+}
+static inline void check_arity(NativeObj* f, const Args& a) { if (__builtin_expect(a.n < f->lo || a.n > f->hi || (a.kw && !a.kw->v.empty()), 0)) bad_arity(f, a); }
 V call(const V& f, const Args& a) {                // the two common cases first: the others need more room on the stack
     if (f.is(K_FUNC)) return call_func(f.as<FuncObj>(), a);
-    if (f.is(K_NATIVE)) { auto nf = f.as<NativeObj>(); if (nf->fn && (nf->kind ? a.n && a.a[0].kind() == nf->kind : a.n || !nf->meth)) return nf->fn(a); }
+    if (f.is(K_NATIVE)) { auto nf = f.as<NativeObj>(); if (nf->lo >= 0) check_arity(nf, a); if (nf->fn && (nf->kind ? a.n && a.a[0].kind() == nf->kind : a.n || !nf->meth)) return nf->fn(a); }
     return call_other(f, a);
 }
 static V call_other(const V& f, const Args& a) {

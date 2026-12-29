@@ -2,6 +2,7 @@ import sys
 
 import _accel
 import _viper
+from _operator import index as _index
 
 _STD = {"x": 1, "c": 1, "b": 1, "B": 1, "?": 1, "h": 2, "H": 2, "i": 4, "I": 4, "l": 4, "L": 4, "q": 8, "Q": 8,
         "n": 8, "N": 8, "P": 8, "e": 2, "f": 4, "d": 8, "s": 1, "p": 1}
@@ -119,7 +120,7 @@ def pack(fmt, *args):
             b = b"\1" if v else b"\0"
         else:
             if not isinstance(v, int):
-                if not hasattr(v, "__index__"):
+                if v is None or not hasattr(v, "__index__"):
                     raise error("required argument is not an integer")
                 v = v.__index__()
             signed = c in "bhilqn"
@@ -146,6 +147,7 @@ def unpack_from(fmt, buffer, offset=0):
     buffer = _bytes_like(buffer)
     lay = _layout(fmt)
     total = lay[2]
+    offset = _index(offset)
     if offset < 0:
         if offset + total > 0:
             raise error(f"not enough data to unpack {total} bytes at offset {offset}")

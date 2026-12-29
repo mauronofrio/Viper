@@ -39,8 +39,16 @@ def _special(name, x, y):
     return complex(*r)
 
 
+def _number(z):
+    if type(z) is not float and type(z) is not int and not hasattr(type(z), "__float__") and not hasattr(type(z), "__index__"):
+        raise TypeError(f"must be real number, not {type(z).__name__}")
+
+
 def _parts(z):
-    z = complex(z)
+    if type(z) is not complex:
+        if not hasattr(type(z), "__complex__"):
+            _number(z)
+        z = complex(z)
     return z.real, z.imag
 
 
@@ -85,10 +93,19 @@ def _log(x, y):
     return complex(r, atan2(y, x))
 
 
-def log(z, base=None, /):
+_none = object()
+
+
+def log(z, base=_none, /):
     x, y = _parts(z)
-    r = _log(x, y) if _fin(x) and _fin(y) else _special("log", x, y)
-    return r if base is None else r / log(base)
+    if base is _none:
+        return _log(x, y) if _fin(x) and _fin(y) else _special("log", x, y)
+    b = _parts(base)
+    r = complex(-inf, 0.0) if x == 0 and y == 0 else _log(x, y) if _fin(x) and _fin(y) else _special("log", x, y)        # only the base must have a logarithm
+    b = _log(*b) if _fin(b[0]) and _fin(b[1]) else _special("log", *b)
+    if b == 0:
+        raise ValueError("math domain error")
+    return r / b
 
 
 def log10(z, /):
@@ -223,6 +240,7 @@ def phase(z, /):
 
 
 def polar(z, /):
+    z = complex(*_parts(z))
     z = complex(z)
     r = hypot(z.real, z.imag)
     if _inf(r) and _fin(z.real) and _fin(z.imag):
@@ -231,6 +249,8 @@ def polar(z, /):
 
 
 def rect(r, phi, /):
+    _number(r)
+    _number(phi)
     r, phi = float(r), float(phi)
     if not (_fin(r) and _fin(phi)):
         if _inf(r) and _fin(phi) and phi != 0:
@@ -246,7 +266,7 @@ def isinf(z, /): return any(map(_inf, _parts(z)))
 
 
 def isclose(a, b, *, rel_tol=1e-09, abs_tol=0.0):
-    a, b = complex(a), complex(b)
+    a, b = complex(*_parts(a)), complex(*_parts(b))
     if rel_tol < 0 or abs_tol < 0:
         raise ValueError("tolerances must be non-negative")
     if a == b:

@@ -263,7 +263,7 @@ struct FuncObj : Obj {
     std::vector<V> defs, kwdefs; AttrMap attrs; bool nobind = false;   // nobind: stands in for a C function
     FuncObj() : Obj(K_FUNC) { gc_track(this); }
 };
-struct NativeObj : Obj { const char* name; NF fn; const char* mod = nullptr; Kind kind = K_NONOBJ; bool meth = false; Obj* owner = nullptr;   /* owner: the built-in class of a __new__; methods bind to the instance, builtin functions do not */
+struct NativeObj : Obj { const char* name; NF fn; const char* mod = nullptr; Kind kind = K_NONOBJ; bool meth = false; int8_t lo = -1, hi = 0, most = 0;   /* the counts of arguments it takes, when they are checked before the call: see arity() */ Obj* owner = nullptr;   /* owner: the built-in class of a __new__; methods bind to the instance, builtin functions do not */
     NativeObj(const char* n, NF f) : Obj(K_NATIVE), name(n), fn(f) {} };
 inline void c_function(const V& f) { if (f.is(K_FUNC)) f.as<FuncObj>()->nobind = true; }      // f is written in C in CPython: no method when found in a class
 struct BoundObj : Obj { V self, fn; BoundObj(const V& s, const V& f) : Obj(K_BOUND), self(s), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(self); g(fn); } };

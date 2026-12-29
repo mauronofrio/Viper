@@ -15,3 +15,6 @@ def _compare_digest(a, b, /):
     for x, y in zip(a, b):
         r |= x ^ y
     return r == 0
+
+
+_compare_digest.__name__ = _compare_digest.__qualname__ = "compare_digest"
