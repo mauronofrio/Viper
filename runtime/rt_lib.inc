@@ -245,9 +245,9 @@ static V prefixed(const V& v, int base, const char* p) { V i = as_int(v); std::s
 [[noreturn]] static void win_err(const std::string& path = "") {                // OSError for GetLastError()
     DWORD e = GetLastError(); wchar_t* p = nullptr; DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, e, 0, (LPWSTR)&p, 0, nullptr);
     std::wstring w(p ? p : L"Windows Error", p ? n : 13); if (p) LocalFree(p); while (!w.empty() && (w.back() <= L' ' || w.back() == L'.')) w.pop_back();
-    int c = e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_CURRENT_DIRECTORY ? EACCES : e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS ? EEXIST : e == ERROR_DIR_NOT_EMPTY ? ENOTEMPTY : e == ERROR_DIRECTORY ? ENOTDIR : e == ERROR_NOT_SAME_DEVICE ? EXDEV : e == ERROR_INVALID_HANDLE ? EBADF : e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA ? EPIPE : e == ERROR_NOT_ENOUGH_MEMORY ? ENOMEM : e == ERROR_DISK_FULL ? ENOSPC : e == ERROR_BAD_NETPATH || e == ERROR_INVALID_DRIVE || e == ERROR_NO_MORE_FILES || e == ERROR_BAD_PATHNAME || e == ERROR_FILENAME_EXCED_RANGE ? ENOENT : e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_NO_ASSOCIATION ? ENOENT : EINVAL; throw_exc(callv(E_OSError, V::Int(c), str(pathstr(std::filesystem::path(w))), path.empty() ? V::Nil() : str(path), V::Int((int64_t)e)));
+    int c = e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_CURRENT_DIRECTORY ? EACCES : e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS ? EEXIST : e == ERROR_DIR_NOT_EMPTY ? ENOTEMPTY : e == ERROR_DIRECTORY ? ENOTDIR : e == ERROR_NOT_SAME_DEVICE ? EXDEV : e == ERROR_INVALID_HANDLE ? EBADF : e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA ? EPIPE : e == ERROR_NOT_ENOUGH_MEMORY ? ENOMEM : e == ERROR_DISK_FULL ? ENOSPC : e == ERROR_BAD_NETPATH || e == ERROR_INVALID_DRIVE || e == ERROR_NO_MORE_FILES || e == ERROR_BAD_PATHNAME || e == ERROR_FILENAME_EXCED_RANGE ? ENOENT : e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_NO_ASSOCIATION ? ENOENT : EINVAL; throw_exc(callv(E_OSError, V::Int(c), str(pathstr(std::filesystem::path(w))), path.empty() ? V::Nil() : name_given(path), V::Int((int64_t)e)));
 }
-[[noreturn]] static void win_err2(const std::string& p, const std::string& q) { static int f2 = intern("filename2"); try { win_err(p); } catch (PyExc& e) { setattr(e.v, f2, str(q)); throw; } }
+[[noreturn]] static void win_err2(const std::string& p, const std::string& q) { static int f2 = intern("filename2"); try { win_err(p); } catch (PyExc& e) { setattr(e.v, f2, name_given(q)); throw; } }
 static DWORD parent_pid() { DWORD r = 0, me = GetCurrentProcessId(); HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); PROCESSENTRY32 e; e.dwSize = sizeof e; for (int ok = Process32First(h, &e); ok; ok = Process32Next(h, &e)) if (e.th32ProcessID == me) { r = e.th32ParentProcessID; break; } CloseHandle(h); return r; }
 #endif
 namespace ext { V iter_type(const char* full, NF make) { std::string s = full; size_t d = s.rfind('.'); auto c = mkcls(s.substr(d + 1).c_str(), {V(C_object)}, K_ITER, make); V r(c); c->module = str(s.substr(0, d)); iter_classes()[s] = c; return r; }
@@ -943,7 +943,7 @@ static V dunder_import(const Args& a0) {
     if (from.set() && truth(from)) { if (r.is(K_MODULE)) for (auto& x : to_vec(from)) if (V o; x.is(K_STR) && S(x) != "*" && !try_getattr(r, intern(S(x)), o)) find_module(n + "." + S(x)); return r; }
     return level ? find_module(n.substr(0, n.find('.', rel.size() + (n.size() > rel.size())))) : top;
 }
-static V code_object(const char* file, const char* qual, int line, const FuncInfo* fi);
+static V code_object(const char* file, const char* qual, int line, const FuncInfo* fi, const V& made = V());
 static const V& inner_type(int i) { static V t[3]; if (!t[0].set()) { V O(C_object); const char* N[] = {"code", "traceback", "frame"}; for (int k = 0; k < 3; ++k) { auto c = mkcls(N[k], {O}, K_NONOBJ, nullptr); c->module = str("builtins"); t[k] = V(c); }
     auto n = new NativeObj("replace", FN {
         a.need(1, 1, "replace"); auto o = new InstObj; V r(o); auto from = a[0].as<InstObj>(); o->cls = from->cls; o->attrs = from->attrs; if (!a.kw) return r;
@@ -954,7 +954,12 @@ static const V& inner_type(int i) { static V t[3]; if (!t[0].set()) { V O(C_obje
             char want = k->second; const V& v = x.second; if (want == 'i' ? !is_int(v) : !v.is(want == 'b' ? K_BYTES : want == 't' ? K_TUPLE : K_STR)) raise(E_TypeError, "replace() argument '" + name + "' must be " + (want == 'b' ? "bytes" : want == 't' ? "tuple" : want == 's' ? "str" : "int") + ", not " + tname(v));
             o->attrs.put(x.first, v);
         } return r; });
-    V keep(n); n->meth = true; t[0].as<ClassObj>()->attrs.put(intern("replace"), keep); } return t[i]; }
+    V keep(n); n->meth = true; t[0].as<ClassObj>()->attrs.put(intern("replace"), keep);
+    // Two codes that compile() made from the same text are equal
+    static const auto same = [](const V& c) { static int id = intern("_viper_same"); const V* k = c.is(K_INST) ? c.as<InstObj>()->attrs.get(id) : nullptr; return k ? *k : V(); };
+    auto eqn = new NativeObj("__eq__", FN { a.need(2, 2, "__eq__"); if (a[0].o == a[1].o) return V::Bool(true); if (!a[1].is(K_INST) || a[1].as<InstObj>()->cls.o != a[0].as<InstObj>()->cls.o) return bi("NotImplemented"); V x = same(a[0]), y = same(a[1]); return V::Bool(x.set() && y.set() && eq(x, y)); });
+    V k1(eqn); eqn->meth = true; auto hn = new NativeObj("__hash__", FN { V x = same(a[0]); return V::Int(x.set() ? vp::hash(x) : (int64_t)((uintptr_t)a[0].o >> 4)); }); V k2(hn); hn->meth = true;
+    t[0].as<ClassObj>()->attrs.put(intern("__eq__"), k1); t[0].as<ClassObj>()->attrs.put(intern("__hash__"), k2); } return t[i]; }
 static ClassObj* C_modict;                             // the live dictionary of a module
 static const V& cell_type();
 struct ChainIter : IterObj {                                          // itertools.chain
@@ -1083,15 +1088,16 @@ static V mod_viper() {                                                 // hooks 
     // Locales: chosen by the program, in force only during the calls below and strftime.
 #ifdef _WIN32
 #ifdef _WIN32
-    mfn(m, "find_first", FN { std::string p = to_str(a[0]); WIN32_FIND_DATAW d; HANDLE h = FindFirstFileW(upath(p).c_str(), &d); if (h == INVALID_HANDLE_VALUE) win_err(p); FindClose(h); return str(pathstr(std::filesystem::path(d.cFileName))); });
+    mfn(m, "find_first", FN { std::string p = fs_path(a[0]); WIN32_FIND_DATAW d; HANDLE h = FindFirstFileW(upath(p).c_str(), &d); if (h == INVALID_HANDLE_VALUE) win_err(p); FindClose(h); return str(pathstr(std::filesystem::path(d.cFileName))); });
 #ifdef _WIN32
     mfn(m, "full_path", FN { std::string p = S(a[0]); if (p.find('\0') != std::string::npos) raise(E_ValueError, "embedded null character"); std::wstring w = to_wide(p), r(512, L'\0'); DWORD n = GetFullPathNameW(w.c_str(), (DWORD)r.size(), &r[0], nullptr); if (n > r.size()) { r.resize(n); n = GetFullPathNameW(w.c_str(), n, &r[0], nullptr); } if (!n) win_err(); r.resize(n); return str(from_wide(r)); });
 #endif
     mfn(m, "final_path", FN {                          // for ntpath.realpath
-        std::string p = to_str(a[0]); std::wstring w = upath(p).wstring(); HANDLE h = CreateFileW(w.c_str(), 0, 0, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr); if (h == INVALID_HANDLE_VALUE) win_err(p);
+        std::string p = fs_path(a[0]); std::wstring w = upath(p).wstring(); HANDLE h = CreateFileW(w.c_str(), 0, 0, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr); if (h == INVALID_HANDLE_VALUE) win_err(p);
         std::wstring r(512, L'\0'); DWORD n = GetFinalPathNameByHandleW(h, &r[0], (DWORD)r.size(), 0); if (n > r.size()) { r.resize(n); n = GetFinalPathNameByHandleW(h, &r[0], n, 0); } DWORD e = GetLastError(); CloseHandle(h); if (!n) { SetLastError(e); win_err(p); } r.resize(n); return str(pathstr(std::filesystem::path(r))); });
 #endif
-    mfn(m, "disk_usage", FN { std::string p = to_str(a[0]); ULARGE_INTEGER all, left; if (!GetDiskFreeSpaceExW(upath(p).c_str(), nullptr, &all, &left)) win_err(); return tuple({V::Int((int64_t)all.QuadPart), V::Int((int64_t)left.QuadPart)}); });
+    mfn(m, "disk_usage", FN { std::string p = fs_path(a[0]); ULARGE_INTEGER all, left; bool ok = GetDiskFreeSpaceExW(upath(p).c_str(), nullptr, &all, &left);
+        if (!ok && GetLastError() == ERROR_DIRECTORY) ok = GetDiskFreeSpaceExW(upath(p).parent_path().c_str(), nullptr, &all, &left); if (!ok) win_err(); return tuple({V::Int((int64_t)all.QuadPart), V::Int((int64_t)left.QuadPart)}); });
 #endif
     mfn(m, "locale_set", FN {
         int c = (int)index_of(a[0]); std::string want = a[1].none() ? "" : to_str(a[1]); LocaleOn on; const char* r = std::setlocale(c, a[1].none() ? nullptr : want.c_str()); if (!r) return V::Nil();
@@ -1207,8 +1213,9 @@ static const V& os_class(int n) { auto c = errno_class(n); return c ? *c : E_OSE
 #ifdef _WIN32
     if (e.category() == std::system_category()) { SetLastError((DWORD)e.value()); win_err(p); }
 #endif
-    int n = e.default_error_condition().value(); V x = mkexc(os_class(n), {V::Int(n), str(n == 2 ? "No such file or directory" : n == 17 ? "File exists" : e.message()), str(p)}); throw_exc(x);
+    int n = e.default_error_condition().value(); V x = mkexc(os_class(n), {V::Int(n), str(n == 2 ? "No such file or directory" : n == 17 ? "File exists" : e.message()), name_given(p)}); throw_exc(x);
 }
+[[noreturn]] static void fs_err2(const std::error_code& e, const std::string& p, const std::string& q) { static int f2 = intern("filename2"); try { fs_err(e, p); } catch (PyExc& x) { setattr(x.v, f2, name_given(q)); throw; } }
 // os.stat(): (mode, ino, dev, nlink, uid, gid, size, 3 times in seconds, 3 as floats, 3 in nanoseconds, what only this system has...).
 static V stat_row(std::vector<V> v, const int64_t* t, int more) {
     auto sec = [](int64_t n) { return n >= 0 ? n / 1000000000 : -((-n + 999999999) / 1000000000); }; auto flt = [&](int64_t n) { int64_t q = sec(n); return V::Flt((double)q + 1e-9 * (double)(n - q * 1000000000)); };
@@ -1324,8 +1331,16 @@ static V mod_os() {
     for (char** e = env; e && *e; ++e) put(*e);
 #endif
     env_dict = ev; mset(m, "environ", ev);
-    mfn(m, "getenv", FN { const V* e = env_dict.as<DictObj>()->get(str(env_key(S(a[0])))); return e ? *e : a.n > 1 ? a[1] : V::Nil(); }); mfn(m, "getcwd", FN { return str(pathstr(fs::current_path())); }); mfn(m, "chdir", FN { std::error_code e; fs::current_path(upath(fs_path(a[0])), e); if (e) fs_err(e, fs_path(a[0])); return V::Nil(); });
-    mfn(m, "listdir", FN { std::string p = a.n ? fs_path(a[0]) : "."; std::error_code e; std::vector<V> r; fs::directory_iterator it(upath(p), e); if (e) { for (auto& n : resource_dir(p)) r.push_back(str(n)); if (r.empty()) fs_err(e, p); return list(r); } for (auto& x : it) r.push_back(str(pathstr(x.path().filename()))); return list(r); });
+    mfn(m, "getenv", FN { const V* e = env_dict.as<DictObj>()->get(str(env_key(S(a[0])))); return e ? *e : a.n > 1 ? a[1] : V::Nil(); }); mfn(m, "getcwd", FN { return str(pathstr(fs::current_path())); }); mfn(m, "chdir", FN {
+#ifdef _WIN32
+        if (std::string p = fs_path(a[0]); !SetCurrentDirectoryW(upath(p).c_str())) win_err(p); return V::Nil();
+#endif
+        std::error_code e; fs::current_path(upath(fs_path(a[0])), e); if (e) fs_err(e, fs_path(a[0])); return V::Nil(); });
+    mfn(m, "listdir", FN { std::string p = a.n ? fs_path(a[0]) : "."; std::error_code e; std::vector<V> r; fs::directory_iterator it(upath(p), e); if (e) { for (auto& n : resource_dir(p)) r.push_back(str(n)); if (!r.empty()) return list(r);
+#ifdef _WIN32
+        WIN32_FIND_DATAW d; HANDLE h = FindFirstFileW((upath(p) / L"*.*").c_str(), &d); if (h == INVALID_HANDLE_VALUE) win_err(p); FindClose(h);
+#endif
+        fs_err(e, p); } for (auto& x : it) r.push_back(str(pathstr(x.path().filename()))); return list(r); });
 #ifdef _WIN32
     mfn(m, "remove", FN {                          // a link to a folder is a folder for Windows
         std::string p = fs_path(a[0]); std::wstring w = upath(p).wstring(); WIN32_FIND_DATAW d; bool link = false; DWORD at = GetFileAttributesW(w.c_str());
@@ -1341,7 +1356,7 @@ static V mod_os() {
     mfn(m, "remove", FN { std::string p = fs_path(a[0]); if (::unlink(no_nul(p).c_str())) fs_err(std::error_code(errno, std::generic_category()), p); return V::Nil(); });
     mfn(m, "rmdir", FN { std::string p = fs_path(a[0]); if (::rmdir(no_nul(p).c_str())) fs_err(std::error_code(errno, std::generic_category()), p); return V::Nil(); });
     mfn(m, "mkdir", FN { std::string p = fs_path(a[0]); if (::mkdir(no_nul(p).c_str(), (mode_t)index_of(a[1]))) fs_err(std::error_code(errno, std::generic_category()), p); return V::Nil(); });
-    mfn(m, "rename", FN { std::string p = fs_path(a[0]), to = fs_path(a[1]); if (::rename(no_nul(p).c_str(), no_nul(to).c_str())) fs_err(std::error_code(errno, std::generic_category()), p); return V::Nil(); });
+    mfn(m, "rename", FN { std::string p = fs_path(a[0]), to = fs_path(a[1]); if (::rename(no_nul(p).c_str(), no_nul(to).c_str())) fs_err2(std::error_code(errno, std::generic_category()), p, to); return V::Nil(); });
 #endif
     mfn(m, "cpu_count", FN { return V::Int(std::thread::hardware_concurrency()); });
     mfn(m, "strerror", FN { return str(std::strerror((int)index_of(a[0]))); }); mfn(m, "abort", FN { std::fflush(stdout); std::signal(SIGABRT, SIG_DFL); std::abort(); return V::Nil(); });
@@ -1445,9 +1460,19 @@ static V mod_os() {
         return V::Bool(!(mode & 3) && (resource_at(p) || !resource_dir(p).empty())); });
     mfn(m, "utime", FN { bool now = a[1].none(); int64_t at = now ? 0 : index_of(a[1]), mt = now ? 0 : index_of(a[2]); set_times(is_int(a[0]) ? "" : fs_path(a[0]), is_int(a[0]) ? (int)index_of(a[0]) : -1, now, at, mt, truth(a[3])); return V::Nil(); });
 #ifdef _WIN32
+    mfn(m, "junction", FN {                        // _winapi.CreateJunction
+        std::string p = fs_path(a[0]), q = fs_path(a[1]); std::wstring src = to_wide(p), dst = to_wide(q); if (src.compare(0, 4, L"\\??\\") == 0) { SetLastError(ERROR_INVALID_PARAMETER); win_err(); }
+        if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) win_err(); DWORD n = GetFullPathNameW(src.c_str(), 0, nullptr, nullptr); if (!n) win_err();
+        std::wstring full(n, L'\0'); full.resize(GetFullPathNameW(src.c_str(), n, &full[0], nullptr)); std::wstring real = L"\\??\\" + full, names = real + L'\0' + full + L'\0';
+        if (names.size() * 2 + 16 > MAXIMUM_REPARSE_DATA_BUFFER_SIZE) { SetLastError(ERROR_FILENAME_EXCED_RANGE); win_err(); }
+        WORD head[8] = {0, 0, (WORD)(names.size() * 2 + 8), 0, 0, (WORD)(real.size() * 2), (WORD)(real.size() * 2 + 2), (WORD)(full.size() * 2)}; DWORD tag = IO_REPARSE_TAG_MOUNT_POINT; std::memcpy(head, &tag, 4);
+        std::string b((char*)head, 16); b.append((const char*)names.data(), names.size() * 2);
+        if (!CreateDirectoryW(dst.c_str(), nullptr)) win_err();
+        HANDLE h = CreateFileW(dst.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr); if (h == INVALID_HANDLE_VALUE) win_err();
+        bool ok = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, &b[0], (DWORD)b.size(), nullptr, 0, &n, nullptr); DWORD e = GetLastError(); CloseHandle(h); if (!ok) { SetLastError(e); win_err(); } return V::Nil(); });
     mfn(m, "symlink", FN {
         std::string p = fs_path(a[0]), q = fs_path(a[1]); fs::path src = upath(p), dst = upath(q); std::error_code e; std::wstring w = src.wstring(); for (auto& c : w) if (c == L'/') c = L'\\';
-        DWORD fl = truth(a[2]) || fs::is_directory(src.is_absolute() ? src : dst.parent_path() / src, e) ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
+        DWORD fl = truth(a[2]) || fs::is_directory(src.is_absolute() || w.compare(0, 2, L"\\\\") == 0 /* \\?\C:\... is not absolute for the library */ ? src : dst.parent_path() / src, e) ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
         if (!CreateSymbolicLinkW(dst.c_str(), w.c_str(), fl | 2 /* without being administrator */) && (GetLastError() != ERROR_INVALID_PARAMETER || !CreateSymbolicLinkW(dst.c_str(), w.c_str(), fl))) win_err2(p, q); return V::Nil(); });
     mfn(m, "readlink", FN {
         std::string p = fs_path(a[0]); HANDLE h = open_meta(p, 0, false); if (h == INVALID_HANDLE_VALUE) win_err(p); alignas(8) char b[16384]; DWORD n = 0;
@@ -1456,10 +1481,10 @@ static V mod_os() {
         if (tag != IO_REPARSE_TAG_SYMLINK && tag != IO_REPARSE_TAG_MOUNT_POINT) raise(E_ValueError, "not a symbolic link"); if (at + off + len > n) { SetLastError(ERROR_INVALID_REPARSE_DATA); win_err(p); }
         std::wstring w(len / 2, 0); std::memcpy(&w[0], b + at + off, len / 2 * 2); if (w.compare(0, 4, L"\\??\\") == 0) w[1] = L'\\'; return str(from_wide(w)); });
 #else
-    mfn(m, "symlink", FN { std::string p = fs_path(a[0]); if (::symlink(no_nul(p).c_str(), no_nul(fs_path(a[1])).c_str())) fs_err(std::error_code(errno, std::generic_category()), p); return V::Nil(); });
+    mfn(m, "symlink", FN { std::string p = fs_path(a[0]); if (::symlink(no_nul(p).c_str(), no_nul(fs_path(a[1])).c_str())) fs_err2(std::error_code(errno, std::generic_category()), p, fs_path(a[1])); return V::Nil(); });
     mfn(m, "readlink", FN { std::error_code e; auto p = fs::read_symlink(upath(fs_path(a[0])), e); if (e) fs_err(e, fs_path(a[0])); return str(pathstr(p)); });
 #endif
-    mfn(m, "link", FN { std::error_code e; fs::create_hard_link(upath(fs_path(a[0])), upath(fs_path(a[1])), e); if (e) fs_err(e, fs_path(a[0])); return V::Nil(); });
+    mfn(m, "link", FN { std::error_code e; fs::create_hard_link(upath(fs_path(a[0])), upath(fs_path(a[1])), e); if (e) fs_err2(e, fs_path(a[0]), fs_path(a[1])); return V::Nil(); });
     mfn(m, "truncate", FN { std::error_code e; fs::resize_file(upath(fs_path(a[0])), (uintmax_t)index_of(a[1]), e); if (e) fs_err(e, fs_path(a[0])); return V::Nil(); });
     mfn(m, "system", FN { std::fflush(stdout); sync_env(); 
 #ifdef _WIN32
@@ -1590,24 +1615,49 @@ void set_closure(const V& f, std::initializer_list<V> names, std::initializer_li
     static int cl = intern("__closure__"), fv = intern("co_freevars"); std::vector<V> v; for (auto& c : cells) v.push_back(cell_object(c)); auto& at = f.as<FuncObj>()->own; at.put(cl, tuple(std::move(v))); at.put(fv, tuple(std::vector<V>(names)));
 }
 static V code_named(const std::string& n) { return code_object("", n.c_str(), 0, nullptr); }
-static V code_object(const char* file, const char* qual, int line, const FuncInfo* fi) {
-    auto o = new InstObj; V r(o); o->cls = inner_type(0); std::vector<V> names; int n = fi ? fi->npos + fi->nkw + fi->vararg + fi->kwarg : 0; for (int i = 0; i < n; ++i) names.push_back(name_val(fi->names[i]));
+static V code_object(const char* file, const char* qual, int line, const FuncInfo* fi, const V& made) {        // made: one to fill in
+    V r = made; if (!r.set()) { r = V(new InstObj); r.as<InstObj>()->cls = inner_type(0); } auto o = r.as<InstObj>(); std::vector<V> names; int n = fi ? fi->npos + fi->nkw + fi->vararg + fi->kwarg : 0; for (int i = 0; i < n; ++i) names.push_back(name_val(fi->names[i]));
     auto put = [&](const char* k, const V& v) { o->attrs.put(intern(k), v); }; put("co_filename", str(file)); put("co_name", str(last_name(qual))); put("co_qualname", str(qual)); put("co_firstlineno", V::Int(line));
     put("co_argcount", V::Int(fi ? fi->npos : 0)); put("co_posonlyargcount", V::Int(fi ? fi->nposonly : 0)); put("co_kwonlyargcount", V::Int(fi ? fi->nkw : 0)); put("co_varnames", tuple(names));      // co_varnames: only the parameters
     int flags = 3; if (fi) flags |= (fi->vararg ? 4 : 0) | (fi->kwarg ? 8 : 0) | (fi->gen == 1 ? 32 : fi->gen == 2 ? 128 : fi->gen == 3 ? 512 : 0); put("co_flags", V::Int(flags));
     return r;
 }
 static std::string file_path(int line) { static int fi = intern("__file__"); V m = module_of(line), f; return m.set() && try_getattr(m, fi, f) && f.is(K_STR) ? S(f) : file_name(line); }
-static V code_of(const FuncInfo* fi) { return code_object(file_path(fi->line).c_str(), fi->qual, fi->line & 0xFFFFF, fi); }
+// A function has one code, the same for its frames. A frame knows only where the function starts and its name: a code it asks for first waits for its FuncInfo.
+struct CodeKnown { V code; const FuncInfo* fi; }; static std::map<std::pair<int, std::string>, CodeKnown>& codes_known() { static auto* m = new std::map<std::pair<int, std::string>, CodeKnown>; return *m; }
+static V code_of(const FuncInfo* fi) {
+    static auto* made = new std::unordered_map<const FuncInfo*, V>; auto i = made->find(fi); if (i != made->end()) return i->second;
+    auto& k = codes_known()[{fi->line, fi->qual}]; bool free = !k.fi; V r = code_object(file_path(fi->line).c_str(), fi->qual, fi->line & 0xFFFFF, fi, free ? k.code : V()); if (free) k = {r, fi}; return made->emplace(fi, r).first->second;
+}
+static std::unordered_map<int, const FuncInfo*>& code_infos() { static std::unordered_map<int, const FuncInfo*> m; return m; }
+void code_info(int fn, const FuncInfo* fi) { code_infos()[fn] = fi; }
+static V code_at(int line, int fn) {               // of the function fn, which is running at this line
+    auto i = code_infos().find(fn); if (i != code_infos().end()) return code_of(i->second); int first = (line & ~0xFFFFF) | function_lines()[fn];
+    auto& k = codes_known()[{first, function_names()[fn]}]; if (!k.code.set()) k.code = code_object(file_path(line).c_str(), function_names()[fn], first & 0xFFFFF, nullptr); return k.code;
+}
 // The calls going on, from the innermost: functions that CPython has in C are left out.
 static std::shared_ptr<std::vector<TbEntry>> calls_now(int64_t skip, size_t most) {
     auto r = std::make_shared<std::vector<TbEntry>>(); auto& files = file_modules(); int line = cur_line; if (skip < 0) skip = 0;
-    for (Frame* f = Frame::top; f && r->size() < most; f = f->prev) { size_t i = (size_t)(line >> 20); if (f->fn && !(i < files.size() && files[i].in_c) && --skip < 0) r->push_back({line, f->fn}); line = f->saved; }
+    for (Frame* f = Frame::top; f && r->size() < most; f = f->prev) { size_t i = (size_t)(line >> 20); if (f->fn && !(i < files.size() && files[i].in_c) && --skip < 0) { auto lo = LocalsOf::of(f); r->push_back({line, f->fn, lo ? lo->id : 0, V()}); } line = f->saved; }
     if (r->empty()) raise(E_ValueError, "call stack is not deep enough"); return r;
 }
+struct FrameInst : InstObj {
+    V gen, names;      // of a generator; the names of a call that is over
+    std::shared_ptr<std::vector<TbEntry>> calls; size_t k = 0; bool running = true; uint64_t watched = 0;        // running: false in a traceback
+    ~FrameInst() override; void gc_visit(const Visitor& g) override { InstObj::gc_visit(g); g(gen); g(names); } void gc_clear() override { InstObj::gc_clear(); V a, b; std::swap(a, gen); std::swap(b, names); }
+};
 static std::unordered_map<Frame*, LocalsOf*>& locals_of() { static auto* m = new std::unordered_map<Frame*, LocalsOf*>; return *m; }
-LocalsOf::LocalsOf() : at(Frame::top) { locals_of()[at] = this; } LocalsOf::~LocalsOf() { locals_of().erase(at); }
-LocalsOf* LocalsOf::of(Frame* f) { auto i = locals_of().find(f); return i == locals_of().end() ? nullptr : i->second; }
+static std::unordered_map<uint64_t, LocalsOf*>& locals_by_id() { static auto* m = new std::unordered_map<uint64_t, LocalsOf*>; return *m; }
+static std::unordered_map<uint64_t, std::vector<FrameInst*>>& watchers() { static auto* m = new std::unordered_map<uint64_t, std::vector<FrameInst*>>; return *m; }        // the frame objects of running functions
+LocalsOf::LocalsOf(Frame* f) : at(f) { static uint64_t n = 0; id = ++n; if (f) locals_of()[f] = this; locals_by_id()[id] = this; }
+LocalsOf::~LocalsOf() { if (at) locals_of().erase(at); locals_by_id().erase(id); }
+LocalsOf* LocalsOf::of(uint64_t id) { auto i = locals_by_id().find(id); return i == locals_by_id().end() ? nullptr : i->second; }
+LocalsOf* LocalsOf::of(Frame* f) { for (GenObj* g = cur_gen; g; g = g->below) if (g->at == f) return g->pr().locals; auto i = locals_of().find(f); return i == locals_of().end() ? nullptr : i->second; }
+void LocalsOf::ends(uint64_t id, const V& names) {
+    if (std::uncaught_exceptions()) lost_names = names;
+    auto i = watchers().find(id); if (i == watchers().end()) return; auto w = std::move(i->second); watchers().erase(i); for (auto f : w) { f->names = names; f->watched = 0; }
+}
+FrameInst::~FrameInst() { if (!watched) return; auto i = watchers().find(watched); if (i == watchers().end()) return; auto& w = i->second; w.erase(std::remove(w.begin(), w.end(), this), w.end()); if (w.empty()) watchers().erase(i); }
 static V caller_names(int skip) {                  // (module, locals or None if they are not known) of the code that called eval() or exec(), which are the first `skip` calls
     auto& files = file_modules(); int line = cur_line;
     for (Frame* f = Frame::top; f; f = f->prev) {
@@ -1619,29 +1669,33 @@ static V caller_names(int skip) {                  // (module, locals or None if
     }
     return V::Nil();
 }
-struct FrameInst : InstObj { V gen;      /* of a generator */ std::shared_ptr<std::vector<TbEntry>> calls; size_t k = 0; bool running = true; };      // running: false in a traceback
+static V frame_names(FrameInst* f, const TbEntry& e) {      // f_locals of a call; {} where the program does not keep them
+    if (f->names.set()) return f->names; if (e.names.set()) return e.names;
+    if (f->gen.set()) { auto lo = f->gen.as<GenObj>()->pr().locals; return lo ? lo->names() : dict(); }
+    auto lo = e.lo ? LocalsOf::of(e.lo) : nullptr; return lo ? lo->names() : dict();
+}
 static V new_frame(std::shared_ptr<std::vector<TbEntry>> calls, size_t k, bool running) {
     static bool ready = false; const V& FR = inner_type(2);
     if (!ready) {
         ready = true; auto prop = [&](const char* n, NF get) { auto p = new PropObj; V keep(p); p->get = V(new NativeObj(n, get)); FR.as<ClassObj>()->attrs.put(intern(n), keep); };
 #define FRAME auto f = static_cast<FrameInst*>(a[0].as<InstObj>()); const TbEntry& e = (*f->calls)[f->k]; (void)e
         prop("f_lineno", FN { FRAME; return V::Int(e.line & 0xFFFFF); });
-        prop("f_code", FN { FRAME; return code_object(f->running ? file_path(e.line).c_str() : file_name(e.line), function_names()[e.fn], function_lines()[e.fn], nullptr); });
+        prop("f_code", FN { FRAME; static int gc = intern("gi_code"), cc = intern("cr_code"); if (f->gen.set()) return getattr(f->gen, f->gen.as<GenObj>()->kind == 2 ? cc : gc); if (f->running) return code_at(e.line, e.fn); auto i = code_infos().find(e.fn); return code_object(file_name(e.line), function_names()[e.fn], function_lines()[e.fn], i == code_infos().end() ? nullptr : i->second); });
         prop("f_back", FN { FRAME; return f->running && f->k + 1 < f->calls->size() ? new_frame(f->calls, f->k + 1, true) : V::Nil(); });
         NF globals = FN { FRAME; static int d = intern("__dict__"); V m = module_of(e.line); return m.set() ? getattr(m, d) : dict(); };
         prop("f_globals", globals); prop("f_builtins", FN { static int d = intern("__dict__"); return getattr(native_module("builtins"), d); });
-        prop("f_locals", FN { FRAME; static int d = intern("__dict__"); V m = module_of(e.line); return m.set() && !std::strcmp(function_names()[e.fn], "<module>") ? getattr(m, d) : dict(); });      // those of functions are not known
+        prop("f_locals", FN { FRAME; static int d = intern("__dict__"); V m = module_of(e.line); return m.set() && !std::strcmp(function_names()[e.fn], "<module>") ? getattr(m, d) : frame_names(f, e); });
         prop("f_lasti", FN { return V::Int(-1); }); prop("f_trace", FN { return V::Nil(); });
         { static NativeObj* cl = new NativeObj("clear", FN { FRAME; if (f->gen.set()) { auto g = f->gen.as<GenObj>(); if (g->running) raise(E_RuntimeError, "cannot clear an executing frame"); if (g->started && !g->done) raise(E_RuntimeError, "cannot clear a suspended frame"); if (!g->finalize()) g->close(); return V::Nil(); } if (f->running) raise(E_RuntimeError, "cannot clear an executing frame"); return V::Nil(); }); cl->meth = true; FR.as<ClassObj>()->attrs.put(intern("clear"), V(cl)); }      // it holds no variables
         { static NativeObj* rp = new NativeObj("__repr__", FN { FRAME; char t[40]; std::snprintf(t, 40, "<frame at 0x%016llX, file ", (unsigned long long)(uintptr_t)a[0].o); return str(t + str_repr(f->running ? file_path(e.line) : file_name(e.line)) + ", line " + std::to_string(e.line & 0xFFFFF) + ", code " + function_names()[e.fn] + ">"); }); rp->meth = true; FR.as<ClassObj>()->attrs.put(intern("__repr__"), V(rp)); }
 #undef FRAME
     }
-    auto o = new FrameInst; V r(o); o->cls = FR; o->calls = std::move(calls); o->k = k; o->running = running; return r;
+    auto o = new FrameInst; V r(o); o->cls = FR; o->calls = std::move(calls); o->k = k; o->running = running; if (uint64_t lo = (*o->calls)[k].lo; lo && LocalsOf::of(lo)) watchers()[o->watched = lo].push_back(o); return r;
 }
 static V gen_code(GenObj* g) { return g->first ? code_object(file_path(g->first).c_str(), g->fn ? function_names()[g->fn] : g->name, g->first & 0xFFFFF, nullptr) : code_named(g->fn ? function_names()[g->fn] : g->name); }
 static V gen_frame(GenObj* g) {
     int at = g->line; if (g->running) { int line = cur_line; for (Frame* f = Frame::top; f; f = f->prev) { if (f->fn == g->fn) { at = line; break; } line = f->saved; } }
-    V r = new_frame(std::make_shared<std::vector<TbEntry>>(std::vector<TbEntry>{{at, g->fn}}), 0, true); static_cast<FrameInst*>(r.as<InstObj>())->gen = V(static_cast<Obj*>(g)); return r;
+    V r = new_frame(std::make_shared<std::vector<TbEntry>>(std::vector<TbEntry>{{at, g->fn, 0, V()}}), 0, true); static_cast<FrameInst*>(r.as<InstObj>())->gen = V(static_cast<Obj*>(g)); return r;
 }
 static V coro_origin() {
     std::vector<V> v; try { auto calls = calls_now(0, (size_t)origin_depth); for (auto& e : *calls) v.push_back(tuple({str(file_path(e.line)), V::Int(e.line & 0xFFFFF), str(last_name(function_names()[e.fn]))})); } catch (PyExc& e) { if (!exc_match(e.v, E_ValueError)) throw; } return tuple(std::move(v));

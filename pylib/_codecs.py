@@ -5,6 +5,7 @@ _MULTIBYTE = ("big5", "cp932", "cp949", "cp950", "euc_", "gb", "johab", "shift_j
 _TRANSFORMS = {"base64": "base64_codec", "base_64": "base64_codec", "bz2": "bz2_codec", "hex": "hex_codec", "quopri": "quopri_codec", "quoted_printable": "quopri_codec",
                "quotedprintable": "quopri_codec", "rot13": "rot_13", "uu": "uu_codec", "zip": "zlib_codec", "zlib": "zlib_codec"}
 _search, _cache = [], {}
+_multibyte_classes = {}                            # filled by _iso2022
 _BOM8, _BOM16, _BOM16B, _BOM32, _BOM32B = b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff", b"\xff\xfe\0\0", b"\0\0\xfe\xff"
 
 
@@ -772,7 +773,10 @@ def _made(name):
 
     def encode(input, errors="strict"): return input.encode(name, errors), len(input)
     def decode(input, errors="strict"): return str(_bytes(input), name, errors), len(input)
-    if name in ("utf-16", "utf-32", "utf-8-sig") or name.startswith(_MULTIBYTE):
+    if name in _multibyte_classes:
+        E, D = _multibyte_classes[name]()
+        D = type("IncrementalDecoder", (D, MultibyteIncrementalDecoder), {})
+    elif name in ("utf-16", "utf-32", "utf-8-sig") or name.startswith(_MULTIBYTE):
         enc, dec = _keepers()
         E = type("IncrementalEncoder", (enc,), {"_name": name})
         D = type("IncrementalDecoder", (dec, MultibyteIncrementalDecoder) if name[:3] != "utf" else (dec,), {"_name": name})

@@ -3,8 +3,9 @@ import _viper
 
 
 def _getdiskusage(path): return _viper.disk_usage(path)
-def _getfinalpathname(path): return _viper.final_path(os.fspath(path))
-def _findfirstfile(path): return _viper.find_first(os.fspath(path))
+def _getfinalpathname(path): return _alike(_viper.final_path(path), path)
+def _findfirstfile(path): return _alike(_viper.find_first(path), path)
+def _alike(text, path): return os.fsencode(text) if isinstance(os.fspath(path), bytes) else text
 def _path_isjunction(path):
     try:
         return os.lstat(path).st_reparse_tag == 0xA0000003      # IO_REPARSE_TAG_MOUNT_POINT

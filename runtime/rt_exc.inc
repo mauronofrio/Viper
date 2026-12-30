@@ -5,8 +5,8 @@ struct ExcObj : InstObj {
     std::vector<TbEntry> tb; V tbv; size_t tbn = 0;                      // tbv: the traceback object for the first tbn entries of tb
     V cause, ctx; bool hide = false; std::vector<V> f;                   // hide: __suppress_context__; f: the fields of its kind
     std::vector<TbEntry>* trace() override { return &tb; }
-    void gc_visit(const Visitor& g) override { InstObj::gc_visit(g); g(tbv); g(cause); g(ctx); for (auto& x : f) g(x); }
-    void gc_clear() override { InstObj::gc_clear(); V a = std::move(tbv), b = std::move(cause), c = std::move(ctx); tbv = V(); cause = V(); ctx = V(); std::vector<V> old; old.swap(f); }
+    void gc_visit(const Visitor& g) override { InstObj::gc_visit(g); g(tbv); g(cause); g(ctx); for (auto& x : f) g(x); for (auto& e : tb) if (e.names.set()) g(e.names); }
+    void gc_clear() override { InstObj::gc_clear(); V a = std::move(tbv), b = std::move(cause), c = std::move(ctx); tbv = V(); cause = V(); ctx = V(); std::vector<V> old; old.swap(f); std::vector<TbEntry> t; t.swap(tb); }
 };
 static V E_Group;                                  // BaseExceptionGroup, once its module has run
 static ExcObj* ex(const V& e) { return static_cast<ExcObj*>(e.o); }

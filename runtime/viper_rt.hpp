@@ -294,7 +294,8 @@ struct ClassObj : Obj {
     void fill_core();
     bool subof(const ClassObj* c) const { for (auto m : mro) if (m == c) return true; return false; }
 };
-struct TbEntry { int line, fn; };                  // one call in a traceback; fn: see add_functions
+struct TbEntry { int line, fn; uint64_t lo = 0; V names; };   // lo, names: see LocalsOf
+//                 // one call in a traceback; fn: see add_functions
 struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); g(attrs); g(payload); } inline void gc_clear() override; virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
 void InstObj::gc_clear() { attrs.drop(); if (cls.set() && c()->is_exc) { V old = std::move(payload); payload = V(TupleObj::make(0)); } }
 struct IterObj : Obj { const char* tname = "iterator"; uint8_t role = 0; /* 1 generator, 2 coroutine_wrapper, 3 coroutine */ IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; virtual std::string show() { return {}; }
@@ -311,7 +312,7 @@ extern int cur_line;                               // module index << 20 | line
 // Tracebacks: while an exception travels, every Frame it leaves adds its line, and the catching function its own.
 extern bool tb_on;
 void tb_start(const V& e, bool again);             // again: thrown on by the function that had caught it
-void tb_add(int fn);
+void tb_add(int fn); void code_info(int fn, const FuncInfo* fi);        // code_info: for the code of frames
 struct PyExc { V v; int line; explicit PyExc(const V& x) : v(x), line(cur_line) { tb_start(x, false); } PyExc(const V& x, int l) : v(x), line(l) { tb_start(x, true); } };
 const V& caught(const PyExc& e, int fn);           // the exception, now that function fn has caught it
 V traceback_of(const V& e);                        // e.__traceback__
@@ -396,11 +397,15 @@ struct Frame {
     ~Frame() { --rec_depth; if (__builtin_expect(tb_on, 0)) tb_add(fn); cur_line = saved; top = prev; }
 };
 
-// The local names of a function whose module hands eval or exec around: whoever calls them needs the names of this function.
+// The local names of a function, in modules that hand eval or exec around or that ask frames for f_locals.
 struct LocalsOf {
-    Frame* at; virtual V names() = 0; LocalsOf(); virtual ~LocalsOf(); static LocalsOf* of(Frame* f); LocalsOf(const LocalsOf&) = delete;
+    Frame* at; uint64_t id; virtual V names() = 0; explicit LocalsOf(Frame* f); virtual ~LocalsOf(); LocalsOf(const LocalsOf&) = delete;
+    static LocalsOf* of(Frame* f); static LocalsOf* of(uint64_t id); static void ends(uint64_t id, const V& names);        // ends: the names it had, for frames that outlive it and for the traceback
 };
-template <class F> struct LocalsBy : LocalsOf { F f; explicit LocalsBy(F g) : f(g) {} V names() override { return f(); } };
+template <class F> struct LocalsBy : LocalsOf { F f; explicit LocalsBy(F g) : LocalsOf(Frame::top), f(g) {} ~LocalsBy() override { ends(id, f()); } V names() override { return f(); } };
+template <class F> struct GenLocals : LocalsOf {     // of a generator: the promise knows the latest
+    F f; LocalsOf*& now; LocalsOf* old; GenLocals(LocalsOf*& p, F g) : LocalsOf(nullptr), f(g), now(p), old(p) { p = this; } ~GenLocals() override { now = old; if (!old) return; ends(id, f()); } V names() override { return f(); }
+};
 
 // ---------- threads ----------
 // One thread at a time runs Python code, the holder of the global lock. It gives the lock away around calls that
@@ -682,7 +687,7 @@ struct Inner { const V& v; V* exc; };              // a value on its way out of 
 [[noreturn]] void throw_in(const V& e);            // e: exception instance or class
 struct GenCo {
     struct promise_type {
-        V cur, sent, thrown, ret; std::exception_ptr ex; GenKeep* keep = nullptr;
+        V cur, sent, thrown, ret; std::exception_ptr ex; GenKeep* keep = nullptr; LocalsOf* locals = nullptr;
         struct Here { promise_type* p; bool await_ready() noexcept { return true; } void await_suspend(std::coroutine_handle<>) noexcept {} promise_type& await_resume() noexcept { return *p; } };
         Here await_transform(GenHere) noexcept { return {this}; } std::suspend_always await_transform(std::suspend_always s) noexcept { return s; }
         GenCo get_return_object() { return GenCo{std::coroutine_handle<promise_type>::from_promise(*this)}; }

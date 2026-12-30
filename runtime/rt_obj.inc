@@ -151,7 +151,7 @@ void unbound_free(const char* n) { V e = mkexc(E_NameError, {str(std::string("ca
 void too_deep() { raise(E_RecursionError, "maximum recursion depth exceeded"); }
 
 // ---------- tracebacks ----------
-bool tb_on = false; static bool tb_skip = false; static std::vector<TbEntry> tb_now;     // from the innermost call outwards
+bool tb_on = false; static bool tb_skip = false; static V lost_names;       /* of the function that an exception is leaving */ static std::vector<TbEntry> tb_now;     // from the innermost call outwards
 static std::vector<const char*>& function_names() { static std::vector<const char*> n{""}; return n; }
 static std::vector<int>& function_lines() { static std::vector<int> n{0}; return n; }
 int add_functions(std::initializer_list<const char*> names, std::initializer_list<int> lines) { auto &n = function_names(); auto& l = function_lines(); int k = (int)n.size(); n.insert(n.end(), names); l.insert(l.end(), lines); return k; }
@@ -160,7 +160,9 @@ void tb_start(const V& e, bool again) {
     auto t = trace_of(e); tb_now.clear(); if (t) tb_now.swap(*t);
     tb_on = true; tb_skip = again && !tb_now.empty();
 }
-void tb_add(int fn) { if (tb_skip) tb_skip = false; else if (fn && tb_now.size() < 100000) tb_now.push_back({cur_line, fn}); }
+void tb_add(int fn) {
+    if (!lost_names.set() && fn) if (auto lo = LocalsOf::of(Frame::top)) lost_names = lo->names();      // caught where it can still change them
+    if (tb_skip) { tb_skip = false; if (lost_names.set() && !tb_now.empty()) tb_now.back().names = std::move(lost_names); } else if (fn && tb_now.size() < 100000) tb_now.push_back({cur_line, fn, 0, std::move(lost_names)}); lost_names = V(); }
 const V& caught(const PyExc& e, int fn) { if (tb_on) { tb_add(fn); tb_on = false; if (auto t = trace_of(e.v)) t->swap(tb_now); } return e.v; }
 struct TbSaved { bool on, skip; std::vector<TbEntry> t; TbSaved() : on(tb_on), skip(tb_skip), t(std::move(tb_now)) { tb_on = false; tb_now.clear(); } ~TbSaved() { tb_on = on; tb_skip = skip; tb_now = std::move(t); } };   // around code that runs while an exception travels
 // ---------- calls ----------
@@ -1161,6 +1163,7 @@ struct GenObj : IterObj {
         if (kind == 2 && !started && !done) never_awaited(shown());
         if (started && !done && !plain) { ++rc; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); try { close(); } catch (PyExc& e) { unraisable(caught(e, 0), V(static_cast<Obj*>(this))); } } drop_frame();
     }
+    GenObj* below = nullptr; Frame* at = nullptr;       // while it runs: the generator that called this one, and its own call
     bool plain = false;                            // no try, with or yield from: nothing in it can notice that it is closed
     const char* what() const { return kind == 2 ? "coroutine" : kind == 3 ? "async generator" : "generator"; }
     bool resume(V& out) {
@@ -1170,7 +1173,7 @@ struct GenObj : IterObj {
         if (!started && p.thrown.set()) { done = true; V e = std::move(p.thrown); p.thrown = V(); throw_in(e); }
         if (__builtin_expect(rec_depth >= rec_limit, 0)) { ++rec_depth; Frame::deep(); --rec_depth; }      // before anything changes
         started = running = true;
-        GenObj* up = cur_gen; cur_gen = this; { ExcBase b{std::move(cur_exc), exc_base}; exc_base = &b; cur_exc = std::move(exc); exc = V(); { Frame fr(fn); g.h.resume(); line = cur_line; } exc = std::move(cur_exc); cur_exc = std::move(b.exc); exc_base = b.up; }
+        GenObj* up = cur_gen; below = up; cur_gen = this; { ExcBase b{std::move(cur_exc), exc_base}; exc_base = &b; cur_exc = std::move(exc); exc = V(); { Frame fr(fn); at = &fr; g.h.resume(); at = nullptr; line = cur_line; } exc = std::move(cur_exc); cur_exc = std::move(b.exc); exc_base = b.up; }
         running = false; cur_gen = up;
         if (g.h.done()) {
             done = true; inner = nullptr; exc = V();

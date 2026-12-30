@@ -130,7 +130,9 @@ class Lexer:
                 self.newline(i + 1)
                 i += 1
             elif c == "\\":
-                if s[i + 1:i + 2] != "\n":
+                if i + 1 >= n or i + 2 >= n and s[i + 1] == "\n":
+                    self.unfinished("unexpected EOF while parsing", i + 1)
+                if s[i + 1] != "\n":
                     self.fail("unexpected character after line continuation character", i + 1)
                 self.newline(i + 2)
                 i += 2

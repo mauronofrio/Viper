@@ -2,6 +2,7 @@
 import os
 
 import _mp
+import _os
 import _proc
 
 _host_constants_ = None
@@ -14,6 +15,11 @@ def _check(r):
 
 
 def NeedCurrentDirectoryForExePath(exe_name): return "\\" in exe_name or not any(k.upper() == "NODEFAULTCURRENTDIRECTORYINEXEPATH" for k in os.environ)
+def CreateJunction(src_path, dst_path, /):
+    for i, p in enumerate((src_path, dst_path), 1):
+        if not isinstance(p, str):
+            raise TypeError(f"CreateJunction() argument {i} must be str, not {type(p).__name__}")
+    _os.junction(src_path, dst_path)
 def CloseHandle(handle): _check(_proc.close_handle(int(handle)))
 def GetCurrentProcess(): return -1
 def GetFileType(handle): return _proc.file_type(int(handle))

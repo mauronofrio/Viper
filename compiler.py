@@ -63,6 +63,9 @@ def cjk_names():
     return {n for c in tables.CJK for n in tables.names_of(c)} - {"936", "949", "950", "932"}
 
 
+ISO2022 = {"hz", "hzgb", "hzgb2312", "csiso2022jp", "csiso2022kr"} | {f"iso2022{x}" for x in ("kr", "jp", "jp1", "jp2", "jp3", "jp2004", "jpext")}
+
+
 def plain_generator(f):
     """Whether nothing in the generator can notice that it is closed: no try, with or yield from."""
     todo = list(f.body) if isinstance(f.body, list) else [f.body]
@@ -341,7 +344,10 @@ class Analyzer(ast.NodeVisitor):
         self.augmented = n.target
         self.generic_visit(n)
 
+    ASKS_LOCALS = {"f_locals", "getgeneratorlocals", "getcoroutinelocals", "getasyncgenlocals", "getargvalues"}
+
     def visit_Attribute(self, n):
+        self.c.asks_locals |= n.attr in self.ASKS_LOCALS and not self.c.external_module(self.m)
         if not isinstance(n.ctx, ast.Load):
             self.c.attr_stores.add(n.attr)
             self.c.empty_cells |= n.attr == "cell_contents" and isinstance(n.ctx, ast.Del)
@@ -382,6 +388,7 @@ class Analyzer(ast.NodeVisitor):
             self.store(self.mangle(a.asname or a.name.split(".")[0]))
 
     def visit_ImportFrom(self, n):
+        self.c.asks_locals |= any(a.name in self.ASKS_LOCALS for a in n.names) and not self.c.external_module(self.m)
         for a in n.names:
             if a.name == "*":
                 for x in [] if hasattr(n, "viper_missing") else self.c.star_names(self.m, n):
@@ -1095,6 +1102,11 @@ class TypeParams(ast.NodeTransformer):
         return self.flush(st)
 
 
+def annotation_text(e):
+    """The text of an annotation; type parameters under the names that the program gives them."""
+    return re.sub(r"\b_tp\d+_", "", ast.unparse(e))
+
+
 class Renamer(ast.NodeTransformer):
     def __init__(self, names):
         self.names = names
@@ -1213,6 +1225,7 @@ class Compiler:
         self.modules, self.order = {}, []
         self.n = 0
         self.attr_stores = set()
+        self.asks_locals = False                   # do the user's modules mention f_locals?
         self.empty_cells = False                   # does the program say `del cell.cell_contents`?
         self.consts, self.const_lines, self.name_ids = {}, [], {}
         self.protos, self.bodies, self.infos = [], [], []
@@ -1405,8 +1418,11 @@ class Compiler:
             for f in [top / "zones", *(top / "zoneinfo").rglob("*")]:
                 if f.is_file() and "." not in f.name and f.name != "leapseconds":
                     self.resources[f"tzdata/{f.relative_to(top).as_posix()}"] = f
-        words = {c.value.lower().replace("-", "").replace("_", "") for c in ast.walk(mod.tree)
-                 if isinstance(c, ast.Constant) and isinstance(c.value, str) and len(c.value) < 20}
+        words = [c.value for c in ast.walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str) and len(c.value) < 20]
+        for c in ast.walk(mod.tree):               # "utf-7 big5".split()
+            if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "split" and isinstance(c.func.value, ast.Constant) and isinstance(c.func.value.value, str):
+                words += c.func.value.value.replace(",", " ").split()
+        words = {x.lower().replace("-", "").replace("_", "") for x in words}
         for codec in {"idna", "punycode"} & words:
             if not mod.name.startswith("encodings"):
                 attempt("encodings." + codec)
@@ -1423,6 +1439,8 @@ class Compiler:
                     self.preload.append(GROUPS[word])
         if not stdlib and "_cjkcodecs" not in self.preload and words & cjk_names() and attempt("_cjkcodecs"):
             self.preload.append("_cjkcodecs")
+        if not stdlib and "_iso2022" not in self.preload and words & ISO2022 and attempt("_iso2022"):
+            self.preload.append("_iso2022")
 
     def jinja_templates(self):
         """The templates known now, compiled: see templates.py. Jinja itself runs here, so not if it was just downloaded."""
@@ -2415,6 +2433,10 @@ class Compiler:
         self.loop(n, lambda: self.async_loop(it, body))
 
     # calls
+    def tells_locals(self, s):
+        """Does somebody ask for the local names of this function?"""
+        return s.kind == "function" and (self.asks_locals and not self.external_module(self.mod) or self.hands_eval(s.node))
+
     def hands_eval(self, node):
         """May what this function calls be eval or exec used as a value, as in map(eval, words)? All the functions if the value is kept somewhere."""
         if self.mod.hands_eval is None:
@@ -2632,7 +2654,7 @@ class Compiler:
 
     def annotation(self, e):
         if self.mod.ann == 1:
-            return self.const(ast.unparse(e))
+            return self.const(annotation_text(e))
         if isinstance(e, ast.Starred):
             return self.tmp(f"unpack({self.expr(e.value)}, 1)[0]")
         return self.expr(e)
@@ -2665,6 +2687,9 @@ class Compiler:
                 self.emit(f"V {p} = a_[{i}];")
             self.emit("[[maybe_unused]] auto& pr_ = co_await GenHere{};")
             self.show_gc(params, cells)
+            if self.tells_locals(s):
+                d, given = "V d = dict(); ", list(zip(s.params, params)) + [(x, self.var(d_, x)) for d_, x in s.free]
+                self.emit("GenLocals l0_(pr_.locals, [&]() -> V { " + d + " ".join(f"if ({v}.set()) d.as<DictObj>()->put({self.const(n)}, {v});" for n, v in given) + " return d; });")
             self.emit("co_await std::suspend_always{};")
         else:
             self.emit(f"Frame fr({self.f.fn});")
@@ -2672,8 +2697,8 @@ class Compiler:
         if s.is_gen:
             mine = [x for x in s.bound if x not in s.nonlocals and x not in s.globals and x not in s.params]
             self.show_gc([self.var(s, x) for x in mine if x not in s.cells], [self.var(s, x)[2:-1] for x in [*mine, *s.params] if x in s.cells])
-        elif self.hands_eval(s.node):
-            self.emit("LocalsBy lo_([&]() -> V {")
+        if self.tells_locals(s):
+            self.emit("GenLocals lo_(pr_.locals, [&]() -> V {" if s.is_gen else "LocalsBy lo_([&]() -> V {")
             self.emit(f"return {self.local_names()}; }});")
         if name == "lambda":
             self.f.line = s.node.lineno
@@ -2725,6 +2750,8 @@ class Compiler:
         if s.is_gen:
             kind = s.kind_of_gen | (8 if s.kind_of_gen == 1 and plain_generator(n) else 0)
             code = f"return mkgen(f{s.uid}_{cname(cpp)}(c, a), {cstr(name)}, {kind}, {fn}, file_ | {s.node.lineno});"
+        if self.tells_locals(s):
+            self.emit(f"code_info({fn}, &{info});")
         f = self.tmp(f"mkfunc(&{info}, [](const Cell* c, const V* a) -> V {{ {code} }}, {{{', '.join(cells)}}}, "
                         f"{{{', '.join(defs)}}}, {{{', '.join(kwd)}}})")
         if s.free and not self.mentioned.isdisjoint(("__closure__", "co_freevars")):
@@ -2783,7 +2810,7 @@ class Compiler:
         if anns:
             d = self.tmp("dict()")
             for st in anns if not self.mod.ann else ():
-                self.emit(f"{d}.as<DictObj>()->put({self.const(st.target.id)}, {self.const(ast.unparse(st.annotation))});")
+                self.emit(f"{d}.as<DictObj>()->put({self.const(st.target.id)}, {self.const(annotation_text(st.annotation))});")
             self.emit(f"{ns}.put({self.nid('__annotations__')}, {d});")
         doc = ast.get_docstring(n, clean=True)
         if doc is not None and self.uses_doc:

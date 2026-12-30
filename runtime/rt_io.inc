@@ -247,9 +247,14 @@ static bool file_next(const V& f, V& o) { auto F = f.as<FileObj>(); auto own = F
 static ClassObj* file_class(const V& f) { auto F = f.as<FileObj>(); return F->level == L_TEXT ? C_file : F->level == L_RAW ? C_raw : F->c->rd && F->c->wr ? C_random : F->c->rd ? C_reader : C_writer; }
 static V py_stdout, py_stderr, py_stdin;
 
+// The last two names of files that were given as bytes: an error shows them as bytes.
+static std::string byte_names[2]; static int byte_at = 0;
+static V name_given(const std::string& p) { return !p.empty() && (p == byte_names[0] || p == byte_names[1]) ? codec_encode(str(p), "utf-8", "surrogateescape") : str(p); }
 static std::string fs_path(const V& v0) {              // os.fspath() as text
     V v = v0; if (!uw(v).is(K_STR) && !uw(v).is(K_BYTES)) { V r; if (!user_dunder(v, "__fspath__", r)) raise(E_TypeError, "expected str, bytes or os.PathLike object, not " + tname(v)); if (!uw(r).is(K_STR) && !uw(r).is(K_BYTES)) raise(E_TypeError, "expected " + tname(v) + ".__fspath__() to return str or bytes, not " + tname(r)); v = r; }
-    std::string p = uw(v).is(K_STR) ? S(uw(v)) : S(codec_decode(uw(v), "utf-8", "surrogateescape")); if (p.find('\0') != std::string::npos) raise(E_ValueError, "embedded null character"); return p;
+    std::string p = uw(v).is(K_STR) ? S(uw(v)) : S(codec_decode(uw(v), "utf-8", "surrogateescape")); if (p.find('\0') != std::string::npos) raise(E_ValueError, "embedded null character");
+    if (uw(v).is(K_BYTES)) { if (p != byte_names[0] && p != byte_names[1]) byte_names[byte_at ^= 1] = p; } else for (auto& b : byte_names) if (b == p) b.clear();
+    return p;
 }
 static std::string core_mode(FileCore& c) { std::string p = c.rd && c.wr ? "+" : ""; return (c.created ? "xb" : c.app ? "ab" : c.rd ? "rb" : "wb") + p; }
 static V py_open(const Args& a) {

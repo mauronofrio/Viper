@@ -2274,6 +2274,7 @@ def compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1, *,
             code.co_names = made[1]
             code.co_freevars = code.co_cellvars = ()
             code._viper_unit = _Ready(made[0], source, filename)
+            code._viper_same = mode, source
             return code
     if isinstance(source, _ast.AST):
         if flags & _ast.PyCF_ONLY_AST:
@@ -2303,6 +2304,8 @@ def compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1, *,
     code.co_names = tuple(dict.fromkeys(name for _, name in unit.names.uses))
     code.co_freevars = code.co_cellvars = ()
     code._viper_unit = unit
+    if text is not None:
+        code._viper_same = mode, text
     return code
 
 
