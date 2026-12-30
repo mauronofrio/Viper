@@ -135,7 +135,11 @@ static std::wstring wide_name(const std::string& s) {
     }
     return w;
 }
-static std::filesystem::path upath(const std::string& s) { no_nul(s); return std::filesystem::path(wide_name(s)); }
+static std::filesystem::path upath(const std::string& s) {
+    no_nul(s); std::wstring w = wide_name(s); if (w.size() < 240 || w.compare(0, 4, L"\\\\?\\") == 0 || w.compare(0, 4, L"\\\\.\\") == 0) return std::filesystem::path(w);
+    std::wstring full(GetFullPathNameW(w.c_str(), 0, nullptr, nullptr), L'\0'); if (full.empty()) return std::filesystem::path(w); full.resize(GetFullPathNameW(w.c_str(), (DWORD)full.size(), &full[0], nullptr));      // longer than Windows takes, unless it is told not to look into it
+    return std::filesystem::path(full.compare(0, 2, L"\\\\") == 0 ? L"\\\\?\\UNC" + full.substr(1) : L"\\\\?\\" + full);
+}
 static std::string pathstr(const std::filesystem::path& p) {
     std::string o; const std::wstring& w = p.native();
     for (size_t i = 0; i < w.size(); ++i) {

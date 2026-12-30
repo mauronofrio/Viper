@@ -9,7 +9,7 @@ int add_file(const char* n) { file_names().push_back(n); return (int)file_names(
 struct FileModule { V m; bool in_c = false; }; static std::vector<FileModule>& file_modules() { static auto* v = new std::vector<FileModule>; return *v; }      // by index in file_names()
 static V module_of(int line) { auto& v = file_modules(); size_t f = (size_t)(line >> 20); return f < v.size() ? v[f].m : V(); }
 static bool line_in_c(int line) { auto& v = file_modules(); size_t f = (size_t)(line >> 20); return f < v.size() && v[f].in_c; }
-static V frame_at(int64_t depth); static void traceback_type(); static V caller_names(int skip); static std::shared_ptr<std::vector<TbEntry>> calls_now(int64_t skip, size_t most);
+static V frame_at(int64_t depth); static void traceback_type(); static V caller_names(int skip); static V new_function(const Args& a); static std::shared_ptr<std::vector<TbEntry>> calls_now(int64_t skip, size_t most);
 // Constant displays written by the compiler: N T F i<int>; f<float>; s<size>;<text> b<size>;<bytes> t/l/e/d<count>;<items>
 static V lit_value(const char*& p) {
     char k = *p++; if (k == 'N') return V::Nil(); if (k == 'T' || k == 'F') return V::Bool(k == 'T');
@@ -283,7 +283,7 @@ static void init_builtins() {
         if (a.named()) raise(E_TypeError, "super() takes no keyword arguments"); if (!a.n) raise(E_RuntimeError, "super(): __class__ cell not found"); a.take(0, 2, "super()"); if (!a[0].is(K_CLASS)) raise(E_TypeError, "super() argument 1 must be a type, not " + tname_none(a[0])); return a.n == 1 || a[1].none() ? super_(a[0], V::Nil()) : super_bind(a[0], a[1]); });
     { auto n = new NativeObj("__getattribute__", FN { a.need(2, 2, "__getattribute__"); int id = id_of(a[1]); static int cl = intern("__class__"), dc = intern("__dict__"), rp = intern("__repr__");      // of a subclass: what super finds comes first
         if (a[0].is(K_INST)) { const V& p = a[0].as<InstObj>()->payload; V out; if (p.set() && id != cl && id != dc && id != rp && try_getattr(p, id, out)) return out; plain_get = a[0].as<InstObj>()->c()->own_get; } return getattr(a[0], id); }); n->meth = true; n->owner = C_super; C_super->attrs.put(intern("__getattribute__"), V(n)); }
-    C_none = mkcls("NoneType", {O}, K_NONOBJ, FN { if (a.n || a.named()) raise(E_TypeError, "NoneType takes no arguments"); return V::Nil(); }); C_func = mkcls("function", {O}); C_native = mkcls("builtin_function_or_method", {O}); C_methd = mkcls("method_descriptor", {O}); C_slotd = mkcls("wrapper_descriptor", {O}); C_clsd = mkcls("classmethod_descriptor", {O}); C_slotm = mkcls("method-wrapper", {O}); C_method = mkcls("method", {O}, K_NONOBJ, FN { if (a.n != 2) raise(E_TypeError, "method expected 2 arguments, got " + std::to_string(a.n)); if (a[1].none()) raise(E_TypeError, "instance must not be None"); return V(new BoundObj(a[1], a[0])); }); C_module = mkcls("module", {O}, K_MODULE, FN { if (!a.n && !a.kwget("name").set()) raise(E_TypeError, "module() missing required argument 'name' (pos 1)"); if (a.n > 2) raise(E_TypeError, "module() takes at most 2 arguments (" + std::to_string(a.n) + " given)"); a.need(1, 2, "module"); auto m = new ModuleObj; V r(m); m->name = S(a[0]); m->attrs.put(intern("__name__"), a[0]); V d = a.opt(1, "doc"); m->attrs.put(intern("__doc__"), d.set() ? d : V::Nil()); return r; }); C_iter = mkcls("iterator", {O}); C_gen = mkcls("generator", {O}); C_coro = mkcls("coroutine", {O}); C_file = mkcls("TextIOWrapper", {O}, K_FILE), C_raw = mkcls("FileIO", {O}, K_FILE), C_reader = mkcls("BufferedReader", {O}, K_FILE), C_writer = mkcls("BufferedWriter", {O}, K_FILE), C_random = mkcls("BufferedRandom", {O}, K_FILE); for (auto c : {C_file, C_raw, C_reader, C_writer, C_random}) c->module = str("_io"); C_notimpl = mkcls("NotImplementedType", {O}, K_NONOBJ, FN { if (a.n || a.named()) raise(E_TypeError, "NotImplementedType takes no arguments"); return NotImplemented; }); C_ellipsis = mkcls("ellipsis", {O}, K_NONOBJ, FN { if (a.n || a.named()) raise(E_TypeError, "EllipsisType takes no arguments"); return bi("Ellipsis"); });
+    C_none = mkcls("NoneType", {O}, K_NONOBJ, FN { if (a.n || a.named()) raise(E_TypeError, "NoneType takes no arguments"); return V::Nil(); }); C_func = mkcls("function", {O}); C_func->ctor = [](const Args& a) -> V { return new_function(a); }; C_native = mkcls("builtin_function_or_method", {O}); C_methd = mkcls("method_descriptor", {O}); C_slotd = mkcls("wrapper_descriptor", {O}); C_clsd = mkcls("classmethod_descriptor", {O}); C_slotm = mkcls("method-wrapper", {O}); C_method = mkcls("method", {O}, K_NONOBJ, FN { if (a.n != 2) raise(E_TypeError, "method expected 2 arguments, got " + std::to_string(a.n)); if (a[1].none()) raise(E_TypeError, "instance must not be None"); return V(new BoundObj(a[1], a[0])); }); C_module = mkcls("module", {O}, K_MODULE, FN { if (!a.n && !a.kwget("name").set()) raise(E_TypeError, "module() missing required argument 'name' (pos 1)"); if (a.n > 2) raise(E_TypeError, "module() takes at most 2 arguments (" + std::to_string(a.n) + " given)"); a.need(1, 2, "module"); auto m = new ModuleObj; V r(m); m->name = S(a[0]); m->attrs.put(intern("__name__"), a[0]); V d = a.opt(1, "doc"); m->attrs.put(intern("__doc__"), d.set() ? d : V::Nil()); return r; }); C_iter = mkcls("iterator", {O}); C_gen = mkcls("generator", {O}); C_coro = mkcls("coroutine", {O}); C_file = mkcls("TextIOWrapper", {O}, K_FILE), C_raw = mkcls("FileIO", {O}, K_FILE), C_reader = mkcls("BufferedReader", {O}, K_FILE), C_writer = mkcls("BufferedWriter", {O}, K_FILE), C_random = mkcls("BufferedRandom", {O}, K_FILE); for (auto c : {C_file, C_raw, C_reader, C_writer, C_random}) c->module = str("_io"); C_notimpl = mkcls("NotImplementedType", {O}, K_NONOBJ, FN { if (a.n || a.named()) raise(E_TypeError, "NotImplementedType takes no arguments"); return NotImplemented; }); C_ellipsis = mkcls("ellipsis", {O}, K_NONOBJ, FN { if (a.n || a.named()) raise(E_TypeError, "EllipsisType takes no arguments"); return bi("Ellipsis"); });
     C_view[0] = mkcls("dict_keys", {O}); C_view[1] = mkcls("dict_values", {O}); C_view[2] = mkcls("dict_items", {O}); C_view[3] = mkcls("odict_keys", {V(C_view[0])}); C_view[4] = mkcls("odict_values", {V(C_view[1])}); C_view[5] = mkcls("odict_items", {V(C_view[2])});
     for (auto c : {C_object, C_type, C_int, C_float, C_bool, C_str, C_bytes, C_bytearray, C_list, C_tuple, C_dict, C_set, C_frozenset, C_range, C_slice, C_prop, C_static, C_classm, C_super}) builtins()[c->name] = V(c);
 #define X(n, p) { auto c = mkcls(#n, {builtins().count(#p) ? builtins()[#p] : O}); c->is_exc = true; E_##n = V(c); builtins()[#n] = E_##n; }
@@ -782,7 +782,7 @@ static V mod_sys() {
 #endif
     mfn(m, "get_int_max_str_digits", FN { return V::Int(max_digits); });
     mfn(m, "set_int_max_str_digits", FN { int64_t n = index_of(a.n ? a[0] : a.kwget("maxdigits")); if (n && n < 640) raise(E_ValueError, "maxdigits must be 0 or larger than 640"); max_digits = n; return V::Nil(); });
-    mfn(m, "getswitchinterval", FN { a.need(0, 0, "sys.getswitchinterval"); return V::Flt((double)switch_us / 1e6); }); mfn(m, "setswitchinterval", FN { a.need(1, 1, "sys.setswitchinterval"); double d = num(uw(a[0])); if (!(d > 0)) raise(E_ValueError, "switch interval must be strictly positive"); switch_us = (int64_t)(d * 1e6); return V::Nil(); });
+    mfn(m, "getswitchinterval", FN { a.need(0, 0, "sys.getswitchinterval"); return V::Flt(1e-6 * (double)switch_us); }); mfn(m, "setswitchinterval", FN { a.need(1, 1, "sys.setswitchinterval"); double d = num(uw(a[0])); if (!(d > 0)) raise(E_ValueError, "switch interval must be strictly positive"); switch_us = (int64_t)(d * 1e6); return V::Nil(); });
     mfn(m, "_is_gil_enabled", FN { return V::Bool(true); }); mfn(m, "_is_interned", FN { return V::Bool(false); }); mfn(m, "getallocatedblocks", FN { return V::Int(0); }); 
     mfn(m, "_getframemodulename", FN { return V::Nil(); }); mfn(m, "displayhook", FN { a.need(1, 1, "displayhook"); if (a[0].none()) return V::Nil(); static int us = intern("_"); V b = native_module("builtins"); setattr(b, us, V::Nil()); callv(bi("print"), str(repr(a[0]))); setattr(b, us, a[0]); return V::Nil(); }); mset(m, "__displayhook__", getattr(m, intern("displayhook")));
     mfn(m, "unraisablehook", FN { a.need(1, 1, "unraisablehook"); std::fflush(stdout); static int et = intern("exc_type"), ev = intern("exc_value"), em = intern("err_msg"), ob = intern("object"); V m = getattr(a[0], em), o = getattr(a[0], ob), e = getattr(a[0], ev); std::string head = m.none() ? "Exception ignored in" : to_str(m);
@@ -822,7 +822,7 @@ static V mod_sys() {
     mset(m, "float_repr_style", str("short")); mset(m, "api_version", V::Int(1013)); mset(m, "meta_path", list({})); mset(m, "path_hooks", list({})); mset(m, "path_importer_cache", dict()); mset(m, "copyright", str(""));
     mset(m, "int_info", record("int_info", {{"bits_per_digit", V::Int(30)}, {"sizeof_digit", V::Int(4)}, {"default_max_str_digits", V::Int(4300)}, {"str_digits_check_threshold", V::Int(640)}}));
     { NF none = FN { return V::Nil(); }; mfn(m, "gettrace", none); mfn(m, "getprofile", none); mfn(m, "settrace", none); mfn(m, "setprofile", none); } mfn(m, "getrefcount", FN { return V::Int(a[0].t == OBJ ? a[0].o->rc : 1); });
-    mfn(m, "exit", FN { a.need(0, 1, "exit"); return call(bi("exit"), a); }); mfn(m, "setrecursionlimit", FN { a.need(1, 1, "sys.setrecursionlimit"); if (index_of(a[0]) < 1) raise(E_ValueError, "recursion limit must be greater or equal than 1"); rec_limit = user_rec_limit = std::min<int64_t>(index_of(a[0]), 200000); return V::Nil(); }); mfn(m, "getrecursionlimit", FN { a.need(0, 0, "sys.getrecursionlimit"); return V::Int(user_rec_limit); }); mfn(m, "getsizeof", FN { V q[2]; clinic(a, "getsizeof", {"object", "default"}, 1, q); return V::Int(16 + (a[0].t == OBJ ? 48 : 0)); }); mfn(m, "intern", FN { a.need(1, 1, "sys.intern"); if (!uw(a[0]).is(K_STR)) raise(E_TypeError, "intern() argument must be str, not " + tname_none(a[0])); if (a[0].is(K_INST)) raise(E_TypeError, "can't intern " + tname(a[0])); return a[0]; });
+    mfn(m, "exit", FN { a.need(0, 1, "exit"); throw_exc(mkexc(E_SystemExit, !a.n || a[0].none() ? std::vector<V>{} : a[0].is(K_TUPLE) ? T(a[0]) : std::vector<V>{a[0]})); return V::Nil(); }); mfn(m, "setrecursionlimit", FN { a.need(1, 1, "sys.setrecursionlimit"); if (index_of(a[0]) < 1) raise(E_ValueError, "recursion limit must be greater or equal than 1"); rec_limit = user_rec_limit = std::min<int64_t>(index_of(a[0]), 200000); return V::Nil(); }); mfn(m, "getrecursionlimit", FN { a.need(0, 0, "sys.getrecursionlimit"); return V::Int(user_rec_limit); }); mfn(m, "getsizeof", FN { V q[2]; clinic(a, "getsizeof", {"object", "default"}, 1, q); return V::Int(16 + (a[0].t == OBJ ? 48 : 0)); }); mfn(m, "intern", FN { a.need(1, 1, "sys.intern"); if (!uw(a[0]).is(K_STR)) raise(E_TypeError, "intern() argument must be str, not " + tname_none(a[0])); if (a[0].is(K_INST)) raise(E_TypeError, "can't intern " + tname(a[0])); return a[0]; });
     mfn(m, "exc_info", FN { V h = handled(); if (h.t != OBJ) return tuple({V::Nil(), V::Nil(), V::Nil()}); return tuple({type_of(h), h, traceback_of(h)}); }); mfn(m, "exception", FN { V h = handled(); return h.t == OBJ ? h : V::Nil(); });
     mfn(m, "get_asyncgen_hooks", FN { return record("asyncgen_hooks", {{"firstiter", agen_hooks[0]}, {"finalizer", agen_hooks[1]}}); }); mfn(m, "set_asyncgen_hooks", FN { if (a.kw) for (auto& p : a.kw->v) if (const std::string& k = name_str(p.first); k != "firstiter" && k != "finalizer") odd_keyword("this function", k, Names{"firstiter", "finalizer"}); V f = a.opt(0, "firstiter"), z = a.opt(1, "finalizer"); if (f.set()) agen_hooks[0] = f; if (z.set()) agen_hooks[1] = z; return V::Nil(); });
     arity(m, "_clear_internal_caches 0 0 1 _is_gil_enabled 0 0 1 _is_interned 1 1 1 deactivate_stack_trampoline 0 0 1 exc_info 0 0 1 exception 0 0 1 get_asyncgen_hooks 0 0 1 get_coroutine_origin_tracking_depth 0 0 1 get_int_max_str_digits 0 0 1 getdefaultencoding 0 0 1 getfilesystemencodeerrors 0 0 1 getfilesystemencoding 0 0 1 getprofile 0 0 1 getrecursionlimit 0 0 1 getswitchinterval 0 0 1 gettrace 0 0 1 is_finalizing 0 0 1 is_stack_trampoline_active 0 0 1 intern 1 1 1 setrecursionlimit 1 1 1 setswitchinterval 1 1 1 exit 0 1 0 _getframe 0 1 0"); return m;
@@ -983,10 +983,10 @@ static V lru_call(const Args& a) {                                    // _lru_ca
     V *max = at.get(MAX), *typed = at.get(TYPED), *cache = at.get(CACHE); const bool kw = a.kw && !a.kw->v.empty();
     if (kw || !typed || truth(*typed) || !max || !(max->none() || (max->t == INT && max->i > 0)) || !cache || !cache->is(K_DICT)) { V f = getattr(a[0], SLOW); return call(f, Args{a.a + 1, a.n - 1, a.kw}); }
     V self = a[0], keep = *cache, key = a.n == 2 && (a[1].t == INT || a[1].is(K_STR)) ? a[1] : tuple(std::vector<V>(a.a + 1, a.a + a.n)), limit = *max; auto d = keep.as<DictObj>(); auto add = [&](int id) { V n = V::Int(1); if (V* x = at.get(id)) n = vp::add(*x, n); at.put(id, n); };
-    if (V* p = d->get(key)) { V r = *p; add(HITS); if (!limit.none() && d->live > 1) { size_t i = d->es.size(); while (i && !d->es[i - 1].k.set()) --i; if (!i || !is_same(d->es[i - 1].k, key)) { V k = key; int64_t e = d->find(key, hash(key)); if (e >= 0) k = d->es[e].k; d->erase(key); d->put(k, r); } } return r; }       // the most recent one goes last
+    const int64_t h = hash(key); if (int64_t j = d->find(key, h); j >= 0) { V r = d->es[j].v; add(HITS); if (!limit.none() && d->live > 1 && j + 1 < (int64_t)d->es.size()) d->to_back(j); return r; }       // the most recent one goes last
     add(MISSES); V f = *at.get(F), r = call(f, Args{a.a + 1, a.n - 1, nullptr});
-    if (!limit.none() && d->live >= limit.i && !d->get(key)) { V k = d->es[d->head].k; d->erase(k); }
-    d->put(key, r); return r;
+    if (!limit.none() && d->live >= limit.i && d->find(key, h) < 0) { V k = d->es[d->head].k; d->erase(k); }
+    d->put(key, r, h); return r;
 }
 static V mod_viper() {                                                 // hooks for pylib
     V m = new_module("_viper", {}); mfn(m, "import_main", FN { if (main_entry) main_entry(); return V::Nil(); }); m.as<ModuleObj>()->attrs.put(intern("chain"), chain_class()); { auto f = new NativeObj("__call__", lru_call); f->meth = true; m.as<ModuleObj>()->attrs.put(intern("lru_call"), V(f)); }
@@ -1333,14 +1333,19 @@ static V mod_os() {
     env_dict = ev; mset(m, "environ", ev);
     mfn(m, "getenv", FN { const V* e = env_dict.as<DictObj>()->get(str(env_key(S(a[0])))); return e ? *e : a.n > 1 ? a[1] : V::Nil(); }); mfn(m, "getcwd", FN { return str(pathstr(fs::current_path())); }); mfn(m, "chdir", FN {
 #ifdef _WIN32
-        if (std::string p = fs_path(a[0]); !SetCurrentDirectoryW(upath(p).c_str())) win_err(p); return V::Nil();
+        if (std::string p = fs_path(a[0]); !SetCurrentDirectoryW(upath(p).c_str())) win_err(p);
+        { std::wstring at(32768, L'\0'); DWORD n = GetCurrentDirectoryW((DWORD)at.size(), &at[0]); at.resize(n); if (n > 1 && at[1] == L':') { wchar_t name[] = {L'=', at[0], L':', 0}; SetEnvironmentVariableW(name, at.c_str()); } }      // the current directory of each drive
+        return V::Nil();
 #endif
         std::error_code e; fs::current_path(upath(fs_path(a[0])), e); if (e) fs_err(e, fs_path(a[0])); return V::Nil(); });
-    mfn(m, "listdir", FN { std::string p = a.n ? fs_path(a[0]) : "."; std::error_code e; std::vector<V> r; fs::directory_iterator it(upath(p), e); if (e) { for (auto& n : resource_dir(p)) r.push_back(str(n)); if (!r.empty()) return list(r);
+    mfn(m, "listdir", FN { std::string p = a.n ? fs_path(a[0]) : "."; std::error_code e; std::vector<V> r;
 #ifdef _WIN32
-        WIN32_FIND_DATAW d; HANDLE h = FindFirstFileW((upath(p) / L"*.*").c_str(), &d); if (h == INVALID_HANDLE_VALUE) win_err(p); FindClose(h);
+        { WIN32_FIND_DATAW d; HANDLE h = p.empty() ? INVALID_HANDLE_VALUE : FindFirstFileW((upath(p) / L"*.*").c_str(), &d); DWORD bad = GetLastError();
+          if (h != INVALID_HANDLE_VALUE) { do if (std::wcscmp(d.cFileName, L".") && std::wcscmp(d.cFileName, L"..")) r.push_back(str(from_wide(d.cFileName))); while (FindNextFileW(h, &d)); FindClose(h); return list(r); }
+          if (p.empty()) { SetLastError(ERROR_PATH_NOT_FOUND); try { win_err(); } catch (PyExc& e) { setattr(e.v, intern("filename"), str("")); throw; } }
+          if (bad == ERROR_FILE_NOT_FOUND) return list(r); for (auto& n : resource_dir(p)) r.push_back(str(n)); if (!r.empty()) return list(r); SetLastError(bad); win_err(p); }
 #endif
-        fs_err(e, p); } for (auto& x : it) r.push_back(str(pathstr(x.path().filename()))); return list(r); });
+        fs::directory_iterator it(upath(p), e); if (e) { for (auto& n : resource_dir(p)) r.push_back(str(n)); if (!r.empty()) return list(r); fs_err(e, p); } for (auto& x : it) r.push_back(str(pathstr(x.path().filename()))); return list(r); });
 #ifdef _WIN32
     mfn(m, "remove", FN {                          // a link to a folder is a folder for Windows
         std::string p = fs_path(a[0]); std::wstring w = upath(p).wstring(); WIN32_FIND_DATAW d; bool link = false; DWORD at = GetFileAttributesW(w.c_str());
@@ -1471,7 +1476,7 @@ static V mod_os() {
         HANDLE h = CreateFileW(dst.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr); if (h == INVALID_HANDLE_VALUE) win_err();
         bool ok = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, &b[0], (DWORD)b.size(), nullptr, 0, &n, nullptr); DWORD e = GetLastError(); CloseHandle(h); if (!ok) { SetLastError(e); win_err(); } return V::Nil(); });
     mfn(m, "symlink", FN {
-        std::string p = fs_path(a[0]), q = fs_path(a[1]); fs::path src = upath(p), dst = upath(q); std::error_code e; std::wstring w = src.wstring(); for (auto& c : w) if (c == L'/') c = L'\\';
+        std::string p = fs_path(a[0]), q = fs_path(a[1]); fs::path src = upath(p), dst = upath(q); std::error_code e; std::wstring w = to_wide(p);
         DWORD fl = truth(a[2]) || fs::is_directory(src.is_absolute() || w.compare(0, 2, L"\\\\") == 0 /* \\?\C:\... is not absolute for the library */ ? src : dst.parent_path() / src, e) ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
         if (!CreateSymbolicLinkW(dst.c_str(), w.c_str(), fl | 2 /* without being administrator */) && (GetLastError() != ERROR_INVALID_PARAMETER || !CreateSymbolicLinkW(dst.c_str(), w.c_str(), fl))) win_err2(p, q); return V::Nil(); });
     mfn(m, "readlink", FN {
@@ -1629,6 +1634,28 @@ static V code_of(const FuncInfo* fi) {
     static auto* made = new std::unordered_map<const FuncInfo*, V>; auto i = made->find(fi); if (i != made->end()) return i->second;
     auto& k = codes_known()[{fi->line, fi->qual}]; bool free = !k.fi; V r = code_object(file_path(fi->line).c_str(), fi->qual, fi->line & 0xFFFFF, fi, free ? k.code : V()); if (free) k = {r, fi}; return made->emplace(fi, r).first->second;
 }
+// types.FunctionType(): another function with a code that some function showed
+struct CodeRuns { FnCode run; const FuncInfo* fi; std::vector<int> place; };        // place: of each cell in __closure__
+static std::unordered_map<Obj*, CodeRuns>& code_runs() { static auto* m = new std::unordered_map<Obj*, CodeRuns>; return *m; }
+static void code_seen(FuncObj* f, const V& code) {
+    if (!f->code || code_runs().count(code.o)) return; static int cl = intern("__closure__"); std::vector<int> at; V* t = f->own.get(cl);
+    for (auto& c : f->cells) { int k = -1; if (t && t->is(K_TUPLE)) for (size_t i = 0; i < T(*t).size(); ++i) if (cell_of(T(*t)[i])->p == c.p) k = (int)i; at.push_back(k); }
+    code_runs()[code.o] = {f->code, f->fi, at};
+}
+static V new_function(const Args& a) {
+    V q[6]; clinic(a, "function", {"code", "globals", "name", "argdefs", "closure", "kwdefaults"}, 2, q); static int nm = intern("__name__"), qn = intern("__qualname__"), cl = intern("__closure__"), gl = intern("__globals__"), df = intern("__defaults__"), kd = intern("__kwdefaults__"), fv = intern("co_freevars");
+    auto given = [&](int i) { return q[i].set() && !q[i].none(); };
+    if (!q[0].is(K_INST) || q[0].as<InstObj>()->cls.o != inner_type(0).o) raise(E_TypeError, "function() argument 'code' must be code, not " + tname_none(q[0])); if (!uw(q[1]).is(K_DICT) && class_of(q[1]) != C_modict) raise(E_TypeError, "function() argument 'globals' must be dict, not " + tname_none(q[1]));
+    if (given(2) && !uw(q[2]).is(K_STR)) raise(E_TypeError, "arg 3 (name) must be None or string"); if (given(3) && !uw(q[3]).is(K_TUPLE)) raise(E_TypeError, "arg 4 (defaults) must be None or tuple");
+    V free = getattr(q[0], fv); size_t n = T(free).size(); if (n ? !given(4) || !q[4].is(K_TUPLE) : given(4) && !q[4].is(K_TUPLE)) raise(E_TypeError, n ? "arg 5 (closure) must be tuple" : "arg 5 (closure) must be None or tuple");
+    size_t have = given(4) ? T(q[4]).size() : 0; auto i = code_runs().find(q[0].o); if (have != n) raise(E_ValueError, to_str(getattr(q[0], intern("co_name"))) + " requires closure of length " + std::to_string(n) + ", not " + std::to_string(have));
+    if (have) for (auto& c : T(q[4])) if (!cell_of(c)) raise(E_TypeError, "arg 5 (closure) expected cell, found " + tname(c)); if (given(5) && !uw(q[5]).is(K_DICT)) raise(E_TypeError, "arg 6 (kwdefaults) must be None or dict");
+    if (i == code_runs().end()) raise(E_NotImplementedError, "Viper can make a function only from the code of another function");
+    auto& r = i->second; V* m = modules().as<DictObj>()->get(str(r.fi->module)); if (!m || !is_same(module_dict(*m), q[1])) raise(E_NotImplementedError, "Viper cannot give a function the globals of another module");
+    auto f = new FuncObj; V keep(f); f->fi = r.fi; f->code = r.run; f->kwdefs.assign(r.fi->nkw, V());
+    for (int p : r.place) { if (p < 0) raise(E_NotImplementedError, "Viper cannot find the closure of this code"); f->cells.push_back(*cell_of(T(q[4])[p])); }
+    if (given(2)) setattr(keep, nm, q[2]); if (given(3)) setattr(keep, df, q[3]); if (given(5)) setattr(keep, kd, q[5]); if (have) f->own.put(cl, q[4]); f->own.put(fv, free); (void)qn; (void)gl; return keep;
+}
 static std::unordered_map<int, const FuncInfo*>& code_infos() { static std::unordered_map<int, const FuncInfo*> m; return m; }
 void code_info(int fn, const FuncInfo* fi) { code_infos()[fn] = fi; }
 static V code_at(int line, int fn) {               // of the function fn, which is running at this line
@@ -1749,9 +1776,10 @@ static void put_error(std::string& r, const V& e, std::vector<Obj*>& seen) {    
     if (fresh(o->cause)) { put_error(r, V(o->cause), seen); r += "\nThe above exception was the direct cause of the following exception:\n\n"; }
     else if (!o->hide && fresh(o->ctx)) { put_error(r, V(o->ctx), seen); r += "\nDuring handling of the above exception, another exception occurred:\n\n"; }
     auto t = trace_of(e);
-    if (t && !t->empty()) {
+    static int tl = intern("tracebacklimit"); V lim; size_t most = SIZE_MAX; if (try_getattr(native_module("sys"), tl, lim) && is_int(lim)) { int64_t k = lim.t == INT ? lim.i : lt(lim, V::Int(0)) ? 0 : INT64_MAX; most = k > 0 ? (size_t)k : 0; }
+    if (t && !t->empty() && most) {
         r += "Traceback (most recent call last):\n"; int same = 0; auto rep = [&] { if (same > 3) r += "  [Previous line repeated " + std::to_string(same - 3) + " more time" + (same == 4 ? "" : "s") + "]\n"; };
-        for (size_t i = t->size(); i--;) { auto& x = (*t)[i]; bool eq = i + 1 < t->size() && (*t)[i + 1].line == x.line && (*t)[i + 1].fn == x.fn; if (!eq) { rep(); same = 0; } if (++same <= 3) r += std::string("  File \"") + file_name(x.line) + "\", line " + std::to_string(x.line & 0xFFFFF) + ", in " + last_name(function_names()[x.fn]) + "\n"; }
+        for (size_t i = std::min(t->size(), most); i--;) { auto& x = (*t)[i]; bool eq = i + 1 < t->size() && (*t)[i + 1].line == x.line && (*t)[i + 1].fn == x.fn; if (!eq) { rep(); same = 0; } if (++same <= 3) r += std::string("  File \"") + file_name(x.line) + "\", line " + std::to_string(x.line & 0xFFFFF) + ", in " + last_name(function_names()[x.fn]) + "\n"; }
         rep();
     }
     std::string last; if (exc_match(e, E_SyntaxError)) try { last = syntax_text(e); } catch (PyExc&) {} r += (last.empty() ? exc_text(e) : last) + "\n";
