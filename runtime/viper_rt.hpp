@@ -641,6 +641,7 @@ V super_here(const V& cls, const V& self, bool found);      // super() with no a
 V absent(const char* name);                        // module (or name in it) that could not be translated
 V left_out(const char* name);                      // library function the compiler found unused
 void add_native(const char* name, V (*make)());     // modules of linked extensions
+void runs_again(const V& m, void (*run)());       // importlib.reload
 void add_compiled(const char* name, const V& (*get)(), int package);   // translated modules, for importlib; package: 1 with an __init__.py, 2 without
 void add_resource(const char* name, std::string data);     // package data files
 V native_module(const char* name);                 // UNDEF if unknown

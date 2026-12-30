@@ -1008,6 +1008,10 @@ if sys.platform != "win32":
                 if len(a) != 3:
                     raise TypeError("A dup2 file_action tuple must have 3 elements")
                 actions.append((2, a[1], a[2]))
+            elif a[0] == globals().get("POSIX_SPAWN_CLOSEFROM"):
+                if len(a) != 2:
+                    raise TypeError("A closefrom file_action tuple must have 2 elements")
+                actions.append((3, a[1]))
             else:
                 raise TypeError("Unknown file_actions identifier")
         env = environ if env is None else env

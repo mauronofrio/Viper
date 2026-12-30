@@ -30,6 +30,9 @@ def find_spec(name, package=None):
     return _spec(name, _Compiled(name, package))
 
 
+def _find_spec_from_path(name, path=None): return find_spec(name)
+
+
 def _spec(name, module):
     path = getattr(module, "__path__", None)
     s = ModuleSpec(name, getattr(module, "__loader__", None) or _loader(name, module), origin=getattr(module, "__file__", None), is_package=path is not None)

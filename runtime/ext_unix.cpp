@@ -44,6 +44,14 @@ static V ok(int64_t n) { if (n < 0) os_error(errno); return V::Nil(); }
 static V done(int e) { if (e) os_error(e); return V::Nil(); }           // for those that return the error
 // A call that may wait: other threads run meanwhile, and a signal that raises nothing starts it again.
 template <class F> static int64_t slow(F f) { for (;;) { int64_t r; int e; { Unlocked u; r = f(); e = errno; } if (r >= 0 || e != EINTR) { errno = e; return r; } run_signals(); } }
+static int close_from(posix_spawn_file_actions_t* f, int fd) {      // os has POSIX_SPAWN_CLOSEFROM only where this is
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 34)
+    return posix_spawn_file_actions_addclosefrom_np(f, fd);
+#endif
+#endif
+    (void)f; (void)fd; return ENOSYS;
+}
 static V raw(const char* s) { return s ? bytes(s) : V::Nil(); }
 static V user(const passwd* p) { return tuple({raw(p->pw_name), raw(p->pw_passwd), V::Int((int64_t)p->pw_uid), V::Int((int64_t)p->pw_gid), raw(p->pw_gecos), raw(p->pw_dir), raw(p->pw_shell)}); }
 static V group(const ::group* g) { std::vector<V> m; for (char** x = g->gr_mem; x && *x; ++x) m.push_back(raw(*x)); return tuple({raw(g->gr_name), raw(g->gr_passwd), V::Int((int64_t)g->gr_gid), list(std::move(m))}); }
@@ -156,7 +164,7 @@ V mod_unix() {
     def(m, "posix_spawn", FN {                      // path, argv, "NAME=value"..., file actions, (group, reset ids, new session, mask, default, scheduler), look in PATH
         std::string p = text(a[0]); Words argv(a[1]), env(a[2]); posix_spawn_file_actions_t f; posix_spawnattr_t t; posix_spawn_file_actions_init(&f); posix_spawnattr_init(&t); std::vector<std::string> names; auto acts = to_vec(a[3]); names.reserve(acts.size()); short fl = 0; int e = 0;
         struct End { posix_spawn_file_actions_t* f; posix_spawnattr_t* t; ~End() { posix_spawn_file_actions_destroy(f); posix_spawnattr_destroy(t); } } end{&f, &t};
-        for (auto& x : acts) { auto w = to_vec(x); int k = I(w[0]); if (k == 0) { names.push_back(text(w[2])); e = posix_spawn_file_actions_addopen(&f, I(w[1]), names.back().c_str(), I(w[3]), (mode_t)integer(w[4])); } else if (k == 1) e = posix_spawn_file_actions_addclose(&f, I(w[1])); else e = posix_spawn_file_actions_adddup2(&f, I(w[1]), I(w[2])); done(e); }
+        for (auto& x : acts) { auto w = to_vec(x); int k = I(w[0]); if (k == 0) { names.push_back(text(w[2])); e = posix_spawn_file_actions_addopen(&f, I(w[1]), names.back().c_str(), I(w[3]), (mode_t)integer(w[4])); } else if (k == 1) e = posix_spawn_file_actions_addclose(&f, I(w[1])); else if (k == 3) e = close_from(&f, I(w[1])); else e = posix_spawn_file_actions_adddup2(&f, I(w[1]), I(w[2])); done(e); }
         auto o = to_vec(a[4]); auto set = [&](const V& v) { sigset_t s; sigemptyset(&s); for (auto& x : to_vec(v)) sigaddset(&s, I(x)); return s; };
         if (!o[0].none()) { fl |= POSIX_SPAWN_SETPGROUP; done(posix_spawnattr_setpgroup(&t, (pid_t)integer(o[0]))); } if (truth(o[1])) fl |= POSIX_SPAWN_RESETIDS;
 #ifdef POSIX_SPAWN_SETSID

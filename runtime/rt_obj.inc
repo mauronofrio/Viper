@@ -249,7 +249,8 @@ static std::vector<std::string> abstract_names(ClassObj* c) {
 static ClassObj* abc_meta = nullptr;               // abc.ABCMeta
 static void find_abstract(ClassObj* c) {           // as _abc_init: the names of the class itself, and those of its bases that are still abstract
     static int ab = intern("__abstractmethods__"), is = intern("__isabstractmethod__"); V r = set_(true); auto s = r.as<SetObj>();
-    auto yes = [](const V& v) { V x; return (v.is(K_FUNC) ? v.as<FuncObj>()->attrs.get(is) != nullptr : v.t == OBJ && !v.is(K_STR) && !v.is(K_CLASS)) && try_getattr(v, is, x) && truth(x); };
+    static const auto found = [](const V& v, V& x) { try { return try_getattr(v, is, x); } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; return false; } };
+    auto yes = [](const V& v) { V x; return (v.is(K_FUNC) ? v.as<FuncObj>()->attrs.get(is) != nullptr : v.t == OBJ && !v.is(K_STR) && !v.is(K_CLASS)) && found(v, x) && truth(x); };
     for (auto& e : AttrMap(c->attrs)) if (yes(e.v)) s->add(name_val(e.id()));
     for (auto& b : c->bases) if (b.is(K_CLASS)) if (V* v = b.as<ClassObj>()->attrs.get(ab)) for (auto& n : to_vec(*v)) if (const V* p = c->lookup(id_of(n)); p && yes(V(*p))) s->add(n);
     c->attrs.put(ab, r); ++class_ver;
@@ -563,12 +564,15 @@ static V class_vars(ClassObj* c) {
     if (weak && (c->subof(C_tuple) || c->subof(C_int) || (c->subof(C_bytes) && !c->subof(C_bytearray)) || c->subof(C_set) || c->subof(C_frozenset) || c->subof(C_deque))) weak = false;
     if (dict_) setitem(d, name_val(di), V(new MemberObj(V(c), di))); if (weak) setitem(d, name_val(wk), V(new MemberObj(V(c), wk))); return d;
 }
+static bool module_spec(const V& m, V& out);
 static bool class_attr(ClassObj* c, const V& self, int id, V& out) {
     static int nm = intern("__name__"), qn = intern("__qualname__"), dc = intern("__dict__"), bs = intern("__bases__"), mr = intern("__mro__"), md = intern("__module__"), cl = intern("__class__"), doc = intern("__doc__");
     static int ab = intern("__abstractmethods__"); if (id == ab) { V* p = c->attrs.get(ab); if (p) out = *p; return p; }      // not inherited
     if ((id == nm || id == qn) && !(c->meta.set() && c->meta.as<ClassObj>()->lookup(id))) { out = str(id == qn && !c->qual.empty() ? c->qual : c->name); return true; }      // whatever the class has under that name is for its instances
     if (id == dc) { const V* p = c->meta.set() ? c->meta.as<ClassObj>()->lookup(id) : nullptr; out = p ? bind_attr(V(*p), self) : proxy(V(c)); return true; }      // a descriptor of type, before what the class has under that name
-    if (const V* p = c->lookup(id)) { V f = *p; switch (f.kind()) { case K_NATIVE: out = f.as<NativeObj>()->of_class ? bind_attr(f, self) : f; return true; case K_STATICM: case K_CLASSM: out = bind_attr(f, self); return true; case K_INST: { static int gid = intern("__get__"); if (const V* g = class_lookup(f, gid)) { out = call_unbound(*g, f, V::Nil(), self); return true; } } default: out = f; return true; } }
+    static int bo = intern("__base__"), fl = intern("__flags__"), se = intern("__set__"); const bool of_type = id == bs || id == mr || id == bo || id == fl;      // so are these
+    if (const V* p = c->meta.set() ? c->meta.as<ClassObj>()->lookup(id) : nullptr; p && (p->is(K_PROP) || (p->is(K_INST) && class_lookup(*p, se)))) { out = bind_attr(V(*p), self); return true; }
+    if (const V* p = of_type ? nullptr : c->lookup(id)) { V f = *p; switch (f.kind()) { case K_NATIVE: out = f.as<NativeObj>()->of_class ? bind_attr(f, self) : f; return true; case K_STATICM: case K_CLASSM: out = bind_attr(f, self); return true; case K_INST: { static int gid = intern("__get__"); if (const V* g = class_lookup(f, gid)) { out = call_unbound(*g, f, V::Nil(), self); return true; } } default: out = f; return true; } }
     if (c->meta.set() && (id == cl || !defines("object", id))) if (const V* p = c->meta.as<ClassObj>()->lookup(id)) { out = bind_attr(V(*p), self); return true; }
     static int hs = intern("__hash__"); if (id == hs) for (auto k : c->mro) { if (k == C_object) break; if (k == C_list || k == C_dict || k == C_set || k == C_bytearray || k == C_view[0] || k == C_view[2]) { out = V::Nil(); return true; } }
     if (id == bs) { out = tuple(c->bases); return true; }
@@ -661,7 +665,7 @@ bool try_getattr(const V& o, int id, V& out) {
             return false;
         }
         case K_CLASS: { auto& m = o.as<ClassObj>()->meta; const V* g = m.set() ? m.as<ClassObj>()->lookup(ga) : nullptr; if (!g) return class_attr(o.as<ClassObj>(), o, id, out); try { if (class_attr(o.as<ClassObj>(), o, id, out)) return true; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; } { V f = *g; out = call_unbound(f, o, name_val(id)); return true; } return false; }
-        case K_MODULE: { auto m = o.as<ModuleObj>(); auto it = m->ext.find(id); if (it != m->ext.end() && it->second->set()) { out = *it->second; return true; } if (V* p = m->attrs.get(id)) { out = *p; return true; } if (id == nm) { out = str(m->name); return true; } if (id == dc) { out = module_dict(o); return true; } break; }
+        case K_MODULE: { auto m = o.as<ModuleObj>(); auto it = m->ext.find(id); if (it != m->ext.end() && it->second->set()) { out = *it->second; return true; } if (V* p = m->attrs.get(id)) { out = *p; return true; } if (id == nm) { out = str(m->name); return true; } if (id == dc) { out = module_dict(o); return true; } if (static int sp = intern("__spec__"); id == sp && module_spec(o, out)) return true; break; }
         case K_SUPER: {
             auto s = o.as<SuperObj>(); auto start = s->cls.as<ClassObj>(); bool past = false; ClassObj* c = s->self.none() ? nullptr : super_kind(start, s->self);
             if (!c) {                                  // super(C), which waits for an instance

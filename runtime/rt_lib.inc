@@ -1,6 +1,7 @@
 struct Compiled { const V& (*get)(); int package; };
 static const std::string& virtual_root();
 static std::map<std::string, Compiled>& compiled() { static std::map<std::string, Compiled> m; return m; }
+static std::map<const Obj*, void (*)()>& runs() { static auto* m = new std::map<const Obj*, void (*)()>; return *m; }      // for importlib.reload
 static const std::string* resource_at(const std::string& path);
 static std::unordered_map<std::string, std::string>& resources() { static std::unordered_map<std::string, std::string> m; return m; }
 void add_resource(const char* n, std::string d) { resources()[n] = std::move(d); }
@@ -926,9 +927,13 @@ std::string format_time(const std::string& f, const std::tm& t) {
 static V tm_tuple(const std::tm& t, std::time_t s) { char z[64]; std::strftime(z, 64, "%Z", &t); std::vector<V> r; for (int x : {t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, (t.tm_wday + 6) % 7, t.tm_yday + 1, t.tm_isdst}) r.push_back(V::Int(x)); r.push_back(str(z)); r.push_back(V::Int(utc_off(t, s))); return tuple(r); }
 static std::vector<V> atexit_fns; static V shutdown_fn;     // shutdown_fn waits for the threads
 static V find_module(const std::string& n) {                            // by name, at run time
-    auto i = compiled().find(n); if (i != compiled().end()) return i->second.get();
+    auto i = compiled().find(n); if (i != compiled().end()) { if (size_t p = n.rfind('.'); p != std::string::npos && !modules().as<DictObj>()->get(str(n))) find_module(n.substr(0, p)); return i->second.get(); }      // the package first
     if (n == "sys" || n == "math" || n == "builtins") return native_module(n.c_str());
     V* p = modules().as<DictObj>()->get(str(n)); return p ? *p : V();
+}
+static bool module_spec(const V& m, V& out) {                          // made when it is asked: programs that name it have importlib.util
+    static bool busy = false; const std::string n = m.as<ModuleObj>()->name; if (busy || compiled().find("importlib.util") == compiled().end()) return false;
+    struct On { On() { busy = true; } ~On() { busy = false; } } on; static int fs = intern("find_spec"), sp = intern("__spec__"); out = n == main_name ? V::Nil() : callm(find_module("importlib.util"), fs, str(n)); setattr(m, sp, out); return true;
 }
 static V dunder_import(const Args& a0) {
     V got[5]; clinic(a0, "__import__", {"name", "globals", "locals", "fromlist", "level"}, 1, got); const Args a{got, 5, nullptr}; if (!uw(a[0]).is(K_STR)) raise(E_TypeError, "module name must be a string"); std::string n = S(uw(a[0])), rel; V from = a.opt(3, "fromlist"), g = a.opt(1, "globals"), lv = a.opt(4, "level"), r, top; int64_t level = lv.set() ? index_of(lv) : 0;
@@ -1031,6 +1036,7 @@ static V mod_viper() {                                                 // hooks 
         std::vector<V> r; for (auto& e : compiled()) if (e.first.size() > s.size() && !e.first.compare(0, s.size(), s) && e.first.find('.', s.size()) == std::string::npos) r.push_back(tuple({str(e.first.substr(s.size())), V::Bool(e.second.package)}));
         return list(std::move(r));
     });
+    mfn(m, "run_again", FN { auto i = runs().find(a[0].o); if (i == runs().end()) return V::Bool(false); i->second(); return V::Bool(true); });
     mfn(m, "is_package", FN { auto i = compiled().find(S(a[0])); return i == compiled().end() ? V::Nil() : V::Int(i->second.package); });      // 0 or as in add_compiled; None: not a compiled module
     mfn(m, "virtual_path", FN { return virtual_path(S(a[0]).c_str()); });
     mset(m, "cell_type", cell_type());
@@ -1536,6 +1542,7 @@ V absent(const char* n) { auto m = new ModuleObj; m->name = n; m->absent = true;
 V left_out(const char* name) { raise(E_NotImplementedError, std::string("the library function ") + name + "() was left out because nothing in the program names it; mention its name in your code to include it"); return V(); }
 static std::unordered_map<std::string, V (*)()>& natives() { static std::unordered_map<std::string, V (*)()> m; return m; }
 void add_native(const char* n, V (*make)()) { natives()[n] = make; }
+void runs_again(const V& m, void (*run)()) { runs()[m.o] = run; }
 void add_compiled(const char* n, const V& (*get)(), int package) { compiled()[n] = {get, package}; }
 namespace ext {
 const V& unwrapped(const V& v) { return uw(v); }

@@ -422,7 +422,7 @@ class Standalone(unittest.TestCase):
         """-o x.cpp needs nothing of Viper, extensions included."""
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
-            (d / "a.py").write_text("import bz2, csv, ctypes, datetime, decimal, hashlib, io, itertools, json, lzma, mmap, numpy, pickle, sqlite3, subprocess, threading, xml.etree.ElementTree" + ", winreg" * (sys.platform == "win32") + "\n"
+            (d / "a.py").write_text("import array, bz2, csv, ctypes, datetime, decimal, hashlib, io, itertools, json, lzma, mmap, numpy, pickle, sqlite3, subprocess, threading, xml.etree.ElementTree" + ", winreg" * (sys.platform == "win32") + "\n"
                                     "import re, socket, ssl, sys, unicodedata, zlib\n"
                                     "print(re.sub('a+', '-', 'caat'), zlib.decompress(zlib.compress(b'x')), sys.argv[1:],\n"
                                     "      unicodedata.name('a'), ssl.create_default_context().check_hostname, 'è'.encode('cp1252'))\n",

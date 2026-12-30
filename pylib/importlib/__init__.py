@@ -43,4 +43,17 @@ class _Codec:
 
 
 def invalidate_caches(): pass
-def reload(module): raise NotImplementedError("importlib.reload() is not supported by Viper")
+
+
+
+def reload(module):
+    """Runs the module again, in the namespace it has: what is in the executable, since the source is not there."""
+    name = getattr(module, "__name__", None)
+    if not isinstance(module, type(sys)) or name is None:
+        raise TypeError("reload() argument must be a module")
+    if sys.modules.get(name) is not module:
+        raise ImportError(f"module {name} not in sys.modules", name=name)
+    spec = module.__dict__.get("__spec__")
+    if not _viper.run_again(module) and spec is not None and hasattr(spec.loader, "_file") and spec.loader._file():
+        spec.loader.exec_module(module)
+    return sys.modules[name]

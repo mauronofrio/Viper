@@ -16,7 +16,7 @@ def _entry(t):
 def getgrgid(id):
     n = _id(id, "gid")
     if n is None:
-        raise KeyError("getgrgid(): gid not found")
+        raise OverflowError("gid is less than minimum" if id.__index__() < 2 ** 63 else "gid is greater than maximum")
     t = _unix.getgrgid(n)
     if t is None:
         raise KeyError(f"getgrgid(): gid not found: {-1 if n == 0xFFFFFFFF else n}")

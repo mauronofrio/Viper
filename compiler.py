@@ -4,6 +4,7 @@ Every expression is lowered to a sequence of C++ statements that leave the resul
 in a temporary, so evaluation order, short-circuiting and `yield` behave exactly
 as in Python. Type annotations are never required and never trusted.
 """
+import gc
 import ast
 import copy
 import os
@@ -78,8 +79,29 @@ def plain_generator(f):
         if isinstance(n, (ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.AsyncFor, ast.YieldFrom, ast.Await)):
             return False
         if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
-            todo += ast.iter_child_nodes(n)
+            todo += children(n)
     return True
+
+
+def children(node):
+    """ast.iter_child_nodes, faster and without Load, Store and Del."""
+    out = []
+    for name in node._fields:
+        v = getattr(node, name, None)
+        if v.__class__ is list:
+            out += [x for x in v if isinstance(x, ast.AST)]
+        elif isinstance(v, ast.AST) and not isinstance(v, ast.expr_context):
+            out.append(v)
+    return out
+
+
+def walk(node):
+    """ast.walk, faster: every module is visited many times."""
+    todo = [node]
+    for n in todo:
+        if n.__class__ is not ast.Constant and n.__class__ is not ast.Name:
+            todo += children(n)
+        yield n
 
 
 def docstring(node):
@@ -100,7 +122,7 @@ def annotated_inside(body):
         if isinstance(n, ast.AnnAssign):
             return True
         if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.expr)):
-            todo += ast.iter_child_nodes(n)
+            todo += children(n)
     return False
 
 
@@ -200,14 +222,14 @@ def top_names(tree):
         elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             names[n.id] = None
         elif not isinstance(n, (ast.Lambda, *COMPS, ast.GeneratorExp)):
-            todo += ast.iter_child_nodes(n)
+            todo += children(n)
     return names
 
 
 def replaced_builtins(tree, modules):
     """The builtins that a module may give to another one, which then has to look for its own first: `shutil.open = f`,
     `setattr(shutil, "open", f)`, `patch("shutil.open")`, `patch.object(shutil, "open")`."""
-    names, out, roots = {n: None for n in ast.walk(tree)}, set(), set()
+    names, out, roots = {n: None for n in walk(tree)}, set(), set()
     for n in names:
         if isinstance(n, ast.Import):
             roots |= {a.asname or a.name.split(".")[0] for a in n.names}
@@ -251,7 +273,7 @@ class Analyzer(ast.NodeVisitor):
         for st in mod.tree.body:
             self.visit(st)
         if any(name in ("globals", "exec", "vars", "setattr") for _, name in mod.uses) and not comp.external_module(mod):
-            for x in ast.walk(mod.tree):
+            for x in walk(mod.tree):
                 if isinstance(x, ast.Constant) and isinstance(x.value, str):
                     mod.spelled.update(dict.fromkeys(w for w in re.findall(r"\w+", x.value) if w in BUILTINS))
             comp.attr_stores.update(mod.spelled)
@@ -298,7 +320,7 @@ class Analyzer(ast.NodeVisitor):
             elif isinstance(n, ast.Nonlocal):
                 s.nonlocals.update(self.mangle(x) for x in n.names)
             elif not isinstance(n, (ast.FunctionDef, ast.ClassDef, ast.Lambda, ast.AsyncFunctionDef)):
-                stack.extend(ast.iter_child_nodes(n))
+                stack.extend(children(n))
 
     def func_args(self, a):
         for d in a.defaults + [d for d in a.kw_defaults if d]:
@@ -533,10 +555,10 @@ def asked_names(st, arg):
 def script_functions(tree):
     """Functions that only the `if __name__ == "__main__":` block of a library module calls."""
     blocks = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "__name__ == '__main__'"]
-    used = {x.id for b in blocks for x in ast.walk(b) if isinstance(x, ast.Name)}
+    used = {x.id for b in blocks for x in walk(b) if isinstance(x, ast.Name)}
     for n in tree.body:
         if n not in blocks and used:
-            used -= {x.id for x in ast.walk(n) if isinstance(x, ast.Name)} | {x.value for x in ast.walk(n) if isinstance(x, ast.Constant) and isinstance(x.value, str)}
+            used -= {x.id for x in walk(n) if isinstance(x, ast.Name)} | {x.value for x in walk(n) if isinstance(x, ast.Constant) and isinstance(x.value, str)}
     return used & {"main", "_main", "test", "_test", "usage", "_usage"}
 
 
@@ -632,7 +654,7 @@ def host_definitions(src, names, edits):
     """The top-level definitions of a CPython module with these names, in their order there; edits: (old, new) texts."""
     names, out, lines = set(names), [], src.splitlines(True)
     for n in ast.parse(src).body:
-        t = [getattr(x, "id", None) for x in ast.walk(n.targets[0])] if isinstance(n, ast.Assign) else [getattr(n, "name", None)]
+        t = [getattr(x, "id", None) for x in walk(n.targets[0])] if isinstance(n, ast.Assign) else [getattr(n, "name", None)]
         if names.intersection(t):
             names.difference_update(t)
             out.append("".join(lines[min([n.lineno] + [d.lineno for d in getattr(n, "decorator_list", ())]) - 1:n.end_lineno]))
@@ -1077,7 +1099,9 @@ if sys.platform == "win32":
             return tuple(result)
 ''')],
     # The console functions of Windows need ctypes; print() already writes Unicode.
-    "click._compat": [("from ._winconsole import _get_windows_console_stream", "_get_windows_console_stream = lambda f, encoding, errors: None")],
+    "click._compat": [(re.compile(r"from ?\._winconsole import _get_windows_console_stream"), "_get_windows_console_stream = lambda f, encoding, errors: None")],
+    "deepdiff.helper": [("= np.complex64", "= getattr(np, 'complex64', np.complex128)")],
+    "billiard.einfo": [(re.compile(r"= code\.(co_names|co_nlocals|co_stacksize)$", re.M), lambda m: f"= getattr(code, '{m[1]}', {'()' if m[1] == 'co_names' else 0})")],
     # It loads a second copy of html.parser to change it; here the program shares one, changed.
     "markdown.htmlparser": [("htmlparser = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(htmlparser)", "import html.parser as htmlparser")],
     # Signal handlers in Python are not supported: Ctrl+C ends the program at once.
@@ -1111,7 +1135,7 @@ class TypeParams(ast.NodeTransformer):
 
     @staticmethod
     def needed(tree):
-        return any(getattr(n, "type_params", None) or type(n).__name__ == "TypeAlias" for n in ast.walk(tree))
+        return any(getattr(n, "type_params", None) or type(n).__name__ == "TypeAlias" for n in walk(tree))
 
     def module(self, tree):
         tree = self.visit(tree)
@@ -1181,7 +1205,7 @@ class TypeParams(ast.NodeTransformer):
         code = f"{n.name.id} = {self.HELPER}.TypeAliasType({n.name.id!r}, {self.HELPER}._Lazy(lambda: 0), type_params=({''.join(x + ', ' for x in names.values())}))"
         st = ast.parse(code).body[0]
         st.value.args[1].args[0].body = value
-        for x in ast.walk(st):
+        for x in walk(st):
             if hasattr(x, "lineno"):
                 x.lineno = x.end_lineno = n.lineno
         self.pending += made
@@ -1205,7 +1229,7 @@ class Renamer(ast.NodeTransformer):
         a = n.args
         own = {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]}
         body = n.body if isinstance(n.body, list) else [n.body]
-        own |= {x.id for s in body for x in ast.walk(s) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
+        own |= {x.id for s in body for x in walk(s) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
         inner = Renamer({k: v for k, v in self.names.items() if k not in own})
         n.args = self.visit(a)
         if isinstance(n, ast.FunctionDef):
@@ -1323,7 +1347,8 @@ class Compiler:
         self.made_names = {}                       # package or module -> beginnings and ends of the names its getattr() calls put together
         self.binary, self.dists, self.named, self.sites = {}, {}, set(), set()
         self.failed, self.full_opt, self.eval_ann, self.char_names = {}, False, False, False
-        self.with_spec, self.importers, self.in_try = [], set(), False
+        self.origin = {}
+        self.with_spec, self.importers, self.in_try, self.entry_points = [], set(), False, set()
         self.absent, self.lacking, self.evaluating = {}, set(), set()
         self.waiting_for_user, self.user_words = {}, set()      # as `waiting`, but for words of the user's program only
         self.preload, self.resources, self.optional, self.listings = [], {}, set(), {}
@@ -1370,10 +1395,14 @@ class Compiler:
         return True
 
     def external_module(self, mod):
-        return any(mod.path.is_relative_to(b) for b in [PYLIB] + self.external)
+        if (known := self.origin.get(mod.path)) is None:      # asked for every node
+            known = self.origin[mod.path] = (any(mod.path.is_relative_to(b) for b in [PYLIB] + self.external),
+                                             PYLIB in mod.path.parents or mod.path.is_relative_to(self.external[-1]) and "site-packages" not in mod.path.parts)
+        return known[0]
 
     def is_stdlib(self, mod):
-        return PYLIB in mod.path.parents or mod.path.is_relative_to(self.external[-1]) and "site-packages" not in mod.path.parts
+        self.external_module(mod)
+        return self.origin[mod.path][1]
 
     def load(self, name, path=None, is_pkg=False):
         if name in self.modules:
@@ -1384,9 +1413,12 @@ class Compiler:
         before, done = list(self.modules), len(self.order)
         try:
             src = self.written[name] if name in self.written else path.read_text(encoding="utf-8-sig") if path.is_file() or not is_pkg else ""
-            for old, new in PATCHES.get("six" if name.endswith(".six") else name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
+            vendored = re.fullmatch(r".+\.(?:_?vendor(?:ed)?|_?extern(?:als)?|packages)\.(.+)", name)      # dynaconf.vendor.click
+            for old, new in PATCHES.get("six" if name.endswith(".six") else vendored[1] if vendored and name not in PATCHES else name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
                 src = src.replace(old, new) if isinstance(old, str) else old.sub(new if callable(new) else lambda m: new, src)
             src = REPLACED.get(name, src)
+            if re.fullmatch(r"phonenumbers\.(geodata|carrierdata|tzdata)\.data\d+", name):
+                src = re.sub(r"\bu\((?=['\"])", "(", src)      # u("text") is the text: a table of constants takes much less to compile
             if name == "re._parser" and not self.char_names:
                 src = src.replace("import unicodedata", 'raise NotImplementedError("\\\\N{...} in a regular expression that the program makes while it runs is not supported by Viper")')
             if name == "io" and path.parent == PYLIB:
@@ -1397,11 +1429,11 @@ class Compiler:
                 src = re.sub(r"_host_constants_ = (None|'\w+'|\"\w+\")", lambda m: host_constants(name if m[1] == "None" else m[1][1:-1]), src, count=1)
             mod = Module(name, path, src, is_pkg)
             if src.count("\n") > 0x1FFFF:                # the line and the file share one number
-                for n in ast.walk(mod.tree):
+                for n in walk(mod.tree):
                     if getattr(n, "lineno", 0) > 0x1FFFF:
                         n.lineno = 0x1FFFF
             if name != "importlib" and (parts := set(re.findall(r"\bimportlib\.(machinery|util|abc)\b", src))):      # Python has loaded them before the program starts
-                for n in ast.walk(mod.tree):
+                for n in walk(mod.tree):
                     if isinstance(n, ast.Import) and any(a.name == "importlib" and not a.asname for a in n.names):
                         n.names += [ast.alias(f"importlib.{x}") for x in sorted(parts)]
             mod.tree = AsyncToDef().visit(mod.tree)
@@ -1410,7 +1442,7 @@ class Compiler:
             if (not self.is_stdlib(mod) or name in ("_pyio", "unittest.mock")) and any("import" in x and k in x for k in C_HALVES for x in src.splitlines()):
                 mod.tree = CHalves().visit(mod.tree)
             if not self.is_stdlib(mod):
-                self.asked |= {n.attr for n in ast.walk(mod.tree) if isinstance(n, ast.Attribute)} | {a.name for n in ast.walk(mod.tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+                self.asked |= {n.attr for n in walk(mod.tree) if isinstance(n, ast.Attribute)} | {a.name for n in walk(mod.tree) if isinstance(n, ast.ImportFrom) for a in n.names}
                 if not self.eval_ann and READS_ANNOTATIONS.search(src):
                     raise NeedAnnotations
                 if not self.char_names and "\\N{" in src:
@@ -1419,7 +1451,7 @@ class Compiler:
                              for s in mod.tree.body)
                 mod.ann = 0 if not self.eval_ann else 1 if future else 2
             if ("namedtuple(" in src or "make_dataclass(" in src) and name not in ("collections", "dataclasses"):      # which module calls it is not known at run time
-                for c in ast.walk(mod.tree):
+                for c in walk(mod.tree):
                     if isinstance(c, ast.Call) and ast.unparse(c.func).split(".")[-1] in ("namedtuple", "make_dataclass") and all(k.arg not in ("module", None) for k in c.keywords):
                         c.keywords.append(ast.keyword("module", ast.copy_location(ast.Name("__name__", ast.Load()), c)))
             if "six.moves" in src:
@@ -1460,16 +1492,16 @@ class Compiler:
                 names = {x for s in mod.tree.body if isinstance(s, ast.ImportFrom) and s.names[0].name == "*"
                          for x in self.star_names(mod, s)}
             test = call.args[2]
-            prefixes = tuple(c.args[0].value for c in ast.walk(test) if isinstance(c, ast.Call) and c.args
+            prefixes = tuple(c.args[0].value for c in walk(test) if isinstance(c, ast.Call) and c.args
                              and getattr(c.func, "attr", "") == "startswith")
-            excluded = {c.comparators[0].value for c in ast.walk(test) if isinstance(c, ast.Compare)}
+            excluded = {c.comparators[0].value for c in walk(test) if isinstance(c, ast.Compare)}
             upper = "isupper" in ast.unparse(test)
             names = sorted(x for x in names if x.startswith(prefixes) and x not in excluded and (x.isupper() or not upper))
             cls, src = call.args[0].value, f"{source}." if source else ""
             pairs = ", ".join(f"({x!r}, {src}{x})" for x in names)
             code = f"{cls} = {ast.unparse(call.func.value)}({cls!r}, sorted([{pairs}], key=lambda t: (t[1], t[0])))\n"
             for new in ast.parse(code + "\n".join(f"{x} = {cls}.{x}" for x in names)).body:
-                for x in ast.walk(new):
+                for x in walk(new):
                     if hasattr(x, "lineno"):
                         x.lineno = x.end_lineno = st.lineno
                 body.append(new)
@@ -1486,25 +1518,27 @@ class Compiler:
         if "__spec__" in src and not self.is_stdlib(mod) and mod.path != self.main_path and re.search(r"(?<![.\w\"'])__spec__\b", src) and attempt("importlib.util"):
             self.with_spec.append(mod)
             self.mention("find_spec")
+        if "__spec__" in src and not self.is_stdlib(mod) and re.search(r"\.__spec__\b|[\"']__spec__[\"']", src) and attempt("importlib.util"):
+            self.mention("find_spec")
         calls = {"import_module"} if "import_module(" in src and mod.path.parent != PYLIB / "importlib" else set()
         if "__import__(" in src and not self.is_stdlib(mod):
             calls.add("__import__")
         if calls:
             for st in [x for s in mod.tree.body for x in (s.body if isinstance(s, ast.ClassDef) else [s])]:
-                if any(isinstance(c, ast.Call) and ast.unparse(c.func).split(".")[-1] in calls for c in ast.walk(st)):
-                    for c in ast.walk(st):
+                if any(isinstance(c, ast.Call) and ast.unparse(c.func).split(".")[-1] in calls for c in walk(st)):
+                    for c in walk(st):
                         if isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value != mod.name \
                                 and all(p.isidentifier() for p in c.value.split(".")) and self.find(c.value):
                             attempt(c.value)
         stdlib = self.is_stdlib(mod)
         if "find_spec(" in src and not self.external_module(mod):      # find_spec("pkg.module"), in the program itself
-            for c in ast.walk(mod.tree):
+            for c in walk(mod.tree):
                 if isinstance(c, ast.Call) and c.args and isinstance(x := c.args[0], ast.Constant) and isinstance(x.value, str) and re.search(r"(?i)find|spec|lazy", ast.unparse(c.func)) \
                         and x.value != mod.name and all(p.isidentifier() for p in x.value.split(".")) and self.find(x.value):
                     attempt(x.value)
         if not stdlib:
             self.wait_dynamic(mod, src)
-        if ("importlib.resources" in src or "get_data(" in src or "__file__" in src) and mod.package and not stdlib and self.external_module(mod):
+        if ("importlib.resources" in src or "importlib_resources" in src or re.search(r"\bfrom importlib import .*\bresources\b", src) or "get_data(" in src or "__file__" in src) and mod.package and not stdlib and self.external_module(mod):
             top = mod.path.parent
             for f in sorted(top.rglob("*")):
                 if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed", ".po") and not any(x[0] == "." or x == "__pycache__" or x[-1] == "~" for x in f.relative_to(top).parts):
@@ -1517,8 +1551,8 @@ class Compiler:
             for f in [top / "zones", *(top / "zoneinfo").rglob("*")]:
                 if f.is_file() and "." not in f.name and f.name != "leapseconds":
                     self.resources[f"tzdata/{f.relative_to(top).as_posix()}"] = f
-        words = [c.value for c in ast.walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str) and len(c.value) < 20]
-        for c in ast.walk(mod.tree):               # "utf-7 big5".split()
+        words = [c.value for c in walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str) and len(c.value) < 20]
+        for c in walk(mod.tree):               # "utf-7 big5".split()
             if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "split" and isinstance(c.func.value, ast.Constant) and isinstance(c.func.value.value, str):
                 words += c.func.value.value.replace(",", " ").split()
         words = {x.lower().replace("-", "").replace("_", "") for x in words}
@@ -1536,7 +1570,7 @@ class Compiler:
             for word in ("ExceptionGroup", "anext"):
                 if GROUPS[word] not in self.preload and word in src and attempt(GROUPS[word]):
                     self.preload.append(GROUPS[word])
-        if not stdlib and "_pyexec" not in self.preload and words & {"SourceFileLoader", "spec_from_file_location"} and attempt("_pyexec"):      # they run files
+        if not stdlib and "_pyexec" not in self.preload and re.search(r"\b(SourceFileLoader|spec_from_file_location)\b", src) and attempt("_pyexec"):      # they run files
             self.preload.append("_pyexec")
         if not stdlib and "_cjkcodecs" not in self.preload and words & cjk_names() and attempt("_cjkcodecs"):
             self.preload.append("_cjkcodecs")
@@ -1628,7 +1662,7 @@ class Compiler:
     def tops(self, mod):
         """The packages that a module imports from."""
         if not hasattr(mod, "tops"):
-            mod.tops = {x.split(".")[0] for n in ast.walk(mod.tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for x in ([a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""])}
+            mod.tops = {x.split(".")[0] for n in walk(mod.tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for x in ([a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""])}
         return mod.tops
 
     def named_module(self, mod, text):
@@ -1646,6 +1680,9 @@ class Compiler:
         while k and not self.find(".".join(parts[:k])):
             k -= 1
         name = ".".join(parts[:k])
+        if name == mod.name and k < len(parts):         # "pyramid.tweens.excview" in pyramid.tweens
+            self.named.add(text)
+            self.waiting.setdefault(word, []).append((mod, ast.Tuple([ast.Name(x) for x in parts[k:]])))
         if not k or name == mod.name:
             return
         self.named.add(text)
@@ -1691,16 +1728,20 @@ class Compiler:
             self.mentioned.update(("import", "import " + mod.name.split(".")[0]))
             self.mentioned.update("import ." + x for x in re.findall(r"""import_module\(\s*f?["'](?:%s|\{\w+\})\.(\w+)["']""", src))
             numbered = set()
-            heads = {c.value for c in ast.walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str) and re.fullmatch(r"[\w.]*\w\.", c.value)
+            heads = {c.value for c in walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str) and re.fullmatch(r"[\w.]*\w\.", c.value)
                      and c.value.split(".")[0] in ("", mod.name.split(".")[0])}
-            for c in ast.walk(mod.tree):                # import_module("pkg.readers." + name), import_module(f"pkg._{name}")
+            for c in walk(mod.tree):                # import_module("pkg.readers." + name), import_module(f"pkg._{name}")
                 if isinstance(c, ast.Call) and c.args and ast.unparse(c.func).split(".")[-1] in ("import_module", "__import__"):
                     arg = c.args[0]
                     if isinstance(arg, ast.Name):       # path = f"._{name}"; import_module(path)
-                        arg = next((s.value for s in ast.walk(mod.tree) if isinstance(s, ast.Assign) and isinstance(s.value, (ast.JoinedStr, ast.BinOp)) and isinstance(s.targets[0], ast.Name) and s.targets[0].id == arg.id), arg)
+                        arg = next((s.value for s in walk(mod.tree) if isinstance(s, ast.Assign) and isinstance(s.value, (ast.JoinedStr, ast.BinOp)) and isinstance(s.targets[0], ast.Name) and s.targets[0].id == arg.id), arg)
                     if isinstance(arg, (ast.Name, ast.Attribute, ast.Subscript)) and not self.is_stdlib(mod):
                         self.importers.add(mod.name.split(".")[0])
                     head = arg.left if isinstance(arg, ast.BinOp) and isinstance(arg.op, (ast.Add, ast.Mod)) else arg.values[0] if isinstance(arg, ast.JoinedStr) and arg.values else None
+                    level = next((k.value for k in c.keywords if k.arg == "level"), c.args[4] if len(c.args) > 4 else None)
+                    if isinstance(level, ast.Constant) and isinstance(level.value, int) and level.value > 0 and isinstance(head, ast.Constant) and isinstance(head.value, str) and "." not in head.value:
+                        heads.add("." * level.value + head.value.split("%")[0])     # __import__("region_%s" % code, level=1): all of them
+                        numbered.add("." * level.value + head.value.split("%")[0])
                     if isinstance(head, ast.Constant) and isinstance(head.value, str) and "." in head.value:
                         heads.add(head.value.split("%")[0])
                         if re.fullmatch(r"[^%]*%0?\d*[dxX]", head.value):
@@ -1717,13 +1758,13 @@ class Compiler:
                             if "_" in src and "snake" in src:       # import_module(f"._{camel_to_snake(name)}")
                                 wait("".join(x.capitalize() for x in leaf[len(start):].split("_")), f"{pkg}.{leaf}")
                             wait("import" if head in numbered else leaf[len(start):], f"{pkg}.{leaf}", self.waiting_for_user if self.wants_others(f if f.suffix == ".py" else f / "__init__.py", leaf) else self.waiting)
-        for c in ast.walk(mod.tree):                    # @preload_module("pkg.module")
+        for c in walk(mod.tree):                    # @preload_module("pkg.module")
             for d in getattr(c, "decorator_list", ()):
                 for x in d.args if isinstance(d, ast.Call) else ():
                     if isinstance(x, ast.Constant) and isinstance(x.value, str) and re.fullmatch(r"\w+(\.\w+)+", x.value) \
                             and x.value.split(".")[0] == mod.name.split(".")[0] and self.find(x.value):
                         wait(x.value.split(".")[0], x.value)
-        for d in [c for c in ast.walk(mod.tree) if isinstance(c, ast.Dict)]:      # {"Name": "pkg.module"}, {"Name": ("pkg.module", label, aliases)}
+        for d in [c for c in walk(mod.tree) if isinstance(c, ast.Dict)]:      # {"Name": "pkg.module"}, {"Name": ("pkg.module", label, aliases)}
             for k, v in zip(d.keys, d.values):
                 first = v.elts[0] if isinstance(v, (ast.Tuple, ast.List)) and v.elts else v
                 if not (isinstance(k, ast.Constant) and isinstance(k.value, str) and isinstance(first, ast.Constant) and isinstance(first.value, str)):
@@ -1735,7 +1776,7 @@ class Compiler:
                 if name != mod.name and name.split(".")[0] == mod.name.split(".")[0] and self.find(name):
                     wait(k.value, name)
                     if first is not v:                  # looked up by another name too: get_lexer_by_name("python")
-                        for c in ast.walk(v):
+                        for c in walk(v):
                             if isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value != first.value:
                                 wait(c.value, name, self.waiting_for_user)
 
@@ -1757,8 +1798,8 @@ class Compiler:
             self.require(GROUPS[name])
             if GROUPS[name] == "_pyexec" and mod.name not in self.evaluating:      # the text may name anything the module does
                 self.evaluating.add(mod.name)
-                docs = {id(x.value) for x in ast.walk(mod.tree) if isinstance(x, ast.Expr)}
-                for c in ast.walk(mod.tree):
+                docs = {id(x.value) for x in walk(mod.tree) if isinstance(x, ast.Expr)}
+                for c in walk(mod.tree):
                     if isinstance(c, ast.Constant) and isinstance(c.value, str) and id(c) not in docs:
                         for word in re.findall(r"[^\W\d]\w*", c.value):
                             self.mention(word)
@@ -1767,12 +1808,12 @@ class Compiler:
                                 inner = ast.parse(c.value)
                             except (SyntaxError, ValueError):
                                 continue
-                            self.scan(mod, [x for x in ast.walk(inner) if isinstance(x, (ast.Import, ast.ImportFrom)) and not getattr(x, "level", 0)], True, False)
+                            self.scan(mod, [x for x in walk(inner) if isinstance(x, (ast.Import, ast.ImportFrom)) and not getattr(x, "level", 0)], True, False)
 
     def takes_builtin(self, mod, name):
         """Whether the module has getattr(builtins, name). The one of six has its own functions for that."""
         return not self.is_stdlib(mod) and mod.name.split(".")[-1] != "six" and any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "getattr" and len(c.args) > 1 and isinstance(c.args[1], ast.Constant)
-                                                                                     and c.args[1].value == name and ast.unparse(c.args[0]).split(".")[-1] in ("builtins", "__builtins__", "__builtin__") for c in ast.walk(mod.tree))
+                                                                                     and c.args[1].value == name and ast.unparse(c.args[0]).split(".")[-1] in ("builtins", "__builtins__", "__builtin__") for c in walk(mod.tree))
 
     def scan(self, mod, nodes, guarded, lazy):
         for n in nodes:
@@ -1814,7 +1855,7 @@ class Compiler:
                     self.django_app(mod, "django.core")
                     self.django_app(mod, "django.conf")
                     self.django_app(mod, "django.templatetags")
-                    for c in ast.walk(n.value):
+                    for c in walk(n.value):
                         if isinstance(c, ast.Constant) and isinstance(c.value, str):
                             self.django_app(mod, c.value)
             if isinstance(n, (ast.Import, ast.ImportFrom)):
@@ -1828,7 +1869,7 @@ class Compiler:
                 self.require("_exceptiongroup")
                 for name in ("_match_", "_raised_", "_finish_"):
                     self.mention(name)
-                self.scan(mod, ast.iter_child_nodes(n), guarded, lazy)
+                self.scan(mod, children(n), guarded, lazy)
             elif isinstance(n, ast.Try):
                 self.scan(mod, n.body, True, lazy)
                 self.scan(mod, n.handlers, guarded or self.external_module(mod), lazy)     # fallbacks fail when reached
@@ -1854,13 +1895,13 @@ class Compiler:
             else:
                 if isinstance(n, FUNCS) and self.external_module(mod):      # an import in a library function fails if reached
                     guarded = True
-                self.scan(mod, ast.iter_child_nodes(n), guarded, lazy and not isinstance(n, FUNCS))
+                self.scan(mod, children(n), guarded, lazy and not isinstance(n, FUNCS))
 
     def made_name(self, mod, name, of=None):
         """getattr(visitor, "visit" + name): the functions of that package which it can reach have to stay."""
         if not hasattr(mod, "assigned"):
             mod.assigned = {}
-            for x in ast.walk(mod.tree):
+            for x in walk(mod.tree):
                 if isinstance(x, ast.Assign) and len(x.targets) == 1 and isinstance(x.targets[0], ast.Name):
                     mod.assigned.setdefault(x.targets[0].id, []).append(x.value)
         for ends in name_ends(name, mod.assigned):
@@ -1887,7 +1928,14 @@ class Compiler:
             if "importlib.metadata" in self.modules and "entry_points" in self.mentioned:      # what the entry points load
                 for _, d, _ in self.distributions():
                     if (d / "entry_points.txt").is_file():
-                        for module, attr in re.findall(r"=\s*([\w.]+)\s*:\s*([\w.]+)", (d / "entry_points.txt").read_text("utf-8")):
+                        text = (d / "entry_points.txt").read_text("utf-8")
+                        if d not in self.entry_points:
+                            self.entry_points.add(d)
+                            for section in re.split(r"^(?=\[)", text, flags=re.M):
+                                for name, module in re.findall(r"^\s*([\w.-]+)\s*=\s*([\w.]+)", section, re.M) if not re.match(r"\[(console|gui)_scripts", section) else ():
+                                    if module.split(".")[0] in {x.split(".")[0] for x in self.modules} and self.find(module):      # scheduler.add_job(f, "interval")
+                                        self.wait(self.main, name, module, self.waiting_for_user)
+                        for module, attr in re.findall(r"=\s*([\w.]+)\s*:\s*([\w.]+)", text):
                             if module in self.modules:
                                 self.mention(attr)
             for word in [x for x in self.waiting_for_user if x in self.user_words]:
@@ -1905,7 +1953,7 @@ class Compiler:
                 for mod, n in found:
                     if self.modules.get(mod.name) is mod:
                         alive.add(n)
-                        self.scan(mod, ast.iter_child_nodes(n), True, False)
+                        self.scan(mod, children(n), True, False)
         self.dead = {n for v in self.waiting.values() for _, n in v} - alive
         for n in self.dead:
             if isinstance(n, ast.If):
@@ -2050,7 +2098,7 @@ class Compiler:
                 arg = st.value.args[0]
                 v = value(arg) if f.attr == "extend" else [arg.value] if f.attr == "append" and isinstance(arg, ast.Constant) else None
             if v is False:                          # any other statement that names it can change it
-                if any(isinstance(x, ast.Name) and x.id == "__all__" for x in ast.walk(st)):
+                if any(isinstance(x, ast.Name) and x.id == "__all__" for x in walk(st)):
                     sure = False
             elif v is None or names is None:
                 sure = False
@@ -2115,7 +2163,7 @@ class Compiler:
     def big_literal(self, n):
         """Large constant displays become data parsed at run time: as code they take minutes to compile."""
         count = 0
-        for x in ast.walk(n):
+        for x in walk(n):
             if isinstance(x, (ast.Tuple, ast.List, ast.Set, ast.Dict, ast.Constant, ast.UnaryOp)):
                 count += 1
             elif not isinstance(x, (ast.expr_context, ast.USub)):
@@ -2285,7 +2333,7 @@ class Compiler:
                 d = resolve(self.scope, self.mg(n.id))
                 local = d is not None and d.kind != "class" and self.mg(n.id) not in d.cells
                 if local:
-                    risky = any(isinstance(x, ast.NamedExpr) for r in rest for x in ast.walk(r))
+                    risky = any(isinstance(x, ast.NamedExpr) for r in rest for x in walk(r))
                 else:
                     risky = any(not isinstance(r, (ast.Name, ast.Constant)) for r in rest)
                 if risky:
@@ -2610,7 +2658,7 @@ class Compiler:
         """May what this function calls be eval or exec used as a value, as in map(eval, words)? All the functions if the value is kept somewhere."""
         if self.mod.hands_eval is None:
             tree, inside, kept = self.mod.tree, set(), False
-            called, given = {id(x.func) for x in ast.walk(tree) if isinstance(x, ast.Call)}, {id(a) for x in ast.walk(tree) if isinstance(x, ast.Call) for a in [*x.args, *[k.value for k in x.keywords]]}
+            called, given = {id(x.func) for x in walk(tree) if isinstance(x, ast.Call)}, {id(a) for x in walk(tree) if isinstance(x, ast.Call) for a in [*x.args, *[k.value for k in x.keywords]]}
             def look(n, around):
                 nonlocal kept
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
@@ -2619,7 +2667,7 @@ class Compiler:
                         or isinstance(n, ast.Attribute) and n.attr in ("eval", "exec") and isinstance(n.value, ast.Name) and n.value.id in ("builtins", "__builtins__")):
                     inside.update(around)
                     kept |= id(n) not in given and id(n) not in called or isinstance(n, ast.Constant)
-                for x in ast.iter_child_nodes(n):
+                for x in children(n):
                     look(x, around)
             if self.mod.name != "_pyexec":
                 look(tree, [])
@@ -2687,7 +2735,7 @@ class Compiler:
                     o = self.tmp(o)
                 m = self.tmp(f"method_of({o}, {self.nid(self.mg(fn.attr))})", "Meth")
                 if plain:
-                    if any(isinstance(x, ast.NamedExpr) for a in args for x in ast.walk(a)):
+                    if any(isinstance(x, ast.NamedExpr) for a in args for x in walk(a)):
                         o = self.tmp(o)
                     return self.tmp(f"callmm({', '.join([m, o] + self.operands(args))})")
                 b = self.callbuf(args, n.keywords, o)
@@ -3091,7 +3139,7 @@ class Compiler:
                     self.emit(f"(void){cur};")
                 d = resolve(self.scope, name)
                 hidden = d is not None and name not in d.cells        # only this function can change it
-                if self.simple(n.value) or (hidden and not any(isinstance(x, ast.NamedExpr) for x in ast.walk(n.value))):
+                if self.simple(n.value) or (hidden and not any(isinstance(x, ast.NamedExpr) for x in walk(n.value))):
                     apply(lv, self.expr(n.value))
                 else:
                     old = self.tmp(lv)
@@ -3639,7 +3687,7 @@ class Compiler:
             self.emit(f"{self.gvar('__file__')} = {'V::Nil()' if m.is_pkg and not m.path.is_file() else f'virtual_path({cstr(where)})'};")
         if m.is_pkg and not (m.path.is_relative_to(PYLIB) and (s := importlib.util.find_spec(m.name)) and s.submodule_search_locations is None):      # os is one file in CPython
             self.emit(f"{self.gvar('__path__')} = list({{virtual_path({cstr(where.rpartition('/')[0])})}});")
-        shown = self.uses_doc or any(isinstance(x, ast.Name) and x.id == "__doc__" for x in ast.walk(m.tree))
+        shown = self.uses_doc or any(isinstance(x, ast.Name) and x.id == "__doc__" for x in walk(m.tree))
         self.emit(f"{self.gvar('__doc__')} = {self.const(docstring(m.tree) if shown else None)};")
         if "__annotations__" in m.scope.bound:
             self.emit(f"{self.gvar('__annotations__')} = dict();")
@@ -3666,7 +3714,7 @@ class Compiler:
         out += self.protos + [body, "static void init() {", *self.const_lines]
         out += [f"    b_{b} = bi(\"{b}\", &b_{b});" for b in sorted(self.builtins_used)]
         out += ["}", "static const V& imp() {", "    static V m;", "    if (!m.set()) {",
-                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m, file_, {str(m.path.is_relative_to(PYLIB) and self.written_in_c(m.name) is None).lower()});", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im(m);") + (" run();" if m is self.main else " try { run(); } catch (...) { forget_module(m); m = V(); throw; }") + ("" if m is self.main or "." not in m.name else " bind_submodule(m);"), "    }", "    return m;", "}", "}",
+                f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m, file_, {str(m.path.is_relative_to(PYLIB) and self.written_in_c(m.name) is None).lower()});", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im(m);") + (" run();" if m is self.main else " try { run(); } catch (...) { forget_module(m); m = V(); throw; }") + ("" if m is self.main or "." not in m.name else " bind_submodule(m);") + ("" if m is self.main else " runs_again(m, [] { Frame fr(fn_); run(); });"), "    }", "    return m;", "}", "}",
                 f"const vp::V& vpu::{me}() {{ return m_{me[4:]}::imp(); }}", ""]
         return Unit(m.name, "\n".join(out), self.external_module(m) and not self.full_opt)
 
@@ -3701,7 +3749,7 @@ class Compiler:
         self.uses_doc = not {"unittest", "doctest", "cmd", "pydoc", "xmlrpc.server"}.isdisjoint(self.modules) or any(
             isinstance(x, ast.Attribute) and x.attr in ("__doc__", "getdoc") and isinstance(x.ctx, ast.Load) or isinstance(x, ast.alias) and x.name == "getdoc"
             or isinstance(x, ast.Constant) and x.value == "__doc__" or isinstance(x, ast.Name) and x.id == "help"
-            for m in self.order if not self.is_stdlib(m) for x in ast.walk(m.tree))
+            for m in self.order if not self.is_stdlib(m) for x in walk(m.tree))
         if self.uses_doc and not self.eval_ann and "dataclasses" in self.modules:      # their docstring shows the types of the fields
             raise NeedAnnotations
         replaced = dict.fromkeys(sorted({x for m in self.order if not self.external_module(m) for x in replaced_builtins(m.tree, self.modules)}))
@@ -3737,6 +3785,8 @@ def translate(path, search=None, packages=None):
     """Return (translation units without the runtime include, list of warnings)."""
     old = sys.getrecursionlimit()
     sys.setrecursionlimit(max(old, 20000))
+    collecting = gc.isenabled()
+    gc.disable()                                        # millions of nodes and nearly no cycles: a third of the time went there
     try:
         c = Compiler(path, search, packages)
         try:
@@ -3750,3 +3800,5 @@ def translate(path, search=None, packages=None):
             raise CompileError(f"{e.filename}:{e.lineno}: {e.msg}") from e
     finally:
         sys.setrecursionlimit(old)
+        if collecting:
+            gc.enable()

@@ -21,7 +21,7 @@ def fcntl(fd, cmd, arg=0, /):
     fd, b = _fd(fd), _data(arg)
     if b is None:
         if not hasattr(type(arg), "__index__"):
-            raise TypeError("fcntl requires a file or file descriptor, an integer and optionally a third integer or a string")
+            raise TypeError(f"'{type(arg).__name__}' object cannot be interpreted as an integer")
         return _unix.fcntl(fd, cmd, arg.__index__())
     if len(b) > 1024:
         raise ValueError("fcntl string arg too long")
@@ -32,7 +32,7 @@ def ioctl(fd, request, arg=0, mutate_flag=True, /):
     fd, b = _fd(fd), _data(arg)
     if b is None:
         if not hasattr(type(arg), "__index__"):
-            raise TypeError("ioctl requires a file or file descriptor, an integer and optionally an integer or buffer argument")
+            raise TypeError(f"'{type(arg).__name__}' object cannot be interpreted as an integer")
         return _unix.ioctl(fd, request, arg.__index__())
     if not isinstance(arg, (str, bytes)) and mutate_flag:
         m = memoryview(arg)

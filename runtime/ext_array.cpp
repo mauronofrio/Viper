@@ -10,7 +10,7 @@ using namespace ext;
 namespace {
 struct Array { BytesObj* b; char code; int64_t size; int64_t n() const { return (int64_t)b->s.size() / size; } char* at(int64_t i) const { return &b->s[(size_t)(i * size)]; }
     void resizing() const { if (b->views) raise(E_BufferError, "cannot resize an array that is exporting buffers"); } };
-bool is_int(const V& v) { return v.t == INT || v.t == BOOL || v.is(K_BIG); }
+bool whole(const V& v) { return v.t == INT || v.t == BOOL || v.is(K_BIG); }
 int ID_b, ID_code;
 Array items(const V& self) {
     static size_t p0 = 0, p1 = 0; auto& at = self.as<InstObj>()->attrs; V *b = at.get(ID_b, p0), *c = at.get(ID_code, p1);
@@ -25,9 +25,9 @@ void store(char c, char* p, const V& v0) {         // checks one item and writes
         unsigned char h = s[0]; uint32_t u = h < 0x80 ? h : h < 0xE0 ? h & 31 : h < 0xF0 ? h & 15 : h & 7; for (size_t i = 1; i < s.size(); ++i) u = u << 6 | (s[i] & 63); if (mem_size(c) == 4) put(u); else { if (u > 0xFFFF) raise(E_TypeError, "array item must be unicode character"); put((uint16_t)u); } return;
     }
     const V& v = unwrapped(v0);
-    if (c == 'f' || c == 'd') { double d; if (v.t == FLOAT) d = v.f; else { if (!is_int(v) && !(v0.is(K_INST) && (has(v0, "__float__") || has(v0, "__index__")))) raise(E_TypeError, "must be real number, not " + type_name(v0)); d = number(v0); } if (c == 'd') put(d); else put((float)d); return; }
-    if (!is_int(v) && !(v0.is(K_INST) && has(v0, "__index__"))) raise(E_TypeError, "'" + type_name(v0) + "' object cannot be interpreted as an integer");
-    const V w = is_int(v) ? v : callm(v0, intern("__index__")); const bool big = w.is(K_BIG), low = big && compare(LT, w, V::Int(0)).i; int64_t x = big ? low ? INT64_MIN : INT64_MAX : integer(w);
+    if (c == 'f' || c == 'd') { double d; if (v.t == FLOAT) d = v.f; else { if (!whole(v) && !(v0.is(K_INST) && (has(v0, "__float__") || has(v0, "__index__")))) raise(E_TypeError, "must be real number, not " + type_name(v0)); d = number(v0); } if (c == 'd') put(d); else put((float)d); return; }
+    if (!whole(v) && !(v0.is(K_INST) && has(v0, "__index__"))) raise(E_TypeError, "'" + type_name(v0) + "' object cannot be interpreted as an integer");
+    const V w = whole(v) ? v : callm(v0, intern("__index__")); const bool big = w.is(K_BIG), low = big && compare(LT, w, V::Int(0)).i; int64_t x = big ? low ? INT64_MIN : INT64_MAX : integer(w);
     auto small = [&](int64_t lo, int64_t hi, const char* name) { if (x < lo) limit(name, true); if (x > hi) limit(name, false); };
     if (c == 'Q' || (c == 'L' && sizeof(long) == 8)) { if (big ? low : x < 0) raise(E_OverflowError, "can't convert negative int to unsigned"); if (big) { if (!compare(LT, w, binop(LSH, V::Int(1), V::Int(64))).i) raise(E_OverflowError, c == 'Q' ? "int too big to convert" : "Python int too large to convert to C unsigned long"); put((uint64_t)integer(binop(AND, w, V::Int(INT64_MAX))) | 1ull << 63); } else put((uint64_t)x); return; }
     if (c == 'I' || c == 'L') { if (x < 0) raise(E_OverflowError, x < LONG_MIN ? "can't convert negative int to unsigned" : c == 'I' ? "can't convert negative value to unsigned int" : "can't convert negative int to unsigned"); if ((uint64_t)x > ULONG_MAX) raise(E_OverflowError, "Python int too large to convert to C unsigned long"); if (x > UINT_MAX) raise(E_OverflowError, "unsigned int is greater than maximum"); put((uint32_t)x); return; }
@@ -39,8 +39,8 @@ void store(char c, char* p, const V& v0) {         // checks one item and writes
         case 'i': small(INT_MIN, INT_MAX, "signed integer"); put((int32_t)x); return; case 'l': put((long)x); return;
     }
 }
-int64_t place(const Array& t, const V& k, const char* error) { const V w = is_int(k) ? k : callm(k, intern("__index__")); if (w.is(K_BIG)) raise(E_IndexError, "cannot fit 'int' into an index-sized integer"); int64_t i = integer(w); if (i < 0) i += t.n(); if (i < 0 || i >= t.n()) raise(E_IndexError, error); return i; }
-bool index_like(const V& k) { return is_int(k) || (k.is(K_INST) && has(k, "__index__")); }
+int64_t place(const Array& t, const V& k, const char* error) { const V w = whole(k) ? k : callm(k, intern("__index__")); if (w.is(K_BIG)) raise(E_IndexError, "cannot fit 'int' into an index-sized integer"); int64_t i = integer(w); if (i < 0) i += t.n(); if (i < 0 || i >= t.n()) raise(E_IndexError, error); return i; }
+bool index_like(const V& k) { return whole(k) || (k.is(K_INST) && has(k, "__index__")); }
 V iter_fn;                                         // the function iter
 struct ArrayIter : IterObj {
     V v; int64_t i = 0; explicit ArrayIter(const V& x) : v(x) { tname = "arrayiterator"; }
@@ -51,7 +51,7 @@ struct ArrayIter : IterObj {
 V slow_get, slow_set;
 int64_t bound(const Args& a, int i, int64_t none) { return a.n > i ? integer(a[i]) : none; }
 int64_t edge(const Args& a, int i, int64_t none) {        // the ends of a search: any number will do
-    if (a.n <= i) return none; if (!index_like(a[i])) raise(E_TypeError, "slice indices must be integers or have an __index__ method"); const V w = is_int(a[i]) ? a[i] : callm(a[i], intern("__index__")); return w.is(K_BIG) ? compare(LT, w, V::Int(0)).i ? INT64_MIN : INT64_MAX : integer(w);
+    if (a.n <= i) return none; if (!index_like(a[i])) raise(E_TypeError, "slice indices must be integers or have an __index__ method"); const V w = whole(a[i]) ? a[i] : callm(a[i], intern("__index__")); return w.is(K_BIG) ? compare(LT, w, V::Int(0)).i ? INT64_MIN : INT64_MAX : integer(w);
 }
 int64_t find(const Array& t, const V& self, const V& x, int64_t from, int64_t to) { for (int64_t i = from; i < to && i < items(self).n(); ++i) if (eq(mem_value(t.code, items(self).at(i)), x)) return i; return -1; }
 }
