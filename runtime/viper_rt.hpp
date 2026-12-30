@@ -91,7 +91,8 @@ struct Args {
     const V* a; int n; const KW* kw;
     const V& operator[](int i) const { if (__builtin_expect(i >= n, 0)) missing(i); return a[i]; }
     [[noreturn]] void missing(int i) const;
-    V kwget(const char* name) const;               // UNDEF if absent
+    V kwget(const char* name) const { return __builtin_expect(kw != nullptr, 0) ? kwfind(name) : V(); }      // UNDEF if absent
+    V kwfind(const char* name) const;
     V opt(int i, const char* name) const;          // positional or keyword
     [[noreturn]] void bad_method(int lo, int hi, const char* fname) const;      // the same for a method: a.a[0] is the object, which does not count
     __attribute__((always_inline)) void method(int lo, int hi, const char* fname) const { if (__builtin_expect(n - 1 < lo || n - 1 > hi || named(), 0)) bad_method(lo, hi, fname); }
@@ -304,8 +305,10 @@ struct TbEntry { int line, fn; uint64_t lo = 0; V names; };   // lo, names: see 
 struct InstObj : Obj { V cls; AttrMap attrs; V payload; InstObj() : Obj(K_INST) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); g(attrs); g(payload); } inline void gc_clear() override; virtual std::vector<TbEntry>* trace() { return nullptr; } ClassObj* c() const { return cls.as<ClassObj>(); } };
 void InstObj::gc_clear() { attrs.drop(); if (cls.set() && c()->is_exc) { V old = std::move(payload); payload = V(TupleObj::make(0)); } }
 struct IterObj : Obj { const char* tname = "iterator"; uint8_t role = 0; /* 1 generator, 2 coroutine_wrapper, 3 coroutine */ IterObj() : Obj(K_ITER) {} virtual bool next(V& out) = 0; virtual std::string show() { return {}; }
-    virtual V hint() { return V(); } virtual V reduce() { return V(); } virtual void seek(const V&) {} };      // show: repr(), if it is not the usual one; __length_hint__, __reduce__ and __setstate__
-struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false, loading = false; ModuleObj() : Obj(K_MODULE) { gc_track(this); } void gc_visit(const Visitor& g) override { g(attrs); g(vars); } void gc_clear() override { attrs.drop(); V x = std::move(vars); vars = V(); } };
+    virtual V hint() { return V(); } virtual V reduce() { return V(); } virtual void seek(const V&) {} virtual V value() { return V::Nil(); } };      // show: repr(), if it is not the usual one; value: what `await` or `yield from` gives at its end; __length_hint__, __reduce__ and __setstate__
+struct ModuleObj : Obj { std::string name; std::unordered_map<int, V*> ext; std::vector<int> order; AttrMap attrs; V vars; bool absent = false, loading = false; ModuleObj() : Obj(K_MODULE) { gc_track(this); } inline ~ModuleObj() override; V* place(int id);      /* the variable of a compiled module with this name, or null */ void gc_visit(const Visitor& g) override { g(attrs); g(vars); } void gc_clear() override { attrs.drop(); V x = std::move(vars); vars = V(); } };
+struct ModulePlace { const ModuleObj* m = nullptr; int id = 0; V* p = nullptr; }; extern ModulePlace module_places[256];      // the last ones asked for
+ModuleObj::~ModuleObj() { if (!ext.empty()) for (auto& x : module_places) if (x.m == this) x = {}; }
 struct MemberObj : Obj { V cls; int id; MemberObj(const V& c, int i) : Obj(K_MEMBER), cls(c), id(i) { gc_track(this); } void gc_visit(const Visitor& g) override { g(cls); } };      // what a class has for a name in its __slots__
 struct PropObj : Obj { V get, set, del, doc, name; bool own_doc = false; /* given, not that of the getter */ PropObj() : Obj(K_PROP) { gc_track(this); } void gc_visit(const Visitor& g) override { g(get); g(set); g(del); g(doc); g(name); } };
 struct WrapObj : Obj { V fn, dict; WrapObj(Kind k, const V& f) : Obj(k), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(fn); g(dict); } };       // dict: attributes of its own, once it has some
@@ -731,6 +734,8 @@ struct GenCo {
     std::coroutine_handle<promise_type> h;
 };
 V mkgen(GenCo g, const char* name, int kind = 1, int fn = 0, int line = 0);   // kind: as FuncInfo::gen; line: of the def
+bool coro_step(const V& it, V& exc, V& out, V& result);   // coro.send(None), or coro.throw(exc) if exc is set; false: it has ended, with that result
+struct TbKept { bool on, skip; std::vector<TbEntry> t; TbKept(); ~TbKept(); };      // around code that runs while an exception travels
 bool gen_step(const V& it, const V& sent, V& exc, V& out, V& result);  // for `yield from`; exc: thrown into the generator
 V await_iter(const V& v);                          // the iterator that `await v` runs
 V agen_value(const V& v);                          // marks what an async generator yields itself

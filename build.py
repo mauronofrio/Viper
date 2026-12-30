@@ -53,6 +53,7 @@ EXTENSIONS = {
     "_picklert": ("ext_pickle.cpp", [], []),
     "_mmap": ("ext_mmap.cpp", [], []),
     "_dt": ("ext_dt.cpp", [], []),
+    "_aio": ("ext_aio.cpp", [], []),
     "_dec": ("ext_dec.cpp", [], []),
     "_lock": ("ext_thread.cpp", [], ["-pthread"]),
     "_unix": ("ext_unix.cpp", [], ["-lutil"]),

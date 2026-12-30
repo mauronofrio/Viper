@@ -32,7 +32,7 @@ NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builti
 C_HALVES = {"_asyncio": "asyncio", "_contextvars": "contextvars", "_datetime": "datetime", "_decimal": "decimal", "_elementtree": "xml.etree.ElementTree", "_io": "io", "_pickle": "pickle", "_queue": "queue",
             "_signal": "signal", "_statistics": "statistics", "_uuid": "uuid", "_warnings": "warnings", "_zoneinfo": "zoneinfo"}      # what a program that imports one of these gets
 OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem", "fcntl", "grp", "pwd", "resource", "syslog", "termios"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
-EXTENSIONS = {"_capi", "_rawcall", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
+EXTENSIONS = {"_capi", "_rawcall", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_aio", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 # Packages that do nothing without their compiled half: those who import them "if there are" go on without.
 CRYPTOGRAPHY = 51            # the oldest version whose Rust half pylib/cryptography stands for
@@ -860,7 +860,36 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
         else:
             self._unasked = 0
             event_list = self._selector.select(timeout)
-"""), ("class BaseEventLoop(events.AbstractEventLoop):\n", "class BaseEventLoop(events.AbstractEventLoop):\n    _unasked = 0\n")],
+"""), ("class BaseEventLoop(events.AbstractEventLoop):\n", "class BaseEventLoop(events.AbstractEventLoop):\n    _unasked = 0\n"),
+        ("        ntodo = len(self._ready)\n", "        ntodo = _aio.run_ready(self, len(self._ready))\n"), ("import collections\n", "import collections\nimport _aio\n"), (re.compile(r"\Z"), "\n\n_aio.setup_loop(BaseEventLoop)\n")],
+    "asyncio.events": [("        try:\n            self._context.run(self._callback, *self._args)\n        except (SystemExit, KeyboardInterrupt):\n            raise\n        except BaseException as exc:\n", "        try:\n            self._context.run(self._callback, *self._args)\n        except (SystemExit, KeyboardInterrupt):\n            raise\n        except BaseException as exc:\n            self._failed(exc)\n\n    def _failed(self, exc):\n        if True:\n"),
+                       ("class AbstractServer:\n", "import _aio\n_aio.setup_handles(Handle, TimerHandle, contextvars.copy_context)\nHandle._failed      # called from C++\n\n\nclass AbstractServer:\n")],
+    "asyncio.futures": [("'Result is not ready.'", "'Result is not set.'"), (re.compile(r"f'\{self\._state\}: \{self!r\}'"), "'invalid state'"),
+                        ("_PyFuture = Future\n", "import _aio\n_aio.setup_future(Future, _FINISHED, exceptions.InvalidStateError, exceptions.CancelledError)\n_PyFuture = Future\n")],
+    "asyncio.tasks": [("    def __wakeup(self, future):\n", """    def _odd_yield(self, result):
+        blocking = getattr(result, '_asyncio_future_blocking', None)
+        if blocking is None:
+            if inspect.isgenerator(result):
+                why = f'yield was used instead of yield from for generator in task {self!r} with {result!r}'
+            else:
+                why = f'Task got bad yield: {result!r}'
+        elif futures._get_loop(result) is not self._loop:
+            why = f'Task {self!r} got Future {result!r} attached to a different loop'
+        elif not blocking:
+            why = f'yield was used instead of yield from in task {self!r} with {result!r}'
+        elif result is self:
+            why = f'Task cannot await on itself: {self!r}'
+        else:
+            result._asyncio_future_blocking = False
+            result.add_done_callback(self.__wakeup, context=self._context)
+            self._fut_waiter = result
+            if self._must_cancel and self._fut_waiter.cancel(msg=self._cancel_message):
+                self._must_cancel = False
+            return
+        self._loop.call_soon(self.__step, RuntimeError(why), context=self._context)
+
+    def __wakeup(self, future):
+"""), ("_py_current_task = current_task\n", "import _aio\n_aio.setup_task(Task, _current_tasks, _register_task, _enter_task, _leave_task, _task_name_counter)\nTask._odd_yield      # called from C++\n_py_current_task = current_task\n")],
     "_collections_abc": [(re.compile(r"\Z"), "\nimport _viper\n_viper.match_abc(Sequence, Mapping)\nif \"array\" in sys.modules:\n    MutableSequence.register(sys.modules[\"array\"].array)\n")],
     "timeit": [("_globals = globals\n", "_globals = lambda: globals()\n")],
     "py_compile": [("import importlib._bootstrap_external\n", "")],

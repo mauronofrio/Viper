@@ -15,6 +15,7 @@ int64_t integer(const V& v);
 double number(const V& v);
 void def(const V& mod, const char* name, NF f);
 void def(const V& mod, const char* name, const V& v);
+void gc_weight(uint32_t n);                       // a new object holds as much memory as n common ones: the collector comes sooner
 V iter_type(const char* full, NF make);           // the class of the iterators that have this tname, "module.name"
 [[noreturn]] void win_error(int code);            // OSError for GetLastError() values
 std::wstring wide_text(const std::string& s); std::string from_wide(const wchar_t* w, size_t n);     // single surrogates stay as they are

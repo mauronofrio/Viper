@@ -30,7 +30,7 @@ static bool is_getset(const V& m); static bool keeps_self(int id, const V& paylo
 static ClassObj* kind_class(Kind k) {
     switch (k) { case K_STR: return C_str; case K_BYTES: return C_bytes; case K_LIST: return C_list; case K_TUPLE: return C_tuple; case K_DICT: return C_dict; case K_SET: return C_set; case K_DEQUE: return C_deque; default: return nullptr; }
 }
-static ClassObj* iter_class(const char* n);
+static ClassObj* iter_class(const char* n); static bool iter_own(const V& o, int id, V& out);
 static ClassObj* class_of(const V& v) {
     switch (v.t) { case NONE: return C_none; case BOOL: return C_bool; case INT: return C_int; case FLOAT: return C_float; case UNDEF: return C_none; default: break; }
     switch (v.kind()) {
@@ -163,9 +163,10 @@ void tb_add(int fn) {
     if (tb_skip) { tb_skip = false; if (lost_names.set() && !tb_now.empty()) tb_now.back().names = std::move(lost_names); } else if (fn && tb_now.size() < 100000) tb_now.push_back({cur_line, fn, 0, std::move(lost_names)}); lost_names = V(); }
 static const V& caught(const V& e, int fn) { if (tb_on) { tb_add(fn); tb_on = false; if (auto t = trace_of(e)) t->swap(tb_now); } return e; }
 const V& caught(const PyExc& e, int fn) { return caught(e.v, fn); }
-struct TbSaved { bool on, skip; std::vector<TbEntry> t; TbSaved() : on(tb_on), skip(tb_skip), t(std::move(tb_now)) { tb_on = false; tb_now.clear(); } ~TbSaved() { tb_on = on; tb_skip = skip; tb_now = std::move(t); } };   // around code that runs while an exception travels
+TbKept::TbKept() : on(tb_on), skip(tb_skip), t(std::move(tb_now)) { tb_on = false; tb_now.clear(); } TbKept::~TbKept() { tb_on = on; tb_skip = skip; tb_now = std::move(t); }
+typedef TbKept TbSaved;
 // ---------- calls ----------
-V Args::kwget(const char* name) const { if (!kw) return V(); int id = intern(name); for (auto& p : kw->v) if (p.first == id) return p.second; return V(); }
+V Args::kwfind(const char* name) const { int id = intern(name); for (auto& p : kw->v) if (p.first == id) return p.second; return V(); }
 V Args::opt(int i, const char* name) const { return i < n ? a[i] : kwget(name); }
 void Args::missing(int i) const { raise(E_TypeError, "expected at least " + std::to_string(i + 1) + " argument" + (i ? "s" : "") + ", got " + std::to_string(n)); }
 void Args::take(int lo, int hi, const char* f) const { if (__builtin_expect(n < lo || n > hi, 0)) raise(E_TypeError, std::string(f) + " expected " + (lo == hi ? "" : n < lo ? "at least " : "at most ") + std::to_string(n < lo ? lo : hi) + ((n < lo ? lo : hi) == 1 ? " argument" : " arguments") + ", got " + std::to_string(n)); }
@@ -423,7 +424,7 @@ static NF native_method_slow(const V& v, int id) {
     Kind k = v.kind(); auto& t = mtab[k]; NF f = id < (int)t.size() ? t[id] : nullptr;
     if (k == K_BIG && !f && id < (int)mtab[0].size()) f = mtab[0][id];
     if (k == K_FILE && f && !file_method(v, id)) return nullptr;
-    if (f && k == K_BYTES && !v.as<BytesObj>()->mut) { static std::vector<int> mu; if (mu.empty()) for (auto n : {"append", "extend", "insert", "pop", "remove", "reverse", "clear", "copy", "__setitem__", "__delitem__", "__iadd__", "__imul__"}) mu.push_back(intern(n)); if (std::find(mu.begin(), mu.end(), id) != mu.end()) return nullptr; }
+    if (f && k == K_BYTES && !v.as<BytesObj>()->mut) { static std::vector<bool> mu; if (mu.empty()) for (auto n : {"append", "extend", "insert", "pop", "remove", "reverse", "clear", "copy", "__setitem__", "__delitem__", "__iadd__", "__imul__"}) { size_t i = (size_t)intern(n); if (i >= mu.size()) mu.resize(i + 1); mu[i] = true; } if ((size_t)id < mu.size() && mu[(size_t)id]) return nullptr; }
     if (f && k == K_SET && v.as<SetObj>()->frozen && !defines("frozenset", id) && !defines("object", id)) return nullptr;
     if (f && k == K_ITER) { static int gm[] = {intern("send"), intern("throw"), intern("close")}; for (int g : gm) if (id == g && class_of(v) != C_gen && !is_coro(v) && std::strcmp(v.as<IterObj>()->tname, "coroutine_wrapper")) return nullptr; static int lh = intern("__length_hint__"), ss = intern("__setstate__"); if ((id == lh || id == ss) && !iter_has(v.as<IterObj>()->tname, id == lh)) return nullptr; }
     if (f && (k == K_BIG || k == K_NONOBJ) && (v.t == NONE ? name_str(id).compare(0, 2, "__") != 0 : !num_has(v.t == FLOAT, id))) return nullptr;
@@ -454,6 +455,15 @@ __attribute__((noinline)) static void native_names(const NativeObj* f, const Arg
     if (a.kw->v.empty() || !a.n || !f->fn) return; int id = intern(f->name); const V& v = method_self(a[0]); auto& t = mtab[v.kind()]; if (id < (int)t.size() && t[id] == f->fn) no_names(v, id, a.kw);
 }
 static bool kind_method(const V& v, int id) { return native_method(v, id) != nullptr; }
+ModulePlace module_places[256];
+V* ModuleObj::place(int id) {
+    auto& x = module_places[((uintptr_t)this >> 6 ^ (uintptr_t)id) & 255]; if (x.m == this && x.id == id) return x.p; auto it = ext.find(id); if (it == ext.end()) return nullptr; x = {this, id, it->second}; return x.p;
+}
+// The method that super() finds for its instance, when a class of the program has it and it only wants the instance first; else null.
+static const V* super_method(const SuperObj* s, int id) {
+    if (!s->self.is(K_INST) || !s->cls.is(K_CLASS)) return nullptr; auto start = s->cls.as<ClassObj>(); auto& mro = s->self.as<InstObj>()->c()->mro; size_t i = 0; while (i < mro.size() && mro[i] != start) ++i;
+    for (++i; i < mro.size(); ++i) { if (mro[i]->builtin) return nullptr; if (const V* p = mro[i]->attrs.get(id)) return binds(*p) ? p : nullptr; } return nullptr;
+}
 V call_method(const V* a, int n, int id, const KW* kw) {
     const V& o = a[0];
     switch (o.kind()) {
@@ -463,7 +473,9 @@ V call_method(const V* a, int n, int id, const KW* kw) {
             if (!c && i->payload.set() && !i->c()->is_exc && !i->attrs.get(id)) { NF m = kind_method(i->payload, id) ? native_method(i->payload, id) : nullptr; if (m) { if (kw) no_names(o, id, kw); std::vector<V> b(a, a + n); if (!keeps_self(id, i->payload)) b[0] = i->payload; return m(Args{b.data(), n, kw}); } }
             break;
         }
-        case K_MODULE: case K_CLASS: case K_SUPER: case K_FUNC: case K_NATIVE: case K_BOUND: break;
+        case K_SUPER: if (static const int nw = intern("__new__"); n <= 8 && id != nw) if (const V* p = super_method(o.as<SuperObj>(), id)) { V f = *p, b[8]; b[0] = o.as<SuperObj>()->self; for (int i = 1; i < n; ++i) b[i] = a[i]; return call(f, Args{b, n, kw}); } break;
+        case K_MODULE: if (V* x = o.as<ModuleObj>()->place(id); x && x->set()) { V f = *x; return call(f, Args{a + 1, n - 1, kw}); } break;
+        case K_CLASS: case K_FUNC: case K_NATIVE: case K_BOUND: break;
         case K_FILE: if (file_attrs(o).get(id)) break; [[fallthrough]];
         default: { NF m = native_method(o, id); if (m) { if (__builtin_expect(kw != nullptr, 0)) no_names(o, id, kw); return m(Args{a, n, kw}); } }
     }
@@ -702,7 +714,7 @@ bool try_getattr(const V& o, int id, V& out) {
             return false;
         }
         case K_CLASS: { auto& m = o.as<ClassObj>()->meta; const V* g = m.set() ? m.as<ClassObj>()->lookup(ga) : nullptr; if (!g) return class_attr(o.as<ClassObj>(), o, id, out); try { if (class_attr(o.as<ClassObj>(), o, id, out)) return true; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; } { V f = *g; out = call_unbound(f, o, name_val(id)); return true; } return false; }
-        case K_MODULE: { auto m = o.as<ModuleObj>(); auto it = m->ext.find(id); if (it != m->ext.end() && it->second->set()) { out = *it->second; return true; } if (V* p = m->attrs.get(id)) { out = *p; return true; } if (id == nm) { out = str(m->name); return true; } if (id == dc) { out = module_dict(o); return true; } if (static int sp = intern("__spec__"); id == sp && module_spec(o, out)) return true; break; }
+        case K_MODULE: { auto m = o.as<ModuleObj>(); if (V* x = m->place(id); x && x->set()) { out = *x; return true; } if (V* p = m->attrs.get(id)) { out = *p; return true; } if (id == nm) { out = str(m->name); return true; } if (id == dc) { out = module_dict(o); return true; } if (static int sp = intern("__spec__"); id == sp && module_spec(o, out)) return true; break; }
         case K_SUPER: {
             auto s = o.as<SuperObj>(); auto start = s->cls.as<ClassObj>(); bool past = false; ClassObj* c = s->self.none() ? nullptr : super_kind(start, s->self);
             if (!c) {                                  // super(C), which waits for an instance
@@ -736,7 +748,7 @@ bool try_getattr(const V& o, int id, V& out) {
             if ((id == nm || id == qn || id == mod || id == doc || id == ab || id == an) && try_getattr(o.as<WrapObj>()->fn, id, out)) return true; if (id == ab) { out = V::Bool(false); return true; }
             if (id == dc) { out = wrap_dict(o); return true; } break; }
         case K_RANGE: case K_SLICE: { static int a = intern("start"), b = intern("stop"), s = intern("step"); if (id == a || id == b || id == s) { if (o.is(K_RANGE)) { auto r = o.as<RangeObj>(); out = id == a ? r_start(r) : id == b ? r_stop(r) : r_step(r); } else { auto r = o.as<SliceObj>(); out = id == a ? r->a : id == b ? r->b : r->s; } return true; } break; }
-        case K_ITER: if (gen_attr(o, id, out)) return true; if (is_coro(o)) { static int it = intern("__iter__"), nx = intern("__next__"); if (id == it || id == nx) return false; } break;
+        case K_ITER: if (gen_attr(o, id, out) || iter_own(o, id, out)) return true; if (is_coro(o)) { static int it = intern("__iter__"), nx = intern("__next__"); if (id == it || id == nx) return false; } break;
         default: if (is_num(o)) { static int re = intern("real"), im = intern("imag"), nu = intern("numerator"), de = intern("denominator"); if (id == re || (id == nu && o.t != FLOAT)) { out = pos(o); return true; } if (id == im) { out = V::Int(0); return true; } if (id == de && o.t != FLOAT) { out = V::Int(1); return true; } } break;
     }
     if (o.is(K_MODULE)) if (const V* f = module_getattr(o, id)) try { out = callv(*f, str(name_str(id))); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; return false; }
@@ -840,6 +852,10 @@ static V* site_dict(const V& o, int id, const Site& s) {
 static V* site_fill(InstObj* i, int id, Site& s) {
     V* p = i->attrs.get(id); if (p && i->attrs.has_dict()) { if (!i->attrs.d().is(K_DICT)) return p; auto& es = i->attrs.d().as<DictObj>()->es; auto e = reinterpret_cast<DictObj::E*>(reinterpret_cast<char*>(p) - offsetof(DictObj::E, v)); if (!es.empty() && e >= &es[0] && e <= &es.back()) { s.cls = i->cls.o; s.ver = class_ver; s.slot = (size_t)(e - &es[0]) | IN_DICT; } return p; }
     if (p) { s.cls = i->cls.o; s.ver = class_ver; s.slot = (size_t)(reinterpret_cast<Attr*>(p) - i->attrs.begin()); } return p;
+}
+// A method that only this kind of iterator has: see ext::iter_type
+static bool iter_own(const V& o, int id, V& out) {
+    if (!o.is(K_ITER) || o.as<IterObj>()->role) return false; const V* p = class_of(o)->attrs.get(id); if (!p || !p->is(K_NATIVE) || !p->as<NativeObj>()->meth || p->as<NativeObj>()->owner) return false; out = V(new BoundObj(o, *p)); return true;
 }
 V getattr_miss(const V& o, int id, Site& s) {
     if (V* x = site_dict(o, id, s)) return *x;
@@ -1333,8 +1349,12 @@ static bool gen_step_(const V& it, const V& sent, V& exc, V& out, V& res) {
     if (g) { g->pr().sent = sent; if (g->resume(out)) return true; res = g->result; return false; }
     res = V::Nil(); static int sid = intern("send"), nid = intern("__next__");
     if (!sent.none()) return step_result([&] { return callm(it, sid, sent); }, out, res);
-    if (it.is(K_ITER) || it.is(K_FILE)) return iter_next(it, out);
+    if (it.is(K_ITER)) { V hold = it; if (iter_next(it, out)) return true; res = it.as<IterObj>()->value(); return false; } if (it.is(K_FILE)) return iter_next(it, out);
     return step_result([&] { return callm(it, nid); }, out, res);
+}
+bool coro_step(const V& it, V& exc, V& out, V& res) {
+    if (auto g = as_gen(it)) { if (exc.set()) { g->pr().thrown = exc; exc = V(); } else g->pr().sent = V::Nil(); if (g->resume(out)) return true; res = g->result; return false; }
+    static int sid = intern("send"), tid = intern("throw"); V e = std::move(exc); exc = V(); return step_result([&] { return e.set() ? callm(it, tid, e) : callm(it, sid, V::Nil()); }, out, res);
 }
 V await_iter(const V& v) {
     if (auto g = as_gen(v)) if (g->awaitable) { if (g->kind == 2) { if (g->inner && !g->done) raise(E_RuntimeError, "coroutine is being awaited already"); } return v; }

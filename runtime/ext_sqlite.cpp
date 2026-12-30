@@ -113,7 +113,7 @@ static sqlite3_blob*& bl(const V& v) { return get<sqlite3_blob*>(v); }
 V mod_sqlite() {
     load_library(); V m = new_module("_sqlite", {});
     def(m, "version", str(q_libversion()));
-    def(m, "open", FN { sqlite3* d = nullptr; int r = q_open_v2(text(a[0], "embedded null byte").c_str(), &d, (int)integer(a[1]), nullptr); if (r) { V e = tuple({V::Int(d ? q_extended_errcode(d) : r), str(d ? q_errmsg(d) : q_errstr(r))}); q_close_v2(d); return e; } q_extended_result_codes(d, 1); q_busy_timeout(d, (int)integer(a[2])); return handle<sqlite3*>(d, [](sqlite3* x) { q_close_v2(x); }); });
+    def(m, "open", FN { sqlite3* d = nullptr; int r = q_open_v2(text(a[0], "embedded null byte").c_str(), &d, (int)integer(a[1]), nullptr); if (r) { V e = tuple({V::Int(d ? q_extended_errcode(d) : r), str(d ? q_errmsg(d) : q_errstr(r))}); q_close_v2(d); return e; } gc_weight(500); q_extended_result_codes(d, 1); q_busy_timeout(d, (int)integer(a[2])); return handle<sqlite3*>(d, [](sqlite3* x) { q_close_v2(x); }); });
     def(m, "close", FN { sqlite3*& d = db(a[0]); q_close_v2(d); d = nullptr; return V::Nil(); });
     def(m, "error", FN { sqlite3* d = db(a[0]); return tuple({V::Int(q_extended_errcode(d)), str(q_errmsg(d))}); });
     def(m, "errstr", FN { return str(q_errstr((int)integer(a[0]))); });

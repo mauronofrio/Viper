@@ -16,18 +16,31 @@ V *cls_decimal, *sig_inexact, *sig_rounded, *sig_float, *cls_context, *default_c
 U ten(int n) { static const auto t = [] { std::array<U, 39> t; t[0] = 1; for (int i = 1; i < 39; ++i) t[i] = t[i - 1] * 10; return t; }(); return t[n]; }
 int count(U c) { if (!c) return 1; uint64_t hi = (uint64_t)(c >> 64); int bits = hi ? 128 - __builtin_clzll(hi) : 64 - __builtin_clzll((uint64_t)c), n = bits * 1233 >> 12; return n >= 38 ? 38 : n + (c >= ten(n)); }      // 0 has one digit
 std::string text(U c) {                            // 128 bit divisions are slow: 19 digits at a time
-    char b[60]; int i = 60; const uint64_t E19 = 10000000000000000000ULL; while (c > ~(uint64_t)0) { U q = c / E19; uint64_t r = (uint64_t)(c - q * E19); c = q; for (int k = 0; k < 19; ++k) { b[--i] = (char)('0' + r % 10); r /= 10; } }
-    uint64_t r = (uint64_t)c; do { b[--i] = (char)('0' + r % 10); r /= 10; } while (r); return std::string(b + i, 60 - i);
+    static const auto two = [] { std::array<char, 200> t; for (int k = 0; k < 100; ++k) { t[2 * k] = (char)('0' + k / 10); t[2 * k + 1] = (char)('0' + k % 10); } return t; }(); auto put = [](char* p, uint64_t k) { std::memcpy(p, two.data() + 2 * k, 2); };
+    char b[60]; int i = 60; const uint64_t E19 = 10000000000000000000ULL; while (c > ~(uint64_t)0) { U q = c / E19; uint64_t r = (uint64_t)(c - q * E19); c = q; for (int k = 0; k < 9; ++k) { put(b + (i -= 2), r % 100); r /= 100; } b[--i] = (char)('0' + r); }
+    uint64_t r = (uint64_t)c; while (r >= 100) { put(b + (i -= 2), r % 100); r /= 100; } if (r >= 10) put(b + (i -= 2), r); else b[--i] = (char)('0' + r); return std::string(b + i, 60 - i);
 }
 V* field(const V& o, int id, size_t place = 0) { return o.as<InstObj>()->attrs.get(id, place); }
 bool decimal(const V& v) { return v.is(K_INST) && (v.as<InstObj>()->cls.o == cls_decimal->o || v.as<InstObj>()->c()->subof(cls_decimal->as<ClassObj>())); }
+bool parts(const V& v, const V*& s, const V*& c, const V*& e) {      // of a finite Decimal
+    static const int ids[] = {N().sign, N().coef, N().exp, N().special}; const V* sp;
+    if (auto f = v.as<InstObj>()->attrs.fixed(ids)) { s = &f[0].v; c = &f[1].v; e = &f[2].v; sp = &f[3].v; } else { s = field(v, ids[0]); c = field(v, ids[1], 1); e = field(v, ids[2], 2); sp = field(v, ids[3], 3); }
+    return sp && s && c && e && sp->t == BOOL && !sp->b && s->t == INT && e->t == INT && c->is(K_STR) && e->i <= FAR_EXP && e->i >= -FAR_EXP;
+}
+bool eight(const char* p, uint64_t& w) {            // 8 digits at once; false: not all of them are digits
+    std::memcpy(&w, p, 8); if (((w & 0xF0F0F0F0F0F0F0F0ull) | ((w + 0x0606060606060606ull) & 0xF0F0F0F0F0F0F0F0ull) >> 4) != 0x3333333333333333ull) return false;
+    w = (w & 0x0F0F0F0F0F0F0F0Full) * 2561 >> 8; w = (w & 0x00FF00FF00FF00FFull) * 6553601 >> 16; w = (w & 0x0000FFFF0000FFFFull) * 42949672960001ull >> 32; return true;
+}
 bool read(const V& v, Num& n) {
     if (v.t == INT || v.t == BOOL) { int64_t i = v.t == INT ? v.i : v.b; n.neg = i < 0; n.c = i < 0 ? 0 - (uint64_t)i : (uint64_t)i; n.e = 0; n.digits = count(n.c); return true; }
     if (!decimal(v)) return false;
-    V *sp = field(v, N().special, 3), *s = field(v, N().sign), *c = field(v, N().coef, 1), *e = field(v, N().exp, 2);
-    if (!sp || !s || !c || !e || sp->t != BOOL || sp->b || s->t != INT || e->t != INT || !c->is(K_STR) || e->i > FAR_EXP || e->i < -FAR_EXP) return false;
+    const V *s, *c, *e; if (!parts(v, s, c, e)) return false;
     auto& t = c->as<StrObj>()->s; if (t.empty() || t.size() > 38) return false;
-    U x = 0; size_t i = 0; while (i < t.size()) { uint64_t part = 0; size_t k = 0; for (; k < 18 && i < t.size(); ++k, ++i) { unsigned d = (unsigned char)t[i] - '0'; if (d > 9) return false; part = part * 10 + d; } x = i == k ? (U)part : x * ten((int)k) + part; }
+    U x = 0; size_t i = 0; const char* b = t.data(); const size_t z = t.size();
+    while (i < z) {                                // 16 digits at a time
+        uint64_t part = 0, w; size_t k = 0; for (; k < 16 && i + 8 <= z && eight(b + i, w); k += 8, i += 8) part = part * 100000000 + w;
+        for (; k < 16 && i < z; ++k, ++i) { unsigned d = (unsigned char)b[i] - '0'; if (d > 9) return false; part = part * 10 + d; } x = i == k ? (U)part : x * ten((int)k) + part;
+    }
     n = {s->i != 0, x, e->i, (int)t.size()}; return true;
 }
 enum Mode { EVEN, UP5, DOWN5, DOWN, UP, CEILING, FLOOR, UP05 };
@@ -91,13 +104,12 @@ int order(const Num& p, const Num& q, bool& ok) {  // -1, 0, 1
 }
 
 V context_of(const V& given) {                     // the one passed, or that of the thread
-    if (given.set() && !given.none()) return given; static V get = getattr(*context_var, N().get); V c = callv(get, V::Nil()); return c.none() ? callv(*get_context) : c;
+    if (given.set() && !given.none()) return given; static V get = getattr(context_var->as<InstObj>()->cls, N().get); V c = callv(get, *context_var, V::Nil()); return c.none() ? callv(*get_context) : c;
 }
 // What reading the text of a number needs, whatever its length.
 struct Digits { bool neg; const std::string* c; int64_t e; };
 bool read(const V& v, Digits& d) {
-    if (!decimal(v)) return false; V *sp = field(v, N().special, 3), *s = field(v, N().sign), *c = field(v, N().coef, 1), *e = field(v, N().exp, 2);
-    if (!sp || !s || !c || !e || sp->t != BOOL || sp->b || s->t != INT || e->t != INT || !c->is(K_STR) || e->i > FAR_EXP || e->i < -FAR_EXP) return false;
+    const V *s, *c, *e; if (!decimal(v) || !parts(v, s, c, e)) return false;
     d = {s->i != 0, &c->as<StrObj>()->s, e->i}; return true;
 }
 bool scientific(const Digits& d, std::string& o) {  // Decimal.__str__

@@ -10,6 +10,7 @@ Obj** gc_tab = nullptr; uint32_t gc_n = 1, gc_lim = 0, gc_old = 1, gc_mid = 1;  
 static uint32_t gc_cap = 0, gc_next = 20000, gc_grown = 20000; static bool gc_on = true, gc_due = false, gc_busy = false; static int64_t gc_runs = 0, gc_freed = 0;
 enum : uint8_t { GC_FINAL = 1, GC_HELD = 2, HAS_WEAK = 4 };      // Obj::state: __del__ was called; held by the collector; there may be weak references
 static void gc_arm() { gc_lim = gc_on && !gc_due ? std::min(gc_cap, gc_next) : gc_cap; }
+namespace ext { void gc_weight(uint32_t n) { gc_next = gc_next > gc_n + n ? gc_next - n : gc_n; gc_arm(); } }
 void gc_full() {
     if (gc_n >= gc_cap) {
         uint32_t cap = gc_cap ? gc_cap * 2 : 4096; auto t = (Obj**)std::realloc(gc_tab, cap * sizeof(Obj*)); if (!t) throw std::bad_alloc(); gc_tab = t; gc_cap = cap;
