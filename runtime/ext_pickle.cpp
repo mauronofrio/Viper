@@ -10,7 +10,8 @@ V* tools;                                          // the class _Native of pickl
 V tool(const char* name, std::initializer_list<V> args) { V f = getattr(*tools, intern(name)); return call(f, Args{args.begin(), (int)args.size(), nullptr}); }
 [[noreturn]] void bad(const std::string& msg) { raise(getattr(*tools, intern("Unpickling")), msg); }
 [[noreturn]] void bad_out(const std::string& msg) { raise(getattr(*tools, intern("Pickling")), msg); }
-struct Deeper { Deeper() { if (++rec_depth > rec_limit) { --rec_depth; raise(E_RecursionError, "maximum recursion depth exceeded"); } } ~Deeper() { --rec_depth; } };
+struct Deeper { Deeper() { if (++rec_depth > rec_limit) Frame::deep(); }      // the limit is also lowered to start the collector or a signal handler
+    ~Deeper() { --rec_depth; } };
 bool plain_object(const ClassObj* c) { return c->builtin && c->bases.empty(); }      // object itself
 // Whether a class above object has one of these attributes.
 bool defines_any(ClassObj* c, std::initializer_list<int> ids) { for (auto k : c->mro) if (!plain_object(k)) for (int id : ids) if (k->attrs.get(id)) return true; return false; }

@@ -1577,7 +1577,7 @@ struct MT { uint32_t s[624]; int i = 625;                       // Mersenne Twis
     uint32_t next() { if (i > 624) { std::random_device r; arr({r(), r(), r(), r()}); } if (i >= 624) { for (int k = 0; k < 624; ++k) { uint32_t y = (s[k] & 0x80000000u) | (s[(k + 1) % 624] & 0x7fffffffu); s[k] = s[(k + 397) % 624] ^ (y >> 1) ^ (y & 1 ? 0x9908b0dfu : 0); } i = 0; } uint32_t y = s[i++]; y ^= y >> 11; y ^= (y << 7) & 0x9d2c5680u; y ^= (y << 15) & 0xefc60000u; return y ^ (y >> 18); }
 };
 struct MTObj : Obj { MT mt; MTObj() : Obj(K_ELLIPSIS) {} };
-static V mod_re() { V m = new_module("_re", {}); mfn(m, "compile", re_compile); mfn(m, "words", re_words); mfn(m, "lower", re_lower); mfn(m, "cased", re_cased); mfn(m, "run", re_run); mfn(m, "setup", re_setup); mfn(m, "findall", re_findall); mfn(m, "split", re_split); mfn(m, "sub", re_sub); mfn(m, "slice", re_slice); mfn(m, "finditer", re_finditer); return m; }
+static V mod_re() { V m = new_module("_re", {}); mfn(m, "compile", re_compile); mfn(m, "words", re_words); mfn(m, "lower", re_lower); mfn(m, "cased", re_cased); mfn(m, "run", re_run); mfn(m, "setup", re_setup); mfn(m, "findall", re_findall); mfn(m, "split", re_split); mfn(m, "sub", re_sub); mfn(m, "slice", re_slice); mfn(m, "finditer", re_finditer); mfn(m, "sub_calls", re_sub_calls); return m; }
 static V mod_random() {                                               // every function takes the generator first
     V m = new_module("_mt", {}); mfn(m, "new", FN { return V(new MTObj); });
 #define MT_ MT& mt = static_cast<MTObj*>(a[0].o)->mt

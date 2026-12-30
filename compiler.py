@@ -844,6 +844,8 @@ IO_LAYERS = [       # (pattern, text) for io_layers
 
 
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
+    "selectors": [("import select\n", "import select\nimport _net\n"),
+                  (re.compile(r"(?<=        timeout = None if timeout is None else max\(timeout, 0\)\n).*?        return ready\n(?=\n\nclass _PollLike)", re.S), "        return _net.ready(self._readers, self._writers, self._fd_to_key, timeout)\n")],
     # With callbacks waiting and no file but its own to look at, the loop asks the system only now and then: nobody else can have news for it.
     "asyncio.base_events": [("        event_list = self._selector.select(timeout)\n", """        if timeout == 0 and self._unasked < 32 and self._selector.__class__.__module__ == "selectors" and len(getattr(self._selector, "_fd_to_key", ())) == 1 == getattr(self, "_internal_fds", 0):
             self._unasked += 1

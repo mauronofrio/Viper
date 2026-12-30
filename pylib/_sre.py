@@ -214,22 +214,7 @@ class Pattern:
                 expand = lambda m: repl
             if type(repl) is kind:
                 return _re.sub(self._p, [repl] if repl else [], self._subject(string), count)
-        text = self._subject(string)
-        out, last, n = [], 0, 0
-        for m in self.finditer(string):
-            if count and n >= count:
-                break
-            a, b = m.span()
-            if last < a:
-                out.append(_re.slice(text, last, a))
-            x = expand(m)
-            if x is not None:
-                out.append(x)
-            last = b
-            n += 1
-        if last < len(text):
-            out.append(_re.slice(text, last, len(text)))
-        return ("" if isinstance(text, str) else b"").join(out), n
+        return _re.sub_calls(self, string, self._subject(string), memoryview(string) if type(string) is bytearray else None, 0, _BIG, expand, count)
 
     def sub(self, repl, string, count=0): return self.subn(repl, string, count)[0]
 

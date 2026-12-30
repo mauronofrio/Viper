@@ -400,7 +400,7 @@ static V call_other(const V& f, const Args& a) {
             return instantiate(c, a);
         }
         case K_STATICM: case K_CLASSM: return call(f.as<WrapObj>()->fn, a);
-        case K_INST: { static int cid = intern("__call__"); const V* m = class_lookup(f, cid); if (m && m->is(K_FUNC) && !m->as<FuncObj>()->nobind) return call_self(*m, f, a); if (m) { struct Deeper { Deeper() { if (++rec_depth > rec_limit) { --rec_depth; too_deep(); } } ~Deeper() { --rec_depth; } } deeper; return call(bind_attr(*m, f), a); } break; }
+        case K_INST: { static int cid = intern("__call__"); const V* m = class_lookup(f, cid); if (m && m->is(K_FUNC) && !m->as<FuncObj>()->nobind) return call_self(*m, f, a); if (m) { struct Deeper { Deeper() { if (++rec_depth > rec_limit) Frame::deep(); } ~Deeper() { --rec_depth; } } deeper; return call(bind_attr(*m, f), a); } break; }
         default: break;
     }
     if (f.is(K_MODULE) && f.as<ModuleObj>()->absent) not_translated(f, "");

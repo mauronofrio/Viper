@@ -354,16 +354,25 @@ template <int mode> static V pattern_run(const Args& a) {       // search, match
     return call(*re_slow[mode], a);
 }
 struct ReIter : IterObj {                              // finditer; hold: a view that keeps a bytearray from changing its size
-    V pattern, text, t, hold; int64_t at, end; int mode = 0;
-    ReIter(const Args& a) : pattern(a[0]), text(a[1]), t(a[2]), hold(a[3]), at(std::max<int64_t>(0, std::min(index_of(a[4]), len(a[2])))), end(index_of(a[5])) { tname = "callable_iterator"; gc_track(this); }
+    V pattern, text, t, hold; int64_t at, end, from; int mode = 0;
+    ReIter(const Args& a) : pattern(a[0]), text(a[1]), t(a[2]), hold(a[3]), at(std::max<int64_t>(0, std::min(index_of(a[4]), len(a[2])))), end(index_of(a[5])), from(at) { tname = "callable_iterator"; gc_track(this); }
     void gc_visit(const Visitor& g) override { g(pattern); g(text); g(t); g(hold); }
     bool next(V& o) override {
         if (!t.set()) return false; static const int P = intern("_p"); V v[] = {getattr(pattern, P), t, V::Int(at), V::Int(end), V::Int(mode)}, spans = re_run(Args{v, 5, nullptr});
         if (spans.none()) { pattern = text = t = hold = V(); return false; }
-        o = new_match(pattern, text, t, spans, at, end); int64_t b = T(spans)[0].i; at = T(spans)[1].i; mode = b == at ? 4 : 0; return true;       // after an empty match the next one must advance
+        o = new_match(pattern, text, t, spans, from, end); int64_t b = T(spans)[0].i; at = T(spans)[1].i; mode = b == at ? 4 : 0; return true;       // after an empty match the next one must advance
     }
 };
 static V re_finditer(const Args& a) { return V(new ReIter(a)); }
+// _re.sub_calls(arguments of finditer, function, count) -> as re_sub, with what the function makes of each match
+static V re_sub_calls(const Args& a) {
+    auto it = new ReIter(a); V keep(it), text = a[2], f = a[6], m; int64_t max = index_of(a[7]), last = 0, n = 0; std::vector<V> out; ReText t(text); static const int join = intern("join"), S_ = intern("_s");
+    while (it->next(m)) {
+        if (max && n >= max) break; V s = *m.as<InstObj>()->attrs.get(S_); int64_t from = T(s)[0].i, to = T(s)[1].i; if (last < from) out.push_back(t.part(last, from));
+        V x = callv(f, m); if (!x.none()) out.push_back(std::move(x)); last = to; ++n;
+    }
+    if (last < t.size) out.push_back(t.part(last, t.size)); return tuple({callm(t.bytes ? bytes("") : str(""), join, list(std::move(out))), V::Int(n)});
+}
 struct MatchView { const V *text = nullptr, *spans = nullptr; int64_t groups = 0;
     explicit MatchView(const Args& a) { static const int t_ = intern("_t"), s_ = intern("_s"); if (a.named() || !a.n || !a[0].is(K_INST)) return; auto& at = a[0].as<InstObj>()->attrs; V *t = at.get(t_), *s = at.get(s_); if (!t || !s || !s->is(K_TUPLE)) return; text = t; spans = s; groups = (int64_t)T(*s).size() / 2; }
     V place(const Args& a, const V& g) const {                 // the number of the group with that name

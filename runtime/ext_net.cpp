@@ -162,6 +162,16 @@ V mod_net() {
 #endif
         int r; for (;;) { int t = d.ms(), cut = main_waits() && (t < 0 || t > 100) ? 100 : t; { Unlocked u; r = poll(p.data(), (unsigned long)p.size(), cut); } int e = r < 0 ? sock_err() : 0; run_signals(); if (r > 0 || (r == 0 && cut == t)) break; if (r < 0 && !SOCK_INTR(e)) os_error(e); }
         std::vector<V> o; for (auto& x : p) if (x.revents) { bool bad = x.revents & (POLLERR | POLLHUP | POLLNVAL); o.push_back(tuple({V::Int((int64_t)x.fd), V::Bool((x.events & POLLIN) && (bad || (x.revents & POLLIN))), V::Bool((x.events & POLLOUT) && (bad || (x.revents & POLLOUT)))})); } return list(o); });
+    def(m, "ready", FN {                                                // (files to read, to write, file -> SelectorKey, timeout) -> [(key, events)], for selectors.SelectSelector
+        std::vector<pollfd> p; for (int k = 0; k < 2; ++k) for (auto& e : to_vec(a[k])) { sock_t s = fd_of(e); auto i = std::find_if(p.begin(), p.end(), [&](auto& x) { return x.fd == s; }); if (i == p.end()) { pollfd x{}; x.fd = s; i = p.insert(i, x); } i->events |= k ? POLLOUT : POLLIN; }
+        Deadline d(a[3]); std::vector<V> o;
+#ifdef _WIN32
+        if (p.empty()) { if (!d.forever) wait_seconds(d.ms() / 1000.0); return list({}); }
+#endif
+        int r; for (;;) { int t = d.ms(), cut = main_waits() && (t < 0 || t > 100) ? 100 : t; { Unlocked u; r = poll(p.data(), (unsigned long)p.size(), cut); } int e = r < 0 ? sock_err() : 0; run_signals(); if (r > 0 || (r == 0 && cut == t)) break; if (r < 0 && !SOCK_INTR(e)) os_error(e); }
+        if (r > 0) { std::sort(p.begin(), p.end(), [](auto& x, auto& y) { return x.fd < y.fd; }); for (auto& x : p) if (x.revents) { V key = callm(a[2], intern("get"), V::Int((int64_t)x.fd)); if (!truth(key)) continue;
+            bool bad = x.revents & (POLLERR | POLLHUP | POLLNVAL); int64_t e = ((x.events & POLLIN) && (bad || (x.revents & POLLIN)) ? 1 : 0) | ((x.events & POLLOUT) && (bad || (x.revents & POLLOUT)) ? 2 : 0); if (e) o.push_back(tuple({key, V::Int(e & integer(to_vec(key)[2]))})); } }
+        return list(std::move(o)); });
 #ifndef _WIN32
     def(m, "pair", FN { int p[2]; if (::socketpair((int)integer(a[0]), (int)integer(a[1]), (int)integer(a[2]), p)) os_error(errno); not_inherited(p[0]); not_inherited(p[1]); return tuple({V::Int(p[0]), V::Int(p[1])}); });
     def(m, "cmsg_len", FN { return V::Int((int64_t)CMSG_LEN(integer(a[0]))); }); def(m, "cmsg_space", FN { return V::Int((int64_t)CMSG_SPACE(integer(a[0]))); });
