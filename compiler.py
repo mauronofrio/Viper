@@ -844,6 +844,14 @@ IO_LAYERS = [       # (pattern, text) for io_layers
 
 
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
+    # With callbacks waiting and no file but its own to look at, the loop asks the system only now and then: nobody else can have news for it.
+    "asyncio.base_events": [("        event_list = self._selector.select(timeout)\n", """        if timeout == 0 and self._unasked < 32 and self._selector.__class__.__module__ == "selectors" and len(getattr(self._selector, "_fd_to_key", ())) == 1 == getattr(self, "_internal_fds", 0):
+            self._unasked += 1
+            event_list = []
+        else:
+            self._unasked = 0
+            event_list = self._selector.select(timeout)
+"""), ("class BaseEventLoop(events.AbstractEventLoop):\n", "class BaseEventLoop(events.AbstractEventLoop):\n    _unasked = 0\n")],
     "_collections_abc": [(re.compile(r"\Z"), "\nimport _viper\n_viper.match_abc(Sequence, Mapping)\nif \"array\" in sys.modules:\n    MutableSequence.register(sys.modules[\"array\"].array)\n")],
     "timeit": [("_globals = globals\n", "_globals = lambda: globals()\n")],
     "py_compile": [("import importlib._bootstrap_external\n", "")],

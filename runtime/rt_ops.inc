@@ -94,7 +94,17 @@ static V num_op(Op op, const V& a, const V& b) {
 #ifndef __clang__
 __attribute__((optimize("no-tree-loop-distribute-patterns")))
 #endif
-static void slide(V* to, const V* from, size_t n) { struct Raw { uint64_t a, b; }; for (size_t i = 0; i < n; ++i) { Raw r; std::memcpy(&r, (const void*)(from + i), 16); std::memcpy((void*)(to + i), &r, 16); } }
+static void slide_(V* to, const V* from, size_t n) { struct Raw { uint64_t a, b; }; for (size_t i = 0; i < n; ++i) { Raw r; std::memcpy(&r, (const void*)(from + i), 16); std::memcpy((void*)(to + i), &r, 16); } }
+#if defined(__x86_64__)
+__attribute__((target("avx"))) static size_t slide_avx(V* to, const V* from, size_t n) {
+    size_t i = 0; auto d = reinterpret_cast<float*>(to); auto s = reinterpret_cast<const float*>(from);
+    for (; i + 8 <= n; i += 8, d += 32, s += 32) { __m256 a = _mm256_loadu_ps(s), b = _mm256_loadu_ps(s + 8), c = _mm256_loadu_ps(s + 16), e = _mm256_loadu_ps(s + 24); _mm256_storeu_ps(d, a); _mm256_storeu_ps(d + 8, b); _mm256_storeu_ps(d + 16, c); _mm256_storeu_ps(d + 24, e); }
+    return i;
+}
+static void slide(V* to, const V* from, size_t n) { static const bool avx = __builtin_cpu_supports("avx"); size_t i = avx && n >= 16 ? slide_avx(to, from, n) : 0; slide_(to + i, from + i, n - i); }
+#else
+static void slide(V* to, const V* from, size_t n) { slide_(to, from, n); }
+#endif
 static V cut1(std::vector<V>& l, size_t i) { V old = std::move(l[i]); size_t n = l.size(); slide(&l[i], l.data() + i + 1, n - i - 1); new ((void*)&l[n - 1]) V(); l.pop_back(); return old; }
 static std::vector<V> cut(std::vector<V>& l, size_t a, size_t k) { std::vector<V> gone(std::make_move_iterator(l.begin() + a), std::make_move_iterator(l.begin() + a + k)); size_t n = l.size(); slide(l.data() + a, l.data() + a + k, n - a - k); for (size_t i = n - k; i < n; ++i) new ((void*)&l[i]) V(); l.resize(n - k); return gone; }
 static void put_in(std::vector<V>& l, size_t i, const V& x0) { V x = x0; l.emplace_back(); size_t n = l.size(); std::memmove((void*)(l.data() + i + 1), (void*)(l.data() + i), (n - 1 - i) * sizeof(V)); new ((void*)&l[i]) V(std::move(x)); }

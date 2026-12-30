@@ -53,6 +53,26 @@ V var_get(const Args& a) {
     }
     V f = *slow_get; return call(f, a);
 }
+// The other methods in the place of those of pylib/contextvars.py, which stay for the odd cases. A Context has _data, _entered and _shared, in this order.
+V *cls_token, *missing, *slow_set, *slow_run;
+bool plain(const V& v, const V* cls) { return v.is(K_INST) && v.as<InstObj>()->cls.o == cls->o; }
+Attr* fields(const V& c) { static const int shared = intern("_shared"); auto& at = c.as<InstObj>()->attrs; return at.size() >= 3 && at.begin()[2].id() == shared && at.begin()->v.is(K_DICT) ? at.begin() : nullptr; }
+V copy_of(const V& c) {
+    static const int ids[] = {intern("_data"), intern("_entered"), intern("_shared")}; Attr* f = plain(c, cls_context) ? fields(c) : nullptr; static const int slow = intern("copy"); if (!f) return callm(c, slow);
+    V d = f[0].v; c.as<InstObj>()->attrs.put(ids[2], V::Bool(true)); auto o = new InstObj; V r(o); o->cls = *cls_context; o->attrs.start(ids, {std::move(d), V::Bool(false), V::Bool(true)}); return r;
+}
+V var_set(const Args& a) {
+    if (a.kw && !a.kw->v.empty()) raise(E_TypeError, "ContextVar.set() takes no keyword arguments"); if (a.n && a.n != 2) raise(E_TypeError, "ContextVar.set() takes exactly one argument (" + std::to_string(a.n - 1) + " given)");
+    V c = context(); Attr* f = a.n == 2 && (!a.kw || a.kw->v.empty()) && plain(a[0], cls_var) ? fields(c) : nullptr; if (!f) { V s = *slow_set; return call(s, a); }
+    static const int copy = intern("copy"), data = intern("_data"), shared = intern("_shared"), ids[] = {intern("var"), intern("old_value"), intern("_context"), intern("_used")};
+    if (truth(f[2].v)) { auto& at = c.as<InstObj>()->attrs; V d = callm(f[0].v, copy); at.put(data, d); at.put(shared, V::Bool(false)); }
+    V d = *c.as<InstObj>()->attrs.get(data); V* x = d.as<DictObj>()->get(a[0]); auto o = new InstObj; V r(o); o->cls = *cls_token; o->attrs.start(ids, {V(a[0]), x ? *x : *missing, V(c), V::Bool(false)}); setitem(d, a[0], a[1]); return r;
+}
+V run_in(const Args& a) {
+    static const int entered = intern("_entered"); if (a.n == 1) raise(E_TypeError, "run() missing 1 required positional argument"); if (a.n < 2 || !plain(a[0], cls_context) || !fields(a[0]) || truth(fields(a[0])[1].v)) { V s = *slow_run; return call(s, a); }
+    struct In { V self, old; ~In() { *current = old; self.as<InstObj>()->attrs.put(entered, V::Bool(false)); } } in{a[0], context()}; *current = a[0]; a[0].as<InstObj>()->attrs.put(entered, V::Bool(true));
+    V f = a[1]; return call(f, Args{a.a + 2, a.n - 2, a.kw});
+}
 }
 V mod_lock() {
     V m = new_module("_lock", {});
@@ -77,7 +97,9 @@ V mod_lock() {
         hook(a[1], "acquire", take<RACQUIRE, true>, RACQUIRE); hook(a[1], "__enter__", take<RENTER, true>, RENTER); hook(a[1], "release", drop<true>); hook(a[1], "__exit__", drop<true>); return V::Nil(); });
     def(m, "own", FN { Lock* l = get<Lock*>(a[0]); l->owner = integer(a[1]); l->count = integer(a[2]); return V::Nil(); });      // (lock, thread, times)
     def(m, "owner", FN { return V::Int(get<Lock*>(a[0])->owner); }); def(m, "count", FN { Lock* l = get<Lock*>(a[0]); return V::Int(l->held ? l->count : 0); });
-    def(m, "setup_context", FN { cls_context = new V(a[0]); cls_var = new V(a[1]); auto& at = a[1].as<ClassObj>()->attrs; slow_get = new V(*at.get(intern("get"))); hook(a[1], "get", var_get); return V::Nil(); });      // (Context, ContextVar)
+    def(m, "setup_context", FN { cls_context = new V(a[0]); cls_var = new V(a[1]); auto& at = a[1].as<ClassObj>()->attrs; slow_get = new V(*at.get(intern("get"))); hook(a[1], "get", var_get);      // (Context, ContextVar, Token, Token.MISSING)
+        cls_token = new V(a[2]); missing = new V(a[3]); slow_set = new V(*at.get(intern("set"))); slow_run = new V(*a[0].as<ClassObj>()->attrs.get(intern("run"))); hook(a[1], "set", var_set); hook(a[0], "run", run_in); hook(a[0], "copy", FN { if (a.n != 1) raise(E_TypeError, "Context.copy() takes no arguments (" + std::to_string(a.n - 1) + " given)"); return copy_of(a[0]); }); return V::Nil(); });
+    def(m, "copy_context", FN { if (a.n) raise(E_TypeError, "_contextvars.copy_context() takes no arguments (" + std::to_string(a.n) + " given)"); return copy_of(context()); });
     def(m, "context", FN { return context(); });
     def(m, "swap_context", FN { V old = context(); *current = a[0]; return old; });
     def(m, "drop_context", FN { V* c = current; current = nullptr; delete c; return V::Nil(); });

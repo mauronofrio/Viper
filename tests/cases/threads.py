@@ -77,7 +77,7 @@ def bad():
     except KeyError: time.sleep(0.01); raise ValueError("in thread")
 t = threading.Thread(target=bad, name="bad"); t.start()
 try: raise OSError("mine")
-except OSError: time.sleep(0.03); print(repr(sys.exc_info()[1]))
+except OSError: t.join(); print(repr(sys.exc_info()[1]))
 t.join()
 def deep(n): return 0 if n == 0 else 1 + deep(n - 1)
 def rec():

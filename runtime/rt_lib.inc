@@ -1024,8 +1024,30 @@ static V lru_call(const Args& a) {                                    // _lru_ca
     if (!limit.none() && d->live >= limit.i && d->find(key, h) < 0) { V k = d->es[d->head].k; d->erase(k); }
     d->put(key, r, h); return r;
 }
+// The heap of heapq, with the comparisons in the order of CPython; Max: _heappop_max and the like
+template <bool Max> static bool heap_less(ListObj* l, const V& a, const V& b, size_t n) {
+    const V &x = Max ? b : a, &y = Max ? a : b; if (x.t == INT && y.t == INT) return x.i < y.i;
+    V p = x, q = y; bool r = truth(compare(LT, p, q)); if (l->v.size() != n) raise(E_RuntimeError, "list changed size during iteration"); return r;
+}
+template <bool Max> static void heap_down(ListObj* l, size_t start, size_t pos) {
+    size_t n = l->v.size(); while (pos > start) { size_t up = (pos - 1) >> 1; if (!heap_less<Max>(l, l->v[pos], l->v[up], n)) return; std::swap(l->v[pos], l->v[up]); pos = up; }
+}
+template <bool Max> static void heap_up(ListObj* l, size_t pos) {
+    size_t n = l->v.size(), start = pos, half = n >> 1;
+    while (pos < half) { size_t c = 2 * pos + 1; if (c + 1 < n && !heap_less<Max>(l, l->v[c], l->v[c + 1], n)) ++c; std::swap(l->v[pos], l->v[c]); pos = c; }
+    heap_down<Max>(l, start, pos);
+}
+static void heap_functions(const V& m) {               // the list is one already; what each does with `max` last
+#define HEAP(NAME, N, BODY) mfn(m, NAME, FN { ListObj* l = uw(a[0]).as<ListObj>(); V keep(l); const bool mx = truth(a[N]); auto up = [&](size_t i) { mx ? heap_up<true>(l, i) : heap_up<false>(l, i); }; BODY })
+    mfn(m, "heap_push", FN { ListObj* l = uw(a[0]).as<ListObj>(); V keep(l); l->v.push_back(a[1]); heap_down<false>(l, 0, l->v.size() - 1); return V::Nil(); });
+    HEAP("heap_pop", 1, if (l->v.empty()) raise(E_IndexError, "index out of range"); V last = std::move(l->v.back()); l->v.pop_back(); if (l->v.empty()) return last; std::swap(l->v[0], last); up(0); return last;);
+    HEAP("heap_replace", 2, if (l->v.empty()) raise(E_IndexError, "index out of range"); V old = a[1]; std::swap(l->v[0], old); up(0); return old;);
+    HEAP("heap_make", 1, for (size_t i = l->v.size() / 2; i-- > 0;) up(i); return V::Nil(););
+    mfn(m, "heap_push_pop", FN { ListObj* l = uw(a[0]).as<ListObj>(); V keep(l), x = a[1]; if (l->v.empty()) return x; if (!heap_less<false>(l, l->v[0], x, l->v.size())) return x; std::swap(l->v[0], x); heap_up<false>(l, 0); return x; });
+#undef HEAP
+}
 static V mod_viper() {                                                 // hooks for pylib
-    V m = new_module("_viper", {}); mfn(m, "import_main", FN { if (main_entry) main_entry(); return V::Nil(); }); m.as<ModuleObj>()->attrs.put(intern("chain"), chain_class()); { auto f = new NativeObj("__call__", lru_call); f->meth = true; m.as<ModuleObj>()->attrs.put(intern("lru_call"), V(f)); }
+    V m = new_module("_viper", {}); heap_functions(m); mfn(m, "import_main", FN { if (main_entry) main_entry(); return V::Nil(); }); m.as<ModuleObj>()->attrs.put(intern("chain"), chain_class()); { auto f = new NativeObj("__call__", lru_call); f->meth = true; m.as<ModuleObj>()->attrs.put(intern("lru_call"), V(f)); }
     mfn(m, "isinst", FN { return V::Bool(issub(class_of(a[0]), a[1].as<ClassObj>())); }); mfn(m, "issub", FN { return V::Bool(issub(a[0].as<ClassObj>(), a[1].as<ClassObj>())); });
     mfn(m, "abc_inst", FN {                            // ABCMeta.__instancecheck__; a[2]: ABCMeta.__subclasscheck__
         static int cl = intern("__class__"), sc = intern("__subclasscheck__"); auto c = a[0].as<ClassObj>(); V t = type_of(a[1]), k = a[1].is(K_INST) ? getattr(a[1], cl) : t; const V* f = c->meta.as<ClassObj>()->lookup(sc);

@@ -36,7 +36,7 @@ class ContextVar:
     def set(self, value, /):
         c = _context()
         t = Token(self, c._data.get(self, Token.MISSING), c)
-        c._data[self] = value
+        c._own()[self] = value
         return t
 
     def reset(self, token, /):
@@ -51,9 +51,9 @@ class ContextVar:
             raise ValueError(f"{token!r} was created in a different Context")
         token._used = True
         if token.old_value is Token.MISSING:
-            c._data.pop(self, None)
+            c._own().pop(self, None)
         else:
-            c._data[self] = token.old_value
+            c._own()[self] = token.old_value
 
     def __repr__(self):
         d = "" if self._default is _none else f" default={self._default!r}"
@@ -63,7 +63,12 @@ class ContextVar:
 
 
 class Context(_Mapping):
-    def __init__(self): self._data, self._entered = {}, False
+    def __init__(self): self._data, self._entered, self._shared = {}, False, False
+
+    def _own(self):                 # its variables, about to change: copies have the same dict until then
+        if self._shared:
+            self._data, self._shared = self._data.copy(), False
+        return self._data
 
     def run(self, f, /, *args, **kwargs):
         if self._entered:
@@ -77,12 +82,16 @@ class Context(_Mapping):
 
     def copy(self):
         c = Context()
-        c._data = self._data.copy()
+        c._data = self._data
+        c._shared = self._shared = True
         return c
 
     def __getitem__(self, var): return self._data[_check(var)]
     def __contains__(self, var): return _check(var) in self._data
     def __iter__(self): return iter(self._data)
+    def keys(self): return iter(self._data)                    # iterators, not views
+    def values(self): return iter(self._data.values())
+    def items(self): return iter(self._data.items())
     def __len__(self): return len(self._data)
     def __hash__(self): return object.__hash__(self)
     def __repr__(self): return f"<_contextvars.Context object at 0x{id(self):016X}>"
@@ -94,9 +103,9 @@ def _check(var):
     return var
 
 
-def copy_context(): return _context().copy()
+def copy_context(*args): return _lock.copy_context(*args)
 
 
-_lock.setup_context(Context, ContextVar)
+_lock.setup_context(Context, ContextVar, Token, Token.MISSING)
 for _c in (Context, ContextVar, Token):
     _c.__module__ = "_contextvars"
