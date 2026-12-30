@@ -21,8 +21,16 @@ def setlocale(category, locale=None, /):
 
 
 def localeconv(): return _viper.locale_conv()
-def strcoll(a, b, /): return _viper.locale_coll(a, b)
-def strxfrm(s, /): return _viper.locale_xfrm(s)
+def _text(s, name, where=""):
+    if not isinstance(s, str):
+        raise TypeError(f"{name}() argument{where} must be str, not {'None' if s is None else type(s).__name__}")
+    if "\0" in s:
+        raise ValueError("embedded null character")
+    return s
+
+
+def strcoll(a, b, /): return _viper.locale_coll(_text(a, "strcoll", " 1"), _text(b, "strcoll", " 2"))
+def strxfrm(s, /): return _viper.locale_xfrm(_text(s, "strxfrm"))
 def getencoding(): return _viper.locale_encoding()
 if sys.platform == "win32":
     def _getdefaultlocale(): return _viper.locale_default(), getencoding()

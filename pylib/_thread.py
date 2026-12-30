@@ -47,7 +47,7 @@ LockType = allocate_lock = allocate = lock
 
 class RLock:
     # acquire, release, __enter__ and __exit__ are in ext_thread.cpp; these take over when they would have to wait
-    def __init__(self): self._l = _lock.new()
+    def __init__(self, *args, **kwargs): self._l = _lock.new()
 
     def acquire(self, blocking=True, timeout=-1):
         me = _lock.ident()

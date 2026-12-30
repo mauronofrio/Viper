@@ -55,10 +55,18 @@ def decompress(data, /, wbits=MAX_WBITS, bufsize=DEF_BUF_SIZE):
     return out
 
 
+def _copy(h):
+    if h is None:
+        raise ValueError("Inconsistent stream state")
+    return _open(_zlib.copy(h))
+
+
 class _Compress:
     def __init__(self, h): self._h = h
 
     def compress(self, data, /):
+        if self._h is None:
+            _fail(-2, "", "compressing data")
         code, msg, out, rest = _zlib.run(self._h, _bytes(data), Z_NO_FLUSH, 0)
         if code not in (_OK, _BUF):
             _fail(code, msg, "compressing data")
@@ -67,20 +75,29 @@ class _Compress:
     def flush(self, mode=Z_FINISH, /):
         if mode == Z_NO_FLUSH:
             return b""
+        if self._h is None:
+            _fail(-2, "", "flushing")
         code, msg, out, rest = _zlib.run(self._h, b"", mode, 0)
         if code not in (_OK, _BUF, _END):
             _fail(code, msg, "flushing")
+        if code == _END and mode == Z_FINISH:
+            self._h = None
         return out
 
-    def copy(self): return _Compress(_open(_zlib.copy(self._h)))
+    def copy(self): return _Compress(_copy(self._h))
+    __copy__ = copy
+    def __deepcopy__(self, memo, /): return self.copy()
 
 
 class _Decompress:
     def __init__(self, h): self._h, self.unused_data, self.unconsumed_tail, self.eof = h, b"", b"", False
 
     def decompress(self, data, /, max_length=0):
+        max_length = _index(max_length)
         if max_length < 0:
             raise ValueError("max_length must be non-negative")
+        if self._h is None:
+            _fail(-2, "", "decompressing data")
         return self._run(_bytes(data), max_length)
 
     def _run(self, data, limit):
@@ -95,20 +112,25 @@ class _Decompress:
         return out
 
     def flush(self, length=DEF_BUF_SIZE, /):
-        if length <= 0:
+        if _index(length) <= 0:
             raise ValueError("length must be greater than zero")
-        return b"" if self.eof else self._run(self.unconsumed_tail, 0)
+        out = b"" if self.eof else self._run(self.unconsumed_tail, 0)
+        if self.eof:
+            self._h = None
+        return out
 
     def copy(self):
-        d = _Decompress(_open(_zlib.copy(self._h)))
+        d = _Decompress(_copy(self._h))
         d.unused_data, d.unconsumed_tail, d.eof = self.unused_data, self.unconsumed_tail, self.eof
         return d
+    __copy__ = copy
+    def __deepcopy__(self, memo, /): return self.copy()
 
 
 class _ZlibDecompressor:
     """Used by gzip: keeps unread input itself."""
     def __init__(self, wbits=MAX_WBITS, zdict=None):
-        self._h, self._in = _open(_zlib.inflater(wbits, zdict)), b""
+        self._h, self._in = _open(_zlib.inflater(_index(wbits), None if zdict is None else _bytes(zdict))), b""
         self.eof, self.needs_input, self.unused_data = False, True, b""
 
     def decompress(self, data, max_length=-1):

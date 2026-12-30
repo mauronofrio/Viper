@@ -178,6 +178,39 @@ def top_names(tree):
     return names
 
 
+def replaced_builtins(tree, modules):
+    """The builtins that a module may give to another one, which then has to look for its own first: `shutil.open = f`,
+    `setattr(shutil, "open", f)`, `patch("shutil.open")`, `patch.object(shutil, "open")`."""
+    names, out, roots = {n: None for n in ast.walk(tree)}, set(), set()
+    for n in names:
+        if isinstance(n, ast.Import):
+            roots |= {a.asname or a.name.split(".")[0] for a in n.names}
+        elif isinstance(n, ast.ImportFrom) and not n.level:
+            roots |= {a.asname or a.name for a in n.names if f"{n.module}.{a.name}" in modules}
+        elif isinstance(n, ast.Assign) and is_module_value(n.value):
+            roots |= {t.id for t in n.targets if isinstance(t, ast.Name)}
+
+    def module(x):
+        while isinstance(x, ast.Attribute):
+            x = x.value
+        return isinstance(x, ast.Name) and x.id in roots or is_module_value(x)
+
+    for n in names:
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store) and n.attr in BUILTINS and module(n.value):
+            out.add(n.attr)
+        elif isinstance(n, ast.Call) and len(n.args) > 1 and isinstance(n.args[1], ast.Constant) and n.args[1].value in BUILTINS \
+                and getattr(n.func, "attr", getattr(n.func, "id", "")) in ("setattr", "object", "delattr") and (module(n.args[0]) or not isinstance(n.func, ast.Name)):
+            out.add(n.args[1].value)
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and (m := re.fullmatch(r"(?:[\w.%{}]+)?\.(\w+)", n.value)) and m[1] in BUILTINS and not n.value.startswith("builtins."):
+            out.add(m[1])
+    return out - UNSUPPORTED_BUILTINS - set(GROUPS)
+
+
+def is_module_value(x):
+    """sys.modules[...] or importlib.import_module(...)"""
+    return isinstance(x, ast.Subscript) and getattr(x.value, "attr", "") == "modules" or isinstance(x, ast.Call) and getattr(x.func, "attr", getattr(x.func, "id", "")) == "import_module"
+
+
 class Analyzer(ast.NodeVisitor):
     """Builds the scope tree of a module and finds captured variables."""
 
@@ -1311,7 +1344,7 @@ class Compiler:
             mod.tree = AsyncToDef().visit(mod.tree)
             if TypeParams.needed(mod.tree):
                 mod.tree = TypeParams().module(mod.tree)
-            if (not self.is_stdlib(mod) or name == "_pyio") and any("import" in x and k in x for k in C_HALVES for x in src.splitlines()):
+            if (not self.is_stdlib(mod) or name in ("_pyio", "unittest.mock")) and any("import" in x and k in x for k in C_HALVES for x in src.splitlines()):
                 mod.tree = CHalves().visit(mod.tree)
             if not self.is_stdlib(mod):
                 self.asked |= {n.attr for n in ast.walk(mod.tree) if isinstance(n, ast.Attribute)} | {a.name for n in ast.walk(mod.tree) if isinstance(n, ast.ImportFrom) for a in n.names}
@@ -3530,6 +3563,9 @@ class Compiler:
             for m in self.order if not self.is_stdlib(m) for x in ast.walk(m.tree))
         if self.uses_doc and not self.eval_ann and "dataclasses" in self.modules:      # their docstring shows the types of the fields
             raise NeedAnnotations
+        replaced = dict.fromkeys(sorted({x for m in self.order if not self.external_module(m) for x in replaced_builtins(m.tree, self.modules)}))
+        for m in self.order:
+            m.spelled.update(replaced)
         units = [self.compile_module(m) for m in self.order]
         exts = [x for x in sorted(EXTENSIONS) if any(f'native_module("{x}")' in u.code for u in units)]
         dynamic = any(x == "importlib" or x.startswith("encodings.") for x in self.modules) or "__import__" in self.mentioned

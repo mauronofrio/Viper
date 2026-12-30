@@ -72,6 +72,8 @@ class Dialect:
     def __setattr__(self, name, value):
         raise AttributeError(f"attribute '{name}' of '_csv.Dialect' objects is not writable" if name in Dialect.__slots__ else f"'_csv.Dialect' object has no attribute '{name}'")
 
+    def __delattr__(self, name): self.__setattr__(name, None)
+
     def __reduce_ex__(self, protocol):
         raise TypeError("cannot pickle '_csv.Dialect' object")
 
@@ -110,13 +112,18 @@ def field_size_limit(*new):
     return old
 
 
+def _fixed(self, value=None): raise AttributeError("readonly attribute")
+
+
 class Reader:
     __module__ = "_csv"
 
     def __init__(self, f, dialect=None, **kw):
         self._it = iter(f)
-        self.dialect, self.line_num = Dialect(dialect, **kw), 0
-        self._p = _csvrt.new(*self.dialect._new)
+        self._d, self._n = Dialect(dialect, **kw), 0
+        self._p = _csvrt.new(*self._d._new)
+
+    dialect, line_num = property(lambda self: self._d, _fixed, _fixed), property(lambda self: self._n, _fixed, _fixed)
 
     def __iter__(self):
         return self
@@ -130,16 +137,16 @@ class Reader:
             except StopIteration:
                 if not _csvrt.unfinished(p):
                     raise
-                if self.dialect.strict:
+                if self._d.strict:
                     raise Error("unexpected end of data") from None
                 _csvrt.save(p)
                 break
             if not isinstance(line, str):
                 raise Error(f"iterator should return strings, not {type(line).__name__} (the file should be opened in text mode)")
-            self.line_num += 1
+            self._n += 1
             bad = _csvrt.line(p, line, _limit)
             if bad:
-                raise Error(f"field larger than field limit ({_limit})" if bad == 1 else f"'{self.dialect.delimiter}' expected after '{self.dialect.quotechar}'" if bad == 2
+                raise Error(f"field larger than field limit ({_limit})" if bad == 1 else f"'{self._d.delimiter}' expected after '{self._d.quotechar}'" if bad == 2
                             else "new-line character seen in unquoted field - do you need to open the file with newline=''?")
             if _csvrt.complete(p):
                 break
@@ -155,11 +162,13 @@ class Writer:
     __module__ = "_csv"
 
     def __init__(self, f, dialect=None, **kw):
-        self.dialect = Dialect(dialect, **kw)
+        self._d = Dialect(dialect, **kw)
         self._write = getattr(f, "write", None)
         if not callable(self._write):
             raise TypeError('argument 1 must have a "write" method')
-        self._p = _csvrt.new(*self.dialect._new)
+        self._p = _csvrt.new(*self._d._new)
+
+    dialect = property(lambda self: self._d, _fixed, _fixed)
 
     def writerow(self, row, /):
         try:

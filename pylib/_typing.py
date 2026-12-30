@@ -100,6 +100,7 @@ class ParamSpecArgs:
     def __repr__(self): return f"{self.__origin__.__name__}.args"
     def __eq__(self, o): return self.__origin__ is o.__origin__ if isinstance(o, ParamSpecArgs) else NotImplemented
     def __mro_entries__(self, bases): raise TypeError("Cannot subclass an instance of ParamSpecArgs")
+    def __init_subclass__(cls): raise TypeError("type 'typing.ParamSpecArgs' is not an acceptable base type")
 
 
 class ParamSpecKwargs:
@@ -109,6 +110,7 @@ class ParamSpecKwargs:
     def __repr__(self): return f"{self.__origin__.__name__}.kwargs"
     def __eq__(self, o): return self.__origin__ is o.__origin__ if isinstance(o, ParamSpecKwargs) else NotImplemented
     def __mro_entries__(self, bases): raise TypeError("Cannot subclass an instance of ParamSpecKwargs")
+    def __init_subclass__(cls): raise TypeError("type 'typing.ParamSpecKwargs' is not an acceptable base type")
 
 
 class ParamSpec(_Param):
@@ -173,6 +175,7 @@ class TypeAliasType:
     def __ror__(self, other): return _typing().Union[other, self]
     def __repr__(self): return self.__name__
     def __mro_entries__(self, bases): raise TypeError("type 'typing.TypeAliasType' is not an acceptable base type")
+    def __init_subclass__(cls): raise TypeError("type 'typing.TypeAliasType' is not an acceptable base type")
 
 
 class _Lazy:

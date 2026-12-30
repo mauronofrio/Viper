@@ -2,17 +2,23 @@
 import _viper
 
 
-class ReferenceType:
-    __slots__ = ("_w", "_h", "__callback__")
+def _fixed(self, value=None): raise AttributeError("readonly attribute")
 
-    def __new__(cls, o, callback=None, /, *args):
+
+class ReferenceType:
+    __slots__ = ("_w", "_h")
+
+    def __new__(cls, o, callback=None, /, *args, **kw):
+        if callback is None and cls is ReferenceType and (r := _viper.weak_same(o, cls)) is not None:
+            return r
         self = object.__new__(cls)
         self._w = _viper.weak_new(o, callback, self)
-        self.__callback__ = callback
         self._h = None
         return self
 
     def __init__(self, o, callback=None, /): pass
+
+    __callback__ = property(lambda self: _viper.weak_callback(self._w), _fixed, _fixed)
 
     def __reduce_ex__(self, protocol): raise TypeError(f"cannot pickle '{type(self).__module__}.{type(self).__name__}' object")
 
@@ -65,13 +71,20 @@ class ProxyType:
     def __getattribute__(self, n): return getattr(_get(self), n)
     def __setattr__(self, n, v): setattr(_get(self), n, v)
     def __delattr__(self, n): delattr(_get(self), n)
-    def __repr__(self): return f"<weakproxy at 0x{id(self):016X} to {type(_get(self)).__name__} at 0x{id(_get(self)):016X}>"
+    def __repr__(self):
+        if _viper.weak_get(object.__getattribute__(self, "_w")) is None:
+            return f"<weakproxy at 0x{id(self):016X}; dead>"
+        return f"<weakproxy at 0x{id(self):016X} to {type(_get(self)).__name__} at 0x{id(_get(self)):016X}>"
     def __str__(self): return str(_get(self))
     def __bytes__(self): return bytes(_get(self))
     def __bool__(self): return bool(_get(self))
     def __len__(self): return len(_get(self))
     def __iter__(self): return iter(_get(self))
-    def __next__(self): return next(_get(self))
+    def __next__(self):
+        o = _get(self)
+        if not hasattr(type(o), "__next__"):
+            raise TypeError(f"Weakref proxy referenced a non-iterator '{type(o).__name__}' object")
+        return next(o)
     def __reversed__(self): return reversed(_get(self))
     def __contains__(self, x): return x in _get(self)
     def __getitem__(self, k): return _get(self)[k]
@@ -117,6 +130,71 @@ class ProxyType:
     def __matmul__(self, o): return _get(self) @ _raw(o)
     def __rmatmul__(self, o): return o @ _get(self)
 
+    def __iadd__(self, o):
+        x = _get(self)
+        x += _raw(o)
+        return x
+
+    def __isub__(self, o):
+        x = _get(self)
+        x -= _raw(o)
+        return x
+
+    def __imul__(self, o):
+        x = _get(self)
+        x *= _raw(o)
+        return x
+
+    def __itruediv__(self, o):
+        x = _get(self)
+        x /= _raw(o)
+        return x
+
+    def __ifloordiv__(self, o):
+        x = _get(self)
+        x //= _raw(o)
+        return x
+
+    def __imod__(self, o):
+        x = _get(self)
+        x %= _raw(o)
+        return x
+
+    def __ipow__(self, o):
+        x = _get(self)
+        x **= _raw(o)
+        return x
+
+    def __ilshift__(self, o):
+        x = _get(self)
+        x <<= _raw(o)
+        return x
+
+    def __irshift__(self, o):
+        x = _get(self)
+        x >>= _raw(o)
+        return x
+
+    def __iand__(self, o):
+        x = _get(self)
+        x &= _raw(o)
+        return x
+
+    def __ior__(self, o):
+        x = _get(self)
+        x |= _raw(o)
+        return x
+
+    def __ixor__(self, o):
+        x = _get(self)
+        x ^= _raw(o)
+        return x
+
+    def __imatmul__(self, o):
+        x = _get(self)
+        x @= _raw(o)
+        return x
+
 
 class CallableProxyType(ProxyType):
     def __call__(self, *args, **kw): return _get(self)(*args, **kw)
@@ -127,7 +205,14 @@ for _c in (ReferenceType, ProxyType, CallableProxyType):
     _c.__module__ = "weakref"
 
 
-def proxy(o, callback=None, /): return (CallableProxyType if callable(o) else ProxyType)(o, callback)
+def proxy(o, callback=None, /):
+    cls = CallableProxyType if callable(o) else ProxyType
+    if callback is None and (p := _viper.weak_same(o, cls)) is not None:
+        return p
+    return cls(o, callback)
+
+
+
 def getweakrefcount(o, /): return _viper.weak_count(o)
 def getweakrefs(o, /): return _viper.weak_list(o)
 

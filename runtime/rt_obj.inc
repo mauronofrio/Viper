@@ -26,7 +26,7 @@ V current_exc() { return cur_exc; }
 ExcScope::ExcScope(const V& e) : prev(cur_exc) { cur_exc = e; }
 ExcScope::~ExcScope() { cur_exc = prev; }
 
-static bool keeps_self(int id, const V& payload);
+static bool keeps_self(int id, const V& payload); static V first_weak(Obj* o);
 static ClassObj* kind_class(Kind k) {
     switch (k) { case K_STR: return C_str; case K_BYTES: return C_bytes; case K_LIST: return C_list; case K_TUPLE: return C_tuple; case K_DICT: return C_dict; case K_SET: return C_set; case K_DEQUE: return C_deque; default: return nullptr; }
 }
@@ -635,7 +635,7 @@ bool try_getattr(const V& o, int id, V& out) {
             if (!c->is_exc && i->payload.set() && kind_method(i->payload, id)) { out = V(new BoundObj(keeps_self(id, i->payload) ? o : i->payload, V(new NativeObj(name_str(id).c_str(), native_method(i->payload, id))))); return true; }
             if (i->payload.set() && (is_num(i->payload) || i->payload.is(K_CPLX))) { static int part[] = {intern("real"), intern("imag"), intern("numerator"), intern("denominator")}; for (int k : part) if (id == k && try_getattr(i->payload, id, out)) return true; }
             if (c->builtin) if (const V* g = c->lookup(ga)) { out = call_unbound(*g, o, name_val(id)); return true; }      // list[int] passes everything on
-            static int wk = intern("__weakref__"); if (id == wk && weakable(c) && !i->payload.set()) { out = V::Nil(); return true; }
+            static int wk = intern("__weakref__"); if (id == wk && weakable(c) && !i->payload.set()) { out = o.o->state & 4 ? first_weak(o.o) : V::Nil(); return true; }
             if (id == doc) { out = V::Nil(); return true; } if (id == mod) { out = c->module.set() ? c->module : str(main_name); return true; }
             static int hide[] = {intern("__call__"), intern("mro"), intern("__subclasses__"), intern("__instancecheck__"), intern("__subclasscheck__"), intern("with_traceback"), intern("add_note")};
             bool hidden = false; for (int k = 0; k < 7; ++k) if (id == hide[k] && (k < 5 || !c->is_exc)) hidden = true;
@@ -988,6 +988,7 @@ struct WeakObj : Obj { Obj* target; V cb; Obj* owner = nullptr;      // owner: t
 static std::unordered_multimap<Obj*, WeakObj*>& weaks() { static auto* m = new std::unordered_multimap<Obj*, WeakObj*>(); return *m; }
 static size_t weak_n = 0;                                              // number of live weak references, to keep destroy() cheap
 WeakObj::~WeakObj() { if (!target) return; auto r = weaks().equal_range(target); for (auto i = r.first; i != r.second; ++i) if (i->second == this) { weaks().erase(i); --weak_n; break; } }
+static V first_weak(Obj* o) { V r = V::Nil(); auto g = weaks().equal_range(o); for (auto i = g.first; i != g.second; ++i) if (Obj* w = i->second->owner; w && w->rc > 0 && w->rc < 1 << 29) { if (r.none()) r = V(w); if (i->second->cb.none() && w->kind == K_INST && static_cast<InstObj*>(w)->c()->name == "ReferenceType") return V(w); } return r; }
 static void unraisable(const V& e, const V& what, const char* msg = nullptr);
 static void clear_weak(Obj* o) {
     auto r = weaks().equal_range(o); if (r.first == r.second) return; std::vector<std::pair<V, V>> cbs;
