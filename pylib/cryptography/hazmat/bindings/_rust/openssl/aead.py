@@ -43,23 +43,23 @@ class _Aead:
 
     def _args(self, nonce, data, aad): return buf(nonce, "nonce"), buf(data), [] if aad is None else [buf(aad, "associated_data")]
 
-    def _seal(self, nonce, data, aad, m):
+    def _seal(self, nonce, data, aad, m, source=b""):
         _short(data)
         self._check(nonce, len(data))
         if m is not None:
-            fits(m, len(data) + self._tag)
+            fits(m, len(data) + self._tag, source)
         for x in aad:
             _short(x)
         return _crypt.aead(self._cipher, True, self._key, nonce, data, aad, self._tag, False)
 
-    def _open(self, nonce, data, aad, m):
+    def _open(self, nonce, data, aad, m, source=b""):
         self._check(nonce, 0)
         n = len(data) - self._tag
         if n < 0:
             raise _invalid()
         self._check(nonce, n)
         if m is not None:
-            fits(m, n)
+            fits(m, n, source)
         for x in aad:
             _short(x)
         r = _crypt.aead(self._cipher, False, self._key, nonce, data, aad, self._tag, False)
@@ -72,16 +72,16 @@ class _Aead:
     def encrypt(self, nonce, data, associated_data): return self._seal(*self._args(nonce, data, associated_data), None)
 
     def encrypt_into(self, nonce, data, associated_data, buf):
-        nonce, data, aad = self._args(nonce, data, associated_data)
+        nonce, given, aad = self._args(nonce, data, associated_data)
         m = room(buf)
-        return fill(m, self._seal(nonce, data, aad, m), len(m))
+        return fill(m, self._seal(nonce, given, aad, m, data), len(m))
 
     def decrypt(self, nonce, data, associated_data): return self._open(*self._args(nonce, data, associated_data), None)
 
     def decrypt_into(self, nonce, data, associated_data, buf):
-        nonce, data, aad = self._args(nonce, data, associated_data)
+        nonce, given, aad = self._args(nonce, data, associated_data)
         m = room(buf)
-        return fill(m, self._open(nonce, data, aad, m), len(m))
+        return fill(m, self._open(nonce, given, aad, m, data), len(m))
 
 
 class ChaCha20Poly1305(_Aead):
@@ -144,9 +144,9 @@ class AESGCMSIV(_Aead):
     _bad_key = "AES-GCM-SIV key must be 128, 192 or 256 bits."
     _what = "AES-GCM-SIV"
 
-    def _seal(self, nonce, data, aad, m):
+    def _seal(self, nonce, data, aad, m, source=b""):
         _some(data)
-        return super()._seal(nonce, data, aad, m)
+        return super()._seal(nonce, data, aad, m, source)
 
     @staticmethod
     def generate_key(bit_length): return AESGCMSIV._generate(bit_length)
@@ -174,7 +174,7 @@ class AESSIV:
         return _crypt.random(bit_length // 8)
 
     def _run(self, encrypt, data, aad, m):
-        data, aad = buf(data), exact(aad, "associated_data", list, True)
+        source, data, aad = data, buf(data), exact(aad, "associated_data", list, True)
         size = len(data) + (16 if encrypt else -16)
         if encrypt:
             _some(data)
@@ -182,7 +182,7 @@ class AESSIV:
         elif size < 0:
             raise _invalid()
         if m is not None:
-            fits(m, size)
+            fits(m, size, source)
         parts = [buf(x, None) for x in aad or ()]
         for x in parts:
             _short(x)

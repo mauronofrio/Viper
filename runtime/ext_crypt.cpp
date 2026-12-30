@@ -9,19 +9,19 @@
 namespace vp {
 using namespace crypt;
 #define FN [](const Args& a) -> V
-namespace {
 #if OPENSSL_VERSION_NUMBER < 0x40000000L
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 // Blowfish, CAST5, IDEA, SEED, RC2, RC4 and DES are in a module of OpenSSL that is loaded from a file. The library still has their code: a method that is not one of its own runs it.
-EVP_CIPHER* old_cipher(const std::string& name) {
+EVP_CIPHER* crypt::old_cipher(const std::string& name) {
     static std::map<std::string, EVP_CIPHER*> made; if (auto i = made.find(name); i != made.end()) return i->second;
     static const std::set<std::string> known = {"BF", "CAST5", "IDEA", "SEED", "RC2", "RC4", "DES"}; auto from = known.count(name.substr(0, name.find('-'))) ? EVP_get_cipherbyname(name.c_str()) : nullptr; if (!from || !EVP_CIPHER_meth_get_do_cipher(from)) return nullptr;
     EVP_CIPHER* c = EVP_CIPHER_meth_new(EVP_CIPHER_get_nid(from), EVP_CIPHER_get_block_size(from), EVP_CIPHER_get_key_length(from)); EVP_CIPHER_meth_set_iv_length(c, EVP_CIPHER_get_iv_length(from)); EVP_CIPHER_meth_set_flags(c, EVP_CIPHER_get_flags(from)); EVP_CIPHER_meth_set_impl_ctx_size(c, EVP_CIPHER_impl_ctx_size(from));
     EVP_CIPHER_meth_set_init(c, EVP_CIPHER_meth_get_init(from)); EVP_CIPHER_meth_set_do_cipher(c, EVP_CIPHER_meth_get_do_cipher(from)); EVP_CIPHER_meth_set_cleanup(c, EVP_CIPHER_meth_get_cleanup(from)); EVP_CIPHER_meth_set_ctrl(c, EVP_CIPHER_meth_get_ctrl(from)); return made[name] = c;
 }
 #else
-EVP_CIPHER* old_cipher(const std::string&) { return nullptr; }
+EVP_CIPHER* crypt::old_cipher(const std::string&) { return nullptr; }
 #endif
+namespace {
 struct Cipher {                                    // by name
     Own<EVP_CIPHER, EVP_CIPHER_free> own; EVP_CIPHER* p;
     explicit Cipher(const std::string& name) : own(EVP_CIPHER_fetch(nullptr, name.c_str(), nullptr)), p(own ? own.get() : old_cipher(name)) {}
@@ -45,6 +45,9 @@ V mod_crypt() {
     def(m, "fail", FN { return callv(hook, last.set() ? last : list({})); });
     def(m, "version", FN { return tuple({V::Int((int64_t)OpenSSL_version_num()), str(OpenSSL_version(OPENSSL_VERSION))}); });
     def(m, "random", FN { return guard([&] { std::string r(length(a[0]), '\0'); ok(RAND_bytes(out(r), size_of(r))); return bytes(r); }); });
+    def(m, "overlap", FN {                          // whether two memoryviews without gaps have octets in common
+        std::uintptr_t p[2], n[2]; for (int i = 0; i < 2; ++i) { auto v = a[i].as<MemObj>(); n[i] = (std::uintptr_t)v->size1; if (v->flat) n[i] *= (std::uintptr_t)v->n; else for (int64_t d : v->dims) n[i] *= (std::uintptr_t)d; if (!n[i]) return V::Bool(false); p[i] = (std::uintptr_t)v->item(0); }
+        return V::Bool(p[0] < p[1] + n[1] && p[1] < p[0] + n[0]); });
     def(m, "same", FN { std::string x = data(a[0]), y = data(a[1]); return V::Bool(x.size() == y.size() && !CRYPTO_memcmp(x.data(), y.data(), x.size())); });
     // hashes
     def(m, "has_hash", FN { ERR_clear_error(); Md d(EVP_MD_fetch(nullptr, text(a[0]).c_str(), nullptr)); ERR_clear_error(); return V::Bool((bool)d); });

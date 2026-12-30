@@ -34,5 +34,6 @@ template <class F> V maybe(F f) { ERR_clear_error(); try { return f(); } catch (
 template <class T, void (*F)(T*)> V keep(Own<T, F>& p) { return handle<T*>(p.release(), F); }
 inline int size_of(const std::string& s) { if (s.size() > INT_MAX) raise(E_OverflowError, "Data or associated data too long. Max 2**31 - 1 bytes"); return (int)s.size(); }
 inline size_t length(const V& v) { int64_t n = integer(v); if (n < 0) raise(E_OverflowError, "can't convert negative int to unsigned"); if ((uint64_t)n > (uint64_t)1 << 40) raise(E_MemoryError, ""); return (size_t)n; }
+EVP_CIPHER* old_cipher(const std::string& name);           // one that OpenSSL has only in its code of old, or null (ext_crypt.cpp)
 inline Md digest(const V& name) { return Md(some(EVP_MD_fetch(nullptr, text(name).c_str(), nullptr))); }
 }

@@ -156,3 +156,90 @@ for x in ("", "-----BEGIN PRIVATE KEY-----\nAAA\n-----END PRIVATE KEY-----", "--
     show("bad", s.load_pem_public_key, x.encode())
 show("signature", utils.decode_dss_signature, utils.encode_dss_signature(5, 1 << 200))
 show("signature", utils.decode_dss_signature, b"\x30\x00")
+
+# Certificates
+import datetime
+import ipaddress
+
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import pkcs7, pkcs12
+from cryptography.x509 import ocsp, verification
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+day, now = datetime.timedelta(1), datetime.datetime(2030, 1, 1, tzinfo=datetime.timezone.utc)
+name = lambda n: x509.Name([x509.NameAttribute(NameOID.COUNTRY_NAME, "IT"), x509.NameAttribute(NameOID.COMMON_NAME, n)])
+
+
+def certify(who, public, maker, secret, number, ca, *extensions, h=hashes.SHA256()):
+    b = x509.CertificateBuilder(maker, who, public, number, now - 9 * day, now + 9 * day).add_extension(x509.BasicConstraints(ca, None), True)
+    for e in (x509.SubjectKeyIdentifier.from_public_key(public), x509.AuthorityKeyIdentifier.from_issuer_public_key(secret.public_key()), *extensions):
+        b = b.add_extension(e, isinstance(e, x509.KeyUsage))
+    return b.sign(secret, h)
+
+
+usage = lambda ca: x509.KeyUsage(not ca, False, False, False, False, ca, ca, False, False)
+root = certify(name("Root"), r.public_key(), name("Root"), r, 1, True, usage(True))
+names = x509.SubjectAlternativeName([x509.DNSName("example.com"), x509.DNSName("*.example.org"), x509.IPAddress(ipaddress.ip_address("127.0.0.1")), x509.RFC822Name("a@example.com"), x509.DirectoryName(name("x"))])
+leaf = certify(name("Città"), k.public_key(), name("Root"), r, 77, False, usage(False), names, x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), x509.CertificatePolicies([x509.PolicyInformation(x509.ObjectIdentifier("1.2.3"), ["http://example.com", x509.UserNotice(None, "note")])]))
+own = certify(name("Ed"), e1.public_key(), name("Ed"), e1, 5, False, h=None)
+rsa_leaf = certify(name("Mail"), r.public_key(), name("Root"), r, 78, False)
+for c in (root, leaf, own):
+    print(c.public_bytes(s.Encoding.PEM).decode() if c is not leaf else c.tbs_certificate_bytes.hex(), c.subject.rfc4514_string(), c.issuer, c.serial_number, c.not_valid_after_utc, c.version, c.signature_algorithm_oid, c.signature_hash_algorithm and c.signature_hash_algorithm.name)
+    c = x509.load_pem_x509_certificate(c.public_bytes(s.Encoding.PEM))
+    for e in c.extensions:
+        print(e)
+    show("issued", c.verify_directly_issued_by, root)
+show("missing", root.extensions.get_extension_for_class, x509.SubjectAlternativeName)
+show("bad", x509.load_der_x509_certificate, leaf.public_bytes(s.Encoding.DER)[:-1])
+show("bad", x509.load_pem_x509_certificate, b"nothing")
+q = x509.CertificateSigningRequestBuilder().subject_name(name("Request")).add_extension(names, False).add_attribute(x509.oid.AttributeOID.CHALLENGE_PASSWORD, b"secret").sign(r, hashes.SHA256())
+print(q.public_bytes(s.Encoding.PEM).decode(), q.is_signature_valid, q.extensions, q.attributes)
+gone = x509.RevokedCertificateBuilder(77, now - day, [x509.Extension(x509.CRLReason.oid, False, x509.CRLReason(x509.ReasonFlags.key_compromise))]).build()
+crl = x509.CertificateRevocationListBuilder(name("Root"), now, now + day, [x509.Extension(x509.CRLNumber.oid, False, x509.CRLNumber(3))], [gone]).sign(r, hashes.SHA256())
+print(crl.public_bytes(s.Encoding.PEM).decode(), len(crl), [(x.serial_number, x.revocation_date_utc, list(x.extensions)) for x in crl], crl.get_revoked_certificate_by_serial_number(1), crl.is_signature_valid(r.public_key()), crl.is_signature_valid(k.public_key()))
+
+# Whether to trust them
+check = verification.PolicyBuilder().store(verification.Store([root]))
+for host in (x509.DNSName("example.com"), x509.DNSName("www.example.org"), x509.DNSName("example.net"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))):
+    for t in (now, now + 30 * day):
+        show("chain", lambda: [c.serial_number for c in check.time(t).build_server_verifier(host).verify(leaf, [])])
+show("client", lambda: check.time(now).build_client_verifier().verify(leaf, []))
+
+# Whether they still hold
+ask = ocsp.OCSPRequestBuilder().add_certificate(leaf, root, hashes.SHA1()).add_extension(x509.OCSPNonce(b"nonce"), False).build()
+print(ask.public_bytes(s.Encoding.DER).hex(), ask.serial_number, ask.issuer_key_hash.hex(), ask.extensions)
+z = ocsp.OCSPResponseBuilder().add_response(leaf, root, hashes.SHA256(), ocsp.OCSPCertStatus.REVOKED, now, now + day, now - day, x509.ReasonFlags.superseded).responder_id(ocsp.OCSPResponderEncoding.NAME, root).sign(r, hashes.SHA256())
+z = ocsp.load_der_ocsp_response(z.public_bytes(s.Encoding.DER))
+print(z.response_status, z.certificate_status, z.revocation_time_utc, z.revocation_reason, z.this_update_utc, z.serial_number, z.responder_name, z.issuer_name_hash.hex())
+print(ocsp.OCSPResponseBuilder.build_unsuccessful(ocsp.OCSPResponseStatus.TRY_LATER).public_bytes(s.Encoding.DER))
+
+# Keys and certificates in a file, signed and encrypted messages
+for how in (s.NoEncryption(), s.BestAvailableEncryption(b"password"), s.PrivateFormat.PKCS12.encryption_builder().kdf_rounds(50).key_cert_algorithm(pkcs12.PBES.PBESv1SHA1And3KeyTripleDESCBC).hmac_hash(hashes.SHA1()).build(b"password")):
+    z = pkcs12.serialize_key_and_certificates("è".encode(), k, leaf, [root, pkcs12.PKCS12Certificate(own, b"own")], how)
+    show("wrong", pkcs12.load_pkcs12, z, b"wrong")
+    z = pkcs12.load_pkcs12(z, None if isinstance(how, s.NoEncryption) else b"password")
+    print(z.key.private_numbers() == k.private_numbers(), z.cert, z.additional_certs)
+show("bad", pkcs12.load_key_and_certificates, b"nothing", None)
+print(pkcs7.serialize_certificates([root, leaf], s.Encoding.DER).hex() == pkcs7.serialize_certificates([leaf, root], s.Encoding.DER).hex(), pkcs7.load_pem_pkcs7_certificates(pkcs7.serialize_certificates([own], s.Encoding.PEM)) == [own])
+z = pkcs7.PKCS7SignatureBuilder().set_data(b"one\ntwo\n").add_signer(root, r, hashes.SHA256())
+print(z.sign(s.Encoding.PEM, [pkcs7.PKCS7Options.NoAttributes]).decode(), z.sign(s.Encoding.SMIME, [pkcs7.PKCS7Options.DetachedSignature, pkcs7.PKCS7Options.NoAttributes]).count(b"\n"))
+z = pkcs7.PKCS7EnvelopeBuilder().set_data(b"a message\n").add_recipient(rsa_leaf).encrypt(s.Encoding.SMIME, [pkcs7.PKCS7Options.Text])
+print(pkcs7.pkcs7_decrypt_smime(z, rsa_leaf, r, [pkcs7.PKCS7Options.Text]))
+show("other", pkcs7.pkcs7_decrypt_smime, z, root, r, [])
+
+# Encryption to a public key, and of messages in chunks
+from cryptography.cobblestone import Cobblestone128Decryptor, Cobblestone128Encryptor
+from cryptography.hazmat.primitives.hpke import AEAD, KDF, KEM, Suite
+
+for kem, x in ((KEM.X25519, x1), (KEM.P256, ec.derive_private_key(9, ec.SECP256R1()))):
+    for kdf in (KDF.HKDF_SHA256, KDF.HKDF_SHA512):
+        u = Suite(kem, kdf, AEAD.AES_128_GCM)
+        z = u.encrypt(b"to a key", x.public_key(), b"info")
+        print(len(z), u.decrypt(z, x, b"info"))
+        show("info", u.decrypt, z, x, b"other")
+z = Cobblestone128Encryptor(key[:16], b"context")
+z = z.update(data * 200) + z.finalize()
+u = Cobblestone128Decryptor(key[:16], b"context")
+print(len(z), u.update(z) + u.finalize() == data * 200)
+show("changed", Cobblestone128Decryptor(key[:16], b"context").update, z[:9000] + b"x" + z[9001:])
+show("overlap", lambda: aead.AESGCM(key[:16]).encrypt_into(iv[:12], memoryview(room := bytearray(40))[:24], None, room))

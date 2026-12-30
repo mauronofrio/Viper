@@ -5,7 +5,11 @@
 #include <openssl/dsa.h>
 #include <openssl/ec.h>
 #include <openssl/objects.h>
+#include <openssl/pem.h>
+#include <openssl/pkcs12.h>
+#include <openssl/pkcs7.h>
 #include <openssl/rsa.h>
+#include <openssl/x509.h>
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 namespace vp {
 using namespace crypt;
@@ -13,6 +17,26 @@ using namespace crypt;
 namespace {
 typedef Own<EVP_PKEY, EVP_PKEY_free> Key; typedef Own<EVP_PKEY_CTX, EVP_PKEY_CTX_free> KeyCtx; typedef Own<BIGNUM, BN_free> Bn; typedef Own<BN_CTX, BN_CTX_free> BnCtx;
 typedef Own<RSA, RSA_free> Rsa; typedef Own<DSA, DSA_free> Dsa; typedef Own<DH, DH_free> Dh; typedef Own<EC_KEY, EC_KEY_free> Ec; typedef Own<EC_GROUP, EC_GROUP_free> Group; typedef Own<EC_POINT, EC_POINT_free> Point;
+void free_certs(STACK_OF(X509)* s) { sk_X509_pop_free(s, X509_free); }
+void free_bio(BIO* b) { BIO_free(b); }
+typedef Own<PKCS12, PKCS12_free> P12; typedef Own<PKCS7, PKCS7_free> P7; typedef Own<PKCS8_PRIV_KEY_INFO, PKCS8_PRIV_KEY_INFO_free> Pkcs8; typedef Own<X509, X509_free> Cert; typedef Own<STACK_OF(X509), free_certs> Certs; typedef Own<X509_STORE, X509_STORE_free> Trust; typedef Own<BIO, free_bio> Bio;
+template <class T, class F> std::string der(F write, T* x) { std::string s(std::max(write(x, nullptr), 0), '\0'); Out p = out(s); ok(write(x, &p)); return s; }
+P12 pkcs12(const std::string& d) { In i = in(d); return P12(some(d2i_PKCS12(nullptr, &i, size_of(d)))); }
+void free_safes(STACK_OF(PKCS7)* s) { sk_PKCS7_pop_free(s, PKCS7_free); }
+void free_bags(STACK_OF(PKCS12_SAFEBAG)* s) { sk_PKCS12_SAFEBAG_pop_free(s, PKCS12_SAFEBAG_free); }
+typedef Own<STACK_OF(PKCS7), free_safes> Safes; typedef Own<STACK_OF(PKCS12_SAFEBAG), free_bags> Bags; typedef Own<PBEPARAM, PBEPARAM_free> Pbe;
+// The parts under a cipher of old, which OpenSSL would not open, are put in the clear: certificates under RC2, as Windows and Java wrote them for years.
+void opened(PKCS12* p, const std::string& password) {
+    const char* w = password.empty() ? nullptr : password.c_str(); int wn = (int)password.size(), some_old = 0; bool mac = PKCS12_mac_present(p); if (mac && !PKCS12_verify_mac(p, w, wn)) { if (w || !PKCS12_verify_mac(p, "", 0)) return; w = ""; }
+    Safes safes(PKCS12_unpack_authsafes(p)); for (int i = 0; safes && i < sk_PKCS7_num(safes.get()); ++i) {
+        PKCS7* s = sk_PKCS7_value(safes.get(), i); if (!PKCS7_type_is_encrypted(s) || !s->d.encrypted) continue; auto e = s->d.encrypted->enc_data; int c = 0, md = 0; if (!e || !e->enc_data || !EVP_PBE_find(EVP_PBE_TYPE_OUTER, OBJ_obj2nid(e->algorithm->algorithm), &c, &md, nullptr) || md != NID_sha1 || c <= 0) continue;
+        std::string name = OBJ_nid2sn(c); if (Own<EVP_CIPHER, EVP_CIPHER_free>(EVP_CIPHER_fetch(nullptr, name.c_str(), nullptr))) continue; EVP_CIPHER* old = old_cipher(name); Pbe b((PBEPARAM*)ASN1_TYPE_unpack_sequence(ASN1_ITEM_rptr(PBEPARAM), e->algorithm->parameter)); if (!old || !b) continue;
+        std::string k(EVP_CIPHER_get_key_length(old), '\0'), iv(EVP_MAX_IV_LENGTH, '\0'); int times = b->iter ? (int)ASN1_INTEGER_get(b->iter) : 1, ivn = EVP_CIPHER_get_iv_length(old); auto make = [&](std::string& r, int id, int n) { ok(PKCS12_key_gen_utf8(w, wn, b->salt->data, b->salt->length, id, times, n, out(r), EVP_sha1())); };
+        make(k, PKCS12_KEY_ID, (int)k.size()); if (ivn) make(iv, PKCS12_IV_ID, ivn); CipherCtx x(some(EVP_CIPHER_CTX_new())); ok(EVP_DecryptInit_ex(x.get(), old, nullptr, in(k), in(iv))); std::string r(e->enc_data->length + EVP_MAX_BLOCK_LENGTH, '\0'); int n = 0, last = 0;
+        ok(EVP_DecryptUpdate(x.get(), out(r), &n, e->enc_data->data, e->enc_data->length)); ok(EVP_DecryptFinal_ex(x.get(), out(r) + n, &last)); In at = in(r); Bags bags((STACK_OF(PKCS12_SAFEBAG)*)some(ASN1_item_d2i(nullptr, &at, n + last, ASN1_ITEM_rptr(PKCS12_SAFEBAGS))));
+        P7 plain(some(PKCS12_pack_p7data(bags.get()))); sk_PKCS7_set(safes.get(), i, plain.release()); PKCS7_free(s); ++some_old; }
+    if (some_old) { ok(PKCS12_pack_authsafes(p, safes.get())); if (mac) ok(PKCS12_set_mac(p, w, wn, nullptr, 0, 1, EVP_sha256())); }
+}
 EVP_PKEY* key(const V& v) { return get<EVP_PKEY*>(v); }
 BIGNUM* bn(const V& v) { if (v.none()) return nullptr; std::string s = data(v); return some(BN_bin2bn(in(s), size_of(s), nullptr)); }
 V num(const BIGNUM* b) { if (!b) return V::Nil(); std::string s(BN_num_bytes(b), '\0'); BN_bn2bin(b, out(s)); return bytes(s); }
@@ -126,6 +150,20 @@ V mod_ckeys() {
         ERR_clear_error(); return refused ? V::Nil() : v; });
     def(m, "encapsulate", FN { return maybe([&] { KeyCtx c = context(key(a[0])); ok(EVP_PKEY_encapsulate_init(c.get(), nullptr)); size_t n = 0, k = 0; ok(EVP_PKEY_encapsulate(c.get(), nullptr, &n, nullptr, &k)); std::string x(n, '\0'), s(k, '\0'); ok(EVP_PKEY_encapsulate(c.get(), out(x), &n, out(s), &k)); return tuple({bytes(s), bytes(x)}); }); });
     def(m, "decapsulate", FN { std::string x = data(a[1]); return maybe([&] { KeyCtx c = context(key(a[0])); ok(EVP_PKEY_decapsulate_init(c.get(), nullptr)); std::string s(32, '\0'); size_t n = 32; ok(EVP_PKEY_decapsulate(c.get(), out(s), &n, in(x), x.size())); s.resize(n); return bytes(s); }); });
+    // Files of PKCS #12 and #7: what OpenSSL makes of them, which reads BER too
+    def(m, "pkcs12_good", FN { std::string d = data(a[0]); return V::Bool(!maybe([&] { P12 p = pkcs12(d); return V::Bool(true); }).none()); });
+    def(m, "pkcs12_open", FN {                      // the key, the certificate with its name, the others with theirs. None: refused
+        std::string d = data(a[0]), password = text(a[1]); return maybe([&] { P12 p = pkcs12(d); EVP_PKEY* k = nullptr; X509* c = nullptr; STACK_OF(X509)* s = nullptr; int e; { Unlocked u; opened(p.get(), password); e = PKCS12_parse(p.get(), password.c_str(), &k, &c, &s); } Key key(k); Cert cert(c); Certs others(s); ok(e);
+            auto one = [](X509* x) { int n = 0; auto t = X509_alias_get0(x, &n); return tuple({bytes(der(i2d_X509, x)), t ? bytes(std::string((const char*)t, n)) : V::Nil()}); }; V secret = V::Nil(); if (key) { Pkcs8 i(some(EVP_PKEY2PKCS8(key.get()))); secret = bytes(der(i2d_PKCS8_PRIV_KEY_INFO, i.get())); }
+            std::vector<V> r; for (int i = 0; others && i < sk_X509_num(others.get()); ++i) r.push_back(one(sk_X509_value(others.get(), i))); return tuple({secret, cert ? one(cert.get()) : V::Nil(), list(r)}); }); });
+    def(m, "pkcs7_certificates", FN {               // the kind, the certificates or None. None: refused
+        std::string d = data(a[0]); return maybe([&] { In i = in(d); P7 p(some(d2i_PKCS7(nullptr, &i, size_of(d)))); auto s = PKCS7_type_is_signed(p.get()) && p->d.sign ? p->d.sign->cert : nullptr; std::vector<V> r;
+            for (int j = 0; s && j < sk_X509_num(s); ++j) r.push_back(bytes(der(i2d_X509, sk_X509_value(s, j)))); return tuple({V::Int(OBJ_obj2nid(p->type)), s ? list(r) : V::Nil()}); }); });
+    def(m, "pkcs7_verify", FN {                     // DER, PEM or SMIME, the signed data, the message or None, trusted certificates, whether it is text
+        std::string kind = text(a[0]), d = data(a[1]), t = a[2].none() ? "" : data(a[2]); std::vector<std::string> certs; for (auto& x : to_vec(a[3])) certs.push_back(data(x)); int flags = truth(a[4]) ? PKCS7_TEXT : 0;
+        return guard([&] { Bio b(some(BIO_new_mem_buf(d.data(), size_of(d)))); P7 p(some(kind == "DER" ? d2i_PKCS7_bio(b.get(), nullptr) : kind == "PEM" ? PEM_read_bio_PKCS7(b.get(), nullptr, nullptr, nullptr) : SMIME_read_PKCS7(b.get(), nullptr)));
+            Trust s(some(X509_STORE_new())); for (auto& x : certs) { In i = in(x); Cert c(some(d2i_X509(nullptr, &i, size_of(x)))); ok(X509_STORE_add_cert(s.get(), c.get())); } Certs none(some(sk_X509_new_null())); Bio given; if (!a[2].none()) given.reset(some(BIO_new_mem_buf(t.data(), size_of(t))));
+            ok(PKCS7_verify(p.get(), none.get(), s.get(), given.get(), nullptr, flags)); return V::Nil(); }); });
     return m;
 }
 }

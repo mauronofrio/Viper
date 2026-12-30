@@ -381,6 +381,17 @@ class _Names:
         if getattr(n, "type_params", None):
             raise NotImplementedError("Viper: type parameters in exec() are not supported")
 
+    def n_TypeAlias(self, n, s):
+        """`type X[T] = v` is X = _alias("X", lambda T: v, ...)."""
+        def at(x):
+            x.lineno, x.col_offset, x.end_lineno, x.end_col_offset = n.lineno, n.col_offset, n.end_lineno, n.end_col_offset
+            return x
+        names = [_ast.arg(p.name) for p in n.type_params]
+        of = lambda v: at(_ast.Constant(None)) if v is None else at(_ast.Lambda(_ast.arguments([], [at(_ast.arg(x.arg)) for x in names], None, [], [], None, []), v))
+        kinds = [at(_ast.Tuple([at(_ast.Constant(x)) for x in (type(p).__name__, p.name)] + [of(getattr(p, "bound", None)), at(_ast.Constant(isinstance(getattr(p, "bound", None), _ast.Tuple))), of(getattr(p, "default_value", None))], _ast.Load())) for p in n.type_params]
+        n._as = at(_ast.Assign([n.name], at(_ast.Call(at(_ast.Constant(_alias)), [at(_ast.Constant(n.name.id)), of(n.value), *kinds], []))))
+        self.visit(n._as, s)
+
     def params(self, a, c):
         for x in a.posonlyargs + a.args + a.kwonlyargs + ([a.vararg] if a.vararg else []) + ([a.kwarg] if a.kwarg else []):
             name = _mangle(x.arg, c)
@@ -627,6 +638,15 @@ def _load_global(fr, name):
     g = fr.g
     v = g.get(name, _UNSET)
     return v if v is not _UNSET else _builtin(g, name)
+
+
+def _alias(name, value, *params):
+    """What a `type` statement makes; each function takes all the parameters."""
+    import _typing as t
+    made = []
+    late = lambda f: None if f is None else lambda: f(*made)
+    made += [t._param(kind, p, late(bound), several, late(default)) for kind, p, bound, several, default in params]
+    return t.TypeAliasType(name, t._Lazy(late(value)), type_params=tuple(made))
 
 
 class _Temp(_ast.expr):
@@ -1419,6 +1439,8 @@ class _Unit:
         return f
 
     # ---- statements ----
+    def s_TypeAlias(self, n, s): return self.stmt(n._as, s)
+
     def stmt(self, n, s):
         f = getattr(self, "s_" + type(n).__name__, None)
         if f is None:

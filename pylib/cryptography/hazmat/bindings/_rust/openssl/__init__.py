@@ -35,4 +35,4 @@ def is_fips_enabled(): return False
 def enable_fips(providers): raise NotImplementedError("Viper has no FIPS provider of OpenSSL")
 
 
-from cryptography.hazmat.bindings._rust.openssl import aead, ciphers, cmac, dh, dsa, ec, ed25519, ed448, hashes, hmac, kdf, keys, keywrap, mldsa, mlkem, poly1305, rsa, x25519, x448
+from cryptography.hazmat.bindings._rust.openssl import aead, ciphers, cmac, dh, dsa, ec, ed25519, ed448, hashes, hmac, hpke, kdf, keys, keywrap, mldsa, mlkem, poly1305, rsa, x25519, x448

@@ -83,8 +83,9 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
   - mathematics and tools: `sympy`, `mpmath`, `networkx`, `simpy`, `more-itertools`, `sortedcontainers`, `toolz`, `boltons`, `transitions`, `blinker`, `anytree`, `pluggy`, `tenacity`,
     `cachetools`, `schedule`, `python-dateutil`, `isodate`, `arrow`, `pytz`, `croniter`, `python-crontab`, `APScheduler`, `celery`,
     `icalendar`, `watchdog`, `pyotp`, `packaging`, `python-dotenv`, `rsa`, `m3u8`, `toml`, `pytest` (`raises`, `approx` and the like, not its runner).
-- **`cryptography`** 51 or later: Viper has its own version of the half written in Rust, over the same OpenSSL. Hashes, ciphers, Fernet, key derivation and all kinds of keys (RSA, elliptic curves, Ed25519, X25519, DSA, DH, ML-DSA, ML-KEM),
-  read and written in PEM, DER and SSH formats, give the same results as the original on its own test vectors. Certificates (`x509`, `ocsp`, `pkcs7`, `pkcs12`) are not there yet: importing them is an `ImportError`. What OpenSSL on Linux is too old for is reported as unsupported.
+- **`cryptography`** 51 or later: Viper has its own version of the half written in Rust, over the same OpenSSL. All of the package is there: hashes, ciphers, Fernet, key derivation, every kind of key and format,
+  certificates and their verification, OCSP, PKCS #7 and #12, HPKE. Its official tests give the same results as with CPython, except the few that call the C functions of OpenSSL directly or read source code.
+  What the OpenSSL of a Linux system is too old for is reported as unsupported.
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
   the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 80 MB (Flask: 52).
   See their [speed](#flask-and-django).

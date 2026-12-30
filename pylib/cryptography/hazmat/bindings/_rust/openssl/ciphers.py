@@ -1,5 +1,5 @@
 import _crypt
-from cryptography.hazmat.bindings._rust._args import buf, exact, finalized, openssl_failed, room, unsupported
+from cryptography.hazmat.bindings._rust._args import apart, buf, exact, finalized, openssl_failed, room, unsupported
 
 _names = None
 
@@ -12,7 +12,7 @@ def _all():
 
     def add(algorithm, name, sizes, kinds, cipher="{}"):
         for k in kinds.split():
-            mode = type(None) if k == "-" else getattr(modes, k, None) or getattr(old_modes, k)
+            mode = type(None) if k == "-" else getattr(old_modes if k in ("OFB", "CFB", "CFB8") else modes, k)
             for s in sizes:
                 r[algorithm, mode, s] = cipher.format(name.format(s), k)
 
@@ -90,10 +90,11 @@ class _Context:
             openssl_failed([])
         return r
 
-    def update_into(self, data, m):
+    def update_into(self, data, m, source=b""):
         n = len(data) + self.block - 1
         if len(m) < n:
             raise ValueError(f"buffer must be at least {n} bytes for this payload")
+        apart(source, m)
         r = self.update(data)
         m[:len(r)] = r
         return len(r)
@@ -123,9 +124,9 @@ class _Public:
         return self._ctx().update(data)
 
     def update_into(self, data, buf_):
-        data, m = buf(data), room(buf_)
-        self._count(len(data))
-        return self._ctx().update_into(data, m)
+        given, m = buf(data), room(buf_)
+        self._count(len(given))
+        return self._ctx().update_into(given, m, data)
 
     def finalize(self):
         r = self._ctx().finalize()

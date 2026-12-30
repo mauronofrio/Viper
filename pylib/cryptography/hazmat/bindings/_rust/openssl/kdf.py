@@ -1,7 +1,7 @@
 import base64
 
 import _crypt
-from cryptography.hazmat.bindings._rust._args import buf, exact, fill, finalized, number, room, unsupported
+from cryptography.hazmat.bindings._rust._args import apart, buf, exact, fill, finalized, number, room, unsupported
 from cryptography.hazmat.bindings._rust.openssl.hashes import Hash, _name
 from cryptography.hazmat.bindings._rust.openssl.hmac import HMAC
 
@@ -19,6 +19,7 @@ class _Kdf:
 
     def derive_into(self, key_material, buffer):
         k, m = buf(key_material, "key_material"), room(buffer)
+        apart(key_material, m)
         return fill(m, self._once(k, m), self._length)
 
     def _once(self, key, m):
@@ -192,6 +193,8 @@ def _expand(algorithm, key, info, length):
 
 def _at_most(algorithm, length):
     n = 255 * algorithm.digest_size
+    if n >> 64:
+        raise ValueError("Digest size too large, would cause overflow in max length calculation")
     if length > n:
         raise ValueError(f"Cannot derive keys larger than {n} octets.")
 

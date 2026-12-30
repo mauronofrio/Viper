@@ -43,9 +43,16 @@ def fill(m, r, size):
     return size
 
 
-def fits(m, size):
+def fits(m, size, data=b""):
     if len(m) != size:
         raise ValueError(f"buffer must be {size} bytes")
+    apart(data, m)
+
+
+def apart(data, m):
+    """The results must not go over what they are made from."""
+    if type(data) is not bytes and _crypt.overlap(memoryview(data), m):
+        raise ValueError("data and buf must not overlap")
 
 
 def exact(x, name, kind=bytes, none=False):
