@@ -660,7 +660,8 @@ bool try_getattr(const V& o, int id, V& out) {
             const V* p = c->lookup(id);
             static int dset = intern("__set__");
             static int dget = intern("__get__"); if (p && (p->is(K_PROP) || (p->is(K_INST) && class_lookup(*p, dset) && (class_lookup(*p, dget) || !i->attrs.get(id))))) { V f = *p; out = described(f, o, id); return true; }
-            if (V* x = i->attrs.get(id)) { out = *x; return true; }
+            if (__builtin_expect(p && p->is(K_MEMBER) && i->attrs.has_dict(), 0)) { for (auto& e : i->attrs) if (e.id() == id) { out = e.v; return true; } }      // an empty slot, whatever __dict__ says
+            else if (V* x = i->attrs.get(id)) { out = *x; return true; }
             if (p && !p->is(K_MEMBER)) { V f = *p; out = f.is(K_INST) ? described(f, o, id) : bind_attr(f, o); return true; }
             if (id == cl) { out = i->cls; return true; }
             if (id == dc && !c->slotted) { out = i->attrs.live(c->slots.empty() ? nullptr : &c->slots); return true; }
@@ -676,7 +677,7 @@ bool try_getattr(const V& o, int id, V& out) {
             bool hidden = false; for (int k = 0; k < 7; ++k) if (id == hide[k] && (k < 5 || !c->is_exc)) hidden = true;
             if (NF f = hidden ? nullptr : object_method(id)) { static int nw = intern("__new__"); V n(new NativeObj(name_str(id).c_str(), f)); out = id == nw ? n : V(new BoundObj(o, n)); return true; }
             if (const V* g = asks(c, o, id)) { out = call_unbound(*g, o, name_val(id)); return true; }
-            if (!c->is_exc && !c->builtin && c->native == K_NONOBJ && !c->native_scalar && !i->payload.set() && !c->lookup(ga)) none = {id, class_ver};
+            if (!c->is_exc && !c->builtin && c->native == K_NONOBJ && !c->native_scalar && !i->payload.set() && !p && !c->lookup(ga)) none = {id, class_ver};
             return false;
         }
         case K_CLASS: { auto& m = o.as<ClassObj>()->meta; const V* g = m.set() ? m.as<ClassObj>()->lookup(ga) : nullptr; if (!g) return class_attr(o.as<ClassObj>(), o, id, out); try { if (class_attr(o.as<ClassObj>(), o, id, out)) return true; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; } { V f = *g; out = call_unbound(f, o, name_val(id)); return true; } return false; }
@@ -745,7 +746,7 @@ static void attr_context(const V& e, const V& o, int id) {
     static int nm = intern("name"), ob = intern("obj"); exc_put(e, nm, name_val(id)); exc_put(e, ob, o);
 }
 V getattr(const V& o, int id) try {
-    if (o.is(K_INST)) { auto i = o.as<InstObj>(); if (i->c()->own_get && !plain_get) return own_getattr(o, id); const V* p = i->c()->lookup(id); if (p && p->is(K_PROP)) { plain_get = false; V f = *p; return described(f, o, id); } if (!p || !p->is(K_INST)) if (V* x = i->attrs.get(id)) { plain_get = false; return *x; } }
+    if (o.is(K_INST)) { auto i = o.as<InstObj>(); if (i->c()->own_get && !plain_get) return own_getattr(o, id); const V* p = i->c()->lookup(id); if (p && p->is(K_PROP)) { plain_get = false; V f = *p; return described(f, o, id); } if (!p || !(p->is(K_INST) || (p->is(K_MEMBER) && i->attrs.has_dict()))) if (V* x = i->attrs.get(id)) { plain_get = false; return *x; } }
     V r; if (try_getattr(o, id, r)) return r;
     if (o.is(K_CLASS)) raise_attr(o, id, "type object '" + o.as<ClassObj>()->name + "' has no attribute '" + name_str(id) + "'");
     if (o.is(K_MODULE) && o.as<ModuleObj>()->absent && name_str(id).rfind("__", 0) != 0) return absent((o.as<ModuleObj>()->name + "." + name_str(id)).c_str());   // stops when called
@@ -767,13 +768,14 @@ static bool meta_store(const V& o, int id, const V& v) {
     if (d.is(K_PROP)) { V f = v.set() ? d.as<PropObj>()->set : d.as<PropObj>()->del; if (!f.set() || f.none()) prop_error(d.as<PropObj>(), o, v.set() ? "setter" : "deleter"); if (v.set()) callv(f, o, v); else callv(f, o); return true; }
     static int si = intern("__set__"), de = intern("__delete__"); const V* f = d.is(K_INST) ? class_lookup(d, v.set() ? si : de) : nullptr; if (!f) return false; if (v.set()) call_unbound(*f, d, o, v); else call_unbound(*f, d, o); return true;
 }
+static bool sets(const V& p);
 static void raw_setattr(const V& o, int id, const V& v) {
     if (o.is(K_CLASS) && o.as<ClassObj>()->meta.set() && meta_store(o, id, v)) return;
     static int cl = intern("__class__"), ar = intern("args");
     if (o.is(K_INST)) {
         auto i = o.as<InstObj>(); const V* p = i->c()->lookup(id);
         if (p && p->is(K_PROP)) { V f = p->as<PropObj>()->set; if (!f.set() || f.none()) prop_error(p->as<PropObj>(), o, "setter"); callv(f, o, v); return; }
-        if (p && p->is(K_INST)) { static int sid = intern("__set__"); V d = *p; if (const V* g = class_lookup(d, sid)) { call_unbound(*g, d, o, v); return; } }
+        if (p && p->is(K_INST)) { static int sid = intern("__set__"); V d = *p; if (const V* g = class_lookup(d, sid)) { call_unbound(*g, d, o, v); return; } if (sets(d)) raise(E_AttributeError, "__set__"); }
         if (id == cl) { if (!v.is(K_CLASS)) raise(E_TypeError, "__class__ must be set to a class, not '" + tname(v) + "' object"); { auto from = i->c(), to = v.as<ClassObj>(); if (from != to && ((to->builtin && to->native != K_MODULE) || from == C_object)) raise(E_TypeError, "__class__ assignment only supported for mutable types or ModuleType subclasses"); if (!alike(from, to) || from->slotted != to->slotted) raise(E_TypeError, "__class__ assignment: '" + to->name + "' object layout differs from '" + from->name + "'"); } i->cls = v; return; } static int dc = intern("__dict__"); if (id == dc && !i->c()->slotted) { if (!uw(v).is(K_DICT)) raise(E_TypeError, "__dict__ must be set to a dictionary, not a '" + tname(v) + "'"); i->attrs.set_dict(uw(v), &i->c()->slots); return; } if (!p && i->c()->is_exc && exc_set(o, id, v)) return;
         if (__builtin_expect(i->c()->slotted, 0) && !(p && p->is(K_MEMBER))) no_slot(o, id);
         if (p && p->is(K_MEMBER)) i->attrs.put_slot(id, v); else i->attrs.put(id, v);
@@ -807,19 +809,30 @@ static void raw_setattr(const V& o, int id, const V& v) {
 }
 void setattr(const V& o, int id, const V& v) { if (o.is(K_INST)) { if (const V* f = o.as<InstObj>()->c()->core().seta) { call_unbound(*f, o, name_val(id), v); return; } } else if (o.is(K_CLASS) && o.as<ClassObj>()->meta.set()) { static int sa = intern("__setattr__"); if (const V* f = class_lookup(o, sa)) { call_unbound(*f, o, name_val(id), v); return; } } raw_setattr(o, id, v); }
 // The class has no say on plain attribute `id`: neither property nor descriptor.
-static bool plain_attr(InstObj* i, int id) { const V* p = i->c()->lookup(id); return !p || !(p->is(K_PROP) || p->is(K_INST)); }
-static V* site_fill(InstObj* i, int id, Site& s) { V* p = i->attrs.get(id); if (p && !i->attrs.has_dict()) { s.cls = i->cls.o; s.ver = class_ver; s.slot = (size_t)(reinterpret_cast<Attr*>(p) - i->attrs.begin()); } return p; }
+static bool sets(const V& p) { static const int se = intern("__set__"), de = intern("__delete__"); return p.is(K_PROP) || (p.is(K_INST) && (class_lookup(p, se) || class_lookup(p, de))); }
+static bool plain_attr(InstObj* i, int id) { const V* p = i->c()->lookup(id); return !p || !sets(*p); }
+static const size_t IN_DICT = size_t(1) << 40;      // in a Site: the place is one of the entries of the object's __dict__
+static V* site_dict(const V& o, int id, const Site& s) {
+    if (!(s.slot & IN_DICT) || !o.is(K_INST)) return nullptr; auto i = o.as<InstObj>(); if (i->cls.o != s.cls || s.ver != class_ver || !i->attrs.has_dict() || !i->attrs.d().is(K_DICT)) return nullptr;
+    auto& es = i->attrs.d().as<DictObj>()->es; size_t k = s.slot & ~IN_DICT; return k < es.size() && es[k].k.t == OBJ && es[k].k.o == name_val(id).o ? &es[k].v : nullptr;
+}
+static V* site_fill(InstObj* i, int id, Site& s) {
+    V* p = i->attrs.get(id); if (p && i->attrs.has_dict()) { if (!i->attrs.d().is(K_DICT)) return p; auto& es = i->attrs.d().as<DictObj>()->es; auto e = reinterpret_cast<DictObj::E*>(reinterpret_cast<char*>(p) - offsetof(DictObj::E, v)); if (!es.empty() && e >= &es[0] && e <= &es.back()) { s.cls = i->cls.o; s.ver = class_ver; s.slot = (size_t)(e - &es[0]) | IN_DICT; } return p; }
+    if (p) { s.cls = i->cls.o; s.ver = class_ver; s.slot = (size_t)(reinterpret_cast<Attr*>(p) - i->attrs.begin()); } return p;
+}
 V getattr_miss(const V& o, int id, Site& s) {
+    if (V* x = site_dict(o, id, s)) return *x;
     if (o.is(K_INST) && !o.as<InstObj>()->c()->own_get) {
         auto i = o.as<InstObj>(); const V* p = i->c()->lookup(id); if (p && p->is(K_PROP)) { V f = *p; return described(f, o, id); }
-        if (!p || !p->is(K_INST)) {
+        if (!p || !(sets(*p) || (p->is(K_MEMBER) && i->attrs.has_dict()))) {
             if (V* x = site_fill(i, id, s)) return *x;
-            if (p && !p->is(K_MEMBER)) { V f = *p; return bind_attr(f, o); }      // an empty slot goes on to __getattr__
+            if (p && !p->is(K_MEMBER) && !p->is(K_INST)) { V f = *p; return bind_attr(f, o); }      // an empty slot goes on to __getattr__
         }
     }
     return getattr(o, id);
 }
 void setattr_miss(const V& o, int id, const V& v, Site& s) {
+    if (V* x = site_dict(o, id, s)) { V old = v; std::swap(*x, old); return; }
     if (o.is(K_INST) && o.as<InstObj>()->cls.o == s.cls && s.ver == class_ver) {      // attribute being created, as in __init__
         auto& a = o.as<InstObj>()->attrs;
         if (a.size() == s.slot && !a.has_dict() && !a.get(id)) { if (!s.slot) a.reserve(o.as<InstObj>()->c()->nattr); a.add(id, v); return; }

@@ -1017,10 +1017,13 @@ static V chain_class() {
 static V lru_call(const Args& a) {                                    // _lru_cache_wrapper.__call__ of pylib/_functools.py
     static const int F = intern("_f"), MAX = intern("_max"), TYPED = intern("_typed"), CACHE = intern("_cache"), HITS = intern("_hits"), MISSES = intern("_misses"), SLOW = intern("_call"); auto& at = a[0].as<InstObj>()->attrs;
     V *max = at.get(MAX), *typed = at.get(TYPED), *cache = at.get(CACHE); const bool kw = a.kw && !a.kw->v.empty();
-    if (kw || !typed || truth(*typed) || !max || !(max->none() || (max->t == INT && max->i > 0)) || !cache || !cache->is(K_DICT)) { V f = getattr(a[0], SLOW); return call(f, Args{a.a + 1, a.n - 1, a.kw}); }
-    V self = a[0], keep = *cache, key = a.n == 2 && (a[1].t == INT || a[1].is(K_STR)) ? a[1] : tuple(std::vector<V>(a.a + 1, a.a + a.n)), limit = *max; auto d = keep.as<DictObj>(); auto add = [&](int id) { V n = V::Int(1); if (V* x = at.get(id)) n = vp::add(*x, n); at.put(id, n); };
+    if (!typed || truth(*typed) || !max || !(max->none() || (max->t == INT && max->i > 0)) || !cache || !cache->is(K_DICT)) { V f = getattr(a[0], SLOW); return call(f, Args{a.a + 1, a.n - 1, a.kw}); }
+    V self = a[0], keep = *cache, key, limit = *max;
+    if (kw) { static V* mark = new V(callv(V(C_object))); std::vector<V> k; k.reserve((size_t)a.n + 1 + 2 * a.kw->v.size()); k.assign(a.a + 1, a.a + a.n); k.push_back(*mark); for (auto& p : a.kw->v) { k.push_back(name_val(p.first)); k.push_back(p.second); } key = tuple(std::move(k)); }      // the mark is equal to no argument
+    else key = a.n == 2 && (a[1].t == INT || a[1].is(K_STR)) ? a[1] : tuple(std::vector<V>(a.a + 1, a.a + a.n));
+    auto d = keep.as<DictObj>(); auto add = [&](int id) { V n = V::Int(1); if (V* x = at.get(id)) n = vp::add(*x, n); at.put(id, n); };
     const int64_t h = hash(key); if (int64_t j = d->find(key, h); j >= 0) { V r = d->es[j].v; add(HITS); if (!limit.none() && d->live > 1 && j + 1 < (int64_t)d->es.size()) d->to_back(j); return r; }       // the most recent one goes last
-    add(MISSES); V f = *at.get(F), r = call(f, Args{a.a + 1, a.n - 1, nullptr});
+    add(MISSES); V f = *at.get(F), r = call(f, Args{a.a + 1, a.n - 1, a.kw});
     if (!limit.none() && d->live >= limit.i && d->find(key, h) < 0) { V k = d->es[d->head].k; d->erase(k); }
     d->put(key, r, h); return r;
 }
