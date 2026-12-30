@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import zipfile
 from pathlib import Path
 
@@ -228,6 +229,17 @@ class Gaps(Base):
         (site / "vipertest_lib.py").write_text("import sys\nNEW = sys.version_info >= (3, 99)\nif NEW:\n    import vipertest_future\ndef f(): return 'ok'\n", encoding="utf-8")
         r = self.viper("import vipertest_lib\nprint(vipertest_lib.f())\n", "-I", site)
         self.assertEqual((r.stdout, r.returncode), ("ok\n", 0), r.stderr)
+
+    def test_a_module_that_is_all_in_c_asks_for_its_sources(self):
+        """Without them it is not a missing package: pip has nothing to add."""
+        site, sources = self.dir / "site", self.dir / "sources"
+        (site / "ujson-99.0.0.dist-info").mkdir(parents=True)
+        (site / ("ujson.x" + (".pyd" if sys.platform == "win32" else ".so"))).write_bytes(b"")
+        with unittest.mock.patch.dict(os.environ, VIPER_SOURCES=str(sources)):
+            r = self.viper("import ujson\n", "-I", site)
+            self.assertIn("'ujson' is written in C, and its sources are not here (ujson 99.0.0)\nUse --fetch", r.stderr)
+            r = self.viper("import ujson\n", "-I", site, "--fetch", before="import cmodules; cmodules.download = lambda *a: sys.exit(f'sources of {a}')")
+            self.assertIn("sources of ('ujson', '99.0.0')", r.stderr)
 
     def test_data_files_of_the_standard_library_are_left_out(self):
         sys.path.insert(0, str(ROOT))

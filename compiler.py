@@ -13,6 +13,7 @@ import csv
 import http
 import importlib.util
 import json
+import keyword
 import re
 import sys
 import sysconfig
@@ -1346,9 +1347,9 @@ READS_ANNOTATIONS = re.compile(r"\b(__annotations__|get_type_hints|get_annotatio
 
 class MissingPackage(CompileError):
     """The program imports packages that are not installed: {module: message}."""
-    def __init__(self, modules):
+    def __init__(self, modules, sourceless=()):
         super().__init__("\n".join(modules.values()))
-        self.modules = modules
+        self.modules, self.sourceless = modules, sourceless         # sourceless: installed, but written in C and without their sources
 
 
 class Compiler:
@@ -1411,14 +1412,14 @@ class Compiler:
     def cmodule(self, name):
         """A module that a package has in C and that Viper can compile from the sources of that package, or None."""
         top = name.split(".")[0]
-        if top not in cmodules.PACKAGES or name == top:
+        if top not in cmodules.PACKAGES or name == top and self.find(top):
             return None
         if top not in self.in_c:
             self.in_c[top] = {}
             dist, oldest, describe = cmodules.PACKAGES[top]
-            info = next((d for b in self.external if (b / top / "__init__.py").is_file() for d in b.glob("*.dist-info") if d.name.lower().startswith(dist + "-")), None)
+            info = next((d for b in self.external if (b / top / "__init__.py").is_file() or next(b.glob(top + ".*.pyd" if sys.platform == "win32" else top + ".*.so"), None) for d in b.glob("*.dist-info") if d.name.lower().startswith(dist + "-")), None)
             version = info and info.name[len(dist) + 1:-10]
-            if version and self.find(top) and int(version.split(".")[0]) >= oldest:
+            if version and int(version.split(".")[0]) >= oldest:
                 folder = cmodules.folder_of(dist, version)
                 if folder.is_dir():
                     self.in_c[top] = describe(folder, version)
@@ -2078,7 +2079,7 @@ class Compiler:
                     self.lacking.add(name)
                 elif self.external_module(mod):     # fails only if it is used
                     n.viper_absent = getattr(n, "viper_absent", set()) | {name}
-                    self.lacking.add(name.split(".")[0])
+                    self.lacking.add(name if self.find(top) else top)
                     continue
                 else:
                     if "\n" in str(e) or ": " in str(e):
@@ -2131,6 +2132,8 @@ class Compiler:
                 for word in c.words() if sub not in self.c_words else ():        # what it may call by name
                     self.mention(word)
                 self.c_words.add(sub)
+                for x in c.imports:
+                    self.require(x)
                 for x in c.needs:
                     if x not in self.preload:
                         self.preload.append(x)
@@ -2210,6 +2213,9 @@ class Compiler:
         if name in NATIVE_MODULES:
             import importlib
             return [x for x in dir(importlib.import_module(name)) if not x.startswith("_")]
+        if name not in self.modules and (c := self.cmodule(name)):      # whatever may be a name of it: the program looks when it runs
+            n.viper_sure = False
+            return sorted(x for x in c.words() if not x.startswith("_") and not keyword.iskeyword(x))
         if not hasattr(n, "viper_names"):           # the answer must not change between the analysis and the code
             m = self.modules[name]
             n.viper_names, n.viper_sure = self.public_names(m)
@@ -3840,7 +3846,11 @@ class Compiler:
         self.load_reachable()
         self.jinja_templates()
         if self.absent:
-            raise MissingPackage(self.absent)
+            here = {cmodules.PACKAGES[t][0]: t for t in cmodules.PACKAGES}
+            for d, v in self.sourceless:
+                if (top := here[d]) in self.absent:
+                    self.absent[top] = f"'{top}' is written in C, and its sources are not here ({d} {v})"
+            raise MissingPackage(self.absent, self.sourceless)
         if self.lacking:
             self.warnings.append("these modules cannot be translated, and using them raises ImportError: " + ", ".join(sorted(self.lacking)))
         # Docstrings are part of the program only if something may show them. The standard library copies them around, but works without (python -OO).

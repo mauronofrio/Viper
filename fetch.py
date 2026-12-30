@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import build
+import cmodules
 
 # Packages whose name on PyPI is not the name of the module.
 PACKAGES = {
@@ -101,7 +102,7 @@ def intact(folder):
 def fetch(modules, folder):
     """Folder with the packages of `modules`: downloaded now, or before if they are intact and recent."""
     wanted = Requirements(folder)
-    names = [PACKAGES.get(m, m) for m in sorted(modules)]
+    names = [PACKAGES.get(m) or cmodules.PACKAGES.get(m, (m,))[0] for m in sorted(modules)]
     for n in names:
         if normal(n) in wanted.links and normal(n) not in wanted.names:
             raise FetchError(f"--fetch downloads from the index of pip only, not from an address: {wanted.links[normal(n)]}")

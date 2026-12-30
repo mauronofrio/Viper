@@ -26,6 +26,7 @@ class SourceError(Exception):
 class CModule:
     """One module: its .c files, its options for the compiler, the headers of the libraries it uses and what to link."""
     def __init__(self, name, folder, sources, flags=(), headers=(), libs=(), needs=()):
+        self.imports = sorted({n for f in sources for x in re.findall(rb'PyImport_ImportModule(?:NoBlock)?\(\s*"([\w.]+)"', f.read_bytes()) if (n := x.decode()).split(".")[0] in sys.stdlib_module_names})      # what it imports when it gets there
         self.name, self.folder, self.sources, self.flags, self.headers, self.libs, self.needs = name, folder, sources, list(flags), tuple(headers), list(libs), needs
 
     @property
@@ -34,7 +35,13 @@ class CModule:
 
     def words(self):
         """The strings of its sources that may be names of something in Python."""
-        return {x.decode() for f in self.sources for x in re.findall(rb'"([A-Za-z_]\w*)"', f.read_bytes())}
+        found, files, i = set(), list(self.sources), 0
+        while i < len(files):
+            text = files[i].read_bytes()
+            found |= {x.decode() for x in re.findall(rb'"([A-Za-z_]\w*)"', text) + re.findall(rb"PyModule_Add\w+Macro\(\s*\w+\s*,\s*(\w+)", text)}
+            files += [p for x in re.findall(rb'^#\s*include\s+"([^"]+\.c)"', text, re.M) if (p := files[i].parent / x.decode()).is_file() and p not in files]
+            i += 1
+        return found
 
 
 def first(*names):
@@ -110,8 +117,70 @@ def regex(folder, version):
     return {"regex._regex": CModule("regex._regex", folder, [src / "_regex.c", src / "_regex_unicode.c"])}
 
 
+def sources(folder, *patterns):
+    """The files of a package that its setup.py names; an error if they are not there: this version is laid out in another way."""
+    found = []
+    for p in patterns:
+        files = sorted(folder.glob(p))
+        if not files:
+            raise SourceError(f"the sources of {folder.name} are not laid out as Viper expects: no {p}")
+        found += files
+    return found
+
+
+def psutil(folder, version):
+    name = "psutil._psutil_windows" if WINDOWS else "psutil._psutil_linux"
+    flags = ["-fcommon", "-DPSUTIL_SIZEOF_PID_T=4", "-DPSUTIL_VERSION=" + version.replace(".", "")]
+    if WINDOWS:
+        system = ["-DPSUTIL_WINDOWS=1", "-D_WIN32_WINNT=0x0A00", "-D_AVAIL_WINVER_=0x0A00", "-D_CRT_SECURE_NO_WARNINGS", "-DPSAPI_VERSION=1", "-include", "psutil_mingw.h"]
+        libs = ["-ladvapi32", "-lkernel32", "-lnetapi32", "-lpdh", "-lpowrprof", "-lpsapi", "-lshell32", "-lws2_32", "-liphlpapi", "-lwtsapi32", "-lntdll"]
+        files = sources(folder, "psutil/arch/all/*.c", "psutil/_psutil_windows.c", "psutil/arch/windows/*.c")
+    else:
+        system, libs = ["-DPSUTIL_POSIX=1", "-DPSUTIL_LINUX=1"], []
+        files = sources(folder, "psutil/arch/all/*.c", "psutil/arch/posix/*.c", "psutil/_psutil_linux.c", "psutil/arch/linux/*.c")
+    return {name: CModule(name, folder, files, flags + system, (), libs)}
+
+
+def lz4(folder, version):
+    more = {"_version": (), "block._block": ("lz4hc",), "frame._frame": ("lz4hc", "lz4frame", "xxhash"), "stream._stream": ("lz4hc",)}
+    return {(name := f"lz4.{n}"): CModule(name, folder, sources(folder, f"lz4/{n.replace('.', '/')}.c", *(f"lz4libs/{x}.c" for x in ("lz4", *lib))), ["-I" + str(folder / "lz4libs")]) for n, lib in more.items() if n != "stream._stream" or (folder / "lz4" / "stream").is_dir()}
+
+
+def xxhash(folder, version):
+    return {"xxhash._xxhash": CModule("xxhash._xxhash", folder, sources(folder, "src/_xxhash.c", "deps/xxhash/xxhash.c"), ["-I" + str(folder / "deps" / "xxhash")])}
+
+
+def mmh3(folder, version):
+    return {"mmh3": CModule("mmh3", folder, sources(folder, "src/mmh3/mmh3module.c", "src/mmh3/murmurhash3.c"))}
+
+
+def ujson(folder, version):
+    conversion = "src/ujson/deps/double-conversion/double-conversion"
+    return {"ujson": CModule("ujson", folder, sources(folder, conversion + "/*.cc", "src/ujson/dconv_wrapper.cc", "src/ujson/ujson.c", "src/ujson/encode.c", "src/ujson/decode.c"),
+                             ["-I" + str(folder / "src" / "ujson"), "-I" + str(folder / conversion), "-D_GNU_SOURCE", f'-DUJSON_VERSION="{version}"'])}
+
+
+def zstandard(folder, version):
+    flags = ["-I" + str(folder / "c-ext"), "-I" + str(folder / "zstd"), "-DZSTD_SINGLE_FILE", "-DZSTDLIB_VISIBLE=", "-DZDICTLIB_VISIBLE=", "-DZSTDERRORLIB_VISIBLE="]
+    return {"zstandard.backend_c": CModule("zstandard.backend_c", folder, sources(folder, "c-ext/backend_c.c"), flags)}
+
+
+def brotli(folder, version):
+    return {"_brotli": CModule("_brotli", folder, sources(folder, "python/_brotli.c", "c/common/*.c", "c/dec/*.c", "c/enc/*.c"), ["-I" + str(folder / "c" / "include")] + ([] if WINDOWS else ["-DOS_LINUX"]))}
+
+
+def hiredis(folder, version):
+    files = sources(folder, "src/*.c", *(f"vendor/hiredis/{n}.c" for n in ("alloc", "async", "hiredis", "net", "read", "sds", "sockcompat")))
+    return {"hiredis.hiredis": CModule("hiredis.hiredis", folder, files, ["-I" + str(folder / "vendor")], (), ["-lws2_32"] if WINDOWS else [])}
+
+
+def bitarray(folder, version):
+    return {n: CModule(n, folder, sources(folder, n.replace(".", "/") + ".c")) for n in ("bitarray._bitarray", "bitarray._util")}
+
+
 # Package -> its name on PyPI, the oldest version that is known to work and what tells its modules
-PACKAGES = {"PIL": ("pillow", 12, pillow), "regex": ("regex", 2025, regex)}
+PACKAGES = {"PIL": ("pillow", 12, pillow), "regex": ("regex", 2025, regex), "psutil": ("psutil", 7, psutil), "lz4": ("lz4", 4, lz4), "xxhash": ("xxhash", 3, xxhash), "mmh3": ("mmh3", 5, mmh3),
+            "ujson": ("ujson", 5, ujson), "zstandard": ("zstandard", 0, zstandard), "_brotli": ("brotli", 1, brotli), "hiredis": ("hiredis", 3, hiredis), "bitarray": ("bitarray", 3, bitarray)}
 
 
 def folder_of(dist, version):
@@ -163,16 +232,16 @@ def module_objects(cxx, module, each):
     a prefix: modules that were libraries of their own have functions with the same names. (Joining the files and hiding the names
     would be shorter, but on Windows the linker then writes wrong places in the table that exceptions need.)"""
     flags = [x if isinstance(x, str) else "-I" + str(include_dir(x[1])) for x in module.flags]
-    flags = ["-x", "c", "-std=gnu17", "-O2", "-w", *(["-mcmodel=small"] if WINDOWS else ["-D_GNU_SOURCE"]), *flags]      # the other model shares sections between object files, and hiding names breaks them
+    flags = ["-O2", "-w", *(["-mcmodel=small"] if WINDOWS else ["-D_GNU_SOURCE"]), *flags]      # the other model shares sections between object files, and hiding names breaks them
     ours = sorted((build.RUNTIME / "capi").glob("*.h"))
     known = b"".join(f.read_bytes() for f in sorted(module.folder.rglob("*.h")) + ours)
     known += b"".join((include_dir(h) / Path(h).name).read_bytes() for h in module.headers)
     # no path of this machine may stay in the program, nor change what is in the cache
-    shown = " ".join(flags).replace(str(module.folder), ".").encode()
+    shown = f"{module.folder.name} {' '.join(flags)}".replace(str(module.folder), ".").encode()
 
     def make(source):
         return build.cached(cxx, f"c-{module.name}-{source.stem}", shown + known + source.read_bytes(), lambda out: [
-            cxx, *flags, f"-ffile-prefix-map={module.folder}{os.sep}=", f"-fmacro-prefix-map={build.plain(build.RUNTIME)}{os.sep}=", "-I", build.RUNTIME / "capi", "-c", source, "-o", out])
+            cxx, *(["-x", "c", "-std=gnu17"] if source.suffix == ".c" else ["-x", "c++", "-std=c++17", "-fno-threadsafe-statics"]), *flags, f"-ffile-prefix-map={module.folder}{os.sep}=", f"-fmacro-prefix-map={build.plain(build.RUNTIME)}{os.sep}=", "-I", build.RUNTIME / "capi", "-c", source, "-o", out])
     parts = list(each(make, module.sources))
 
     def tool(name):
@@ -181,7 +250,7 @@ def module_objects(cxx, module, each):
     listed = subprocess.run([tool("nm"), "-g", "--defined-only", "-P", *parts], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if listed.returncode:
         raise build.BuildError(f"cannot read the object files of {module.name}: {listed.stderr.strip()[-500:]}")
-    names = sorted({line.split()[0] for line in listed.stdout.splitlines() if len(line.split()) > 2} - {module.init})
+    names = sorted({line.split()[0] for line in listed.stdout.splitlines() if len(line.split()) > 2 and not line.startswith("_Z")} - {module.init})         # C++ code has names of its own, some shared with the standard library
     prefix = module.init[len("PyInit_"):] + "_viper_" + hashlib.sha256(module.name.encode()).hexdigest()[:8] + "_"
     renames = "".join(f"{n} {prefix}{n}\n" for n in names)
     with tempfile.TemporaryDirectory() as tmp:

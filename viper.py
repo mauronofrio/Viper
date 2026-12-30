@@ -53,7 +53,12 @@ def translate(src, args):
                 cmodules.download(dist, version)
         except compiler.MissingPackage as e:
             if not args.fetch:
-                raise compiler.CompileError(f"{e}\nInstall with pip, or use --fetch to download from PyPI") from e
+                todo = "Install with pip, or use --fetch to download from PyPI" if "is not installed" in str(e) else "Use --fetch to download them from PyPI"
+                raise compiler.CompileError(f"{e}\n{todo}") from e
+            if e.sourceless:
+                for dist, version in sorted(e.sourceless):
+                    cmodules.download(dist, version)
+                continue
             if missing & set(e.modules):
                 raise compiler.CompileError(f"{e}\nThe packages downloaded for it do not contain it") from e
             missing |= set(e.modules)

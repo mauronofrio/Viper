@@ -308,7 +308,7 @@ def build(units, exe_path):
 def link(units, exe_path):
     cxx = find_compiler()
     import cmodules
-    names = used_extensions(units[-1].code)
+    names = [n for n in used_extensions(units[-1].code) if n in EXTENSIONS]         # the others are modules in C of packages
     c_libs = [x for m in units[-1].in_c for x in m.libs]
     for flags in {tuple(flags_for(cxx, u)) for u in units}:
         header_dir(cxx, flags)

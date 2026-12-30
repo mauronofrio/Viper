@@ -251,7 +251,7 @@ static V py_stdout, py_stderr, py_stdin;
 static std::string byte_names[2]; static int byte_at = 0;
 static V name_given(const std::string& p) { return !p.empty() && (p == byte_names[0] || p == byte_names[1]) ? codec_encode(str(p), "utf-8", "surrogateescape") : str(p); }
 static std::string fs_path(const V& v0) {              // os.fspath() as text
-    V v = v0; if (!uw(v).is(K_STR) && !uw(v).is(K_BYTES)) { V r; if (!user_dunder(v, "__fspath__", r)) raise(E_TypeError, "expected str, bytes or os.PathLike object, not " + tname(v)); if (!uw(r).is(K_STR) && !uw(r).is(K_BYTES)) raise(E_TypeError, "expected " + tname(v) + ".__fspath__() to return str or bytes, not " + tname(r)); v = r; }
+    V v = v0; if (!uw(v).is(K_STR) && !uw(v).is(K_BYTES)) { V r; if (!user_dunder(v, "__fspath__", r)) raise(E_TypeError, "expected str, bytes or os.PathLike object, not " + class_of(v)->name); if (!uw(r).is(K_STR) && !uw(r).is(K_BYTES)) raise(E_TypeError, "expected " + tname(v) + ".__fspath__() to return str or bytes, not " + tname(r)); v = r; }
     std::string p = uw(v).is(K_STR) ? S(uw(v)) : S(codec_decode(uw(v), "utf-8", "surrogateescape")); if (p.find('\0') != std::string::npos) raise(E_ValueError, "embedded null character");
     if (uw(v).is(K_BYTES)) { if (p != byte_names[0] && p != byte_names[1]) byte_names[byte_at ^= 1] = p; } else for (auto& b : byte_names) if (b == p) b.clear();
     return p;
@@ -264,7 +264,7 @@ static V py_open(const Args& a) {
     auto given = [&](int i) { return q[i].set() && !q[i].none(); };
     if (q[1].set() && !uw(q[1]).is(K_STR)) raise(E_TypeError, "open() argument 'mode' must be str, not " + tname(q[1]));
     for (int i : {3, 4}) if (given(i) && !uw(q[i]).is(K_STR)) raise(E_TypeError, std::string("open() argument '") + N[i] + "' must be str or None, not " + tname(q[i]));
-    V name = q[0]; bool by_fd = is_int(name); if (name.t == BOOL) warn_("RuntimeWarning", "bool is used as a file descriptor"); if (!by_fd) { V r; if (!uw(name).is(K_STR) && !uw(name).is(K_BYTES)) { if (!user_dunder(name, "__fspath__", r)) raise(E_TypeError, "expected str, bytes or os.PathLike object, not " + tname(name)); fs_path(name); name = r; } }
+    V name = q[0]; bool by_fd = is_int(name); if (name.t == BOOL) warn_("RuntimeWarning", "bool is used as a file descriptor"); if (!by_fd) { V r; if (!uw(name).is(K_STR) && !uw(name).is(K_BYTES)) { if (!user_dunder(name, "__fspath__", r)) raise(E_TypeError, "expected str, bytes or os.PathLike object, not " + class_of(name)->name); fs_path(name); name = r; } }
     std::string m = q[1].set() ? S(uw(q[1])) : "r"; int plus = 0, bin = 0, txt = 0, kind = 0; char how = 0;
     for (size_t i = 0; i < m.size(); ++i) { char ch = m[i]; if (m.find(ch, i + 1) != std::string::npos || !std::strchr("rwxab+t", ch)) raise(E_ValueError, "invalid mode: '" + m + "'"); if (ch == '+') plus = 1; else if (ch == 'b') bin = 1; else if (ch == 't') txt = 1; else { how = ch; ++kind; } }
     if (bin && txt) raise(E_ValueError, "can't have text and binary mode at once"); if (kind > 1) raise(E_ValueError, "must have exactly one of create/read/write/append mode"); if (!kind) raise(E_ValueError, "Must have exactly one of create/read/write/append mode and at most one plus");

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Packages with compiled halves: cryptography and bcrypt, that Viper has its own versions of, and Pillow and regex, whose C code it compiles.
+"""Packages with compiled halves: cryptography and bcrypt, that Viper has its own versions of, and others whose C code it compiles.
 The same output as with Python.
 The packages are those Python finds, or those in the folder VIPER_TEST_SITE; without recent ones there is nothing to test."""
 import importlib.metadata
@@ -16,6 +16,10 @@ sys.path.insert(0, str(ROOT))
 from compiler import CRYPTOGRAPHY  # noqa: E402
 
 SITE = os.environ.get("VIPER_TEST_SITE")
+
+
+def installed(name):
+    return any(True for _ in importlib.metadata.distributions(name=name, **({"path": [SITE]} if SITE else {})))
 
 
 def version(name):
@@ -76,6 +80,21 @@ class SameOutput(unittest.TestCase):
 
     @unittest.skipUnless(version("regex") >= 2025, "needs regex 2025 or later")
     def test_regex(self): self.check("regex_program.py", "--fetch")
+
+    @unittest.skipUnless(version("psutil") >= 7, "needs psutil 7 or later")
+    def test_psutil(self): self.check("psutil_program.py", "--fetch")
+
+    @unittest.skipUnless(all(map(version, ("xxhash", "mmh3", "ujson", "lz4", "brotli"))), "needs xxhash, mmh3, ujson, lz4 and brotli")
+    def test_codecs(self): self.check("codecs_program.py", "--fetch")
+
+    @unittest.skipUnless(installed("zstandard"), "needs zstandard")
+    def test_zstandard(self): self.check("zstandard_program.py", "--fetch")
+
+    @unittest.skipUnless(version("hiredis") >= 3, "needs hiredis 3 or later")
+    def test_hiredis(self): self.check("hiredis_program.py", "--fetch")
+
+    @unittest.skipUnless(version("bitarray") >= 3, "needs bitarray 3 or later")
+    def test_bitarray(self): self.check("bitarray_program.py", "--fetch")
 
 
 if __name__ == "__main__":

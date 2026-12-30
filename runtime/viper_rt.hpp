@@ -278,6 +278,7 @@ struct ClassObj : Obj {
     Kind native = K_NONOBJ;                        // builtin payload type for instances
     bool native_scalar = false;                    // payload is int/float
     bool is_exc = false; int8_t exc_kind = -1; bool builtin = false; bool own_get = false;     // own_get: defines __getattribute__
+    const char* tp_name = nullptr;                 // of a type of a package written in C: errors call it so
     bool slotted = false, own_slots = false, in_c = false;      // in_c: from a module that is written in C in CPython
     std::vector<int> slots;  // slotted: instances have no __dict__, only `slots` can be set
     NF ctor = nullptr; V meta; V module;
