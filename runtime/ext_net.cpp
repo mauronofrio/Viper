@@ -5,6 +5,11 @@
 #include <iphlpapi.h>
 #else
 #include <net/if.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#endif
+#ifdef __linux__
+#include <sys/epoll.h>
 #endif
 namespace vp {
 using namespace ext;
@@ -34,11 +39,23 @@ static V addr_out(Addr& a) {
     char b[64];
     if (a.s.ss_family == AF_INET) { auto x = (sockaddr_in*)&a.s; inet_ntop(AF_INET, &x->sin_addr, b, sizeof b); return tuple({str(b), V::Int(ntohs(x->sin_port))}); }
     if (a.s.ss_family == AF_INET6) { auto x = (sockaddr_in6*)&a.s; inet_ntop(AF_INET6, &x->sin6_addr, b, sizeof b); return tuple({str(b), V::Int(ntohs(x->sin6_port)), V::Int(ntohl(x->sin6_flowinfo)), V::Int(x->sin6_scope_id)}); }
+#ifndef _WIN32
+    if (a.s.ss_family == AF_UNIX) {                                     // a path; one of Linux's abstract names, which start with a NUL, is bytes
+        auto x = (sockaddr_un*)&a.s; size_t at = offsetof(sockaddr_un, sun_path), n = a.n > at ? a.n - at : 0; if (n && !x->sun_path[0]) return bytes(std::string(x->sun_path, n));
+        std::string p(x->sun_path, strnlen(x->sun_path, n)); static int id = name_id(str("fsdecode")); V os = native_module("os"), b = bytes(p); return n ? callv(getattr(os, id), b) : str("");
+    }
+#endif
     return V::Nil();
 }
 // A lookup failure is returned as the integer code: socket.gaierror lives in pylib.
 static int lookup(const std::string& host, bool nohost, const std::string& serv, bool noserv, addrinfo h, addrinfo** r) { Unlocked u; return getaddrinfo(nohost ? nullptr : host.c_str(), noserv ? nullptr : serv.c_str(), &h, r); }
 static bool addr_in(int fam, const V& v, Addr& a, int& err) {
+#ifndef _WIN32
+    if (fam == AF_UNIX) {
+        std::string p = data(v); auto x = (sockaddr_un*)&a.s; bool path = p.empty() || p[0]; if (p.size() + path > sizeof x->sun_path) raise(E_OSError, "AF_UNIX path too long");
+        x->sun_family = AF_UNIX; std::memcpy(x->sun_path, p.data(), p.size()); a.n = (slen_t)(offsetof(sockaddr_un, sun_path) + p.size() + path); return true;
+    }
+#endif
     auto t = to_vec(v); if (t.size() < 2) raise(E_TypeError, "address must be a pair (host, port)"); int64_t port = integer(t[1]); if (port < 0 || port > 65535) raise(E_OverflowError, "port must be 0-65535.");
     std::string host = data(t[0]); if (host.find('\0') != std::string::npos) raise(E_TypeError, "host name must not contain null character");
     addrinfo h{}, *r = nullptr; h.ai_family = fam; h.ai_flags = host.empty() ? AI_PASSIVE : 0; h.ai_socktype = SOCK_DGRAM;
@@ -145,6 +162,44 @@ V mod_net() {
 #endif
         int r; for (;;) { int t = d.ms(), cut = main_waits() && (t < 0 || t > 100) ? 100 : t; { Unlocked u; r = poll(p.data(), (unsigned long)p.size(), cut); } int e = r < 0 ? sock_err() : 0; run_signals(); if (r > 0 || (r == 0 && cut == t)) break; if (r < 0 && !SOCK_INTR(e)) os_error(e); }
         std::vector<V> o; for (auto& x : p) if (x.revents) { bool bad = x.revents & (POLLERR | POLLHUP | POLLNVAL); o.push_back(tuple({V::Int((int64_t)x.fd), V::Bool((x.events & POLLIN) && (bad || (x.revents & POLLIN))), V::Bool((x.events & POLLOUT) && (bad || (x.revents & POLLOUT)))})); } return list(o); });
+#ifndef _WIN32
+    def(m, "pair", FN { int p[2]; if (::socketpair((int)integer(a[0]), (int)integer(a[1]), (int)integer(a[2]), p)) os_error(errno); not_inherited(p[0]); not_inherited(p[1]); return tuple({V::Int(p[0]), V::Int(p[1])}); });
+    def(m, "cmsg_len", FN { return V::Int((int64_t)CMSG_LEN(integer(a[0]))); }); def(m, "cmsg_space", FN { return V::Int((int64_t)CMSG_SPACE(integer(a[0]))); });
+    def(m, "sendmsg", FN {                                              // (fd, family, [bytes], [(level, type, bytes)], flags, address or None, timeout)
+        sock_t s = fd_of(a[0]); std::vector<std::string> b, cb; for (auto& x : to_vec(a[2])) b.push_back(data(x)); std::vector<iovec> io; for (auto& x : b) io.push_back({(void*)x.data(), x.size()});
+        struct C { int level, type; std::string d; }; std::vector<C> cs; size_t room = 0; for (auto& x : to_vec(a[3])) { auto t = to_vec(x); cs.push_back({(int)integer(t[0]), (int)integer(t[1]), data(t[2])}); room += CMSG_SPACE(cs.back().d.size()); }
+        std::vector<uint64_t> ctl(room / 8 + 1); msghdr h{}; h.msg_iov = io.data(); h.msg_iovlen = io.size(); Addr to; int ge; if (!a[5].none()) { if (!addr_in((int)integer(a[1]), a[5], to, ge)) return V::Int(-1000000 - std::abs(ge)); h.msg_name = to.p(); h.msg_namelen = to.n; }
+        if (room) { h.msg_control = ctl.data(); h.msg_controllen = room; auto c = CMSG_FIRSTHDR(&h); for (auto& x : cs) { c->cmsg_level = x.level; c->cmsg_type = x.type; c->cmsg_len = CMSG_LEN(x.d.size()); std::memcpy(CMSG_DATA(c), x.d.data(), x.d.size()); c = CMSG_NXTHDR(&h, c); } }
+        int f = (int)integer(a[4]) | MSG_NOSIGNAL; return V::Int((int64_t)retry(s, true, a[6], [&] { return ::sendmsg(s, &h, f); })); });
+    def(m, "recvmsg", FN {                                              // (fd, [sizes], ancbufsize, flags, timeout) -> ([bytes], [(level, type, bytes)], flags, address)
+        sock_t s = fd_of(a[0]); std::vector<std::string> b; for (auto& x : to_vec(a[1])) b.emplace_back((size_t)integer(x), '\0'); std::vector<iovec> io; for (auto& x : b) io.push_back({x.data(), x.size()});
+        size_t room = (size_t)integer(a[2]); std::vector<uint64_t> ctl(room / 8 + 1); msghdr h{}; Addr from; int f = (int)integer(a[3]);
+#ifdef MSG_CMSG_CLOEXEC
+        f |= MSG_CMSG_CLOEXEC;
+#endif
+        auto r = retry(s, false, a[4], [&] { h = msghdr{}; h.msg_iov = io.data(); h.msg_iovlen = io.size(); h.msg_name = from.p(); h.msg_namelen = sizeof from.s; if (room) { h.msg_control = ctl.data(); h.msg_controllen = room; } return ::recvmsg(s, &h, f); });
+        std::vector<V> out, anc; size_t left = (size_t)r; for (auto& x : b) { size_t n = std::min(left, x.size()); out.push_back(bytes(x.substr(0, n))); left -= n; } from.n = h.msg_namelen;
+        if (room) for (auto c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c)) {
+            size_t at = (size_t)((char*)CMSG_DATA(c) - (char*)ctl.data()), n = std::min<size_t>(c->cmsg_len - CMSG_LEN(0), h.msg_controllen > at ? h.msg_controllen - at : 0); anc.push_back(tuple({V::Int(c->cmsg_level), V::Int(c->cmsg_type), bytes(std::string((char*)CMSG_DATA(c), n))})); }
+        int fl = h.msg_flags;
+#ifdef MSG_CMSG_CLOEXEC
+        fl &= ~MSG_CMSG_CLOEXEC;
+#endif
+        return tuple({list(std::move(out)), list(std::move(anc)), V::Int(fl), from.n ? addr_out(from) : V::Nil()}); });
+    def(m, "poll_events", FN {                                          // ([(fd, events)], milliseconds or None) -> [(fd, revents)]
+        std::vector<pollfd> p; for (auto& e : to_vec(a[0])) { auto t = to_vec(e); pollfd x{}; x.fd = (int)integer(t[0]); x.events = (short)integer(t[1]); p.push_back(x); }
+        Deadline d(a[1].none() ? V::Nil() : V::Flt(number(a[1]) / 1000)); int r;
+        for (;;) { int t = d.ms(), cut = main_waits() && (t < 0 || t > 100) ? 100 : t; { Unlocked u; r = poll(p.data(), (unsigned long)p.size(), cut); } int e = r < 0 ? errno : 0; run_signals(); if (r > 0 || (r == 0 && cut == t)) break; if (r < 0 && !SOCK_INTR(e)) os_error(e); }
+        std::vector<V> o; for (auto& x : p) if (x.revents) o.push_back(tuple({V::Int(x.fd), V::Int((int64_t)(unsigned short)x.revents)})); return list(std::move(o)); });
+#endif
+#ifdef __linux__
+    def(m, "epoll_new", FN { int f = epoll_create1(EPOLL_CLOEXEC); if (f < 0) os_error(errno); return V::Int(f); });
+    def(m, "epoll_ctl", FN { epoll_event e{}; e.events = (uint32_t)integer(a[3]); e.data.fd = (int)integer(a[2]); if (epoll_ctl((int)integer(a[0]), (int)integer(a[1]), (int)integer(a[2]), &e)) os_error(errno); return V::Nil(); });
+    def(m, "epoll_wait", FN {                                           // (epfd, seconds or None, most) -> [(fd, events)]
+        int ep = (int)integer(a[0]), r; std::vector<epoll_event> v((size_t)integer(a[2])); Deadline d(a[1]);
+        for (;;) { int t = d.ms(), cut = main_waits() && (t < 0 || t > 100) ? 100 : t; { Unlocked u; r = epoll_wait(ep, v.data(), (int)v.size(), cut); } int e = r < 0 ? errno : 0; run_signals(); if (r > 0 || (r == 0 && cut == t)) break; if (r < 0 && !SOCK_INTR(e)) os_error(e); }
+        std::vector<V> o; for (int i = 0; i < r; ++i) o.push_back(tuple({V::Int(v[i].data.fd), V::Int((int64_t)v[i].events)})); return list(std::move(o)); });
+#endif
     def(m, "servbyport", FN { std::string p = a[1].none() ? "" : text(a[1]); auto e = getservbyport(htons((unsigned short)integer(a[0])), a[1].none() ? nullptr : p.c_str()); return e ? str(e->s_name) : V::Nil(); });
     def(m, "interfaces", FN { return interfaces(); });
     def(m, "name_index", FN { return V::Int(IP(if_nametoindex)(text(a[0]).c_str())); });

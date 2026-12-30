@@ -419,6 +419,7 @@ template <class C> static std::string join_repr(const C& v) { std::string s; for
 static std::string addr(const V& v) { char b[32]; std::snprintf(b, 32, sizeof(long) == 4 ? "0x%016llX" : "0x%llx", (unsigned long long)(uintptr_t)v.o); return b; }      // as printf("%p") of the system
 static std::string file_repr(const V& f);
 static std::string class_text(ClassObj* c) { return "<class '" + ((c->builtin && !c->module.set()) || (c->module.is(K_STR) && to_str(c->module) == "builtins") ? "" : (c->module.set() ? to_str(c->module) : main_name) + ".") + (c->qual.empty() ? c->name : c->qual) + "'>"; }
+static bool is_getset(const V& m);
 std::string repr(const V& v) {
     switch (v.t) { case NONE: return "None"; case BOOL: return v.b ? "True" : "False"; case INT: return std::to_string(v.i); case FLOAT: return float_repr(v.f); case UNDEF: return "<undef>"; default: break; }
     ReprGuard g(v.o); Kind k = v.kind(); Nested deeper(" while getting the repr of an object");
@@ -434,7 +435,7 @@ std::string repr(const V& v) {
         case K_FUNC: { V q; if (v.as<FuncObj>()->nobind) return "<built-in function " + std::string(v.as<FuncObj>()->fi->name) + ">"; static int id = intern("__qualname__"); V* p = v.as<FuncObj>()->own.get(id); return "<function " + (p ? to_str(*p) : std::string(v.as<FuncObj>()->fi->qual)) + " at " + addr(v) + ">"; }
         case K_NATIVE: if (int d = descriptor(v.as<NativeObj>())) return std::string(d == 2 ? "<slot wrapper '" : "<method '") + v.as<NativeObj>()->name + "' of '" + static_cast<ClassObj*>(v.as<NativeObj>()->owner)->name + "' objects>"; return std::string("<built-in function ") + v.as<NativeObj>()->name + ">";
         case K_MEM: return (v.as<MemObj>()->open ? "<memory at " : "<released memory at ") + addr(v) + ">";
-        case K_MEMBER: return "<member '" + name_str(v.as<MemberObj>()->id) + "' of '" + v.as<MemberObj>()->cls.as<ClassObj>()->name + "' objects>";
+        case K_MEMBER: return (is_getset(v) ? "<attribute '" : "<member '") + name_str(v.as<MemberObj>()->id) + "' of '" + v.as<MemberObj>()->cls.as<ClassObj>()->name + "' objects>";
         case K_BOUND: { auto b = v.as<BoundObj>(); if (slot_method(v)) return "<method-wrapper '" + std::string(b->fn.as<NativeObj>()->name) + "' of " + tname(b->self) + " object at " + addr(b->self) + ">"; if (b->fn.is(K_NATIVE)) return "<built-in method " + std::string(b->fn.as<NativeObj>()->name) + " of " + tname(b->self) + " object at " + addr(b->self) + ">"; static int id = intern("__qualname__"); V q; return "<bound method " + (try_getattr(b->fn, id, q) ? to_str(q) : std::string("?")) + " of " + repr(b->self) + ">"; }
         case K_SUPER: { auto s = v.as<SuperObj>(); std::string n; if (!s->self.none()) { auto c = super_kind(s->cls.as<ClassObj>(), s->self); n = c ? c->name : tname(s->self); } return "<super: <class '" + s->cls.as<ClassObj>()->name + "'>, " + (s->self.none() ? "NULL>" : "<" + n + " object>>"); }
         case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); return class_text(v.as<ClassObj>()); }

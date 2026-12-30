@@ -20,6 +20,9 @@ class _Unset:
 _UNSET = _Unset()
 
 
+_LOCALS = builtins.locals
+
+
 class _Frame:
     __slots__ = ("v", "g", "l", "ret")
 
@@ -1101,6 +1104,13 @@ class _Unit:
                 return f
         if not n.keywords and not any(isinstance(x, _ast.Starred) for x in n.args):
             fn, a = self.expr(n.func, s), self.exprs(n.args, s)
+            if not a and isinstance(n.func, _ast.Name):          # mine = locals; mine()
+                here = self.locals_of(s)
+
+                def f(fr):
+                    c = fn(fr)
+                    return here(fr) if c is _LOCALS else c()
+                return f
             if not a:
                 return lambda fr: fn(fr)()
             if len(a) == 1:

@@ -115,21 +115,55 @@ def _static_getmro(c): return _viper.class_mro(c)
 def _get_dunder_dict_of_class(c): return _viper.class_dict(c)
 
 
+def findsource(object): raise OSError("could not get source code")
+
+
 def _shadowed_dict(klass):
     """What a class of the program has under the name __dict__, instead of the real one."""
     for entry in _static_getmro(klass):
-        if entry is not type and entry is not object and "__dict__" in (d := _get_dunder_dict_of_class(entry)):
+        if entry is not type and entry is not object and "__dict__" in (d := _get_dunder_dict_of_class(entry)) and type(d["__dict__"]) is not types.GetSetDescriptorType:
             return d["__dict__"]
     return _sentinel
 
 
+def _class_params(c):
+    import _signatures
+    return _signatures.find(c.__name__ if c.__module__ == "builtins" else f"{c.__module__}.{c.__name__}")
+
+
 def _signature_fromstr(cls, obj, s, skip_bound_arg=True):
-    raise NotImplementedError("a signature given as text is not supported by Viper")
+    import _signatures
+    out, kind = [], Parameter.POSITIONAL_OR_KEYWORD
+    for text in s.split(", ") if s else ():
+        if text == "/":
+            out = [p.replace(kind=Parameter.POSITIONAL_ONLY) for p in out]
+        elif text == "*":
+            kind = Parameter.KEYWORD_ONLY
+        else:
+            text, given, default = text.partition("=")
+            stars = len(text) - len(text.lstrip("*"))
+            out.append(Parameter(text[stars:], (kind, Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD)[stars], default=_signatures.DEFAULTS[default] if given else Parameter.empty))
+            if stars == 1:
+                kind = Parameter.KEYWORD_ONLY
+    return cls(out[1:] if skip_bound_arg and out and out[0].name in ("self", "type") and getattr(obj, "__self__", None) is not None else out)
 
 
 def _signature_from_builtin(cls, func, skip_bound_arg=True):
     if func is _object:
         return cls()
+    import _signatures
+    name, me, owner = getattr(func, "__name__", ""), getattr(func, "__self__", None), getattr(func, "__objclass__", None)
+    if owner is None and me is not None and not ismodule(me):
+        owner = me if isinstance(me, type) else type(me)
+    params = None
+    for c in owner.__mro__ if owner else (None,):
+        if c is None:
+            module = getattr(func, "__module__", None) or "builtins"
+            params = _signatures.find(name if module == "builtins" else f"{module}.{name}")
+        elif c.__module__ == "builtins":
+            params = _signatures.find(f"{c.__name__}.{name}")
+        if params is not None:
+            return _signature_fromstr(cls, func, params)
     raise ValueError("no signature found for builtin {!r}".format(func))
 
 

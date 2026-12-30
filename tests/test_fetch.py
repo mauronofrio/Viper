@@ -203,6 +203,23 @@ class Gaps(Base):
                        "try: g.load('vipertest_gap.' + 'third.make')\nexcept ModuleNotFoundError as e: print(e)\n", "--fetch")
         self.assertEqual(r.stdout, "first second mine db\nNo module named 'vipertest_gap.third'\n", r.stderr)
 
+    def test_methods_named_at_run_time(self):
+        """getattr(self, "visit" + kind): the methods that only such a name reaches are kept, the others say that they are missing."""
+        self.package(__init__="class A:\n    def run(self, kind): return getattr(self, 'visit' + kind)()\n    def check(self, a, b):\n        name = '_{0}_{1}'.format(a, b)\n        return getattr(self, name)()\n"
+                              "    def visitTag(self): return 'tag'\n    def _is_ok(self): return 'ok'\n    def other(self): return 'other'\n",
+                     more="class B:\n    def go(self, name): return getattr(self, name)()\n    def left(self): return 'left'\n")
+        r = self.viper("import vipertest_gap as g, vipertest_gap.more\na = g.A()\nprint(a.run('Tag'), a.check('is', 'ok'), vipertest_gap.more.B().go('le' + 'ft'))\n"
+                       "try: getattr(a, 'oth' + 'er')()\nexcept NotImplementedError as e: print(str(e)[:41])\n", "--fetch")
+        self.assertEqual(r.stdout, "tag ok left\nthe library function other() was left out\n", r.stderr)
+
+    def test_names_with_a_colon_and_compiled_packages(self):
+        """"package.module:Class" names a module too; a package that is only its compiled half is as one that is not there."""
+        self.package(__init__="import importlib\nTABLE = {'fast': 'vipertest_gap.fast:Loop'}\ndef load(k):\n    m, _, n = TABLE[k].partition(':')\n    return getattr(importlib.import_module(m), n)\n"
+                              "try:\n    from cryptography.exceptions import InvalidSignature\n    has = True\nexcept ModuleNotFoundError as e:\n    has = e.name\n",
+                     fast="class Loop:\n    kind = 'fast loop'\n")
+        r = self.viper("import vipertest_gap as g\nprint(g.load('fast').kind, g.has)\n", "--fetch")
+        self.assertEqual(r.stdout, "fast loop cryptography\n", r.stderr)
+
     def test_folder_of_installed_packages(self):
         """-I with a folder made by pip install --target: its modules are a library's, so the odd import in them does not stop the build."""
         site = self.dir / "site"

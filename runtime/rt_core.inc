@@ -25,6 +25,7 @@ static size_t find_in(std::string_view s, std::string_view d, size_t p = 0) {
     for (size_t k = 0; p < N; ++p) { while (k && s[p] != d[k]) k = back[k]; if (s[p] == d[k]) ++k; if (k == M) return p + 1 - M; }
     return none;
 }
+static V bind_attr(const V& f, const V& self);
 static int id_of(const V& v) {
     const V& s = v.is(K_INST) ? uw(v) : v;
     if (!s.is(K_STR)) raise(E_TypeError, "attribute name must be string, not '" + tname(v) + "'");
@@ -431,7 +432,7 @@ int64_t hash_slow(const V& v) {
         case K_SLICE: { auto s = v.as<SliceObj>(); uint64_t a = 2870177450012600261ull; for (const V* x : {&s->a, &s->b, &s->s}) { a += (uint64_t)hash(x->set() ? *x : V::Nil()) * 14029467366897019727ull; a = a << 31 | a >> 33; a *= 11400714785074694791ull; } return a == (uint64_t)-1 ? 1546275796 : (int64_t)a; }
         case K_INST: {
             V r; auto c = v.as<InstObj>()->c(); auto& core = c->core(); if (core.hashed == 1) return (int64_t)((uintptr_t)v.o >> 4); if (core.hashed == 3) goto bad;
-            if (core.hashed == 2) { V f = *core.hash; return hash_given(callv(f, v)); }
+            if (core.hashed == 2) { V f = *core.hash; return hash_given(f.is(K_MEMBER) ? callv(bind_attr(f, v)) : callv(f, v)); }
             static int hid = intern("__hash__"), eid = intern("__eq__");
             for (auto k : c->mro) { V* h = k->attrs.get(hid); if (h) { if (h->none()) goto bad; return hash_given(callv(*h, v)); } if (k->attrs.get(eid)) goto bad; if (k->builtin && !k->bases.empty() && &uw(v) != &v) break; }
             if (&uw(v) != &v) return hash(uw(v));

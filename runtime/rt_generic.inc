@@ -147,7 +147,7 @@ static V proxy_other(const V& v) { return is_proxy(v) ? proxy_map(v) : v; }
 // A name of a class of the program, without making a dictionary of all its names: 1 found, 0 not there, -1 not such a case.
 static int proxy_name(const V& p, const V& k, V& out) {
     const V& c = *p.as<InstObj>()->attrs.get(proxied()); if (!c.is(K_CLASS) || c.as<ClassObj>()->builtin || !k.is(K_STR) || c.as<ClassObj>()->attrs.has_dict()) return -1;
-    const V* f = c.as<ClassObj>()->attrs.get(name_id(k)); if (!f) return 0; out = *f; return 1;
+    static int di = intern("__dict__"), wk = intern("__weakref__"); int id = name_id(k); const V* f = c.as<ClassObj>()->attrs.get(id); if (!f) return id == di || id == wk ? -1 : 0; out = *f; return 1;
 }
 static void init_proxy() {
     static V O(C_object); C_proxy = mkcls("mappingproxy", {O}, K_NONOBJ, FN {

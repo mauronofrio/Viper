@@ -30,6 +30,8 @@ C_HALVES = {"_asyncio": "asyncio", "_contextvars": "contextvars", "_datetime": "
 OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
 EXTENSIONS = {"_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
+# Packages that do nothing without their compiled half: those who import them "if there are" go on without.
+COMPILED = {"cryptography": "Rust", "cffi": "C", "nacl": "C", "bcrypt": "Rust", "pydantic_core": "Rust", "orjson": "Rust", "tokenizers": "Rust"}
 LIBRARIES = {"_bz2": "bzlib.h", "_lzma": "lzma.h"}      # modules that need a C library which may not be there
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError"} | {"__import__"}
 GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen", "eval": "_pyexec", "exec": "_pyexec", "compile": "_pyexec"}      # builtins written in pylib
@@ -56,7 +58,7 @@ def host_constants(name):
         kinds = ("arg", "const", "name", "jump", "free", "local", "exc")
         return (f"_HAS = {({k: {op for op in opcode.opmap.values() if (f := getattr(m, 'has_' + k, None)) and f(op)} for k in kinds})!r}; _ONE = {list(getattr(m, 'get_intrinsic1_descs', list)())!r}; "
                 f"_TWO = {list(getattr(m, 'get_intrinsic2_descs', list)())!r}; _NB = {list(getattr(m, 'get_nb_ops', list)())!r}")
-    return "; ".join(f"{n} = {v!r}" for n, v in vars(m).items() if type(v) in (int, str) and not n.startswith("_") and n != "AF_UNIX")      # Unix sockets are not there yet
+    return "; ".join(f"{n} = {v!r}" for n, v in vars(m).items() if type(v) in (int, str) and not n.startswith("_"))
 
 
 def cjk_names():
@@ -514,6 +516,27 @@ def script_functions(tree):
     return used & {"main", "_main", "test", "_test", "usage", "_usage"}
 
 
+def name_ends(e, assigned, depth=0):
+    """The known beginnings and ends of a name put together at run time: {("visit_", "")} for `"visit_" + kind`; nothing for one that is written out."""
+    if isinstance(e, ast.Constant):
+        return set()
+    if isinstance(e, ast.JoinedStr) and e.values:
+        a, b = e.values[0], e.values[-1]
+        return {(a.value if isinstance(a, ast.Constant) else "", b.value if isinstance(b, ast.Constant) else "")}
+    if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Add):
+        a, b = ({(x.value, x.value)} if isinstance(x, ast.Constant) and isinstance(x.value, str) else name_ends(x, assigned, depth) or {("", "")} for x in (e.left, e.right))
+        return {(p, s) for p, _ in a for _, s in b}
+    text = e.left if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Mod) else e.func.value if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "format" else None
+    if isinstance(text, ast.Constant) and isinstance(text.value, str):
+        parts = re.split(r"%(?:\(\w+\))?[a-z]" if isinstance(e, ast.BinOp) else r"\{[^}]*\}", text.value)
+        return {(parts[0], parts[-1])}
+    if isinstance(e, ast.IfExp):
+        return name_ends(e.body, assigned, depth) | name_ends(e.orelse, assigned, depth)
+    if isinstance(e, ast.Name) and depth < 3 and e.id in assigned:
+        return set().union(*(name_ends(x, assigned, depth + 1) for x in assigned[e.id]))
+    return {("", "")}
+
+
 def static_test(t):
     """Value of a platform or version test that is already known when compiling, else None."""
     if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not):
@@ -599,7 +622,8 @@ def host_definitions(src, names, edits):
 
 
 HOST_EDITS = {
-    "inspect": [("eval(value, globals, locals)", "_annoteval.run(_annoteval.parse(value), globals, locals)")],
+    "inspect": [("eval(value, globals, locals)", "_annoteval.run(_annoteval.parse(value), globals, locals)"),
+                ("text_sig = base.__text_signature__", "text_sig = _class_params(base)")],
     "traceback": [       # no source lines, so no carets under them
         ("linecache.getline(", "_getline("), ("            linecache.lazycache(filename, f.f_globals)\n", ""), ("            linecache.checkcache(filename)\n", "            pass\n"),
         ("textwrap.indent(text_gen, indent_str, lambda line: True)", "_indent(text_gen, indent_str)"), ("textwrap.indent(text, indent_str, lambda line: True)", "_indent(text, indent_str)"),
@@ -787,6 +811,10 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
                 "            raise UnpicklingError(\"unexpected MARK found\" if self.metastack else \"unpickling stack underflow\") from None\n"),
                ("        items = self.stack\n        self.stack = self.metastack.pop()\n", "        items = self.stack\n        if not self.metastack:\n            raise UnpicklingError(\"could not find MARK\")\n        self.stack = self.metastack.pop()\n"),
                ("            return getattr(sys.modules[module], name)\n\n    def load_reduce", "            try:\n                return getattr(sys.modules[module], name)\n            except AttributeError:\n                raise AttributeError(f\"Can't get attribute {name!r} on {sys.modules[module]!r}\") from None\n\n    def load_reduce")],
+    "networkx.utils.decorators": [
+        ("return argmap._lazy_compile(__wrapper)(*args, **kwargs)", "return argmap._lazy_compile(func)(*args, **kwargs)"),      # it would give the function another __code__
+        ("            real_func = func.__argmap__.compile(func.__wrapped__)\n", "            real_func = func.__dict__.get('_viper_real')\n            if real_func is None:\n"
+         "                real_func = func.__dict__['_viper_real'] = func.__argmap__.compile(func.__wrapped__)\n                real_func.__defaults__ = func.__defaults__\n                real_func.__kwdefaults__ = func.__kwdefaults__\n            return real_func\n")],
     "markupsafe._native": [(re.compile(r"(?s)^def _escape_inner\(.*"), "import _accel\n\n\ndef _escape_inner(s, /): return _accel.escape(s, 2)\n")],
     "collections": [(re.compile(r"    namespace = \{\n        '_tuple_new'.*?        __new__\.__defaults__ = defaults\n", re.S), """    __new__ = _nt_new(typename, field_names, defaults)
     __new__.__doc__ = f'Create new instance of {typename}({arg_list})'
@@ -1267,6 +1295,7 @@ class Compiler:
         self.asked = set()                                       # attributes and imported names in the program's own files
         self.mentioned = {"keys", "write"}                       # the runtime itself calls these: dict(x), print(file=x)
         self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
+        self.made_names = {}                       # package or module -> beginnings and ends of the names its getattr() calls put together
         self.binary, self.dists, self.named, self.sites = {}, {}, set(), set()
         self.failed, self.full_opt, self.eval_ann, self.char_names = {}, False, False, False
         self.absent, self.lacking, self.evaluating = {}, set(), set()
@@ -1562,6 +1591,7 @@ class Compiler:
 
         The words waited for are "import" and "import <package>": `wait_dynamic` mentions them for the packages that do so.
         """
+        text = text.replace(":", ".", 1)                # "uvicorn.loops.auto:auto_loop_setup"
         if text in self.named or not re.fullmatch(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)+", text):
             return
         parts, own = text.split("."), not self.external_module(mod)
@@ -1709,6 +1739,8 @@ class Compiler:
                         self.mention(x)
                 elif "%s" in n.value and n.value.split("%s")[0].isidentifier() and n.value.split("%s")[0].endswith("_") and len(n.value.split("%s")[0]) > 2:
                     self.prefixes.add(n.value.split("%s")[0])
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "getattr" and len(n.args) > 1 and self.external_module(mod):
+                self.made_name(mod, n)
             if isinstance(n, (ast.Assign, ast.AugAssign, ast.keyword)) and not self.external_module(mod):
                 target = n.arg if isinstance(n, ast.keyword) else getattr(n.targets[0] if isinstance(n, ast.Assign) else n.target, "id", None)
                 if target == "INSTALLED_APPS":
@@ -1757,6 +1789,22 @@ class Compiler:
                     guarded = True
                 self.scan(mod, ast.iter_child_nodes(n), guarded, lazy and not isinstance(n, FUNCS))
 
+    def made_name(self, mod, call):
+        """getattr(visitor, "visit" + name): the functions of that package which it can reach have to stay."""
+        if not hasattr(mod, "assigned"):
+            mod.assigned = {}
+            for x in ast.walk(mod.tree):
+                if isinstance(x, ast.Assign) and len(x.targets) == 1 and isinstance(x.targets[0], ast.Name):
+                    mod.assigned.setdefault(x.targets[0].id, []).append(x.value)
+        for ends in name_ends(call.args[1], mod.assigned):
+            if any(ends):
+                self.made_names.setdefault(mod.name.split(".")[0], set()).add(ends)
+            elif not self.is_stdlib(mod) and getattr(call.args[0], "id", "") in ("self", "cls"):      # any method of the object
+                self.made_names.setdefault((mod.name,), set()).add(ends)
+
+    def can_be_made(self, mod, name):
+        return any(name.startswith(a) and name.endswith(b) for k in (mod.name.split(".")[0], (mod.name,)) for a, b in self.made_names.get(k, ()))
+
     def mention(self, name):
         self.mentioned.add(name)
         if "." in name:
@@ -1775,10 +1823,15 @@ class Compiler:
                 self.waiting.setdefault(word, []).extend(self.waiting_for_user.pop(word))
                 self.mentioned.add(word)
             ready = [x for x in self.waiting if x in self.mentioned or x.startswith(tuple(self.prefixes)) or x.endswith(tuple(self.suffixes))]
-            if not ready:
+            made = [(x, e) for x, v in self.waiting.items() if x not in self.mentioned for e in v if self.can_be_made(e[0], x)] if not ready else []
+            if not ready and not made:
                 break
-            for name in ready:
-                for mod, n in self.waiting.pop(name):
+            for x, e in made:
+                self.waiting[x].remove(e)
+                if not self.waiting[x]:
+                    del self.waiting[x]
+            for name, found in [(x, self.waiting.pop(x)) for x in ready] + [(x, [e]) for x, e in made]:
+                for mod, n in found:
                     if self.modules.get(mod.name) is mod:
                         alive.add(n)
                         self.scan(mod, ast.iter_child_nodes(n), True, False)
@@ -1850,6 +1903,8 @@ class Compiler:
             return
         if name in LIBRARIES and not build.has_header(LIBRARIES[name]):
             raise CompileError(f"module '{name}' needs {LIBRARIES[name]}: install the development files of that library")
+        if name.split(".")[0] in COMPILED:
+            raise CompileError(f"module '{name}' cannot be translated: '{name.split('.')[0]}' is a compiled library ({COMPILED[name.split('.')[0]]})")
         if name == "__main__":
             self.modules.setdefault(name, self.modules[self.main_path.stem])
             return
@@ -2061,6 +2116,10 @@ class Compiler:
         d = resolve(scope, name, skip)
         if d is None:
             if name in self.mod.scope.bound:
+                if name == "__builtins__" and self.mod is not self.main:
+                    return f"({self.gvar(name)}.set() ? {self.gvar(name)} : getattr(native_module(\"builtins\"), {self.nid('__dict__')}))"
+                if name == "__builtins__":
+                    return f"({self.gvar(name)}.set() ? {self.gvar(name)} : native_module(\"builtins\"))"
                 if name in BUILTINS and name not in UNSUPPORTED_BUILTINS | set(GROUPS):
                     self.builtins_used.add(name)      # the builtin is visible until the global is assigned
                     g = self.gvar(name)
@@ -3307,7 +3366,7 @@ class Compiler:
             why, parts = "", name.split(".")
             for i in range(1, len(parts) + 1):          # the first part that is not there
                 part = ".".join(parts[:i])
-                if not (self.installed(part) if i == 1 else self.find(part)):
+                if i == 1 and part in COMPILED or not (self.installed(part) if i == 1 else self.find(part)):
                     above = ".".join(parts[:i - 1])
                     if above in self.modules and not self.modules[above].is_pkg or above in NATIVE_MODULES or above in sys.stdlib_module_names and importlib.util.find_spec(above).submodule_search_locations is None:
                         why = f"; '{above}' is not a package"

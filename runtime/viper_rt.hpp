@@ -262,7 +262,8 @@ struct FuncObj : Obj {
     V run(const V* a) { return code ? code(cells.data(), a) : body(a); }
     void gc_visit(const Visitor& g) override { for (auto& c : cells) g(c); g(defs); g(kwdefs); g(attrs); g(own); }
     void gc_clear() override { own.drop(); std::vector<Cell> c; c.swap(cells); std::vector<V> d, k; d.swap(defs); k.swap(kwdefs); attrs.drop(); }
-    std::vector<V> defs, kwdefs; AttrMap attrs, own; bool nobind = false;   // nobind: stands in for a C function
+    std::vector<V> defs, kwdefs; AttrMap attrs, own; bool nobind = false, kwlive = false;   // kwlive: the keyword defaults are in the dictionary own["__kwdefaults__"]
+      // nobind: stands in for a C function
     AttrMap& of(int id);                                              // where the attribute is: own has those that every function has, which are not in its __dict__
     FuncObj() : Obj(K_FUNC) { gc_track(this); }
 };

@@ -33,6 +33,7 @@ def import_module(name, package=None):
                 raise
             m = sys.modules.get(name, m)
     if m is None:
+        __import__(name)                                # says which part is missing
         raise ModuleNotFoundError(f"No module named {name!r}", name=name)
     return m
 

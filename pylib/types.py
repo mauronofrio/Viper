@@ -35,8 +35,8 @@ class _AsyncGen(type):
 
 CodeType, TracebackType, FrameType = _viper.inner_types
 class AsyncGeneratorType(metaclass=_AsyncGen): pass
-class GetSetDescriptorType: pass
 class _Slot: __slots__ = ("a",)
+GetSetDescriptorType = type(type("_Open", (), {}).__dict__["__dict__"])
 MemberDescriptorType = type(_Slot.a)
 GenericAlias = type(list[int])
 UnionType = type(int | str)

@@ -28,6 +28,13 @@ def _host(h):
 
 
 def _address(family, address, what):
+    if not _WIN and family == AF_UNIX:
+        if isinstance(address, str):
+            import os
+            address = os.fsencode(address)
+        elif not isinstance(address, (bytes, bytearray, memoryview)):
+            raise TypeError(f"a bytes-like object is required, not '{type(address).__name__}'")
+        return bytes(address)
     if family not in (AF_INET, AF_INET6):
         raise OSError(f"{what}(): bad family")
     if not isinstance(address, tuple):
@@ -61,7 +68,8 @@ class socket:
         if fileno is not None:
             self._fd = fileno
             if family == -1:
-                family = AF_INET6 if len(_net.getsockname(fileno)) == 4 else AF_INET
+                name = _net.getsockname(fileno)
+                family = AF_UNIX if type(name) in (str, bytes) else AF_INET6 if len(name) == 4 else AF_INET
             if type == -1:
                 type = _net.getsockopt(fileno, SOL_SOCKET, SO_TYPE, 0)
             proto = 0 if proto == -1 else proto
@@ -172,7 +180,48 @@ class socket:
         _net.setsockopt(self._fd, level, option, value if value is not None else bytes(optlen))
 
 
+    if not _WIN:
+        def sendmsg(self, buffers, ancdata=(), flags=0, address=None, /):
+            n = _net.sendmsg(self._fd, self._family, [_data(b) for b in buffers], [(level, kind, _data(d)) for level, kind, d in ancdata], int(flags),
+                             None if address is None else _address(self._family, address, "sendmsg"), self._timeout)
+            if n < 0:
+                _gai(n + 1000000)
+            return n
+
+        def recvmsg(self, bufsize, ancbufsize=0, flags=0, /):
+            if bufsize < 0:
+                raise ValueError("negative buffer size in recvmsg()")
+            data, anc, flags, addr = _net.recvmsg(self._fd, [bufsize], _anc(ancbufsize), int(flags), self._timeout)
+            return data[0], anc, flags, addr
+
+        def recvmsg_into(self, buffers, ancbufsize=0, flags=0, /):
+            views = [_into(b, 0, "recvmsg_into", "")[0] for b in buffers]
+            data, anc, flags, addr = _net.recvmsg(self._fd, [v.nbytes for v in views], _anc(ancbufsize), int(flags), self._timeout)
+            for v, d in zip(views, data):
+                v.cast("B")[:len(d)] = d
+            return sum(map(len, data)), anc, flags, addr
+
+
 SocketType = socket
+if not _WIN:
+    def _anc(n):
+        if n < 0:
+            raise ValueError("invalid ancillary data buffer length")
+        return n
+
+    def socketpair(family=None, type=1, proto=0, /):
+        family = AF_UNIX if family is None else family
+        return tuple(socket(family, type, proto, fd) for fd in _net.pair(int(family), int(type), int(proto)))
+
+    def CMSG_LEN(n, /):
+        if n < 0 or n > 0x7fffffff:
+            raise OverflowError("CMSG_LEN() argument out of range")
+        return _net.cmsg_len(n)
+
+    def CMSG_SPACE(n, /):
+        if n < 0 or n > 0x7fffffff:
+            raise OverflowError("CMSG_SPACE() argument out of range")
+        return _net.cmsg_space(n)
 
 
 def _into(buffer, nbytes, what, small):
