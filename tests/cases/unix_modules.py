@@ -1,0 +1,35 @@
+import sys, os
+def t(n, f, *a, **k):
+    try: print(n, repr(f(*a, **k))[:150])
+    except BaseException as e: print(n, type(e).__name__, e)
+for m in ("fcntl", "grp", "pwd", "resource", "syslog", "termios"):
+    try: __import__(m); print(m, "there")
+    except ImportError as e: print(m, e)
+if sys.platform != "win32":
+    import fcntl, grp, pwd, resource, syslog, termios, tempfile, array, struct, time, tty, pty, signal
+    u = pwd.getpwuid(os.getuid()); print(u.pw_uid == os.getuid(), pwd.getpwnam(u.pw_name) == u, u in pwd.getpwall(), len(u), u.pw_dir == os.path.expanduser("~" + u.pw_name), type(u))
+    g = grp.getgrgid(os.getgid()); print(g.gr_gid == os.getgid(), grp.getgrnam(g.gr_name) == g, type(g.gr_mem), type(g))
+    t(1, pwd.getpwnam, "no such user"); t(2, pwd.getpwuid, 123456789); t(3, pwd.getpwuid, 2 ** 40); t(4, pwd.getpwuid, "a"); t(5, pwd.getpwnam, 1); t(6, pwd.getpwnam, "a\0b"); t(7, grp.getgrgid, 123456789); t(8, grp.getgrnam, "no such group"); t(9, grp.getgrgid, 2 ** 40); t(10, pwd.getpwuid, 1.5)
+    f = tempfile.TemporaryFile(); f.write(b"0123456789"); f.flush(); fd = f.fileno()
+    print(fcntl.fcntl(f, fcntl.F_GETFD), fcntl.fcntl(fd, fcntl.F_SETFD, 0), fcntl.fcntl(fd, fcntl.F_GETFD), fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDWR)
+    t(20, fcntl.flock, f, fcntl.LOCK_EX | fcntl.LOCK_NB); t(21, fcntl.flock, fd, fcntl.LOCK_UN); t(22, fcntl.lockf, f, fcntl.LOCK_EX, 5, 0, 0); t(23, fcntl.lockf, f, fcntl.LOCK_UN); t(24, fcntl.lockf, f, 0); t(25, fcntl.fcntl, -1, 1); t(26, fcntl.fcntl, "a", 1); t(27, fcntl.fcntl, 9999, fcntl.F_GETFD); t(28, fcntl.fcntl, fd, 1, 1.5); t(29, fcntl.fcntl, fd, 1, b"a" * 2000)
+    t(30, os.pread, fd, 4, 3); t(31, os.pwrite, fd, b"AB", 1); t(32, os.pread, fd, 100, 0); b1, b2 = bytearray(3), bytearray(4); t(33, os.preadv, fd, [b1, b2], 2); print(b1, b2); t(34, os.pwritev, fd, [b"xx", b"y"], 8); os.lseek(fd, 0, 0); t(35, os.readv, fd, [b1, b2]); print(b1, b2); t(36, os.writev, fd, [b"1", b"22"]); t(37, os.pread, fd, -1, 0); t(38, os.readv, fd, 5); t(39, os.pread, 9999, 1, 0)
+    t(40, os.posix_fadvise, fd, 0, 0, os.POSIX_FADV_NORMAL); t(41, os.fdatasync, f); t(42, os.lockf, fd, os.F_TEST, 0); print(os.fstatvfs(fd).f_bsize > 0, os.fpathconf(fd, "PC_NAME_MAX"), os.pathconf("/", "PC_NAME_MAX")); t(43, os.pathconf, "/", "zz"); t(44, os.sysconf, "zz"); t(45, os.confstr, "zz"); t(46, os.sysconf, 1.5); print(os.sysconf("SC_PAGESIZE") == resource.getpagesize(), type(os.confstr("CS_PATH")))
+    m, s = os.openpty(); print(os.isatty(m), os.isatty(s), os.ttyname(s).startswith("/dev/"), os.ptsname(m) == os.ttyname(s), os.get_inheritable(m)); a = termios.tcgetattr(s); print(len(a), len(a[6]) == len(termios.tcgetattr(m)[6]), type(a[6][termios.VINTR]), a[6][termios.VINTR])
+    termios.tcsetwinsize(s, (30, 100)); print(termios.tcgetwinsize(m), struct.unpack("HHHH", fcntl.ioctl(m, termios.TIOCGWINSZ, bytes(8)))); w = array.array("H", [0] * 4); print(fcntl.ioctl(m, termios.TIOCGWINSZ, w), w); print(os.get_terminal_size(s)); t(49, os.get_terminal_size, 9999)
+    fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 50, 0, 0)); print(termios.tcgetwinsize(s)); t(50, termios.tcsetwinsize, s, (1,)); t(51, termios.tcsetwinsize, s, (1, 70000)); t(52, termios.tcgetattr, fd); t(53, termios.tcsetattr, s, 0, [1]); t(54, termios.tcsetattr, s, 0, a[:6] + [[1]]); t(55, fcntl.ioctl, s, termios.TIOCGWINSZ, bytes(2000)); t(56, fcntl.ioctl, fd, termios.TIOCGWINSZ, bytes(8))
+    tty.setraw(s); r = termios.tcgetattr(s); print(r[3] & termios.ICANON, r[6][termios.VMIN], r[6][termios.VTIME]); termios.tcsetattr(s, termios.TCSANOW, a); print(termios.tcgetattr(s) == a); os.write(m, b"hello\n"); print(os.read(s, 100)); termios.tcflush(s, termios.TCIOFLUSH); print(issubclass(termios.error, Exception), termios.error.__mro__[1]); os.close(m); os.close(s); t(57, os.ttyname, fd)
+    r = resource.getrusage(resource.RUSAGE_SELF); print(type(r), len(r), r.ru_utime >= 0, r.ru_maxrss > 0); t(60, resource.getrusage, 77); x = resource.getrlimit(resource.RLIMIT_NOFILE); resource.setrlimit(resource.RLIMIT_NOFILE, (64, x[1])); print(resource.getrlimit(resource.RLIMIT_NOFILE)[0]); resource.setrlimit(resource.RLIMIT_NOFILE, x); t(61, resource.setrlimit, resource.RLIMIT_NOFILE, (1, 2, 3)); t(62, resource.getrlimit, 999); t(63, resource.setrlimit, resource.RLIMIT_NOFILE, (10, 5))
+    print(syslog.LOG_MASK(3), syslog.LOG_UPTO(3), syslog.LOG_USER, syslog.setlogmask(syslog.LOG_UPTO(7)) > 0); t(70, syslog.syslog, 1); t(71, syslog.syslog); syslog.openlog("vipertest"); syslog.closelog()
+    print(type(os.getgroups()), u.pw_gid in os.getgrouplist(u.pw_name, u.pw_gid), os.nice(0) == os.getpriority(os.PRIO_PROCESS, 0), len(os.getloadavg())); os.sched_yield(); print(os.sched_param(3), os.sched_get_priority_max(os.SCHED_FIFO) > 0, os.major(os.makedev(5, 7)), os.minor(os.makedev(5, 7))); t(80, os.sched_setparam, 0, 5)
+    r, w = os.pipe2(os.O_CLOEXEC); print(os.get_inheritable(r)); d = os.open("/", os.O_RDONLY); c = os.getcwd(); os.fchdir(d); print(os.getcwd()); os.chdir(c)
+    n = os.path.join(tempfile.gettempdir(), "vipertest_spawn_%d" % os.getpid()); p = os.posix_spawn("/bin/sh", ["sh", "-c", "echo $V; exit 7"], {"V": "in", "PATH": "/bin:/usr/bin"}, file_actions=[(os.POSIX_SPAWN_OPEN, 1, n, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), (os.POSIX_SPAWN_CLOSE, 0)]); pid, st, ru = os.wait4(p, 0); print(pid == p, os.waitstatus_to_exitcode(st), type(ru), open(n).read()); os.unlink(n)
+    p = os.posix_spawnp("true", ["true"], os.environ); print(os.waitpid(p, 0) == (p, 0)); t(90, os.posix_spawn, "/no/such", ["a"], {}); t(91, os.posix_spawn, "/bin/true", [], {}); t(92, os.posix_spawn, "/bin/true", "a", {}); t(93, os.posix_spawn, "/bin/true", ["a"], {}, file_actions=[(9,)])
+    sys.stdout.flush(); pid, m = pty.fork()
+    if pid == 0: print("child", os.isatty(0), flush=True); os._exit(3)
+    print(os.read(m, 100).split(b"\r")[0], os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])); os.close(m)
+if sys.platform == "linux":
+    print(os.sched_getaffinity(0) <= set(range(os.cpu_count() + 4096)), os.process_cpu_count() == len(os.sched_getaffinity(0)), len(os.getrandom(5)), os.getresuid()[0] == os.getuid()); os.sched_setaffinity(0, os.sched_getaffinity(0))
+    a = os.memfd_create("x"); os.write(a, b"hello world"); b = os.memfd_create("y"); os.lseek(a, 0, 0); print(os.sendfile(b, a, 6, 5), os.pread(b, 9, 0), os.sendfile(b, a, None, 3), os.lseek(a, 0, 1), os.copy_file_range(a, b, 4, 0, 0), os.pread(b, 9, 0))
+    e = os.eventfd(3); os.eventfd_write(e, 4); print(os.eventfd_read(e)); print(resource.prlimit(0, resource.RLIMIT_CORE) == resource.getrlimit(resource.RLIMIT_CORE)); t(94, os.getxattr, "/etc/no such", "user.a"); print(type(os.listxattr("/")))
+    p = os.posix_spawn("/bin/true", ["true"], {}); i = os.waitid(os.P_PID, p, os.WEXITED); print(i.si_pid == p, i.si_status, i.si_signo == signal.SIGCHLD, type(i))

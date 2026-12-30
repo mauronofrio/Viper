@@ -27,8 +27,8 @@ PYLIB = ROOT / "pylib"
 NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builtins"}
 C_HALVES = {"_asyncio": "asyncio", "_contextvars": "contextvars", "_datetime": "datetime", "_decimal": "decimal", "_elementtree": "xml.etree.ElementTree", "_io": "io", "_pickle": "pickle", "_queue": "queue",
             "_signal": "signal", "_statistics": "statistics", "_uuid": "uuid", "_warnings": "warnings", "_zoneinfo": "zoneinfo"}      # what a program that imports one of these gets
-OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
-EXTENSIONS = {"_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
+OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem", "fcntl", "grp", "pwd", "resource", "syslog", "termios"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
+EXTENSIONS = {"_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 # Packages that do nothing without their compiled half: those who import them "if there are" go on without.
 COMPILED = {"cryptography": "Rust", "cffi": "C", "nacl": "C", "bcrypt": "Rust", "pydantic_core": "Rust", "orjson": "Rust", "tokenizers": "Rust"}
@@ -52,13 +52,15 @@ TRANSFORMS |= {"base64codec": "base64_codec", "bz2codec": "bz2_codec", "hexcodec
 
 def host_constants(name):
     """The numbers and strings of a C module of this Python, as assignments: they are those of the operating system."""
+    if name == "posix" and sys.platform == "win32":
+        return "pass"
     m = importlib.import_module(name)
     if name == "_opcode":                           # which opcodes have what: they change with every Python
         import opcode
         kinds = ("arg", "const", "name", "jump", "free", "local", "exc")
         return (f"_HAS = {({k: {op for op in opcode.opmap.values() if (f := getattr(m, 'has_' + k, None)) and f(op)} for k in kinds})!r}; _ONE = {list(getattr(m, 'get_intrinsic1_descs', list)())!r}; "
                 f"_TWO = {list(getattr(m, 'get_intrinsic2_descs', list)())!r}; _NB = {list(getattr(m, 'get_nb_ops', list)())!r}")
-    return "; ".join(f"{n} = {v!r}" for n, v in vars(m).items() if type(v) in (int, str) and not n.startswith("_"))
+    return "; ".join(f"{n} = {v!r}" for n, v in vars(m).items() if (type(v) in (int, str) or type(v) is dict and n.endswith("conf_names") or n == "confstr_names") and not n.startswith("_"))
 
 
 def cjk_names():
@@ -815,13 +817,14 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
         ("return argmap._lazy_compile(__wrapper)(*args, **kwargs)", "return argmap._lazy_compile(func)(*args, **kwargs)"),      # it would give the function another __code__
         ("            real_func = func.__argmap__.compile(func.__wrapped__)\n", "            real_func = func.__dict__.get('_viper_real')\n            if real_func is None:\n"
          "                real_func = func.__dict__['_viper_real'] = func.__argmap__.compile(func.__wrapped__)\n                real_func.__defaults__ = func.__defaults__\n                real_func.__kwdefaults__ = func.__kwdefaults__\n            return real_func\n")],
+    "shutil": [("    else:\n        if dir_fd is not None:\n            raise NotImplementedError(\"dir_fd unavailable", "    else:\n        if isinstance(path, bytes) and os.name != \"nt\":\n            path = os.fsdecode(path)\n        if dir_fd is not None:\n            raise NotImplementedError(\"dir_fd unavailable")],
     "markupsafe._native": [(re.compile(r"(?s)^def _escape_inner\(.*"), "import _accel\n\n\ndef _escape_inner(s, /): return _accel.escape(s, 2)\n")],
     "collections": [(re.compile(r"    namespace = \{\n        '_tuple_new'.*?        __new__\.__defaults__ = defaults\n", re.S), """    __new__ = _nt_new(typename, field_names, defaults)
     __new__.__doc__ = f'Create new instance of {typename}({arg_list})'
 """), (re.compile(r"class _OrderedDictKeysView.*?(?=try:\n    from _collections import OrderedDict)", re.S), ""),
                     ("from _collections import _tuplegetter", "from _collections import _tuplegetter, _nt_new")],
     "socket": [("__all__.extend(os._get_exports_list(_socket))", "__all__.extend(n for n in dir(_socket) if n[0] != '_' and type(getattr(_socket, n)) is not type(os))"),
-               *((f'if hasattr(_socket.socket, "{x}"):', "if sys.version_info < (3, 0):") for x in ("sendmsg", "recvmsg"))],
+               *((f'if hasattr(_socket.socket, "{x}"):', "if sys.platform != 'win32':") for x in ("sendmsg", "recvmsg"))],
     "ntpath": [(re.compile(r"    from nt import _path_isdir as isdir\n.*?(?=except ImportError)", re.S), "    from nt import _path_isjunction as isjunction\n")],
     "http.client": [("globals().update(http.HTTPStatus.__members__)",
                      "; ".join(f"{x} = http.HTTPStatus.{x}" for x in http.HTTPStatus.__members__))],
@@ -1367,8 +1370,8 @@ class Compiler:
                 src = src.replace("_layers_ = None\n", io_layers((self.external[-1] / "_pyio.py").read_text(encoding="utf-8")), 1)
             if path.parent == PYLIB and (m := re.search(r'^_cpython_ = """(.*?)"""\n', src, re.M | re.S)):
                 src = src[:m.start()] + host_definitions((self.external[-1] / path.name).read_text(encoding="utf-8"), m[1].split(), HOST_EDITS.get(name, ())) + src[m.end():]
-            if path.parent == PYLIB and "\n_host_constants_ = None" in src:
-                src = src.replace("_host_constants_ = None", host_constants(name), 1)
+            if path.is_relative_to(PYLIB) and "_host_constants_ = " in src:
+                src = re.sub(r"_host_constants_ = (None|'\w+'|\"\w+\")", lambda m: host_constants(name if m[1] == "None" else m[1][1:-1]), src, count=1)
             mod = Module(name, path, src, is_pkg)
             mod.tree = AsyncToDef().visit(mod.tree)
             if TypeParams.needed(mod.tree):
@@ -3555,7 +3558,7 @@ class Compiler:
         where = m.name.replace(".", "/") + ("/__init__.py" if m.is_pkg else ".py") if m is not self.main else m.path.name
         if not (m.path.is_relative_to(PYLIB) and m.name in sys.builtin_module_names):
             self.emit(f"{self.gvar('__file__')} = {'V::Nil()' if m.is_pkg and not m.path.is_file() else f'virtual_path({cstr(where)})'};")
-        if m.is_pkg:
+        if m.is_pkg and not (m.path.is_relative_to(PYLIB) and (s := importlib.util.find_spec(m.name)) and s.submodule_search_locations is None):      # os is one file in CPython
             self.emit(f"{self.gvar('__path__')} = list({{virtual_path({cstr(where.rpartition('/')[0])})}});")
         shown = self.uses_doc or any(isinstance(x, ast.Name) and x.id == "__doc__" for x in ast.walk(m.tree))
         self.emit(f"{self.gvar('__doc__')} = {self.const(ast.get_docstring(m.tree) if shown else None)};")

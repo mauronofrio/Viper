@@ -51,6 +51,7 @@ EXTENSIONS = {
     "_dt": ("ext_dt.cpp", [], []),
     "_dec": ("ext_dec.cpp", [], []),
     "_lock": ("ext_thread.cpp", [], ["-pthread"]),
+    "_unix": ("ext_unix.cpp", [], ["-lutil"]),
     "_mp": ("ext_mp.cpp", [], ["-pthread", "-lrt"]),
     "_proc": ("ext_proc.cpp", [], ["-pthread"]),
     "_net": ("ext_net.cpp", ["-lws2_32"], []),

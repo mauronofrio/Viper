@@ -42,7 +42,7 @@ static V addr_out(Addr& a) {
 #ifndef _WIN32
     if (a.s.ss_family == AF_UNIX) {                                     // a path; one of Linux's abstract names, which start with a NUL, is bytes
         auto x = (sockaddr_un*)&a.s; size_t at = offsetof(sockaddr_un, sun_path), n = a.n > at ? a.n - at : 0; if (n && !x->sun_path[0]) return bytes(std::string(x->sun_path, n));
-        std::string p(x->sun_path, strnlen(x->sun_path, n)); static int id = name_id(str("fsdecode")); V os = native_module("os"), b = bytes(p); return n ? callv(getattr(os, id), b) : str("");
+        std::string p(x->sun_path, strnlen(x->sun_path, n)); static int id = intern("decode"); return p.empty() ? str("") : callm(bytes(p), id, str("utf-8"), str("surrogateescape"));
     }
 #endif
     return V::Nil();

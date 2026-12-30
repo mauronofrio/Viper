@@ -18,6 +18,6 @@ def f():
     except ImportError as e: print(e, e.name)
 for x in (a, b, c, d, e, f): t(x)
 import math, json, importlib
-for n in ("math.x", "json.decoder.y", "json.nope.z"):
+for n in ("math.x", "json.decoder.y", "json.nope.z", "os.nope"):
     t(lambda: __import__(n))
     if n[0] != ".": t(lambda: importlib.import_module(n))

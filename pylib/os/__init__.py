@@ -356,18 +356,11 @@ def waitstatus_to_exitcode(status):
 
 if sys.platform != "win32":
     WNOHANG, WUNTRACED, WCONTINUED = 1, 2, 8
-    sysconf_names = {"SC_ARG_MAX": 0, "SC_CHILD_MAX": 1, "SC_CLK_TCK": 2, "SC_NGROUPS_MAX": 3, "SC_OPEN_MAX": 4, "SC_PAGE_SIZE": 30, "SC_PAGESIZE": 30, "SC_SEM_NSEMS_MAX": 32, "SC_IOV_MAX": 60,
-                     "SC_NPROCESSORS_CONF": 83, "SC_NPROCESSORS_ONLN": 84, "SC_PHYS_PAGES": 85, "SC_AVPHYS_PAGES": 86, "SC_GETPW_R_SIZE_MAX": 70, "SC_HOST_NAME_MAX": 180}
-
-    def sysconf(name, /):
-        if isinstance(name, str):
-            if name not in sysconf_names:
-                raise ValueError("unrecognized configuration name")
-            name = sysconf_names[name]
-        return _os.sysconf(name)
 
     def chown(path, uid, gid, *, dir_fd=None, follow_symlinks=True):
         _no_dir_fd(dir_fd)
+        if isinstance(path, int):
+            return fchown(path, uid, gid)
         _os.chown(fspath(path), uid, gid, follow_symlinks)
     def lchown(path, uid, gid): _os.chown(fspath(path), uid, gid, False)
     def mkfifo(path, mode=0o666, *, dir_fd=None):
@@ -759,6 +752,9 @@ terminal_size = _structseq.make("terminal_size", "os", "columns lines")
 
 
 def get_terminal_size(fd=1):
+    if sys.platform != "win32":
+        rows, columns = _unix.get_winsize(fd)
+        return terminal_size((columns, rows))
     c = _os.terminal_size()
     if c is None:
         raise OSError(25, "Inappropriate ioctl for device")
@@ -772,8 +768,233 @@ def get_exec_path(env=None):
 from . import path
 
 
+if sys.platform != "win32":
+    import _unix
+    from _fildes import fildes as _fildes
+
+    _host_constants_ = "posix"
+    class sched_param(_structseq.make("sched_param", "posix", "sched_priority")):
+        def __new__(cls, sched_priority): return super().__new__(cls, (sched_priority,))
+        def __reduce__(self): return sched_param, (self.sched_priority,)
+    sched_param.__module__, sched_param.__qualname__ = "posix", "sched_param"
+    waitid_result = _structseq.make("waitid_result", "posix", "si_pid si_uid si_signo si_status si_code")
+
+    def _wide(x): return -1 if x is None else x
+    def _where(p): return fspath(p) if not isinstance(p, int) else p
+    def _named(name, names):
+        if isinstance(name, int):
+            return name
+        if not isinstance(name, str):
+            raise TypeError("configuration names must be strings or integers")
+        if name not in names:
+            raise ValueError("unrecognized configuration name")
+        return names[name]
+
+    def getgroups(): return _unix.getgroups()
+    def setgroups(groups, /): _unix.setgroups(groups)
+    def initgroups(username, gid, /): _unix.initgroups(username, gid)
+    def getgrouplist(user, group, /): return _unix.getgrouplist(user, group)
+    def setuid(uid, /): _unix.setuid(uid)
+    def seteuid(euid, /): _unix.seteuid(euid)
+    def setgid(gid, /): _unix.setgid(gid)
+    def setegid(egid, /): _unix.setegid(egid)
+    def setreuid(ruid, euid, /): _unix.setreuid(ruid, euid)
+    def setregid(rgid, egid, /): _unix.setregid(rgid, egid)
+    def nice(increment, /): return _unix.nice(increment)
+    def getpriority(which, who): return _unix.getpriority(which, who)
+    def setpriority(which, who, priority): _unix.setpriority(which, who, priority)
+    def getloadavg(): return _unix.getloadavg()
+
+    def fchdir(fd): _unix.fchdir(_fildes(fd))
+    def fchown(fd, uid, gid): _unix.fchown(fd, uid, gid)
+    def fdatasync(fd): _unix.fdatasync(_fildes(fd))
+    def sync(): _unix.sync()
+    def chroot(path): _unix.chroot(fspath(path))
+    def fstatvfs(fd, /): return statvfs(fd)
+    def fpathconf(fd, name, /): return _unix.fpathconf(_fildes(fd), _named(name, pathconf_names))
+    def pathconf(path, name): return _unix.fpathconf(path, _named(name, pathconf_names)) if isinstance(path, int) else _unix.pathconf(fspath(path), _named(name, pathconf_names))
+    def confstr(name, /): return _unix.confstr(_named(name, confstr_names))
+    def sysconf(name, /): return _os.sysconf(_named(name, sysconf_names))
+    def pread(fd, length, offset, /): return _unix.pread(fd, length, offset)
+    def pwrite(fd, buffer, offset, /): return _unix.pwrite(fd, buffer, offset)
+
+    def _fill(buffers, data):
+        """Puts what was read in one buffer after the other."""
+        at = 0
+        for b in buffers:
+            m = memoryview(b).cast("B")
+            part = data[at:at + len(m)]
+            m[:len(part)] = part
+            at += len(part)
+        return len(data)
+
+    def _room(buffers):
+        if not hasattr(type(buffers), "__getitem__"):
+            raise TypeError("readv() arg 2 must be a sequence")
+        return sum([memoryview(b).nbytes for b in buffers])
+
+    def _joined(buffers, who):
+        if not hasattr(type(buffers), "__getitem__"):
+            raise TypeError(f"{who}() arg 2 must be a sequence")
+        return b"".join([bytes(memoryview(b)) for b in buffers])
+
+    def readv(fd, buffers, /): return _fill(buffers, read(fd, _room(buffers)))
+    def writev(fd, buffers, /): return write(fd, _joined(buffers, "writev"))
+    def preadv(fd, buffers, offset, flags=0, /): return _fill(buffers, pread(fd, _room(buffers), offset))
+    def pwritev(fd, buffers, offset, flags=0, /): return pwrite(fd, _joined(buffers, "pwritev"), offset)
+    def lockf(fd, command, length, /): _unix.file_lockf(fd, command, length)
+    def posix_fadvise(fd, offset, length, advice, /): _unix.posix_fadvise(fd, offset, length, advice)
+    def posix_fallocate(fd, offset, length, /): _unix.posix_fallocate(fd, offset, length)
+
+    def mknod(path, mode=0o600, device=0, *, dir_fd=None):
+        _no_dir_fd(dir_fd)
+        _unix.mknod(fspath(path), mode, device)
+
+    def major(device, /): return _unix.major(device)
+    def minor(device, /): return _unix.minor(device)
+    def makedev(major, minor, /): return _unix.makedev(major, minor)
+    def pipe2(flags, /): return _unix.pipe2(flags)
+
+    def openpty(): return _unix.openpty()
+    def login_tty(fd, /): _unix.login_tty(_fildes(fd))
+    def posix_openpt(oflag, /): return _unix.posix_openpt(oflag)
+    def grantpt(fd, /): _unix.grantpt(_fildes(fd))
+    def unlockpt(fd, /): _unix.unlockpt(_fildes(fd))
+    def ptsname(fd, /): return fsdecode(_unix.ptsname(_fildes(fd)))
+    def ttyname(fd, /): return fsdecode(_unix.ttyname(fd))
+    def ctermid(): return fsdecode(_unix.ctermid())
+    def tcgetpgrp(fd, /): return _unix.tcgetpgrp(fd)
+    def tcsetpgrp(fd, pgid, /): _unix.tcsetpgrp(fd, pgid)
+
+    def forkpty():
+        master, slave = _unix.openpty()
+        pid = fork()
+        if pid == 0:
+            close(master)
+            _unix.login_tty(slave)
+            return 0, -1
+        close(slave)
+        return pid, master
+
+    def wait4(pid, options):
+        import resource
+        p, status, usage = _unix.wait4(pid, options)
+        return p, status, resource.struct_rusage(usage)
+
+    def wait3(options): return wait4(-1, options)
+
+    def _priority(p):
+        if not isinstance(p, sched_param):
+            raise TypeError("must have a sched_param object")
+        return p.sched_priority
+
+    def sched_yield(): _unix.sched_yield()
+    def sched_get_priority_max(policy): return _unix.sched_get_priority_max(policy)
+    def sched_get_priority_min(policy): return _unix.sched_get_priority_min(policy)
+    def sched_getscheduler(pid, /): return _unix.sched_getscheduler(pid)
+    def sched_setscheduler(pid, policy, param, /): _unix.sched_setscheduler(pid, policy, _priority(param))
+    def sched_getparam(pid, /): return sched_param(_unix.sched_getparam(pid))
+    def sched_setparam(pid, param, /): _unix.sched_setparam(pid, _priority(param))
+    def sched_rr_get_interval(pid, /): return _unix.sched_rr_get_interval(pid)
+
+    def _spawn(path, argv, env, search, file_actions=(), setpgroup=None, resetids=False, setsid=False, setsigmask=None, setsigdef=None, scheduler=None):
+        who = "posix_spawnp" if search else "posix_spawn"
+        if not isinstance(argv, (list, tuple)):
+            raise TypeError(f"{who}: argv must be a tuple or list")
+        if not argv:
+            raise ValueError(f"{who}: argv must not be empty")
+        if not argv[0]:
+            raise ValueError(f"{who}: argv first element cannot be empty")
+        if env is not None and not hasattr(env, "keys"):
+            raise TypeError(f"{who}: environment must be a mapping object or None")
+        actions = []
+        for a in file_actions or ():
+            if not isinstance(a, tuple) or not a:
+                raise TypeError("Each file_actions element must be a non-empty tuple")
+            if a[0] == POSIX_SPAWN_OPEN:
+                if len(a) != 5:
+                    raise TypeError("A open file_action tuple must have 5 elements")
+                actions.append((0, a[1], fsencode(a[2]), a[3], a[4]))
+            elif a[0] == POSIX_SPAWN_CLOSE:
+                if len(a) != 2:
+                    raise TypeError("A close file_action tuple must have 2 elements")
+                actions.append((1, a[1]))
+            elif a[0] == POSIX_SPAWN_DUP2:
+                if len(a) != 3:
+                    raise TypeError("A dup2 file_action tuple must have 3 elements")
+                actions.append((2, a[1], a[2]))
+            else:
+                raise TypeError("Unknown file_actions identifier")
+        env = environ if env is None else env
+        pairs = [fsencode(k) + b"=" + fsencode(v) for k, v in env.items()]
+        if scheduler is not None:
+            if not isinstance(scheduler, tuple) or len(scheduler) != 2:
+                raise TypeError("A scheduler must be a tuple with two elements")
+            scheduler = scheduler[0], _priority(scheduler[1])
+        try:
+            return _unix.posix_spawn(fsencode(path), [fsencode(x) for x in argv], pairs, actions, (setpgroup, resetids, setsid, setsigmask, setsigdef, scheduler), search)
+        except OSError as e:
+            e.filename = path
+            raise
+
+    def posix_spawn(path, argv, env, /, *, file_actions=(), setpgroup=None, resetids=False, setsid=False, setsigmask=None, setsigdef=None, scheduler=None):
+        return _spawn(path, argv, env, False, file_actions, setpgroup, resetids, setsid, setsigmask, setsigdef, scheduler)
+
+    def posix_spawnp(path, argv, env, /, *, file_actions=(), setpgroup=None, resetids=False, setsid=False, setsigmask=None, setsigdef=None, scheduler=None):
+        return _spawn(path, argv, env, True, file_actions, setpgroup, resetids, setsid, setsigmask, setsigdef, scheduler)
+
+if sys.platform == "linux":
+    def waitid(idtype, id, options, /):
+        t = _unix.waitid(idtype, id, options)
+        return None if t is None else waitid_result(t)
+
+    def setresuid(ruid, euid, suid, /): _unix.setresuid(ruid, euid, suid)
+    def setresgid(rgid, egid, sgid, /): _unix.setresgid(rgid, egid, sgid)
+    def getresuid(): return _unix.getresuid()
+    def getresgid(): return _unix.getresgid()
+    def sched_getaffinity(pid, /): return set(_unix.sched_getaffinity(pid))
+
+    def sched_setaffinity(pid, mask, /):
+        mask = list(mask)
+        if any([x < 0 for x in mask]):
+            raise ValueError("negative CPU number")
+        _unix.sched_setaffinity(pid, mask)
+
+    def process_cpu_count(): return len(sched_getaffinity(0)) or None
+    def sendfile(out_fd, in_fd, offset, count): return _unix.sendfile(_fildes(out_fd), _fildes(in_fd), offset, count)
+
+    def copy_file_range(src, dst, count, offset_src=None, offset_dst=None):
+        if count < 0:
+            raise ValueError("negative value for 'count' not allowed")
+        return _unix.copy_file_range(src, dst, count, offset_src, offset_dst)
+
+    def splice(src, dst, count, offset_src=None, offset_dst=None, flags=0):
+        if count < 0:
+            raise ValueError("negative value for 'count' not allowed")
+        return _unix.splice(src, dst, count, offset_src, offset_dst, flags)
+
+    def getrandom(size, flags=0): return _unix.getrandom(size, flags)
+    def memfd_create(name, flags=MFD_CLOEXEC): return _unix.memfd_create(fsencode(name), flags)
+    def eventfd(initval, flags=EFD_CLOEXEC): return _unix.eventfd(initval, flags)
+    def eventfd_read(fd): return _unix.eventfd_read(_fildes(fd))
+    def eventfd_write(fd, value): _unix.eventfd_write(_fildes(fd), value)
+    def pidfd_open(pid, flags=0): return _unix.pidfd_open(pid, flags)
+
+    def _xattr(f, path, *a):
+        try:
+            return f(*a)
+        except OSError as e:
+            e.filename = path
+            raise
+
+    def getxattr(path, attribute, *, follow_symlinks=True): return _xattr(_unix.getxattr, path, _where(path), fsencode(attribute), follow_symlinks)
+    def setxattr(path, attribute, value, flags=0, *, follow_symlinks=True): _xattr(_unix.setxattr, path, _where(path), fsencode(attribute), value, flags, follow_symlinks)
+    def removexattr(path, attribute, *, follow_symlinks=True): _xattr(_unix.removexattr, path, _where(path), fsencode(attribute), follow_symlinks)
+    def listxattr(path=None, *, follow_symlinks=True): return [fsdecode(x) for x in _xattr(_unix.listxattr, path, _where("." if path is None else path), follow_symlinks).split(b"\0")[:-1]]
+
+
 supports_dir_fd = set()
 if name == "nt":
     supports_effective_ids, supports_follow_symlinks, supports_fd = set(), {stat, chmod}, {stat, chmod, truncate}
 else:
-    supports_effective_ids, supports_follow_symlinks, supports_fd = {access}, {stat, access, chown, utime}, {stat, chmod, truncate, utime, statvfs}
+    supports_effective_ids, supports_follow_symlinks, supports_fd = {access}, {stat, access, chown, utime}, {stat, chmod, chown, truncate, utime, statvfs, pathconf}
