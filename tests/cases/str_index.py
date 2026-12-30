@@ -1,5 +1,5 @@
 import json, random, time
-s = "".join(random.Random(4).choice(["a", "è", "日", "😀", "\n", "b"]) for _ in range(1000))
+r = random.Random(4); s = "".join(r.choice(["a", "è", "日", "😀", "\n", "b"]) for _ in range(1000))
 u = list(s)
 assert [s[i] for i in range(1000)] == u and [s[-i] for i in range(1, 1001)] == u[::-1]
 for a in range(0, 1000, 37):

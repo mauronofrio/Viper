@@ -317,6 +317,23 @@ class Size(unittest.TestCase):
         self.assertFalse([n for n in names if "_pyexec" in n or "_pyparse" in n])
 
 
+class VisibleLocals(unittest.TestCase):
+    """Functions write down their local names at every call only where eval or exec may ask for them."""
+    def visible(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "prog.py"
+            p.write_text(text)
+            code, = [u.code for u in compiler.translate(p)[0] if "_f(V" in u.code and not u.library]
+            return "LocalsBy" in code
+
+    def test_mode_of_compile(self):
+        self.assertFalse(self.visible("import ast\ndef f(x):\n    return x\ndef g(s):\n    return compile(s, 'a', 'exec'), compile(s, 'a', mode='eval'), ast.parse(s, mode='eval')\ndef h(s, mode='exec'):\n    return s\nprint(f(1), g('1'))\n"))
+
+    def test_name_of_a_builtin(self):
+        self.assertTrue(self.visible("import builtins\ndef f(x):\n    return getattr(builtins, 'eval')('x')\nprint(f(1))\n"))
+        self.assertTrue(self.visible("def f(x):\n    return list(map(eval, ['x']))\nprint(f(1))\n"))
+
+
 class Quiet(unittest.TestCase):
     def test_common_modules_translate_without_warnings(self):
         """Whoever imports tempfile does not care about parts of the standard library that do not work yet."""

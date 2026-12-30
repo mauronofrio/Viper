@@ -39,12 +39,12 @@ Some of what CPython has in C is slower here: arithmetic with `Decimal` and `dat
 
 | | Flask, CPython | **Flask, Viper** | Django, CPython | **Django, Viper** |
 |---|---:|---:|---:|---:|
-| HTML page with 50 rows, no network | 4452 | **3231** | 1120 | **884** |
-| JSON with 20 rows, no network | 10014 | **5884** | 4852 | **3491** |
-| HTML page, development server | 450 | **436** | 595 | **523** |
-| JSON, development server | 452 | **419** | 822 | **803** |
+| HTML page with 50 rows, no network | 4451 | **3480** | 1115 | **877** |
+| JSON with 20 rows, no network | 10044 | **6026** | 4877 | **3447** |
+| HTML page, development server | 432 | **426** | 578 | **508** |
+| JSON, development server | 436 | **413** | 813 | **802** |
 | Start, first two answers, exit | 0.20 s | **0.06 s** | 0.34 s | **0.09 s** |
-| Memory after 3000 requests | 27 MB | **34 MB** | 46 MB | **46 MB** |
+| Memory after 3000 requests | 27 MB | **34 MB** | 45 MB | **46 MB** |
 
 Django reads its rows from SQLite; the server gets 8 requests at a time. After 24000 requests of a kind Django still takes less than 50 MB. Both were built in an environment with only them and what they need: Django also takes in Pillow and other packages it finds.
 Jinja templates known while building (files in `templates/`, texts in the program) become C++; those made while the program runs are interpreted, several times slower. Repeat with `python benchmarks/web.py`.
@@ -94,7 +94,7 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 - **`regex`** 2025 or later, and so `nltk`: compiled from its C sources in the same way, also with `--fetch`. All its official tests pass, but the one that starts the Python interpreter.
 - **`psutil`** 7, **`zstandard`**, **`lz4`**, **`brotli`**, **`xxhash`**, **`mmh3`**, **`ujson`**, **`hiredis`**, **`bitarray`** and **`pycryptodome`**: their C sources too, with `--fetch`.
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
-  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 77 MB (Flask: 53).
+  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 76 MB (Flask: 52).
   See their [speed](#flask-and-django).
 - **Standard library**: most of it, often CPython's own Python files translated (`typing`, `enum`, `dataclasses`, `decimal`, `asyncio`, `email`,
   `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `bz2`, `lzma`, `hashlib`, `mmap`, `winreg`, `fcntl`, `termios`...).

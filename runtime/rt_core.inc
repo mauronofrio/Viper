@@ -83,8 +83,8 @@ SMALL Items& T(const V& v) { return (__builtin_expect(v.is(K_TUPLE), 1) ? v : un
 
 static void put_u8(std::string& o, uint32_t c) {
     if (c < 0x80) o += (char)c;
-    else if (c < 0x800) { o += (char)(0xC0 | c >> 6); o += (char)(0x80 | (c & 63)); }
-    else if (c < 0x10000) { o += (char)(0xE0 | c >> 12); o += (char)(0x80 | ((c >> 6) & 63)); o += (char)(0x80 | (c & 63)); }
+    else if (c < 0x800) { char b[2] = {(char)(0xC0 | c >> 6), (char)(0x80 | (c & 63))}; o.append(b, 2); }
+    else if (c < 0x10000) { char b[3] = {(char)(0xE0 | c >> 12), (char)(0x80 | ((c >> 6) & 63)), (char)(0x80 | (c & 63))}; o.append(b, 3); }
     else { o += (char)(0xF0 | c >> 18); o += (char)(0x80 | ((c >> 12) & 63)); o += (char)(0x80 | ((c >> 6) & 63)); o += (char)(0x80 | (c & 63)); }
 }
 static uint32_t get_u8(const std::string& s, size_t& p) {
@@ -94,7 +94,7 @@ static uint32_t get_u8(const std::string& s, size_t& p) {
     while (n-- && p < s.size()) r = r << 6 | (s[p++] & 0x3F);
     return r;
 }
-static std::vector<uint32_t> cps(const std::string& s) { std::vector<uint32_t> r; for (size_t p = 0; p < s.size();) r.push_back(get_u8(s, p)); return r; }
+static std::vector<uint32_t> cps(const std::string& s) { std::vector<uint32_t> r; r.reserve(s.size()); for (size_t p = 0; p < s.size();) r.push_back(get_u8(s, p)); return r; }
 static size_t u8off(const std::string& s, int64_t i) { size_t p = 0; while (i > 0 && p < s.size()) { ++p; while (p < s.size() && (s[p] & 0xC0) == 0x80) ++p; --i; } return p; }
 const std::vector<size_t>& StrObj::index() const {
     if (!marks) { marks = new std::vector<size_t>; marks->reserve((size_t)len / 64 + 1); int64_t n = 0; for (size_t p = 0; p < s.size(); ++p) if ((s[p] & 0xC0) != 0x80 && (n++ & 63) == 0) marks->push_back(p); }

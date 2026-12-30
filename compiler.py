@@ -2820,10 +2820,20 @@ class Compiler:
     def hands_eval(self, node):
         """May what this function calls be eval or exec used as a value, as in map(eval, words)? All the functions if the value is kept somewhere."""
         if self.mod.hands_eval is None:
-            tree, inside, kept = self.mod.tree, set(), False
+            tree, inside, modes, kept = self.mod.tree, set(), set(), False
             called, given = {id(x.func) for x in walk(tree) if isinstance(x, ast.Call)}, {id(a) for x in walk(tree) if isinstance(x, ast.Call) for a in [*x.args, *[k.value for k in x.keywords]]}
+            for x in walk(tree):                  # compile(text, file, "exec"), ast.parse(text, mode="eval"): only a word
+                name = x.func.attr if isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute) else x.func.id if isinstance(x, ast.Call) and isinstance(x.func, ast.Name) else ""
+                if name in ("compile", "parse"):
+                    modes.update(id(a) for a in [*x.args[2:3], *[k.value for k in x.keywords if k.arg == "mode"]])
+                if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    params = [*x.args.posonlyargs, *x.args.args]
+                    modes.update(id(d) for a, d in zip(reversed(params), reversed(x.args.defaults)) if a.arg == "mode")
+
             def look(n, around):
                 nonlocal kept
+                if id(n) in modes:
+                    return
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                     around = [*around, id(n)]
                 if (isinstance(n, ast.Name) and n.id in ("eval", "exec") and id(n) not in called or isinstance(n, ast.Constant) and n.value in ("eval", "exec")
@@ -2832,7 +2842,7 @@ class Compiler:
                     kept |= id(n) not in given and id(n) not in called or isinstance(n, ast.Constant)
                 for x in children(n):
                     look(x, around)
-            if self.mod.name != "_pyexec":
+            if self.mod.name not in ("_pyexec", "_pyparse", "ast", "importlib._bootstrap_external"):      # these give both dictionaries, or only name them
                 look(tree, [])
             self.mod.hands_eval = True if kept else inside
         return self.mod.hands_eval is True or id(node) in self.mod.hands_eval

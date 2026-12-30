@@ -62,6 +62,10 @@ std::string plain_digits(const std::string& s); static bool is_buffer(const V& v
 static V to_int(const Args& a) {
     a.take(0, 2, "int"); V b = a.opt(1, "base"); if (!a.n) { if (b.set()) raise(E_TypeError, "int() missing string argument"); return V::Int(0); } const V& x = a[0]; const V& v = uw(x);
     if (V r; !b.set() && x.is(K_INST) && user_dunder(x, "__int__", r)) return strict_number(r, "__int__", true);
+    if (v.is(K_STR) && !b.set()) {                                 // the usual text: a sign and at most 18 digits
+        const std::string& s = v.as<StrObj>()->s; const char *p = s.data(), *e = p + s.size(); bool neg = p < e && *p == '-'; p += neg || (p < e && *p == '+');
+        if (e - p > 0 && e - p <= 18) { int64_t r = 0; for (; p < e; ++p) { unsigned d = (unsigned char)*p - '0'; if (d > 9) break; r = r * 10 + d; } if (p == e) return V::Int(neg ? -r : r); }
+    }
     if (v.is(K_STR) || (v.is(K_BYTES) && !(b.set() && x.is(K_MEM)))) { int64_t given = b.set() ? clamp_of(b) : 10; if (given && (given < 2 || given > 36)) raise(E_ValueError, "int() base must be >= 2 and <= 36, or 0"); int base = (int)given; const std::string s = v.is(K_STR) ? plain_digits(S(v)) : v.as<BytesObj>()->s; V r; check_digits(s, base); if (!parse_int(s, base, r)) raise(E_ValueError, "invalid literal for int() with base " + std::to_string(base) + ": " + repr(v)); return r; }
     if (b.set()) { int64_t given = clamp_of(b); if (given && (given < 2 || given > 36)) raise(E_ValueError, "int() base must be >= 2 and <= 36, or 0"); raise(E_TypeError, "int() can't convert non-string with explicit base"); }
     if (v.t == FLOAT) return int_from_double(v.f); if (v.t == BOOL) return V::Int(v.b); if (is_int(v)) return v;
@@ -391,7 +395,14 @@ static void put_case(std::string& o, const std::vector<uint32_t>& u, size_t i, C
 }
 static std::string casemap(const std::string& s, Casing k) {
     std::string o; if (u8len(s) == (int64_t)s.size()) { o = s; for (char& c : o) if (k == TO_UPPER ? c >= 'a' && c <= 'z' : c >= 'A' && c <= 'Z') c ^= 32; return o; }
-    auto u = cps(s); for (size_t i = 0; i < u.size(); ++i) put_case(o, u, i, k); return o;
+    o.reserve(s.size() + 8);
+    for (size_t p = 0; p < s.size();) {
+        char a = s[p]; if (!(a & 0x80)) { ++p; o += k == TO_UPPER ? (a >= 'a' && a <= 'z' ? a ^ 32 : a) : a >= 'A' && a <= 'Z' ? a ^ 32 : a; continue; }
+        uint32_t c = get_u8(s, p); auto& r = urec(c);
+        if (r.flags & U_SPECIAL || c == 0x3A3) { auto u = cps(s); o.clear(); for (size_t i = 0; i < u.size(); ++i) put_case(o, u, i, k); return o; }      // more characters, or the end of a word
+        put_u8(o, c + (uint32_t)(k == TO_UPPER ? r.up : k == TO_LOWER ? r.low : r.fold));
+    }
+    return o;
 }
 // The decimal digits of other scripts as 0-9, for int() and float().
 std::string plain_digits(const std::string& s) { bool plain = true; for (unsigned char c : s) plain &= c < 128; if (plain) return s; std::string o; for (auto c : cps(s)) if (c >= 128 && is_ws(c)) o += ' '; else if (cdecimal(c) >= 0) o += (char)('0' + cdecimal(c)); else put_u8(o, c); return o; }

@@ -10,8 +10,8 @@ def record(n):
     c = chr(n)
     flags = (ALPHA * c.isalpha() | DIGIT * c.isdigit() | DECIMAL * c.isdecimal() | NUMERIC * c.isnumeric() | UPPER * c.isupper() | LOWER * c.islower()
              | TITLE * (c.istitle() and not c.isupper()) | START * c.isidentifier() | CONTINUE * ("a" + c).isidentifier())
-    cased = (c + "\u03a3").lower().endswith("\u03c2")                # how the final sigma is chosen tells the two properties
-    flags |= CASED * cased | IGNORABLE * (not cased and ("A" + c + "\u03a3").lower().endswith("\u03c2"))
+    alone = (c + "\u03a3").lower().endswith("\u03c2")                # how the final sigma is chosen tells what is ignored
+    flags |= CASED * (c + "a").title().endswith("a") | IGNORABLE * (not alone and ("A" + c + "\u03a3").lower().endswith("\u03c2"))
     full = c.upper(), c.title(), c.lower(), c.casefold()
     special = any(len(s) > 1 for s in full)
     if special:
