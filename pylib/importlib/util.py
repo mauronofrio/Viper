@@ -112,7 +112,38 @@ def module_from_spec(spec):
 def _unsupported(*a, **k): raise NotImplementedError("loading Python files at run time is not supported by Viper")
 
 
-cache_from_source = source_from_cache = spec_from_file_location = _unsupported
+cache_from_source = source_from_cache = _unsupported
+_default = object()
+
+
+def spec_from_file_location(name, location=None, *, loader=_default, submodule_search_locations=_default):
+    import os
+    if location is None:
+        location = "<unknown>"
+        if hasattr(loader, "get_filename"):
+            try:
+                location = loader.get_filename(name)
+            except ImportError:
+                pass
+    else:
+        location = os.path.abspath(os.fspath(location))
+    spec = ModuleSpec(name, None if loader is _default else loader, origin=location)
+    spec.has_location = True
+    if loader is _default:
+        if not location.endswith((".py", ".pyw") if sys.platform == "win32" else ".py"):
+            return None
+        loader = spec.loader = SourceFileLoader(name, location)
+    if submodule_search_locations is not _default:
+        spec.submodule_search_locations = submodule_search_locations
+    elif hasattr(loader, "is_package"):
+        try:
+            if loader.is_package(name):
+                spec.submodule_search_locations = []
+        except ImportError:
+            pass
+    if spec.submodule_search_locations == [] and location:
+        spec.submodule_search_locations.append(os.path.dirname(location))
+    return spec
 
 
 def source_hash(source_bytes):

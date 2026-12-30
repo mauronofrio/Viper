@@ -69,16 +69,23 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 - Downloads are kept, checked again at every build, and looked up again after a day unless hashes fix them.
 - Only wheels are accepted, so no downloaded code runs on your machine while building. (An installed Jinja does run, to compile the templates of your program.) Still, check the spelling of what you import: a misspelled name may belong to a stranger's package.
 
-- **Packages tried** with small programs, comparing the output with CPython: `flask`, `django`, `requests`, `httpx`, `urllib3`, `tornado`, `starlette`, `websockets`, `h11`,
-  `dnspython`, `SQLAlchemy`, `openpyxl`, `fpdf2`, `docutils`, `Pygments`, `Markdown`, `markdown-it-py`, `jinja2`, `beautifulsoup4`, `rich`, `typer`,
-  `click`, `tqdm`, `attrs`, `pluggy`, `tenacity`, `cachetools`, `PyYAML`, `tomlkit`, `toml`, `python-dotenv`, `python-dateutil`, `packaging`, `rsa`,
-  `m3u8`, `segno`, `narwhals`, `tabulate`, `humanize`, `python-slugify`, `inflection`, `more-itertools`, `sortedcontainers`.
+- **Packages tried** with small programs, comparing the output with CPython (about 110):
+  - web and network: `flask`, `django`, `requests`, `httpx`, `aiohttp`, `urllib3`, `tornado`, `starlette`, `uvicorn`, `bottle`, `websockets`, `h11`, `dnspython`,
+    `anyio`, `asgiref`, `graphql-core`, `feedparser`, `oauthlib`, `PyJWT`, `passlib`, `itsdangerous`, `WTForms`, `botocore`, `netaddr`;
+  - data and storage: `SQLAlchemy`, `alembic`, `peewee`, `PyMySQL`, `redis`, `kombu`, `pika`, `paho-mqtt`, `sqlparse`, `openpyxl`, `XlsxWriter`, `fpdf2`, `pypdf`,
+    `pydantic` 1, `marshmallow`, `cerberus`, `voluptuous`, `attrs`, `PyYAML`, `tomlkit`, `simplejson`, `jmespath`, `jsonpatch`, `pyasn1`, `narwhals`;
+  - text and languages: `jinja2`, `mako`, `chevron`, `pystache`, `beautifulsoup4`, `docutils`, `Pygments`, `Markdown`, `pymdown-extensions`, `markdown-it-py`, `babel`,
+    `lark`, `ply`, `pyparsing`, `pycparser`, `parso`, `pyflakes`, `pycodestyle`, `isort`, `natsort`, `Unidecode`, `emoji`, `python-slugify`, `inflection`;
+  - terminal: `rich`, `textual`, `typer`, `click`, `fire`, `prompt_toolkit`, `tqdm`, `colorama`, `colorlog`, `loguru`, `structlog`, `prettytable`, `tabulate`, `humanize`, `pyfiglet`, `qrcode`, `segno`;
+  - mathematics and tools: `sympy`, `mpmath`, `networkx`, `simpy`, `more-itertools`, `sortedcontainers`, `toolz`, `boltons`, `transitions`, `blinker`, `anytree`, `pluggy`, `tenacity`,
+    `cachetools`, `schedule`, `python-dateutil`, `isodate`, `packaging`, `python-dotenv`, `rsa`, `m3u8`, `toml`, `pytest` (`raises`, `approx` and the like, not its runner).
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
   the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 80 MB (Flask: 52).
   See their [speed](#flask-and-django).
 - **Standard library**: most of it, often CPython's own Python files translated (`typing`, `enum`, `dataclasses`, `decimal`, `asyncio`, `email`,
-  `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `bz2`, `lzma`, `hashlib`, `mmap`, `winreg`...).
+  `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `bz2`, `lzma`, `hashlib`, `mmap`, `winreg`, `fcntl`, `termios`...).
 - `eval`, `exec`, `compile` and `ast` work: programs that use them get a Python parser and interpreter, also translated to C++ (about 4 MB more).
+  A Python file next to the program, such as a plugin, can be loaded with `importlib.util.spec_from_file_location`; what it imports must be in the program.
 - `sqlite3` works through the SQLite library already in Windows 10 and later (`libsqlite3` on Linux).
 - `threading`, `queue`, `concurrent.futures` with threads: one thread at a time runs Python code, as in CPython, so threads
   help programs that wait, not those that compute.
@@ -86,7 +93,7 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 - `asyncio`: tasks, streams, servers, UDP, child processes. On Windows every loop uses `select()`; named pipes are missing.
 - `subprocess` and `os.popen` work on Windows and Linux.
 - `ctypes`: types, structures, calls and callbacks on Windows x64; on Linux callbacks and structures passed by value are missing.
-- **Do not work**: `tkinter`, and packages made mostly of C such as `pandas` and `scipy`. If a library imports an
+- **Do not work**: `tkinter`, and packages made mostly of C such as `pandas`, `scipy`, `Pillow` (so `reportlab` too), `cryptography` and `pydantic` 2. If a library imports an
   unsupported module, the program is built with a warning and gets an `ImportError` only if it uses it.
 
 The first build of a big package is slow (`requests`: about 3 minutes), then its modules come from a cache (6 seconds).

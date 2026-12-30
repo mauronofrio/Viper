@@ -7,8 +7,8 @@ void add_resource(const char* n, std::string d) { resources()[n] = std::move(d);
 static std::vector<const char*>& file_names() { static std::vector<const char*> v; return v; }
 int add_file(const char* n) { file_names().push_back(n); return (int)file_names().size() - 1; }
 struct FileModule { V m; bool in_c = false; }; static std::vector<FileModule>& file_modules() { static auto* v = new std::vector<FileModule>; return *v; }      // by index in file_names()
-static V module_of(int line) { auto& v = file_modules(); size_t f = (size_t)(line >> 20); return f < v.size() ? v[f].m : V(); }
-static bool line_in_c(int line) { auto& v = file_modules(); size_t f = (size_t)(line >> 20); return f < v.size() && v[f].in_c; }
+static V module_of(int line) { auto& v = file_modules(); size_t f = (size_t)(line >> LINE_BITS); return f < v.size() ? v[f].m : V(); }
+static bool line_in_c(int line) { auto& v = file_modules(); size_t f = (size_t)(line >> LINE_BITS); return f < v.size() && v[f].in_c; }
 static V frame_at(int64_t depth); static void traceback_type(); static V caller_names(int skip); static V new_function(const Args& a); static std::shared_ptr<std::vector<TbEntry>> calls_now(int64_t skip, size_t most);
 // Constant displays written by the compiler: N T F i<int>; f<float>; s<size>;<text> b<size>;<bytes> t/l/e/d<count>;<items>
 static V lit_value(const char*& p) {
@@ -704,7 +704,7 @@ static V& modules() { static V* d = new V(dict()); return *d; }
 static void add_module(const V& m) { modules().as<DictObj>()->put(str(m.as<ModuleObj>()->name), m); }
 void forget_module(const V& m) { V keep, was = modules(); const V n = str(m.as<ModuleObj>()->name); V* p = was.as<DictObj>()->get(n); if (p && p->is(K_MODULE) && p->o == m.o) was.as<DictObj>()->erase(n, &keep); }      // its import failed: the next one tries again
 void add_module(const V& m, int file, bool in_c) {
-    auto& v = file_modules(); size_t f = (size_t)(file >> 20); if (v.size() <= f) v.resize(f + 1); v[f] = {m, in_c}; add_module(m);
+    auto& v = file_modules(); size_t f = (size_t)(file >> LINE_BITS); if (v.size() <= f) v.resize(f + 1); v[f] = {m, in_c}; add_module(m);
     if (auto x = m.as<ModuleObj>(); x->name == "__main__" && main_name != x->name) { x->name = main_name; add_module(m); }      // both names, as in CPython
 }
 void bind_submodule(const V& m) {
@@ -955,6 +955,9 @@ static const V& inner_type(int i) { static V t[3]; if (!t[0].set()) { V O(C_obje
             o->attrs.put(x.first, v);
         } return r; });
     V keep(n); n->meth = true; t[0].as<ClassObj>()->attrs.put(intern("replace"), keep);
+    static const auto first_line = [](const V& c) { return getattr(c, intern("co_firstlineno")); };      // there are no instructions: one stands for all of them
+    auto cp = new NativeObj("co_positions", FN { a.need(1, 1, "co_positions"); return iter(list({tuple({first_line(a[0]), V::Nil(), V::Nil(), V::Nil()})})); }); V k3(cp); cp->meth = true; t[0].as<ClassObj>()->attrs.put(intern("co_positions"), k3);
+    auto cl = new NativeObj("co_lines", FN { a.need(1, 1, "co_lines"); return iter(list({tuple({V::Int(0), V::Int(2), first_line(a[0])})})); }); V k4(cl); cl->meth = true; t[0].as<ClassObj>()->attrs.put(intern("co_lines"), k4);
     for (auto n : {"co_argcount", "co_posonlyargcount", "co_kwonlyargcount", "co_flags", "co_firstlineno", "co_varnames", "co_filename", "co_name", "co_qualname"}) t[0].as<ClassObj>()->attrs.put(intern(n), V(new NativeObj(n, nullptr)));      // every code has them; unittest.mock asks the class
     // Two codes that compile() made from the same text are equal
     static const auto same = [](const V& c) { static int id = intern("_viper_same"); const V* k = c.is(K_INST) ? c.as<InstObj>()->attrs.get(id) : nullptr; return k ? *k : V(); };
@@ -1579,12 +1582,12 @@ static const char* file_name(int line);
 static void on_crash(int sig);
 [[noreturn]] static void on_terminate() {              // an error of the runtime itself: say where the program was
     const char* what = "unknown error"; try { if (auto e = std::current_exception()) std::rethrow_exception(e); } catch (std::exception& e) { what = e.what(); } catch (...) {}
-    std::fflush(stdout); std::fprintf(stderr, "Viper: internal error at %s, line %d: %s (this is a Viper bug, please report it)\n", file_name(cur_line), cur_line & 0xFFFFF, what); std::_Exit(134);
+    std::fflush(stdout); std::fprintf(stderr, "Viper: internal error at %s, line %d: %s (this is a Viper bug, please report it)\n", file_name(cur_line), cur_line & LINE_MASK, what); std::_Exit(134);
 }
 void rt_init(int argc, char** argv) {
     std::set_new_handler([] {                          // no memory left, or somebody asked for more than there can be: MemoryError
         static thread_local bool busy = false; if (busy || !E_MemoryError.set()) throw std::bad_alloc(); struct On { On() { busy = true; } ~On() { busy = false; } } on; raise(E_MemoryError); });
-    std::set_terminate(on_terminate); std::signal(SIGSEGV, [](int) { if (on_fault) { std::signal(SIGSEGV, on_crash); on_fault(); } std::fprintf(stderr, "Viper: segmentation fault at %s, line %d (this is a Viper bug, please report it)\n", file_name(cur_line), cur_line & 0xFFFFF); std::_Exit(139); });
+    std::set_terminate(on_terminate); std::signal(SIGSEGV, [](int) { if (on_fault) { std::signal(SIGSEGV, on_crash); on_fault(); } std::fprintf(stderr, "Viper: segmentation fault at %s, line %d (this is a Viper bug, please report it)\n", file_name(cur_line), cur_line & LINE_MASK); std::_Exit(139); });
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY); _setmode(0, _O_BINARY); SetConsoleOutputCP(65001); SetConsoleCP(65001);
 #endif
@@ -1599,7 +1602,7 @@ void rt_init(int argc, char** argv) {
 #endif
     py_argv = list(av);
 }
-static const char* file_name(int line) { auto& f = file_names(); return line >> 20 < (int)f.size() ? f[line >> 20] : "?"; }
+static const char* file_name(int line) { auto& f = file_names(); return line >> LINE_BITS < (int)f.size() ? f[line >> LINE_BITS] : "?"; }
 static std::string last_name(const char* q) { std::string s = q; size_t i = s.rfind('.'); return i == std::string::npos ? s : s.substr(i + 1); }
 static std::unordered_map<CellBox*, Obj*>& cell_objects() { static auto* m = new std::unordered_map<CellBox*, Obj*>(); return *m; }      // one object for each cell
 struct CellInst : InstObj { Cell c; explicit CellInst(const Cell& x) : c(x) { cell_objects()[c.p] = this; } ~CellInst() { cell_objects().erase(c.p); } void gc_visit(const Visitor& g) override { InstObj::gc_visit(g); g(c); } };
@@ -1637,7 +1640,7 @@ static std::string file_path(int line) { static int fi = intern("__file__"); V m
 struct CodeKnown { V code; const FuncInfo* fi; }; static std::map<std::pair<int, std::string>, CodeKnown>& codes_known() { static auto* m = new std::map<std::pair<int, std::string>, CodeKnown>; return *m; }
 static V code_of(const FuncInfo* fi) {
     static auto* made = new std::unordered_map<const FuncInfo*, V>; auto i = made->find(fi); if (i != made->end()) return i->second;
-    auto& k = codes_known()[{fi->line, fi->qual}]; bool free = !k.fi; V r = code_object(file_path(fi->line).c_str(), fi->qual, fi->line & 0xFFFFF, fi, free ? k.code : V()); if (free) k = {r, fi}; return made->emplace(fi, r).first->second;
+    auto& k = codes_known()[{fi->line, fi->qual}]; bool free = !k.fi; V r = code_object(file_path(fi->line).c_str(), fi->qual, fi->line & LINE_MASK, fi, free ? k.code : V()); if (free) k = {r, fi}; return made->emplace(fi, r).first->second;
 }
 // types.FunctionType(): another function with a code that some function showed
 struct CodeRuns { FnCode run; const FuncInfo* fi; std::vector<int> place; };        // place: of each cell in __closure__
@@ -1664,13 +1667,13 @@ static V new_function(const Args& a) {
 static std::unordered_map<int, const FuncInfo*>& code_infos() { static std::unordered_map<int, const FuncInfo*> m; return m; }
 void code_info(int fn, const FuncInfo* fi) { code_infos()[fn] = fi; }
 static V code_at(int line, int fn) {               // of the function fn, which is running at this line
-    auto i = code_infos().find(fn); if (i != code_infos().end()) return code_of(i->second); int first = (line & ~0xFFFFF) | function_lines()[fn];
-    auto& k = codes_known()[{first, function_names()[fn]}]; if (!k.code.set()) k.code = code_object(file_path(line).c_str(), function_names()[fn], first & 0xFFFFF, nullptr); return k.code;
+    auto i = code_infos().find(fn); if (i != code_infos().end()) return code_of(i->second); int first = (line & ~LINE_MASK) | function_lines()[fn];
+    auto& k = codes_known()[{first, function_names()[fn]}]; if (!k.code.set()) k.code = code_object(file_path(line).c_str(), function_names()[fn], first & LINE_MASK, nullptr); return k.code;
 }
 // The calls going on, from the innermost: functions that CPython has in C are left out.
 static std::shared_ptr<std::vector<TbEntry>> calls_now(int64_t skip, size_t most) {
     auto r = std::make_shared<std::vector<TbEntry>>(); auto& files = file_modules(); int line = cur_line; if (skip < 0) skip = 0;
-    for (Frame* f = Frame::top; f && r->size() < most; f = f->prev) { size_t i = (size_t)(line >> 20); if (f->fn && !(i < files.size() && files[i].in_c) && --skip < 0) { auto lo = LocalsOf::of(f); r->push_back({line, f->fn, lo ? lo->id : 0, V()}); } line = f->saved; }
+    for (Frame* f = Frame::top; f && r->size() < most; f = f->prev) { size_t i = (size_t)(line >> LINE_BITS); if (f->fn && !(i < files.size() && files[i].in_c) && --skip < 0) { auto lo = LocalsOf::of(f); r->push_back({line, f->fn, lo ? lo->id : 0, V()}); } line = f->saved; }
     if (r->empty()) raise(E_ValueError, "call stack is not deep enough"); return r;
 }
 struct FrameInst : InstObj {
@@ -1693,7 +1696,7 @@ FrameInst::~FrameInst() { if (!watched) return; auto i = watchers().find(watched
 static V caller_names(int skip) {                  // (module, locals or None if they are not known) of the code that called eval() or exec(), which are the first `skip` calls
     auto& files = file_modules(); int line = cur_line;
     for (Frame* f = Frame::top; f; f = f->prev) {
-        size_t i = (size_t)(line >> 20); if (f->fn && --skip < 0 && !(i < files.size() && files[i].in_c)) {
+        size_t i = (size_t)(line >> LINE_BITS); if (f->fn && --skip < 0 && !(i < files.size() && files[i].in_c)) {
             V m = module_of(line); if (!m.set()) break; V d = module_dict(m); if (m.as<ModuleObj>()->name == "_pyexec") break; if (!std::strcmp(function_names()[f->fn], "<module>")) return tuple({d, d});
             auto x = LocalsOf::of(f); return tuple({d, x ? x->names() : V::Nil()});
         }
@@ -1711,31 +1714,31 @@ static V new_frame(std::shared_ptr<std::vector<TbEntry>> calls, size_t k, bool r
     if (!ready) {
         ready = true; auto prop = [&](const char* n, NF get) { auto p = new PropObj; V keep(p); p->get = V(new NativeObj(n, get)); FR.as<ClassObj>()->attrs.put(intern(n), keep); };
 #define FRAME auto f = static_cast<FrameInst*>(a[0].as<InstObj>()); const TbEntry& e = (*f->calls)[f->k]; (void)e
-        prop("f_lineno", FN { FRAME; return V::Int(e.line & 0xFFFFF); });
+        prop("f_lineno", FN { FRAME; return V::Int(e.line & LINE_MASK); });
         prop("f_code", FN { FRAME; static int gc = intern("gi_code"), cc = intern("cr_code"); if (f->gen.set()) return getattr(f->gen, f->gen.as<GenObj>()->kind == 2 ? cc : gc); if (f->running) return code_at(e.line, e.fn); auto i = code_infos().find(e.fn); return i == code_infos().end() ? code_at(e.line, e.fn) : code_of(i->second); });
         prop("f_back", FN { FRAME; return f->running && f->k + 1 < f->calls->size() ? new_frame(f->calls, f->k + 1, true) : V::Nil(); });
         NF globals = FN { FRAME; static int d = intern("__dict__"); V m = module_of(e.line); return m.set() ? getattr(m, d) : dict(); };
         prop("f_globals", globals); prop("f_builtins", FN { static int d = intern("__dict__"); return getattr(native_module("builtins"), d); });
         prop("f_locals", FN { FRAME; static int d = intern("__dict__"); V m = module_of(e.line); return m.set() && !std::strcmp(function_names()[e.fn], "<module>") ? getattr(m, d) : frame_names(f, e); });
-        prop("f_lasti", FN { return V::Int(-1); }); prop("f_trace", FN { return V::Nil(); });
+        prop("f_lasti", FN { return V::Int(0); }); prop("f_trace", FN { return V::Nil(); });
         { static NativeObj* cl = new NativeObj("clear", FN { FRAME; if (f->gen.set()) { auto g = f->gen.as<GenObj>(); if (g->running) raise(E_RuntimeError, "cannot clear an executing frame"); if (g->started && !g->done) raise(E_RuntimeError, "cannot clear a suspended frame"); if (!g->finalize()) g->close(); return V::Nil(); } if (f->running) raise(E_RuntimeError, "cannot clear an executing frame"); return V::Nil(); }); cl->meth = true; FR.as<ClassObj>()->attrs.put(intern("clear"), V(cl)); }      // it holds no variables
-        { static NativeObj* rp = new NativeObj("__repr__", FN { FRAME; char t[40]; std::snprintf(t, 40, "<frame at 0x%016llX, file ", (unsigned long long)(uintptr_t)a[0].o); return str(t + str_repr(file_path(e.line)) + ", line " + std::to_string(e.line & 0xFFFFF) + ", code " + function_names()[e.fn] + ">"); }); rp->meth = true; FR.as<ClassObj>()->attrs.put(intern("__repr__"), V(rp)); }
+        { static NativeObj* rp = new NativeObj("__repr__", FN { FRAME; char t[40]; std::snprintf(t, 40, "<frame at 0x%016llX, file ", (unsigned long long)(uintptr_t)a[0].o); return str(t + str_repr(file_path(e.line)) + ", line " + std::to_string(e.line & LINE_MASK) + ", code " + function_names()[e.fn] + ">"); }); rp->meth = true; FR.as<ClassObj>()->attrs.put(intern("__repr__"), V(rp)); }
 #undef FRAME
     }
     auto o = new FrameInst; V r(o); o->cls = FR; o->calls = std::move(calls); o->k = k; o->running = running; if (uint64_t lo = (*o->calls)[k].lo; lo && LocalsOf::of(lo)) watchers()[o->watched = lo].push_back(o); return r;
 }
-static V gen_code(GenObj* g) { return g->first ? code_object(file_path(g->first).c_str(), g->fn ? function_names()[g->fn] : g->name, g->first & 0xFFFFF, nullptr) : code_named(g->fn ? function_names()[g->fn] : g->name); }
+static V gen_code(GenObj* g) { return g->first ? code_object(file_path(g->first).c_str(), g->fn ? function_names()[g->fn] : g->name, g->first & LINE_MASK, nullptr) : code_named(g->fn ? function_names()[g->fn] : g->name); }
 static V gen_frame(GenObj* g) {
     int at = g->line; if (g->running) { int line = cur_line; for (Frame* f = Frame::top; f; f = f->prev) { if (f->fn == g->fn) { at = line; break; } line = f->saved; } }
     V r = new_frame(std::make_shared<std::vector<TbEntry>>(std::vector<TbEntry>{{at, g->fn, 0, V()}}), 0, true); static_cast<FrameInst*>(r.as<InstObj>())->gen = V(static_cast<Obj*>(g)); return r;
 }
 static V coro_origin() {
-    std::vector<V> v; try { auto calls = calls_now(0, (size_t)origin_depth); for (auto& e : *calls) v.push_back(tuple({str(file_path(e.line)), V::Int(e.line & 0xFFFFF), str(last_name(function_names()[e.fn]))})); } catch (PyExc& e) { if (!exc_match(e.v, E_ValueError)) throw; } return tuple(std::move(v));
+    std::vector<V> v; try { auto calls = calls_now(0, (size_t)origin_depth); for (auto& e : *calls) v.push_back(tuple({str(file_path(e.line)), V::Int(e.line & LINE_MASK), str(last_name(function_names()[e.fn]))})); } catch (PyExc& e) { if (!exc_match(e.v, E_ValueError)) throw; } return tuple(std::move(v));
 }
 static V frame_at(int64_t depth) { return new_frame(calls_now(depth, SIZE_MAX), 0, true); }
 static V make_traceback(const TbEntry& at, const V& frame, int64_t lasti, const V& next) {
     static int fr = intern("tb_frame"), ln = intern("tb_lineno"), la = intern("tb_lasti"), nx = intern("tb_next"); auto o = new TbInst; V r(o); o->cls = inner_type(1); o->e = at;
-    o->attrs.put(fr, frame); o->attrs.put(ln, V::Int(at.line & 0xFFFFF)); o->attrs.put(la, V::Int(lasti)); o->attrs.put(nx, next); return r;
+    o->attrs.put(fr, frame); o->attrs.put(ln, V::Int(at.line & LINE_MASK)); o->attrs.put(la, V::Int(lasti)); o->attrs.put(nx, next); return r;
 }
 static bool is_traceback(const V& v) { return v.is(K_INST) && v.as<InstObj>()->cls.o == inner_type(1).o; }
 static void traceback_type() {                     // types.TracebackType(), and tb_next that can be changed
@@ -1744,7 +1747,7 @@ static void traceback_type() {                     // types.TracebackType(), and
         V q[4]; clinic(a, "traceback", {"tb_next", "tb_frame", "tb_lasti", "tb_lineno"}, 4, q);
         if (!q[1].is(K_INST) || q[1].as<InstObj>()->cls.o != inner_type(2).o) raise(E_TypeError, "traceback() argument 'tb_frame' must be frame, not " + tname_none(q[1]));
         int64_t la = index_of(q[2]), ln = index_of(q[3]); if (!q[0].none() && !is_traceback(q[0])) raise(E_TypeError, "expected traceback object or None, got '" + tname(q[0]) + "'");
-        auto f = static_cast<FrameInst*>(q[1].as<InstObj>()); TbEntry e = (*f->calls)[f->k]; e.line = (e.line & ~0xFFFFF) | (int)(ln & 0xFFFFF); return make_traceback(e, q[1], la, q[0]);
+        auto f = static_cast<FrameInst*>(q[1].as<InstObj>()); TbEntry e = (*f->calls)[f->k]; e.line = (e.line & ~LINE_MASK) | (int)(ln & LINE_MASK); return make_traceback(e, q[1], la, q[0]);
     };
     auto p = new PropObj; V keep(p); p->get = V(new NativeObj("tb_next", FN { static int nx = intern("tb_next"); return *a[0].as<InstObj>()->attrs.get(nx); }));
     p->set = V(new NativeObj("tb_next", FN {
@@ -1784,7 +1787,7 @@ static void put_error(std::string& r, const V& e, std::vector<Obj*>& seen) {    
     static int tl = intern("tracebacklimit"); V lim; size_t most = SIZE_MAX; if (try_getattr(native_module("sys"), tl, lim) && is_int(lim)) { int64_t k = lim.t == INT ? lim.i : lt(lim, V::Int(0)) ? 0 : INT64_MAX; most = k > 0 ? (size_t)k : 0; }
     if (t && !t->empty() && most) {
         r += "Traceback (most recent call last):\n"; int same = 0; auto rep = [&] { if (same > 3) r += "  [Previous line repeated " + std::to_string(same - 3) + " more time" + (same == 4 ? "" : "s") + "]\n"; };
-        for (size_t i = std::min(t->size(), most); i--;) { auto& x = (*t)[i]; bool eq = i + 1 < t->size() && (*t)[i + 1].line == x.line && (*t)[i + 1].fn == x.fn; if (!eq) { rep(); same = 0; } if (++same <= 3) r += std::string("  File \"") + file_name(x.line) + "\", line " + std::to_string(x.line & 0xFFFFF) + ", in " + last_name(function_names()[x.fn]) + "\n"; }
+        for (size_t i = std::min(t->size(), most); i--;) { auto& x = (*t)[i]; bool eq = i + 1 < t->size() && (*t)[i + 1].line == x.line && (*t)[i + 1].fn == x.fn; if (!eq) { rep(); same = 0; } if (++same <= 3) r += std::string("  File \"") + file_name(x.line) + "\", line " + std::to_string(x.line & LINE_MASK) + ", in " + last_name(function_names()[x.fn]) + "\n"; }
         rep();
     }
     std::string last; if (exc_match(e, E_SyntaxError)) try { last = syntax_text(e); } catch (PyExc&) {} r += (last.empty() ? exc_text(e) : last) + "\n";
@@ -1823,7 +1826,7 @@ static int body_guard(void (*body)(), const std::vector<const char*>& files) {
 }
 static void on_crash(int sig) {
     if (sig == SIGSEGV && on_fault) { std::signal(SIGSEGV, on_crash); on_fault(); }
-    int f = cur_line >> 20; std::fflush(stdout); std::fprintf(stderr, "Viper: the program crashed (signal %d) near file \"%s\", line %d. This is a Viper bug, please report it.\n", sig, f < (int)file_names().size() ? file_names()[f] : "?", cur_line & 0xfffff); std::fflush(stderr); std::_Exit(139);
+    int f = cur_line >> LINE_BITS; std::fflush(stdout); std::fprintf(stderr, "Viper: the program crashed (signal %d) near file \"%s\", line %d. This is a Viper bug, please report it.\n", sig, f < (int)file_names().size() ? file_names()[f] : "?", cur_line & 0xfffff); std::fflush(stderr); std::_Exit(139);
 }
 int run_main(int argc, char** argv, void (*body)()) {
     std::signal(SIGSEGV, on_crash); std::signal(SIGILL, on_crash); std::signal(SIGFPE, on_crash);

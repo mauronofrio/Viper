@@ -642,7 +642,7 @@ bool try_getattr(const V& o, int id, V& out) {
             static int dset = intern("__set__");
             static int dget = intern("__get__"); if (p && (p->is(K_PROP) || (p->is(K_INST) && class_lookup(*p, dset) && (class_lookup(*p, dget) || !i->attrs.get(id))))) { V f = *p; out = described(f, o, id); return true; }
             if (V* x = i->attrs.get(id)) { out = *x; return true; }
-            if (p && !p->is(K_MEMBER)) { V f = *p; out = bind_attr(f, o); return true; }
+            if (p && !p->is(K_MEMBER)) { V f = *p; out = f.is(K_INST) ? described(f, o, id) : bind_attr(f, o); return true; }
             if (id == cl) { out = i->cls; return true; }
             if (id == dc && !c->slotted) { out = i->attrs.live(c->slots.empty() ? nullptr : &c->slots); return true; }
             if (c->is_exc && exc_get(o, id, out)) return true;
@@ -795,7 +795,7 @@ V getattr_miss(const V& o, int id, Site& s) {
         auto i = o.as<InstObj>(); const V* p = i->c()->lookup(id); if (p && p->is(K_PROP)) { V f = *p; return described(f, o, id); }
         if (!p || !p->is(K_INST)) {
             if (V* x = site_fill(i, id, s)) return *x;
-            if (p) { V f = *p; return bind_attr(f, o); }
+            if (p && !p->is(K_MEMBER)) { V f = *p; return bind_attr(f, o); }      // an empty slot goes on to __getattr__
         }
     }
     return getattr(o, id);

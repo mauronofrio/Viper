@@ -82,11 +82,50 @@ def _no_dir_fds(who, src, dst):
         raise NotImplementedError(who + ": src_dir_fd and dst_dir_fd unavailable on this platform")
 
 
+def _at(fd, p, f, who=None):
+    """f(path) for a path that starts from the directory open as `fd`: Linux shows it as /proc/self/fd/N."""
+    if sys.platform == "win32":
+        return _no_dir_fd(fd)
+    if not hasattr(type(fd), "__index__"):
+        raise TypeError(f"argument should be integer or None, not {type(fd).__name__}")
+    if isinstance(p, int):
+        raise ValueError(f"{who}: can't specify dir_fd without matching path")
+    p = fspath(p)
+    fstat(fd)                                           # a wrong descriptor is another error
+    try:
+        return f(_below(fd, p))
+    except OSError as e:
+        e.filename = p
+        raise
+
+
+def _below(fd, p):
+    if fd is None or p[:1] in ("/", b"/"):
+        return p
+    base = f"/proc/self/fd/{fd.__index__()}/"
+    return fsencode(base) + p if isinstance(p, bytes) else base + p
+
+
+def _at_both(who, a, b, src, dst, f):
+    if sys.platform == "win32":
+        return _no_dir_fds(who, a, b)
+    src, dst = fspath(src), fspath(dst)
+    for fd in (a, b):
+        if fd is not None:
+            fstat(fd)
+    try:
+        return f(_below(a, src), _below(b, dst))
+    except OSError as e:
+        e.filename, e.filename2 = src, dst
+        raise
+
+
 def _unavailable(who, what): raise NotImplementedError(f"{who}: {what} unavailable on this platform")
 
 
 def stat(path, *, dir_fd=None, follow_symlinks=True):
-    _no_dir_fd(dir_fd)
+    if dir_fd is not None:
+        return _at(dir_fd, path, lambda p: stat(p, follow_symlinks=follow_symlinks), "stat")
     if type(path) is int and not follow_symlinks:
         raise ValueError("stat: cannot use fd and follow_symlinks together")
     if type(path) is int:
@@ -95,14 +134,16 @@ def stat(path, *, dir_fd=None, follow_symlinks=True):
 
 
 def lstat(path, *, dir_fd=None):
-    _no_dir_fd(dir_fd)
+    if dir_fd is not None:
+        return _at(dir_fd, path, lambda p: lstat(p))
     return stat(path, follow_symlinks=False)
 
 
 def access(path, mode, *, dir_fd=None, effective_ids=False, follow_symlinks=True):
     if not isinstance(path, (str, bytes)) and not hasattr(type(path), "__fspath__"):
         raise TypeError(f"access: path should be string, bytes or os.PathLike, not {type(path).__name__}")
-    _no_dir_fd(dir_fd)
+    if dir_fd is not None:
+        return _at(dir_fd, path, lambda p: access(p, mode, effective_ids=effective_ids, follow_symlinks=follow_symlinks))
     if name == "nt":
         if not follow_symlinks:
             _unavailable("access", "follow_symlinks")
@@ -202,26 +243,42 @@ def putenv(key, value):
     environ[key] = value
 
 
+def _path_of(who, p):
+    if not isinstance(p, (str, bytes)) and not hasattr(type(p), "__fspath__"):
+        raise TypeError(f"{who}: path should be string, bytes, os.PathLike{', integer' if name != 'nt' else ''} or None, not {type(p).__name__}")
+    return fspath(p)
+
+
 def listdir(path=None):
-    p = "." if path is None else fspath(path)
+    if sys.platform != "win32" and isinstance(path, int):
+        fstat(path)
+        try:
+            return listdir(f"/proc/self/fd/{path}/")
+        except OSError as e:
+            e.filename = path
+            raise
+    p = "." if path is None else _path_of("listdir", path)
     return [fsencode(x) for x in _os.listdir(p)] if isinstance(p, bytes) else _os.listdir(p)
 
 
 def remove(path, *, dir_fd=None):
-    _no_dir_fd(dir_fd)
+    if dir_fd is not None:
+        return _at(dir_fd, path, lambda p: remove(p))
     _os.remove(fspath(path))
 
 
-unlink = remove
+def unlink(path, *, dir_fd=None): remove(path, dir_fd=dir_fd)
 
 
 def rmdir(path, *, dir_fd=None):
-    _no_dir_fd(dir_fd)
+    if dir_fd is not None:
+        return _at(dir_fd, path, lambda p: rmdir(p))
     _os.rmdir(fspath(path))
 
 
 def mkdir(path, mode=0o777, *, dir_fd=None):
-    _no_dir_fd(dir_fd)
+    if dir_fd is not None:
+        return _at(dir_fd, path, lambda p: mkdir(p, mode))
     _os.mkdir(fspath(path), mode)
 
 
@@ -244,17 +301,20 @@ def makedirs(name, mode=0o777, exist_ok=False):
 
 
 def rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
-    _no_dir_fds("rename", src_dir_fd, dst_dir_fd)
+    if src_dir_fd is not None or dst_dir_fd is not None:
+        return _at_both("rename", src_dir_fd, dst_dir_fd, src, dst, rename)
     _os.rename(fspath(src), fspath(dst), False)
 
 
 def replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
-    _no_dir_fds("replace", src_dir_fd, dst_dir_fd)
+    if src_dir_fd is not None or dst_dir_fd is not None:
+        return _at_both("replace", src_dir_fd, dst_dir_fd, src, dst, replace)
     _os.rename(fspath(src), fspath(dst), True)
 
 
 def chmod(path, mode, *, dir_fd=None, follow_symlinks=name != "nt"):
-    _no_dir_fd(dir_fd)
+    if dir_fd is not None:
+        return _at(dir_fd, path, lambda p: chmod(p, mode, follow_symlinks=follow_symlinks))
     if isinstance(path, int):
         _os.fd_chmod(path, mode)
     elif not _os.chmod(fspath(path), mode, bool(follow_symlinks)):
@@ -269,7 +329,8 @@ def waitpid(pid, options, /): return _os.waitpid(pid, options)
 
 
 def utime(path, times=None, *, ns=None, dir_fd=None, follow_symlinks=True):
-    _no_dir_fd(dir_fd)
+    if dir_fd is not None:
+        return _at(dir_fd, path, lambda p: utime(p, times, ns=ns, follow_symlinks=follow_symlinks))
     if name == "nt" and not follow_symlinks:
         _unavailable("utime", "follow_symlinks")
     if times is not None and ns is not None:
@@ -299,12 +360,14 @@ def _index(x):
 
 
 def symlink(src, dst, target_is_directory=False, *, dir_fd=None):
-    _no_dir_fd(dir_fd)
+    if dir_fd is not None:
+        return _at_both("symlink", None, dir_fd, src, dst, symlink) if sys.platform != "win32" else _no_dir_fd(dir_fd)
     _os.symlink(fspath(src), fspath(dst), target_is_directory)
 
 
 def link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
-    _no_dir_fds("link", src_dir_fd, dst_dir_fd)
+    if src_dir_fd is not None or dst_dir_fd is not None:
+        return _at_both("link", src_dir_fd, dst_dir_fd, src, dst, lambda a, b: link(a, b, follow_symlinks=follow_symlinks))
     _os.link(fspath(src), fspath(dst))
 
 
@@ -324,7 +387,8 @@ def times():
 
 
 def readlink(path, *, dir_fd=None):
-    _no_dir_fd(dir_fd)
+    if dir_fd is not None:
+        return _at(dir_fd, path, lambda p: readlink(p))
     p = fspath(path)
     return fsencode(_os.readlink(p)) if isinstance(p, bytes) else _os.readlink(p)
 
@@ -358,13 +422,15 @@ if sys.platform != "win32":
     WNOHANG, WUNTRACED, WCONTINUED = 1, 2, 8
 
     def chown(path, uid, gid, *, dir_fd=None, follow_symlinks=True):
-        _no_dir_fd(dir_fd)
+        if dir_fd is not None:
+            return _at(dir_fd, path, lambda p: chown(p, uid, gid, follow_symlinks=follow_symlinks))
         if isinstance(path, int):
             return fchown(path, uid, gid)
         _os.chown(fspath(path), uid, gid, follow_symlinks)
     def lchown(path, uid, gid): _os.chown(fspath(path), uid, gid, False)
     def mkfifo(path, mode=0o666, *, dir_fd=None):
-        _no_dir_fd(dir_fd)
+        if dir_fd is not None:
+            return _at(dir_fd, path, lambda p: mkfifo(p, mode))
         _os.mkfifo(fspath(path), mode)
 
     def wait(): return _os.waitpid(-1, 0)
@@ -473,7 +539,8 @@ _open = open
 
 
 def open(path, flags, mode=0o777, *, dir_fd=None):
-    _no_dir_fd(dir_fd)
+    if dir_fd is not None:
+        return _at(dir_fd, path, lambda p: open(p, flags, mode))
     return _os.fd_open(fspath(path), flags, mode)
 def fdopen(fd, mode="r", buffering=-1, encoding=None, *args, **kwargs):
     if not isinstance(fd, int):
@@ -621,24 +688,31 @@ def removedirs(name):
 class DirEntry:
     def __init__(self, base, name):
         self.name, self.path = name, path.join(base, name)
+        self._real = self.path
 
     def is_dir(self, *, follow_symlinks=True):
-        return path.isdir(self.path) and (follow_symlinks or not self.is_symlink())
+        return path.isdir(self._real) and (follow_symlinks or not self.is_symlink())
 
     def is_file(self, *, follow_symlinks=True):
-        return path.isfile(self.path) and (follow_symlinks or not self.is_symlink())
+        return path.isfile(self._real) and (follow_symlinks or not self.is_symlink())
 
-    def is_symlink(self): return path.islink(self.path)
-    def is_junction(self): return path.isjunction(self.path)
-    def stat(self, *, follow_symlinks=True): return stat(self.path, follow_symlinks=follow_symlinks)
+    def is_symlink(self): return path.islink(self._real)
+    def is_junction(self): return path.isjunction(self._real)
+    def stat(self, *, follow_symlinks=True): return stat(self._real, follow_symlinks=follow_symlinks)
     def inode(self): return self.stat().st_ino
     def __fspath__(self): return self.path
     def __repr__(self): return f"<DirEntry {self.name!r}>"
 
 
+def _entry_at(fd, name):
+    e = DirEntry("", name)
+    e._real = _below(fd, name)
+    return e
+
+
 class _Scan:
     def __init__(self, p):
-        self._it = iter([DirEntry(p, n) for n in listdir(p)])
+        self._it = iter([DirEntry(p, n) for n in listdir(p)] if p else ())
 
     def __iter__(self): return self
     def __next__(self): return next(self._it)
@@ -648,7 +722,11 @@ class _Scan:
 
 
 def scandir(path="."):
-    return _Scan(fspath(path))
+    if sys.platform != "win32" and isinstance(path, int):
+        r = _Scan([])
+        r._it = iter([_entry_at(path, n) for n in listdir(path)])
+        return r
+    return _Scan("." if path is None else _path_of("scandir", path))
 
 
 _walk_symlinks_as_files = object()
@@ -806,6 +884,12 @@ if sys.platform != "win32":
     def getloadavg(): return _unix.getloadavg()
 
     def fchdir(fd): _unix.fchdir(_fildes(fd))
+
+    def chdir(path):
+        if isinstance(path, int):
+            return fchdir(path)
+        _os.chdir(path)
+
     def fchown(fd, uid, gid): _unix.fchown(fd, uid, gid)
     def fdatasync(fd): _unix.fdatasync(_fildes(fd))
     def sync(): _unix.sync()
@@ -847,7 +931,8 @@ if sys.platform != "win32":
     def posix_fallocate(fd, offset, length, /): _unix.posix_fallocate(fd, offset, length)
 
     def mknod(path, mode=0o600, device=0, *, dir_fd=None):
-        _no_dir_fd(dir_fd)
+        if dir_fd is not None:
+            return _at(dir_fd, path, lambda p: mknod(p, mode, device))
         _unix.mknod(fspath(path), mode, device)
 
     def major(device, /): return _unix.major(device)
@@ -993,8 +1078,41 @@ if sys.platform == "linux":
     def listxattr(path=None, *, follow_symlinks=True): return [fsdecode(x) for x in _xattr(_unix.listxattr, path, _where("." if path is None else path), follow_symlinks).split(b"\0")[:-1]]
 
 
-supports_dir_fd = set()
 if name == "nt":
+    supports_dir_fd = set()
     supports_effective_ids, supports_follow_symlinks, supports_fd = set(), {stat, chmod}, {stat, chmod, truncate}
 else:
-    supports_effective_ids, supports_follow_symlinks, supports_fd = {access}, {stat, access, chown, utime}, {stat, chmod, chown, truncate, utime, statvfs, pathconf}
+    supports_dir_fd = {access, chmod, chown, stat, utime, link, mkdir, mkfifo, mknod, open, readlink, rename, symlink, unlink, rmdir}
+    supports_effective_ids, supports_follow_symlinks, supports_fd = {access}, {stat, access, chown, utime, link}, {stat, chdir, chmod, chown, listdir, scandir, truncate, utime, statvfs, pathconf}
+
+    def fwalk(top=".", topdown=True, onerror=None, *, follow_symlinks=False, dir_fd=None):
+        """walk() with the descriptor of each directory; safe when links change meanwhile."""
+        top = fspath(top)
+        yield from _fwalk(dir_fd, top, top, True, topdown, onerror, follow_symlinks)
+
+    def _fwalk(dirfd, toppath, topname, isroot, topdown, onerror, follow_symlinks):
+        import stat as st
+        try:
+            before = None if follow_symlinks else stat(topname, follow_symlinks=False, dir_fd=dirfd)
+            topfd = open(topname, O_RDONLY | O_NONBLOCK, dir_fd=dirfd)
+        except OSError as err:
+            if isroot:
+                raise
+            if onerror is not None:
+                onerror(err)
+            return
+        try:
+            if before is not None and (isroot and not st.S_ISDIR(before.st_mode) or not path.samestat(before, stat(topfd))):
+                return
+            dirs, files = [], []
+            for e in scandir(topfd):
+                n = fsencode(e.name) if isinstance(toppath, bytes) else e.name
+                (dirs if e.is_dir() else files).append(n)
+            if topdown:
+                yield toppath, dirs, files, topfd
+            for n in list(dirs):
+                yield from _fwalk(topfd, path.join(toppath, n), n, False, topdown, onerror, follow_symlinks)
+            if not topdown:
+                yield toppath, dirs, files, topfd
+        finally:
+            close(topfd)

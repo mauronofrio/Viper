@@ -309,7 +309,7 @@ struct SuperObj : Obj { V cls, self; SuperObj() : Obj(K_SUPER) { gc_track(this);
 struct ViewObj : Obj { V d; int what; bool od = false;      /* of an OrderedDict */ ViewObj(const V& x, int w) : Obj(K_VIEW), d(x), what(w) { gc_track(this); } void gc_visit(const Visitor& g) override { g(d); } };
 
 // ---------- exceptions ----------
-extern int cur_line;                               // module index << 20 | line
+extern int cur_line;                               // module index << LINE_BITS | line
 // Tracebacks: while an exception travels, every Frame it leaves adds its line, and the catching function its own.
 extern bool tb_on;
 void tb_start(const V& e, bool again);             // again: thrown on by the function that had caught it
@@ -644,7 +644,7 @@ void add_native(const char* name, V (*make)());     // modules of linked extensi
 void add_compiled(const char* name, const V& (*get)(), int package);   // translated modules, for importlib; package: 1 with an __init__.py, 2 without
 void add_resource(const char* name, std::string data);     // package data files
 V native_module(const char* name);                 // UNDEF if unknown
-void forget_module(const V& m); void add_module(const V& m, int file, bool in_c);   // in sys.modules; file: from add_file, << 20; in_c: written in C in CPython, so without frames
+void forget_module(const V& m); void add_module(const V& m, int file, bool in_c);   // in sys.modules; file: from add_file, << LINE_BITS; in_c: written in C in CPython, so without frames
 void bind_submodule(const V& m);                       // a.b becomes the attribute b of a, once loaded
 bool star_has(const V& m, int id);                     // whether __all__ has that name
 bool from_replaced(const V& m, int id, V& out);        // `from m import x` when the module put something else in sys.modules
@@ -726,6 +726,7 @@ V async_enter(const V& cm); V async_exit(const V& cm, const V& t, const V& v, co
 
 void rt_init(int argc, char** argv);
 int run_main(int argc, char** argv, void (*body)());
+constexpr int LINE_BITS = 17, LINE_MASK = (1 << LINE_BITS) - 1;      // a place in the program: file << LINE_BITS | line
 int add_file(const char* name);                    // index of a source file, for tracebacks
 V literal(const char* data);                       // large constant list, tuple, set or dict
 }  // namespace vp

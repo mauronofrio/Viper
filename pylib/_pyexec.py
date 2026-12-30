@@ -800,6 +800,8 @@ class _Unit:
         fr = _Frame([_UNSET] * self.top.size, g, l)
         if self.value is not None:
             return self.value(fr)
+        if self.doc is not None:
+            (g if l is None else l)["__doc__"] = self.doc
         self.body(fr)
 
     def line(self, n):
@@ -819,10 +821,9 @@ class _Unit:
     @staticmethod
     def docstring(body):
         if body and isinstance(body[0], _ast.Expr) and isinstance(body[0].value, _ast.Constant) and isinstance(body[0].value.value, str):
-            from inspect import cleandoc
-            d = body[0].value.value
-            lines = cleandoc("x\n" + d.split("\n", 1)[1]).split("\n")[1:] if "\n" in d else []
-            return "\n".join([d.split("\n", 1)[0].lstrip()] + lines) if lines or "\n" not in d else d
+            first, *rest = body[0].value.value.expandtabs().split("\n")
+            margin = min([len(x) - len(x.lstrip(" ")) for x in rest if x.strip(" ")], default=0)
+            return "\n".join([first.lstrip(" ")] + [x[min(margin, len(x) - len(x.lstrip(" "))):] for x in rest])
         return None
 
     # ---- names ----
@@ -2319,7 +2320,7 @@ def compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1, *,
     return code
 
 
-def _unit(source, mode, what):
+def _unit(source, mode, what, future=False):
     if isinstance(source, types.CodeType):
         unit = getattr(source, "_viper_unit", None)
         if unit is None:
@@ -2328,7 +2329,7 @@ def _unit(source, mode, what):
     if not isinstance(source, (str, bytes, bytearray, memoryview)):
         raise TypeError(f"{what}() arg 1 must be a string, bytes or code object")
     text = source if isinstance(source, str) else bytes(source).decode()
-    return _Unit(_parse(source, "<string>", mode), "<string>", text)
+    return _Unit(_parse(source, "<string>", mode), "<string>", text, future)
 
 
 class _Unknown(dict):
@@ -2374,11 +2375,14 @@ def exec(source=_viper, /, globals=None, locals=None, *, closure=None):
     _unit(source, "exec", "exec").run(g, l)
 
 
-def _here(name, g, l):
-    """eval or exec as written in the source of the program, where the namespaces are known."""
+def _here(name, g, l, future=False):
+    """eval or exec as written in the source of the program, where the namespaces are known. future: that file has `from __future__ import annotations`."""
     def f(source, /, globals=None, locals=None, **kw):
         if globals is None:
             globals, locals = g, l if locals is None else locals
+        if future and name == "exec" and not kw and isinstance(source, (str, bytes, bytearray, memoryview)):
+            globals, locals = _spaces(globals, locals, "exec")
+            return _unit(source, "exec", "exec", True).run(globals, locals)
         return _MINE[name](source, globals, locals, **kw)
     return f
 

@@ -56,10 +56,27 @@ class BuiltinImporter:
 
 
 class FrozenImporter: pass
-class PathFinder: pass
+class PathFinder:
+    @classmethod
+    def find_spec(cls, fullname, path=None, target=None):
+        from importlib.util import find_spec
+        return find_spec(fullname)
+
+    @staticmethod
+    def invalidate_caches(): pass
+
+
 class FileFinder: pass
+def _interpreter():
+    """It is in the programs that name SourceFileLoader or spec_from_file_location."""
+    m = _viper.import_module("_pyexec")
+    if m is None:
+        raise NotImplementedError("this program was built without the interpreter that loads Python files: name importlib.util.spec_from_file_location in your code to include it")
+    return m
+
+
 class SourceFileLoader:
-    """Of a module that is in the executable. It runs once, when it is asked for the first time."""
+    """Of a module that is in the executable, which runs once, when it is asked for the first time; or of a file, which is interpreted."""
 
     def __init__(self, fullname, path): self.name, self.path = fullname, path
     def __eq__(self, other): return self.__class__ == other.__class__ and self.__dict__ == other.__dict__
@@ -70,15 +87,21 @@ class SourceFileLoader:
             raise ImportError(f"loader for {self.name} cannot handle {name}", name=name)
 
     def create_module(self, spec):
-        m = _viper.import_module(self.name)
-        if m is None:
-            raise NotImplementedError("a compiled program cannot load Python files")
-        return m
+        return None if self._file() else _viper.import_module(self.name)
 
-    def exec_module(self, module): pass
+    def _file(self):
+        """Whether it is of a file outside of the program."""
+        return _viper.is_package(self.name) is None or self.path != _viper.virtual_path(self.name.replace(".", "/") + ("/__init__.py" if _viper.is_package(self.name) else ".py"))
+
+    def exec_module(self, module):
+        if self._file():
+            _interpreter().exec(self.get_code(self.name), module.__dict__)
 
     def is_package(self, fullname):
         self._mine(fullname)
+        if self._file():
+            file = self.path.replace("\\", "/").rpartition("/")[2]
+            return file.rpartition(".")[0] == "__init__" and self.name.rpartition(".")[2] != "__init__"
         return bool(_viper.is_package(self.name))
 
     def get_filename(self, name=None):
@@ -89,8 +112,14 @@ class SourceFileLoader:
         with open(path, "rb") as f:
             return f.read()
 
-    def get_code(self, fullname): return None
-    def get_source(self, fullname): raise ImportError("source not available through get_data()", name=fullname)
+    def get_code(self, fullname): return _interpreter().compile(self.get_data(self.path), self.path, "exec") if self._file() else None
+
+    def get_source(self, fullname):
+        self._mine(fullname)
+        if not self._file():
+            raise ImportError("source not available through get_data()", name=fullname)
+        from importlib.util import decode_source
+        return decode_source(self.get_data(self.path))
 
 
 class SourcelessFileLoader: pass

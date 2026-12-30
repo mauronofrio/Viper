@@ -253,6 +253,38 @@ class Units(unittest.TestCase):
         self.assertEqual(len({n.lower() for n in used}), len(used))
 
 
+class ImportsByName(unittest.TestCase):
+    """What installed packages load by names made while they run."""
+    FILES = {
+        "kit/__init__.py": "from importlib import import_module\ndef load(names): return [import_module(n).NAME for n in names]\n",
+        "kit/first.py": "NAME = 'first'\n",
+        "plug/__init__.py": "import kit\nNAMES = ['kit.first', 'plug.second']\ndef run(): return kit.load(NAMES)\n",
+        "plug/second.py": "NAME = 'second'\n",
+        "tables/__init__.py": "def get(n): return __import__('tables.x%03x' % n, fromlist=['data']).data\n",
+        "tables/x000.py": "data = 'zero'\n", "tables/x01f.py": "data = 'thirty-one'\n",
+        "lazy/__init__.py": "from importlib import import_module\nfrom lazy.case import snake\ndef __getattr__(n):\n    path = f'._{snake(n)}'\n    return getattr(import_module(path, package='lazy'), n)\n",
+        "lazy/case.py": "import re\ndef snake(n): return re.sub('(?<!^)([A-Z])', r'_\\1', n).lower()\n",
+        "lazy/_tool_tip.py": "class ToolTip: pass\n",
+        "crypt/__init__.py": "try: from crypt._fast import NAME\nexcept ImportError: from crypt._plain import NAME\n",
+        "crypt/_fast.py": "from cryptography import __version__\nNAME = 'fast'\n", "crypt/_plain.py": "NAME = 'plain'\n",
+        "events/__init__.py": "class Base:\n    def send(self, name):\n        method = f'on_{name}'\n        return type(self).__dict__.get(f'_{method}')(self)\nclass Box(Base):\n    def _on_mount(self): return 'mounted'\n",
+        "where/__init__.py": "NAME = f'{__spec__.parent}.x', __spec__.name\n",
+    }
+
+    def test_every_way(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in self.FILES.items():
+                (Path(d) / "site" / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(d) / "site" / name).write_text(text)
+            src, exe = Path(d) / "p.py", Path(d) / "p.exe"
+            src.write_text("import plug, tables, crypt, events, where\nfrom lazy import ToolTip\n"
+                           "print(plug.run(), tables.get(0), tables.get(31), ToolTip.__name__, crypt.NAME, events.Box().send('mount'), where.NAME)\n")
+            made = subprocess.run([sys.executable, ROOT / "viper.py", src, "-I", Path(d) / "site", "-o", exe], capture_output=True, text=True)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            ran = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(ran.stdout.strip(), "['first', 'second'] zero thirty-one ToolTip plain mounted ('where.x', 'where')", ran.stderr)
+
+
 class Size(unittest.TestCase):
     def test_common_modules_do_not_bring_the_interpreter(self):
         """eval() needs a parser and an interpreter: 10 MB that `import re` must not cost."""

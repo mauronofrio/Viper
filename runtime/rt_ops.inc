@@ -407,7 +407,7 @@ bool contains(const V& c, const V& x) {
             auto r = c.as<RangeObj>(); if (r->big()) { V d = sub(pos(x), r->A); if (truth(binop(MOD, d, r->C))) return false; d = fdiv(d, r->C); return ge(d, V::Int(0)) && lt(d, r->N); }
             if (x.is(K_BIG)) return false; __int128 d = (__int128)small(x) - r->a; return d % r->s == 0 && d / r->s >= 0 && d / r->s < r->n; } break;
         case K_VIEW: if (c.as<ViewObj>()->what == 0) return contains(c.as<ViewObj>()->d, x); if (c.as<ViewObj>()->what == 2) { const V& p = uw(x); if (!p.is(K_TUPLE) || T(p).size() != 2) return false; V k = T(p)[0], w = T(p)[1]; V* f = c.as<ViewObj>()->d.as<DictObj>()->get(k); if (!f) return false; V g = *f; return is_same(g, w) || eq(g, w); } break;
-        case K_INST: case K_CLASS: { static int id = intern("__contains__"), iid = intern("__iter__"); const V* f = class_lookup(c, id); if (f && f->none()) raise(E_TypeError, "'" + tname(c) + "' object is not a container"); if (f) return truth(call_unbound(*f, c, x)); const V& p = uw(c); if (&p != &c && !class_lookup(c, iid)) return contains(p, x); break; }
+        case K_INST: case K_CLASS: { static int id = intern("__contains__"), iid = intern("__iter__"); const V* f = class_lookup(c, id); if (f && f->none()) raise(E_TypeError, "'" + tname(c) + "' object is not a container"); if (f) return truth(call_unbound(*f, c, x)); const V& p = uw(c); if (&p != &c && (p.is(K_STR) || p.is(K_BYTES) || p.is(K_LIST) || p.is(K_TUPLE) || p.is(K_DICT) || p.is(K_SET) || !class_lookup(c, iid))) return contains(p, x); break; }
         default: break;
     }
     ForIter it(c); V y; while (it.next(y)) if (is_same(y, x) || eq(y, x)) return true; return false;
