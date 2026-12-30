@@ -569,7 +569,13 @@ static bool module_spec(const V& m, V& out);
 static std::pair<int, int> layout_of(ClassObj* c) {
     static const std::unordered_map<std::string, std::pair<int, int>> N = {{"int", {24, 4}}, {"bool", {24, 4}}, {"float", {24, 0}}, {"complex", {32, 0}}, {"str", {64, 0}}, {"bytes", {33, 1}}, {"bytearray", {56, 0}}, {"tuple", {24, 8}}, {"list", {40, 0}}, {"dict", {48, 0}},
         {"set", {200, 0}}, {"frozenset", {200, 0}}, {"object", {16, 0}}, {"range", {48, 0}}, {"slice", {40, 0}}, {"type", {928, 40}}, {"memoryview", {144, 8}}, {"property", {64, 0}}, {"staticmethod", {32, 0}}, {"classmethod", {32, 0}}, {"super", {40, 0}},
-        {"OSError", {120, 0}}, {"StopIteration", {80, 0}}, {"SystemExit", {80, 0}}, {"KeyError", {72, 0}}, {"ImportError", {120, 0}}, {"NameError", {80, 0}}, {"AttributeError", {88, 0}}, {"SyntaxError", {136, 0}}, {"UnicodeEncodeError", {112, 0}}, {"UnicodeDecodeError", {112, 0}}, {"UnicodeTranslateError", {112, 0}}, {"BaseExceptionGroup", {88, 0}}};
+        {"OSError", {
+#ifdef _WIN32
+            120
+#else
+            112
+#endif
+            , 0}}, {"StopIteration", {80, 0}}, {"SystemExit", {80, 0}}, {"KeyError", {72, 0}}, {"ImportError", {120, 0}}, {"NameError", {80, 0}}, {"AttributeError", {88, 0}}, {"SyntaxError", {136, 0}}, {"UnicodeEncodeError", {112, 0}}, {"UnicodeDecodeError", {112, 0}}, {"UnicodeTranslateError", {112, 0}}, {"BaseExceptionGroup", {88, 0}}};
     std::pair<int, int> r{16, 0}; for (auto k : c->mro) if (k->builtin) { if (auto i = N.find(k->name); i != N.end() && k != C_object) { r = i->second; break; } else if (k->is_exc && k->name == "BaseException") { r = {72, 0}; break; } }
     static int di = intern("__dict__"), wr = intern("__weakref__"); for (int s : c->slots) if (s != di && s != wr) r.first += 8; return r;
 }
@@ -1178,11 +1184,15 @@ static void never_awaited(const std::string& name, const char* what = "coroutine
 }
 static void gen_named(const V& o, bool qual, const V& v);
 struct GenObj; static GenObj* cur_gen = nullptr;      // the one that is running
+// A chain of generators, each stopped in the `yield from` or `await` of the next, goes on from its last one: the others are left as they are.
+// They only seem to be running when somebody looks: unfold() makes the state they would have.
+struct Fold { GenObj *root, *now; int between; Fold* up; Frame* made = nullptr; };      // now: the last one; between: how many are left out
+static Fold* folds = nullptr; static void unfold_(); static inline void unfold() { if (__builtin_expect(folds != nullptr, 0)) unfold_(); }
 struct GenObj : IterObj {
     GenCo g; int kind, fn, first = 0, line = 0; bool started = false, done = false, running = false, awaitable; V result = V::Nil(), exc; const char* name; V names[2]; Obj* inner = nullptr; V func, code, origin;      // func: the function that made it; names: __name__ and __qualname__ given by the program; inner: what `yield from` or `await` is stopped in
     GenObj(GenCo c, const char* n, int k, int f) : g(c), kind(k), fn(f), awaitable(k == 2), name(n) { tname = k == 2 ? "coroutine" : "generator"; role = k == 2 ? 3 : 1; pr().sent = V::Nil(); gc_track(this); }
     GenCo::promise_type& pr() const { static GenCo::promise_type none; return g.h ? g.h.promise() : none; }
-    void drop_frame() { if (!g.h) return; auto h = g.h; g.h = nullptr; V keep = std::move(cur_exc); cur_exc = V(); h.destroy(); cur_exc = std::move(keep); }
+    void drop_frame() { unlink(); if (!g.h) return; auto h = g.h; g.h = nullptr; V keep = std::move(cur_exc); cur_exc = V(); h.destroy(); cur_exc = std::move(keep); }
     std::string shown() const { return names[1].set() ? to_str(names[1]) : fn ? function_names()[fn] : std::string(name); }
     void gc_visit(const Visitor& v) override { if (running) return; v(result); v(exc); v(names[0]); v(names[1]); v(func); v(code); if (g.h) { auto& p = g.h.promise(); v(p.cur); v(p.sent); v(p.thrown); v(p.ret); for (auto k = p.keep; k; k = k->up) k->visit(v); } }
     void gc_clear() override { if (running) return; done = true; inner = nullptr; drop_frame(); V r, e, f, c; std::swap(r, result); std::swap(e, exc); std::swap(f, func); std::swap(c, code); }
@@ -1194,17 +1204,45 @@ struct GenObj : IterObj {
         if (kind == 2 && !started && !done) never_awaited(shown());
         if (started && !done && !plain) { ++rc; std::optional<TbSaved> ts; if (tb_on) ts.emplace(); try { close(); } catch (PyExc& e) { unraisable(caught(e, 0), V(static_cast<Obj*>(this))); } } drop_frame();
     }
+    GenObj *sub = nullptr, *outer = nullptr, *last = nullptr; int steps = 0; bool pending = false; std::exception_ptr pending_ex;      // sub: inner, if a generator; outer: the one stopped in this; last: the end of the chain that starts here, `steps` away; pending: it ended, and outer does not know yet
+    void unlink() { if (sub) { if (sub->outer == this) sub->outer = nullptr; sub = nullptr; } inner = nullptr; }
+    void detach() { if (!outer) return; GenObj* o = outer; while (o->outer) o = o->outer; o->last = nullptr; outer = nullptr; }      // used by others than the one stopped in it
+    static bool passes(GenObj* x) { GenObj* s = x->sub; return s && x->exc.t != OBJ && !x->pending && s->started && !s->done && !s->running && !s->pr().thrown.set(); }      // x would only hand the value on
+    void find_last(GenObj* x, int n) { while (passes(x)) { GenObj* s = x->sub; if (s->outer != x) { s->detach(); s->outer = x; } s->last = nullptr; x = s; ++n; } last = n ? x : nullptr; steps = n; }
     GenObj* below = nullptr; Frame* at = nullptr;       // while it runs: the generator that called this one, and its own call
     bool plain = false;                            // no try, with or yield from: nothing in it can notice that it is closed
     const char* what() const { return kind == 2 ? "coroutine" : kind == 3 ? "async generator" : "generator"; }
     bool resume(V& out) {
+        if (sub) unfold();
         if (running) raise(E_ValueError, std::string(kind == 2 ? "coroutine" : "generator") + " already executing");
+        if (outer) detach();
+        if (pending) { pending = false; if (pending_ex) std::rethrow_exception(std::exchange(pending_ex, nullptr)); return false; }
         auto& p = pr();
         if (done) { result = V::Nil(); if (kind == 2) { p.thrown = V(); raise(E_RuntimeError, "cannot reuse already awaited coroutine"); } if (p.thrown.set()) { V e = std::move(p.thrown); p.thrown = V(); throw_in(e); } return false; }
         if (!started && p.thrown.set()) { done = true; V e = std::move(p.thrown); p.thrown = V(); throw_in(e); }
         if (__builtin_expect(rec_depth >= rec_limit, 0)) { ++rec_depth; Frame::deep(); --rec_depth; }      // before anything changes
-        started = running = true;
-        GenObj* up = cur_gen; below = up; cur_gen = this; { ExcBase b{std::move(cur_exc), exc_base}; exc_base = &b; cur_exc = std::move(exc); exc = V(); { Frame fr(fn); at = &fr; g.h.resume(); at = nullptr; line = cur_line; } exc = std::move(cur_exc); cur_exc = std::move(b.exc); exc_base = b.up; }
+        if (sub && !p.thrown.set()) { if (!last) find_last(this, 0); if (last && rec_depth + steps < rec_limit) { bool r; if (run_last(r, out)) return r; } }
+        last = nullptr; return run(out);
+    }
+    // Goes on from the end of the chain. false: it is this one's turn, with what became of the next in it
+    bool run_last(bool& r, V& out) {
+        GenObj* up = cur_gen; below = up; cur_gen = this; running = true; GenObj* x = last; int n = steps; V s = std::move(pr().sent); pr().sent = V::Nil(); bool over = false, traced = false;
+        { ExcBase b{std::move(cur_exc), exc_base}; exc_base = &b; cur_exc = V(); { Frame fr(fn); at = &fr; int64_t depth = rec_depth; Fold f{this, x, n - 1, folds}; folds = &f;
+            while (n) {
+                rec_depth = depth + n - 1; if (__builtin_expect(rec_depth >= rec_limit, 0)) { x->pr().sent = std::move(s); break; }
+                f.now = x; f.between = n - 1; cur_line = x->outer->line; x->pr().sent = std::move(s); s = V::Nil(); GenObj* o = x->outer; bool more = false; std::exception_ptr ex;
+                try { more = x->run(out); } catch (...) { ex = std::current_exception(); }
+                if (f.made) fold_again(f);
+                if (more) { over = true; find_last(x, n); break; }
+                x->pending = true; x->pending_ex = std::move(ex); x->outer = nullptr; x = o; --n;
+            }
+            folds = f.up; rec_depth = depth; at = nullptr; traced = tb_on; tb_on = over && traced; } tb_on = traced; cur_exc = std::move(b.exc); exc_base = b.up; }
+        running = false; cur_gen = up; r = true; return over;
+    }
+    static void fold_again(Fold& f) { for (GenObj* y = f.now->outer; y && y != f.root; y = y->outer) { y->running = false; y->at = nullptr; } delete[] reinterpret_cast<char*>(f.made); f.made = nullptr; }
+    bool run(V& out) {
+        auto& p = pr(); started = running = true;
+        GenObj* up = cur_gen; below = up; cur_gen = this; { ExcBase b{std::move(cur_exc), exc_base}; exc_base = &b; cur_exc = std::move(exc); exc = V(); { Frame fr(fn); at = &fr; cur_line = line; g.h.resume(); at = nullptr; line = cur_line; } exc = std::move(cur_exc); cur_exc = std::move(b.exc); exc_base = b.up; }
         running = false; cur_gen = up;
         if (g.h.done()) {
             done = true; inner = nullptr; exc = V();
@@ -1235,7 +1273,17 @@ template <class F> static bool step_result(F f, V& out, V& res) {
     static int v = intern("value"); try { out = f(); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_StopIteration)) throw; res = getattr(e.v, v); return false; }
 }
 static bool gen_step_(const V& it, const V& sent, V& exc, V& out, V& res);
-bool gen_step(const V& it, const V& sent, V& exc, V& out, V& res) { GenObj* me = cur_gen; if (me) me->inner = nullptr; if (!gen_step_(it, sent, exc, out, res)) return false; if (me) me->inner = it.o; return true; }
+bool gen_step(const V& it, const V& sent, V& exc, V& out, V& res) {
+    GenObj* me = cur_gen; if (me) me->unlink(); if (!gen_step_(it, sent, exc, out, res)) return false; if (!me) return true;
+    me->inner = it.o; if (GenObj* g = as_gen(it); g && g != me) { me->sub = g; if (!g->outer) { g->outer = me; g->last = nullptr; } } return true;
+}
+static void unfold_() {
+    for (Fold* f = folds; f; f = f->up) if (!f->made && f->between > 0 && f->now->at) {
+        Frame* a = f->made = reinterpret_cast<Frame*>(new char[sizeof(Frame) * f->between]); Frame* in = f->now->at; GenObj* x = f->now;
+        for (int i = 0; i < f->between; ++i) { GenObj* y = x->outer; a[i].fn = y->fn; a[i].saved = y->outer->line; in->prev = &a[i]; in = &a[i]; x->below = y; y->running = true; y->at = &a[i]; x = y; }
+        in->prev = f->root->at; x->below = f->root;
+    }
+}
 template <class F> static bool chained(F f) {       // what an exception thrown into an inner generator becomes follows what this one is handling
     try { return f(); } catch (PyExc& x) { if (cur_exc.t != OBJ || cur_exc.o == x.v.o) throw; throw_exc(x.v); }
 }
@@ -1289,7 +1337,7 @@ static bool is_gen(const V& v) { return as_gen(v); }
 static void gen_named(const V& o, bool qual, const V& v) { as_gen(o)->names[qual] = v; }
 static bool gen_attr(const V& o, int id, V& out) {
     static int nm = intern("__name__"), qn = intern("__qualname__"), aw = intern("__await__"); static const int run[] = {intern("gi_running"), intern("cr_running")}, frame[] = {intern("gi_frame"), intern("cr_frame")}, inner[] = {intern("gi_yieldfrom"), intern("cr_await")};
-    auto g = as_gen(o); if (!g) return false; int k = g->kind == 2;
+    auto g = as_gen(o); if (!g) return false; int k = g->kind == 2; unfold();
     if (id == nm || id == qn) { if (g->names[id == qn].set()) { out = g->names[id == qn]; return true; } out = str(id == nm || !g->fn ? g->name : function_names()[g->fn]); return true; }
     static const int susp[] = {intern("gi_suspended"), intern("cr_suspended")}, code[] = {intern("gi_code"), intern("cr_code")}; if (id == susp[k]) { out = V::Bool(g->started && !g->done && !g->running); return true; } if (id == code[k]) { static int co = intern("__code__"); if (!g->code.set()) g->code = g->func.set() ? getattr(g->func, co) : gen_code(g); out = g->code; return true; } static int og = intern("cr_origin"); if (k && id == og) { out = g->origin.set() ? g->origin : V::Nil(); return true; }
     if (id == run[k]) { out = V::Bool(g->running); return true; } if (id == frame[k]) { out = g->done ? V::Nil() : gen_frame(g); return true; } if (id == inner[k]) { out = g->inner && !g->running && !g->done ? V(g->inner) : V::Nil(); return true; }

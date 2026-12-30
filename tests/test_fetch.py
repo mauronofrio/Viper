@@ -1,5 +1,6 @@
 """Tests of --fetch against a local folder of packages, without network: python tests/test_fetch.py"""
 import hashlib
+import importlib.machinery
 import os
 import subprocess
 import sys
@@ -234,8 +235,8 @@ class Gaps(Base):
         """Without them it is not a missing package: pip has nothing to add."""
         site, sources = self.dir / "site", self.dir / "sources"
         (site / "ujson-99.0.0.dist-info").mkdir(parents=True)
-        (site / ("ujson.x" + (".pyd" if sys.platform == "win32" else ".so"))).write_bytes(b"")
-        with unittest.mock.patch.dict(os.environ, VIPER_SOURCES=str(sources)):
+        (site / ("ujson" + importlib.machinery.EXTENSION_SUFFIXES[0])).write_bytes(b"")
+        with unittest.mock.patch.dict(os.environ, VIPER_SOURCES=str(sources), PYTHONPATH=str(site)):         # Python itself finds it too
             r = self.viper("import ujson\n", "-I", site)
             self.assertIn("'ujson' is written in C, and its sources are not here (ujson 99.0.0)\nUse --fetch", r.stderr)
             r = self.viper("import ujson\n", "-I", site, "--fetch", before="import cmodules; cmodules.download = lambda *a: sys.exit(f'sources of {a}')")

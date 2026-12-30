@@ -1706,7 +1706,7 @@ static V code_at(int line, int fn) {               // of the function fn, which 
 }
 // The calls going on, from the innermost: functions that CPython has in C are left out.
 static std::shared_ptr<std::vector<TbEntry>> calls_now(int64_t skip, size_t most) {
-    auto r = std::make_shared<std::vector<TbEntry>>(); auto& files = file_modules(); int line = cur_line; if (skip < 0) skip = 0;
+    auto r = std::make_shared<std::vector<TbEntry>>(); auto& files = file_modules(); int line = cur_line; if (skip < 0) skip = 0; unfold();
     for (Frame* f = Frame::top; f && r->size() < most; f = f->prev) { size_t i = (size_t)(line >> LINE_BITS); if (f->fn && !(i < files.size() && files[i].in_c) && --skip < 0) { auto lo = LocalsOf::of(f); r->push_back({line, f->fn, lo ? lo->id : 0, V()}); } line = f->saved; }
     if (r->empty()) raise(E_ValueError, "call stack is not deep enough"); return r;
 }
@@ -1721,14 +1721,14 @@ static std::unordered_map<uint64_t, std::vector<FrameInst*>>& watchers() { stati
 LocalsOf::LocalsOf(Frame* f) : at(f) { static uint64_t n = 0; id = ++n; if (f) locals_of()[f] = this; locals_by_id()[id] = this; }
 LocalsOf::~LocalsOf() { if (at) locals_of().erase(at); locals_by_id().erase(id); }
 LocalsOf* LocalsOf::of(uint64_t id) { auto i = locals_by_id().find(id); return i == locals_by_id().end() ? nullptr : i->second; }
-LocalsOf* LocalsOf::of(Frame* f) { for (GenObj* g = cur_gen; g; g = g->below) if (g->at == f) return g->pr().locals; auto i = locals_of().find(f); return i == locals_of().end() ? nullptr : i->second; }
+LocalsOf* LocalsOf::of(Frame* f) { unfold(); for (GenObj* g = cur_gen; g; g = g->below) if (g->at == f) return g->pr().locals; auto i = locals_of().find(f); return i == locals_of().end() ? nullptr : i->second; }
 void LocalsOf::ends(uint64_t id, const V& names) {
     if (std::uncaught_exceptions()) lost_names = names;
     auto i = watchers().find(id); if (i == watchers().end()) return; auto w = std::move(i->second); watchers().erase(i); for (auto f : w) { f->names = names; f->watched = 0; }
 }
 FrameInst::~FrameInst() { if (!watched) return; auto i = watchers().find(watched); if (i == watchers().end()) return; auto& w = i->second; w.erase(std::remove(w.begin(), w.end(), this), w.end()); if (w.empty()) watchers().erase(i); }
 static V caller_names(int skip) {                  // (module, locals or None if they are not known) of the code that called eval() or exec(), which are the first `skip` calls
-    auto& files = file_modules(); int line = cur_line;
+    auto& files = file_modules(); int line = cur_line; unfold();
     for (Frame* f = Frame::top; f; f = f->prev) {
         size_t i = (size_t)(line >> LINE_BITS); if (f->fn && --skip < 0 && !(i < files.size() && files[i].in_c)) {
             V m = module_of(line); if (!m.set()) break; V d = module_dict(m); if (m.as<ModuleObj>()->name == "_pyexec") break; if (!std::strcmp(function_names()[f->fn], "<module>")) return tuple({d, d});
@@ -1755,7 +1755,7 @@ static V new_frame(std::shared_ptr<std::vector<TbEntry>> calls, size_t k, bool r
         prop("f_globals", globals); prop("f_builtins", FN { static int d = intern("__dict__"); return getattr(native_module("builtins"), d); });
         prop("f_locals", FN { FRAME; static int d = intern("__dict__"); V m = module_of(e.line); return m.set() && !std::strcmp(function_names()[e.fn], "<module>") ? getattr(m, d) : frame_names(f, e); });
         prop("f_lasti", FN { return V::Int(0); }); prop("f_trace", FN { return V::Nil(); });
-        { static NativeObj* cl = new NativeObj("clear", FN { FRAME; if (f->gen.set()) { auto g = f->gen.as<GenObj>(); if (g->running) raise(E_RuntimeError, "cannot clear an executing frame"); if (g->started && !g->done) raise(E_RuntimeError, "cannot clear a suspended frame"); if (!g->finalize()) g->close(); return V::Nil(); } if (f->running) raise(E_RuntimeError, "cannot clear an executing frame"); return V::Nil(); }); cl->meth = true; FR.as<ClassObj>()->attrs.put(intern("clear"), V(cl)); }      // it holds no variables
+        { static NativeObj* cl = new NativeObj("clear", FN { FRAME; if (f->gen.set()) { auto g = f->gen.as<GenObj>(); unfold(); if (g->running) raise(E_RuntimeError, "cannot clear an executing frame"); if (g->started && !g->done) raise(E_RuntimeError, "cannot clear a suspended frame"); if (!g->finalize()) g->close(); return V::Nil(); } if (f->running) raise(E_RuntimeError, "cannot clear an executing frame"); return V::Nil(); }); cl->meth = true; FR.as<ClassObj>()->attrs.put(intern("clear"), V(cl)); }      // it holds no variables
         { static NativeObj* rp = new NativeObj("__repr__", FN { FRAME; char t[40]; std::snprintf(t, 40, "<frame at 0x%016llX, file ", (unsigned long long)(uintptr_t)a[0].o); return str(t + str_repr(file_path(e.line)) + ", line " + std::to_string(e.line & LINE_MASK) + ", code " + function_names()[e.fn] + ">"); }); rp->meth = true; FR.as<ClassObj>()->attrs.put(intern("__repr__"), V(rp)); }
 #undef FRAME
     }
@@ -1763,7 +1763,7 @@ static V new_frame(std::shared_ptr<std::vector<TbEntry>> calls, size_t k, bool r
 }
 static V gen_code(GenObj* g) { return g->first ? code_object(file_path(g->first).c_str(), g->fn ? function_names()[g->fn] : g->name, g->first & LINE_MASK, nullptr) : code_named(g->fn ? function_names()[g->fn] : g->name); }
 static V gen_frame(GenObj* g) {
-    int at = g->line; if (g->running) { int line = cur_line; for (Frame* f = Frame::top; f; f = f->prev) { if (f->fn == g->fn) { at = line; break; } line = f->saved; } }
+    unfold();    int at = g->line; if (g->running) { int line = cur_line; for (Frame* f = Frame::top; f; f = f->prev) { if (f->fn == g->fn) { at = line; break; } line = f->saved; } }
     V r = new_frame(std::make_shared<std::vector<TbEntry>>(std::vector<TbEntry>{{at, g->fn, 0, V()}}), 0, true); static_cast<FrameInst*>(r.as<InstObj>())->gen = V(static_cast<Obj*>(g)); return r;
 }
 static V coro_origin() {

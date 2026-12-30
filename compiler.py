@@ -2089,7 +2089,7 @@ class Compiler:
                     if "\n" in str(e) or ": " in str(e):
                         raise
                     top = name.split(".")[0]
-                    if not self.external_module(mod) and not self.installed(name):
+                    if not self.external_module(mod) and (not self.installed(name) or cmodules.PACKAGES.get(top, ("",))[0] in {d for d, _ in self.sourceless}):
                         self.absent.setdefault(top, f"{mod.path}:{n.lineno}: module '{top}' is not installed")
                         n.viper_missing = name
                         continue

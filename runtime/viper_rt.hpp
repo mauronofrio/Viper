@@ -417,7 +417,7 @@ void lock_yield();
 void run_signals(); bool signals_pending(); bool main_waits(); void wait_seconds(double s);
 inline void tick() { if (__builtin_expect(lock_wanted.load(std::memory_order_relaxed), 0)) lock_yield(); }
 struct Unlocked {                                  // no V may be created, copied or destroyed while one is alive
-    bool on; int line; int64_t depth; ExcBase* top; Frame* frame; V exc; void* gen;
+    bool on; int line; int64_t depth; ExcBase* top; Frame* frame; V exc; void *gen, *fold;
     Unlocked(); ~Unlocked();                       // keeps errno and GetLastError()
 };
 struct Locked { explicit Locked(int64_t depth); ~Locked(); };   // native code calling back: takes the lock on any thread

@@ -252,7 +252,7 @@ static std::string byte_names[2]; static int byte_at = 0;
 static V name_given(const std::string& p) { return !p.empty() && (p == byte_names[0] || p == byte_names[1]) ? codec_encode(str(p), "utf-8", "surrogateescape") : str(p); }
 static std::string fs_path(const V& v0) {              // os.fspath() as text
     V v = v0; if (!uw(v).is(K_STR) && !uw(v).is(K_BYTES)) { V r; if (!user_dunder(v, "__fspath__", r)) raise(E_TypeError, "expected str, bytes or os.PathLike object, not " + class_of(v)->name); if (!uw(r).is(K_STR) && !uw(r).is(K_BYTES)) raise(E_TypeError, "expected " + tname(v) + ".__fspath__() to return str or bytes, not " + tname(r)); v = r; }
-    std::string p = uw(v).is(K_STR) ? S(uw(v)) : S(codec_decode(uw(v), "utf-8", "surrogateescape")); if (p.find('\0') != std::string::npos) raise(E_ValueError, "embedded null character");
+    std::string p = uw(v).is(K_STR) ? S(uw(v)) : S(codec_decode(uw(v), "utf-8", "surrogateescape")); if (p.find('\0') != std::string::npos) raise(E_ValueError, sizeof(wchar_t) == 2 ? "embedded null character" : "embedded null byte");
     if (uw(v).is(K_BYTES)) { if (p != byte_names[0] && p != byte_names[1]) byte_names[byte_at ^= 1] = p; } else for (auto& b : byte_names) if (b == p) b.clear();
     return p;
 }

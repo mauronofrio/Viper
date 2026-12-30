@@ -85,7 +85,7 @@ def pillow(folder, version):
         flags.append("-DUSE_WIN32_FILEIO")
     use(first("jpeglib.h"), "HAVE_LIBJPEG", "-ljpeg")
     if jp2 := use(first(*(f"openjpeg-2.{n}/openjpeg.h" for n in range(9, 2, -1))), "HAVE_OPENJPEG", "-lopenjp2"):
-        flags += ["-DOPJ_STATIC", ("-include-dir", jp2)]
+        flags += [*(["-DOPJ_STATIC"] if WINDOWS else []), ("-include-dir", jp2)]           # elsewhere it hides the functions of the shared library
     use(first("zlib.h"), "HAVE_LIBZ", "-lz")
     if WINDOWS:
         libs += ["-lgdi32", "-luser32", "-lole32"]
