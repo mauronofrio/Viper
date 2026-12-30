@@ -13,7 +13,7 @@ namespace vp {
 using namespace ext;
 #define FN [](const Args& a) -> V
 namespace {
-struct Map { char* p; size_t n; int views = 0; void* named = nullptr; };        // named: on Windows the name lasts as long as its handle
+struct Map { char* p; size_t n; int views = 0; void* named = nullptr; int fd = -1; };        // named: on Windows the name lasts as long as its handle; fd: of its own, since the program may close the one it gave
 struct View : Obj { V map; Map* m; View(const V& v, Map* x) : Obj(K_ELLIPSIS), map(v), m(x) { ++m->views; } ~View() override { --m->views; } };       // keeps the map open
 #ifdef _WIN32
 std::wstring wide(const V& v) { return wide_text(data(v)); }
@@ -24,6 +24,7 @@ void unmap(Map* m) {
 #else
     ::munmap(m->p, m->n);
 #endif
+    if (m->fd >= 0) close(m->fd);
     delete m;
 }
 Map& map(const V& v) { return *get<Map*>(v); }
@@ -52,7 +53,8 @@ V mod_mmap() {
         int fl = integer(a[4]) ? (int)integer(a[4]) : access == 3 ? MAP_PRIVATE : MAP_SHARED, pr = integer(a[5]) ? (int)integer(a[5]) : access == 1 ? PROT_READ : PROT_READ | PROT_WRITE; if (fd < 0) fl |= MAP_ANONYMOUS;
         r->p = (char*)::mmap(nullptr, n, pr, fl, fd, off); if (r->p == (char*)MAP_FAILED) { int e = errno; delete r; os_error(e); }
 #endif
-        return handle<Map*>(r, unmap); });
+        if (fd >= 0) r->fd = dup(fd); return handle<Map*>(r, unmap); });
+    def(m, "fd", FN { return V::Int(map(a[0]).fd); });
     def(m, "views", FN { return V::Int(map(a[0]).views); });
     def(m, "view", FN { auto x = &map(a[0]); auto v = new MemObj(V(new View(a[0], x)), 0, (int64_t)x->n, 1, truth(a[1])); v->raw = x->p; v->size = (int64_t)x->n; v->owner = a[2]; return V(v); });       // (map, read only, object to show)
     def(m, "resize", FN {                          // (map, fd or -1, length, offset): nothing may be looking at it

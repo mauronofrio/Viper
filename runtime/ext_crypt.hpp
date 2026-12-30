@@ -1,5 +1,6 @@
 // Shared by the extensions over OpenSSL that cryptography uses (ext_crypt.cpp, ext_ckeys.cpp).
 #pragma once
+#include "ossl_win.hpp"
 #include "viper_ext.hpp"
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>

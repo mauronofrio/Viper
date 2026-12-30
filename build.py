@@ -44,6 +44,8 @@ EXTENSIONS = {
     "_ctypes_rt": ("ext_ctypes.cpp", [], ["-ldl"]),
     "_array": ("ext_array.cpp", [], []),
     "_csvrt": ("ext_csv.cpp", [], []),
+    "_capi": ("ext_capi.cpp", [], []),
+    "_bcryptrt": ("ext_bcrypt.cpp", [], []),
     "_iter": ("ext_iter.cpp", [], []),
     "_membuf": ("ext_mem.cpp", [], []),
     "_picklert": ("ext_pickle.cpp", [], []),
@@ -142,7 +144,8 @@ def has_header(name):
         cxx = find_compiler()
     except BuildError:
         return False
-    known = cache_dir() / f"has-{Path(name).stem}-{hashlib.sha256(compiler_id(cxx)).hexdigest()[:20]}"
+    places = " ".join(os.environ.get(x, "") for x in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"))
+    known = cache_dir() / f"has-{re.sub(r'\W', '_', name)}-{hashlib.sha256(compiler_id(cxx) + places.encode()).hexdigest()[:20]}"
     if known.exists():
         return True
     found = subprocess.run([cxx, "-x", "c++", "-E", "-include", name, os.devnull], capture_output=True).returncode == 0
@@ -304,16 +307,21 @@ def build(units, exe_path):
 
 def link(units, exe_path):
     cxx = find_compiler()
+    import cmodules
     names = used_extensions(units[-1].code)
+    c_libs = [x for m in units[-1].in_c for x in m.libs]
     for flags in {tuple(flags_for(cxx, u)) for u in units}:
         header_dir(cxx, flags)
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(jobs()) as pool:
         tasks = [pool.submit(runtime_object, cxx)]
-        tasks += [pool.submit(cached_object, cxx, RUNTIME / EXTENSIONS[n][0], [*RUNTIME.glob("*.hpp"), *RUNTIME.glob(EXTENSIONS[n][0][4:-4] + "_*.inc")]) for n in names]
+        tasks += [pool.submit(cached_object, cxx, RUNTIME / EXTENSIONS[n][0], [*RUNTIME.glob("*.hpp"), *(RUNTIME.glob("capi/*.h") if n == "_capi" else ()), *RUNTIME.glob(EXTENSIONS[n][0][4:-4] + "_*.inc")]) for n in names]
+        in_c = concurrent.futures.ThreadPoolExecutor(len(units[-1].in_c) or 1)       # they wait for compilations of the other pool
+        in_c_tasks = [in_c.submit(cmodules.module_objects, cxx, m, pool.map) for m in units[-1].in_c]
+        in_c.shutdown(wait=False)
         big_first = sorted(units, key=lambda u: -len(u.code))
         tasks += [pool.submit(unit_object, cxx, u, tmp) for u in big_first]
         try:
-            objs = [t.result() for t in tasks]
+            objs = [t.result() for t in tasks] + [o for t in in_c_tasks for o in t.result()]
         except BuildError:
             pool.shutdown(cancel_futures=True)
             raise
@@ -321,7 +329,7 @@ def link(units, exe_path):
         listing.write_text("\n".join('"' + plain(o).as_posix() + '"' for o in objs), encoding="utf-8")
         exe, made = Path(exe_path), Path(tmp) / "program.exe"          # its name may have letters the linker does not know
         try:
-            run([cxx, f"@{plain(listing)}", "-s", "-o", made, *ext_libs(names), *LINK])
+            run([cxx, f"@{plain(listing)}", "-s", "-o", made, *c_libs, *ext_libs(names), *LINK])
         except BuildError:
             if drop_damaged(objs):
                 raise DamagedCache from None
@@ -331,6 +339,8 @@ def link(units, exe_path):
 
 def standalone(units):
     """Inline the runtime so the result is a single self-contained .cpp file."""
+    if units[-1].in_c:
+        raise BuildError("the program contains modules written in C, so it cannot be a single .cpp file: build the executable instead")
     done = set()
 
     def expand(path):

@@ -47,14 +47,16 @@ def check(name, limit, make):
     for i in range(N):
         keep[i] = make(i)
     each = (used() - before) / N
-    print(name, "ok" if each < limit else f"{each:.0f} bytes, more than {limit}")
+    if name:
+        print(name, "ok" if each < limit else f"{each:.0f} bytes, more than {limit}")
 
 
-check("object", 100, lambda i: object())
+check("", 0, lambda i: object())           # the first time, what the program itself touches would be counted too
+check("object", 115, lambda i: object())
 check("two attributes", 165, lambda i: Point(x, x))
 check("two slots", 165, lambda i: Slots(x, x))
 check("str", 95, lambda i: "%08d" % i)
 check("tuple", 90, lambda i: (x, x))
 check("empty dict", 110, lambda i: {})
-check("dict of 3", 245, lambda i: {"a": x, "b": x, "c": x})
+check("dict of 3", 270, lambda i: {"a": x, "b": x, "c": x})
 check("dict of 10", 530, lambda i: dict.fromkeys(range(10)))

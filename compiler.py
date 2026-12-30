@@ -20,6 +20,7 @@ import types
 from pathlib import Path
 
 import build
+import cmodules
 import tables
 import templates
 
@@ -29,11 +30,11 @@ NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builti
 C_HALVES = {"_asyncio": "asyncio", "_contextvars": "contextvars", "_datetime": "datetime", "_decimal": "decimal", "_elementtree": "xml.etree.ElementTree", "_io": "io", "_pickle": "pickle", "_queue": "queue",
             "_signal": "signal", "_statistics": "statistics", "_uuid": "uuid", "_warnings": "warnings", "_zoneinfo": "zoneinfo"}      # what a program that imports one of these gets
 OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem", "fcntl", "grp", "pwd", "resource", "syslog", "termios"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
-EXTENSIONS = {"_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
+EXTENSIONS = {"_capi", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 # Packages that do nothing without their compiled half: those who import them "if there are" go on without.
 CRYPTOGRAPHY = 51            # the oldest version whose Rust half pylib/cryptography stands for
-COMPILED = {"cryptography": "Rust", "cffi": "C", "nacl": "C", "bcrypt": "Rust", "pydantic_core": "Rust", "orjson": "Rust", "tokenizers": "Rust"}
+COMPILED = {"cryptography": "Rust", "cffi": "C", "nacl": "C", "OpenSSL": "C, by way of cffi", "bcrypt": "Rust", "pydantic_core": "Rust", "orjson": "Rust", "tokenizers": "Rust"}
 LIBRARIES = {"_bz2": "bzlib.h", "_lzma": "lzma.h"}      # modules that need a C library which may not be there
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError"} | {"__import__"}
 GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen", "eval": "_pyexec", "exec": "_pyexec", "compile": "_pyexec"}      # builtins written in pylib
@@ -187,6 +188,8 @@ class Unit:
     def __init__(self, name, code, library):
         self.name, self.code, self.library = name, code, library
         self.packages = []          # .dist-info folders of the packages in the program, in its last unit
+        self.in_c = []              # modules in C of those packages (cmodules.CModule), in the same place
+        self.sourceless = set()     # packages whose C sources are missing: (name, version)
 
 
 class Module:
@@ -1101,6 +1104,7 @@ if sys.platform == "win32":
 ''')],
     # The console functions of Windows need ctypes; print() already writes Unicode.
     "click._compat": [(re.compile(r"from ?\._winconsole import _get_windows_console_stream"), "_get_windows_console_stream = lambda f, encoding, errors: None")],
+    "paramiko.ed25519key": [("import nacl.signing\n", "import _ed25519 as nacl\n")],
     "cryptography.utils": [("""    if not isinstance(module, _ModuleWithDeprecations):
         sys.modules[module_name] = module = _ModuleWithDeprecations(module)
     dv = _DeprecatedValue(value, message, warning_class)
@@ -1370,6 +1374,8 @@ class Compiler:
         self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
         self.made_names = {}                       # package or module -> beginnings and ends of the names its getattr() calls put together
         self.binary, self.dists, self.named, self.sites = {}, {}, set(), set()
+        self.c_words = set()
+        self.in_c, self.sourceless = {}, set()      # modules in C of the packages; packages whose C sources are not here
         self.failed, self.full_opt, self.eval_ann, self.char_names = {}, False, False, False
         self.origin = {}
         self.with_spec, self.importers, self.in_try, self.entry_points = [], set(), False, set()
@@ -1402,6 +1408,30 @@ class Compiler:
                 return d / "__init__.py", True
         return None
 
+    def cmodule(self, name):
+        """A module that a package has in C and that Viper can compile from the sources of that package, or None."""
+        top = name.split(".")[0]
+        if top not in cmodules.PACKAGES or name == top:
+            return None
+        if top not in self.in_c:
+            self.in_c[top] = {}
+            dist, oldest, describe = cmodules.PACKAGES[top]
+            info = next((d for b in self.external if (b / top / "__init__.py").is_file() for d in b.glob("*.dist-info") if d.name.lower().startswith(dist + "-")), None)
+            version = info and info.name[len(dist) + 1:-10]
+            if version and self.find(top) and int(version.split(".")[0]) >= oldest:
+                folder = cmodules.folder_of(dist, version)
+                if folder.is_dir():
+                    self.in_c[top] = describe(folder, version)
+                else:
+                    self.sourceless.add((dist, version))
+        return self.in_c[top].get(name)
+
+    def native(self, name):
+        return name in NATIVE_MODULES or self.cmodule(name) is not None
+
+    def there(self, name):
+        return name in self.modules or self.cmodule(name) is not None
+
     def closed(self, top):
         """Why a package that does nothing without its compiled half cannot be used, or None."""
         if top not in COMPILED:
@@ -1409,7 +1439,15 @@ class Compiler:
         if top == "cryptography" and (base := next((b for b in self.external if (b / top / "__about__.py").is_file()), None)):
             v = re.search(r'^__version__ = "([^"]+)"', (base / top / "__about__.py").read_text(encoding="utf-8"), re.M)[1]
             return None if int(v.split(".")[0]) >= CRYPTOGRAPHY else f"Viper has its own version of the compiled half of 'cryptography' {CRYPTOGRAPHY} and later, and {v} is installed"
+        if top == "bcrypt" and self.bcrypt():
+            return None
         return f"'{top}' is a compiled library ({COMPILED[top]})"
+
+    def bcrypt(self):
+        """The version of bcrypt, when it is one whose compiled half pylib/bcrypt stands for."""
+        d = next((d for b in self.external for d in b.glob("bcrypt-*.dist-info") if (b / "bcrypt" / "__init__.py").is_file()), None)
+        v = d and d.name[7:-10]
+        return v if v and int(v.split(".")[0]) >= 4 else None
 
     def compiled(self, folder):
         """Whether a package is mostly C (pandas, scipy): its Python part alone is of no use. A few C modules are usually only faster versions."""
@@ -1450,6 +1488,8 @@ class Compiler:
             for old, new in PATCHES.get("six" if name.endswith(".six") else vendored[1] if vendored and name not in PATCHES else name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
                 src = src.replace(old, new) if isinstance(old, str) else old.sub(new if callable(new) else lambda m: new, src)
             src = REPLACED.get(name, src)
+            if name == "bcrypt._bcrypt":
+                src = src.replace('__version_ex__ = "0"', f"__version_ex__ = {self.bcrypt()!r}")
             if re.fullmatch(r"phonenumbers\.(geodata|carrierdata|tzdata)\.data\d+", name):
                 src = re.sub(r"\bu\((?=['\"])", "(", src)      # u("text") is the text: a table of constants takes much less to compile
             if name == "re._parser" and not self.char_names:
@@ -1569,6 +1609,13 @@ class Compiler:
                 if isinstance(c, ast.Call) and c.args and isinstance(x := c.args[0], ast.Constant) and isinstance(x.value, str) and re.search(r"(?i)find|spec|lazy", ast.unparse(c.func)) \
                         and x.value != mod.name and all(p.isidentifier() for p in x.value.split(".")) and self.find(x.value):
                     attempt(x.value)
+        if mod.name == "numpy" and stdlib:
+            self.wait(mod, "np.testing", "numpy.testing")          # numpy.testing after a plain "import numpy"
+        if not stdlib and "exec(" in src:               # rl_exec("from reportlab.rl_settings import *", ...): a function of theirs over exec()
+            for c in walk(mod.tree):
+                if isinstance(c, ast.Call) and c.args and isinstance(x := c.args[0], ast.Constant) and isinstance(x.value, str) and re.search(r"\wexec$", ast.unparse(c.func)) \
+                        and (m := re.fullmatch(r"(?:from|import) ([\w.]+)( import [\w, *]+)?", x.value)) and self.find(m[1]):
+                    attempt(m[1])
         if not stdlib:
             self.wait_dynamic(mod, src)
         if ("importlib.resources" in src or "importlib_resources" in src or re.search(r"\bfrom importlib import .*\bresources\b", src) or "get_data(" in src or "__file__" in src) and mod.package and not stdlib and self.external_module(mod):
@@ -1760,7 +1807,7 @@ class Compiler:
         if "import_module(" in src or "__import__(" in src or "import_string(" in src:
             self.mentioned.update(("import", "import " + mod.name.split(".")[0]))
             self.mentioned.update("import ." + x for x in re.findall(r"""import_module\(\s*f?["'](?:%s|\{\w+\})\.(\w+)["']""", src))
-            numbered = set()
+            numbered, listed = set(), set()          # listed: names in lists of the package, imported one after the other
             heads = {c.value for c in walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str) and re.fullmatch(r"[\w.]*\w\.", c.value)
                      and c.value.split(".")[0] in ("", mod.name.split(".")[0])}
             for c in walk(mod.tree):                # import_module("pkg.readers." + name), import_module(f"pkg._{name}")
@@ -1771,6 +1818,13 @@ class Compiler:
                     if isinstance(arg, (ast.Name, ast.Attribute, ast.Subscript)) and not self.is_stdlib(mod):
                         self.importers.add(mod.name.split(".")[0])
                     head = arg.left if isinstance(arg, ast.BinOp) and isinstance(arg.op, (ast.Add, ast.Mod)) else arg.values[0] if isinstance(arg, ast.JoinedStr) and arg.values else None
+                    own = ast.unparse(head.value) if isinstance(head, ast.FormattedValue) else ""
+                    own = next((ast.unparse(s.value) for s in walk(mod.tree) if isinstance(s, ast.Assign) and own and ast.unparse(s.targets[0]) == own), own)      # parent = __name__.rpartition(".")[0]
+                    if own and own in ("__spec__.parent", "__package__", "__name__.rpartition('.')[0]", "__name__" if mod.is_pkg else "") \
+                            and len(arg.values) > 1 and isinstance(arg.values[1], ast.Constant) and arg.values[1].value.startswith("."):
+                        heads.add(arg.values[1].value)          # __import__(f"{__spec__.parent}.{plugin}")
+                        lists = [t for t in (mod.tree, getattr(self.modules.get(mod.package), "tree", None)) if t]
+                        listed |= {e.value for t in lists for x in walk(t) if isinstance(x, (ast.List, ast.Tuple)) for e in x.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
                     level = next((k.value for k in c.keywords if k.arg == "level"), c.args[4] if len(c.args) > 4 else None)
                     if isinstance(level, ast.Constant) and isinstance(level.value, int) and level.value > 0 and isinstance(head, ast.Constant) and isinstance(head.value, str) and "." not in head.value:
                         heads.add("." * level.value + head.value.split("%")[0])     # __import__("region_%s" % code, level=1): all of them
@@ -1790,7 +1844,7 @@ class Compiler:
                             # a plugin for another package (anyio._backends._trio) is there for programs that name it
                             if "_" in src and "snake" in src:       # import_module(f"._{camel_to_snake(name)}")
                                 wait("".join(x.capitalize() for x in leaf[len(start):].split("_")), f"{pkg}.{leaf}")
-                            wait("import" if head in numbered else leaf[len(start):], f"{pkg}.{leaf}", self.waiting_for_user if self.wants_others(f if f.suffix == ".py" else f / "__init__.py", leaf) else self.waiting)
+                            wait("import" if head in numbered or leaf in listed else leaf[len(start):], f"{pkg}.{leaf}", self.waiting_for_user if self.wants_others(f if f.suffix == ".py" else f / "__init__.py", leaf) else self.waiting)
         for c in walk(mod.tree):                    # @preload_module("pkg.module")
             for d in getattr(c, "decorator_list", ()):
                 for x in d.args if isinstance(d, ast.Call) else ():
@@ -1855,6 +1909,8 @@ class Compiler:
                 self.written_builtin(mod, n.id)
             elif isinstance(n, ast.Attribute):
                 self.mention(n.attr)
+                if n.attr == "testing" and isinstance(n.value, ast.Name) and n.value.id in ("np", "numpy"):
+                    self.mentioned.add("np.testing")
                 if n.attr in ("eval", "exec") and isinstance(n.value, ast.Name) and n.value.id == "builtins":
                     self.written_builtin(mod, n.attr)
             elif isinstance(n, ast.Constant) and isinstance(n.value, str):
@@ -2006,7 +2062,7 @@ class Compiler:
                 if isinstance(n, ast.ImportFrom):
                     for a in n.names:
                         sub = f"{name}.{a.name}"
-                        if a.name != "*" and name not in NATIVE_MODULES and self.modules[name].is_pkg and self.find(sub):
+                        if a.name != "*" and not self.native(name) and self.modules[name].is_pkg and (self.find(sub) or self.cmodule(sub)):
                             self.require(sub)
             except CompileError as e:
                 self.in_try = outer
@@ -2071,6 +2127,15 @@ class Compiler:
             sub = ".".join(parts[:i])
             if sub in NATIVE_MODULES or sub in self.modules:
                 continue
+            if c := self.cmodule(sub):
+                for word in c.words() if sub not in self.c_words else ():        # what it may call by name
+                    self.mention(word)
+                self.c_words.add(sub)
+                for x in c.needs:
+                    if x not in self.preload:
+                        self.preload.append(x)
+                        self.require(x)
+                continue
             if sub in self.failed:
                 raise CompileError(self.failed[sub])
             if self.find(sub) is None:
@@ -2115,7 +2180,7 @@ class Compiler:
                         for a in st.names:
                             if (a.asname or a.name) == e.value.id:
                                 full = a.name if isinstance(st, ast.Import) else f"{self.absname(mod, st)}.{a.name}"
-                                if full in self.modules and full not in seen and full not in NATIVE_MODULES:
+                                if full in self.modules and full not in seen and not self.native(full):
                                     v, ok = self.public_names(self.modules[full], (*seen, mod.name))
                                     return v if ok else None
             return None
@@ -3509,7 +3574,7 @@ class Compiler:
         return "__main__" if m is self.main else m.name
 
     def modref(self, name):
-        return f"native_module({cstr(name)})" if name in NATIVE_MODULES and name not in self.modules \
+        return f"native_module({cstr(name)})" if self.native(name) and name not in self.modules \
             else f"{self.imp(self.modules[name])}()"
 
     def import_module(self, name):
@@ -3578,12 +3643,12 @@ class Compiler:
             return
         for src, dst in names:
             sub = f"{name}.{src}"
-            if sub in self.modules:
+            if self.there(sub):
                 self.emit(f"{{ V o; if (!try_getattr({m}, {self.nid(src)}, o)) {self.modref(sub)}; }}")
             t = f"t{self.uid()}"
             self.emit(f"V {t};")
             fail = f"no_name({m}, {self.nid(src)});"
-            if sub in self.modules:                     # being imported right now: not an attribute yet
+            if self.there(sub):                         # being imported right now: not an attribute yet
                 fail = f"{t} = {self.modref(sub)};"
             self.emit(f"if (!try_getattr({m}, {self.nid(src)}, {t}) && !from_replaced({m}, {self.nid(src)}, {t})) {fail}")
             self.store_name(self.mg(dst), t)
@@ -3790,13 +3855,18 @@ class Compiler:
             m.spelled.update(replaced)
         units = [self.compile_module(m) for m in self.order]
         exts = [x for x in sorted(EXTENSIONS) if any(f'native_module("{x}")' in u.code for u in units)]
+        in_c = [m for d in self.in_c.values() for m in d.values() if any(f'native_module("{m.name}")' in u.code for u in units)]
+        if in_c:
+            exts.append("_capi")
         dynamic = any(x == "importlib" or x.startswith("encodings.") for x in self.modules) or "__import__" in self.mentioned
         used = sorted({self.imp(m) for m in self.order}) if dynamic else [self.imp(self.modules[x]) for x in self.preload]
         used = sorted({*used, self.imp(self.main)})
         out = ["namespace vpu { " + " ".join(f"const vp::V& {x}();" for x in used) + " }",
                "namespace vp { " + " ".join(f"V mod{x}();" for x in exts) + " }" if exts else "",
+               *(f'extern "C" struct _object* {m.init}();' for m in in_c), "namespace vp::capi { V load(const char* name, struct _object* (*init)()); }" if in_c else "",
                "static void program() {", f"    using namespace vp; using namespace vpu; python_version({', '.join(map(str, sys.version_info[:3]))}); shows_docs = {str(self.uses_doc).lower()};"]
         out += [f'    add_native("{x}", mod{x});' for x in exts]
+        out += [f'    add_native("{m.name}", [] {{ V m = capi::load("{m.name}", {m.init}); setattr(m, intern("__file__"), virtual_path("{m.name.replace(".", "/")}{sysconfig.get_config_var("EXT_SUFFIX")}")); bind_submodule(m); return m; }});' for m in in_c]
         if dynamic:
             out += [f"    add_compiled({cstr(m.name)}, {self.imp(m)}, {0 if not m.is_pkg else 1 if m.path.is_file() else 2});" for m in self.order]
         if "importlib.metadata" in self.modules:
@@ -3811,6 +3881,8 @@ class Compiler:
                 "int main(int argc, char** argv) { return vp::run_main(argc, argv, program); }", ""]
         units.append(Unit("main", "\n".join(out), False))
         units[-1].packages = [folder for _, folder, _ in self.distributions()]
+        units[-1].in_c, units[-1].sourceless = in_c, self.sourceless
+        self.warnings += [f"{d} is in part written in C, and its sources are not here: use --fetch to download them ({d} {v})" for d, v in sorted(self.sourceless)]
         return units
 
 

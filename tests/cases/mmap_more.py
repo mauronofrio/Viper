@@ -16,3 +16,5 @@ with tempfile.TemporaryDirectory() as d:
         m = mmap.mmap(f.fileno(), 0); v = memoryview(m)[2:5]; v[0] = 65; print(bytes(v), m[:]); m.flush(); print(open(p, "rb").read()); show(m.close); v.release(); m.resize(20) if sys.platform == "win32" else None; m[0] = 66; m.close()
         r = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ); v = memoryview(r); print(v.readonly); show(put, v); show(r.__setitem__, 0, 1); v.release(); r.close()
         k = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY); v = memoryview(k); v[0] = 67; print(k[0], open(p, "rb").read(1)); v.release(); k.close()
+    with open(p, "rb") as f: m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    print(m.size(), m[:3]); m.close(); os.remove(p); print(os.path.exists(p))

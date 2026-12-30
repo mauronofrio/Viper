@@ -35,6 +35,16 @@ class _AsyncGen(type):
 
 CodeType, TracebackType, FrameType = _viper.inner_types
 class AsyncGeneratorType(metaclass=_AsyncGen): pass
+class _Capsule(type):
+    def __instancecheck__(cls, o): return type(o).__name__ == "PyCapsule"
+
+
+class CapsuleType(metaclass=_Capsule):          # made by modules in C only
+    def __new__(cls, *args, **kwargs): raise TypeError("cannot create 'PyCapsule' instances")
+
+
+CapsuleType.__name__ = CapsuleType.__qualname__ = "PyCapsule"
+CapsuleType.__module__ = "builtins"
 class _Slot: __slots__ = ("a",)
 GetSetDescriptorType = type(type("_Open", (), {}).__dict__["__dict__"])
 MemberDescriptorType = type(_Slot.a)

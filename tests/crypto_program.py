@@ -1,4 +1,4 @@
-"""What tests/test_cryptography.py runs with Python and with Viper. Prints nothing that is random or that depends on the version of OpenSSL."""
+"""What tests/test_packages.py runs with Python and with Viper. Prints nothing that is random or that depends on the version of OpenSSL."""
 import warnings
 
 from cryptography.fernet import Fernet, MultiFernet

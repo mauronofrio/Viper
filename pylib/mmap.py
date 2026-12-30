@@ -31,7 +31,7 @@ class mmap:
                 if offset >= size:
                     raise ValueError("mmap offset is greater than file size")
                 length = size - offset
-        self._fd, self._access, self._n, self._pos = fileno, access, length, 0
+        self._access, self._n, self._pos = access, length, 0
         if sys.platform != "win32" and access == 0 and prot and not prot & 2:
             self._access = ACCESS_READ
         tag = o.get("tagname")
@@ -177,8 +177,8 @@ class mmap:
     def seekable(self): return True
 
     def size(self):
-        self._live()
-        return self._n if self._fd == -1 else _mmap.file_size(self._fd)
+        fd = _mmap.fd(self._live())
+        return self._n if fd == -1 else _mmap.file_size(fd)
 
     def move(self, dest, src, count):
         self._writable()
@@ -197,7 +197,7 @@ class mmap:
             raise TypeError("mmap can't resize a readonly or copy-on-write memory map.")
         if newsize < 0:
             raise ValueError("new size out of range")
-        _mmap.resize(self._h, self._fd, newsize, self._offset)
+        _mmap.resize(self._h, _mmap.fd(self._h), newsize, self._offset)
         self._n = newsize
 
     def __repr__(self):

@@ -47,6 +47,7 @@ template <class F> static void by_type(int t, F f) {
 // ---- arrays ----
 struct Buf { int64_t rc = 0; char* p; size_t n; V owner; bool objs = false;
     Buf(size_t bytes, bool o) : n(bytes), objs(o) { p = bytes > (size_t)INT64_MAX - 64 ? nullptr : (char*)std::calloc(1, bytes + 64); if (!p) raise(E_MemoryError, "Unable to allocate " + std::to_string(bytes) + " bytes"); own = p; if (objs) for (size_t i = 0; i < n / sizeof(V); ++i) ((V*)p)[i] = V::Nil(); }
+    Buf(char* from, size_t bytes, const V& keep) : p(from), n(bytes), owner(keep), own(nullptr) {}       // memory of another object, that `keep` keeps alive
     ~Buf() { if (objs) for (size_t i = 0; i < n / sizeof(V); ++i) ((V*)p)[i] = V(); std::free(own); }
     char* own; };
 struct Mem { Buf* b = nullptr; Mem() {} explicit Mem(Buf* x) : b(x) { ++b->rc; } Mem(const Mem& m) : b(m.b) { if (b) ++b->rc; } Mem& operator=(const Mem& m) { if (m.b) ++m.b->rc; drop(); b = m.b; return *this; } ~Mem() { drop(); } void drop() { if (b && --b->rc == 0) delete b; b = nullptr; } };
@@ -64,6 +65,30 @@ static V make(const Dims& s, int dt, int isz = 0) {
     auto n = new Nd; V r(n); n->cls = array_cls; n->dt = dt; n->isz = isz ? isz : dt == US ? 4 : dt == SS ? 1 : SIZE[dt]; n->shape = s; n->st = cstrides(s, n->isz); n->mem = Mem(new Buf((size_t)(count(s) * n->isz), dt == OB)); n->data = n->mem.b->p; return r;
 }
 static V view_of(const V& a, char* data, Dims shape, Dims st) { Nd& x = nd(a); auto n = new Nd; V r(n); n->cls = array_cls; n->dt = x.dt; n->isz = x.isz; n->mem = x.mem; n->data = data; n->shape = std::move(shape); n->st = std::move(st); n->write = x.write; n->base = x.base.set() ? x.base : a; return r; }
+static Dims dims_of(const V& v); static bool contig(const Nd& n); static V convert(const V& a, int dt, int isz = 0);
+static bool odd_bools(const char* p, size_t n) { return std::any_of(p, p + n, [](char c) { return (unsigned char)c > 1; }); }
+// Memory of another object seen as an array: a memoryview, or an address with the object that owns it.
+static V foreign(const V& from, int dt, int isz, int64_t at, const Dims& shape, const V& strides, const V& base, bool write) {
+    if (dt == OB) raise(E_ValueError, "cannot create an OBJECT array from memory buffer"); auto n = new Nd; V r(n); n->cls = array_cls; n->dt = dt; n->isz = isz; n->shape = shape; few_dims(shape.size());
+    n->st = strides.none() ? cstrides(shape, isz) : dims_of(strides); if (n->st.size() != shape.size()) raise(E_ValueError, "strides must be the same length as shape"); int64_t total = count(shape); __int128 lo = at, hi = (__int128)at + (total ? isz : 0);
+    if (total) for (size_t i = 0; i < shape.size(); ++i) { __int128 d = (__int128)(shape[i] - 1) * n->st[i]; (d < 0 ? lo : hi) += d; }
+    if (from.is(K_MEM)) {
+        auto m = from.as<MemObj>(); if (m->flat && m->n > 1 && m->step != m->size1) raise(E_ValueError, "ndarray is not C-contiguous"); int64_t size = m->n * m->size1; char* p = m->n ? m->item(0) : nullptr;
+        if (lo < 0 || hi > size) raise(E_TypeError, "buffer is too small for requested array"); n->mem = Mem(new Buf(p, (size_t)size, from)); n->data = p + at; n->write = write && !m->ro;
+    } else { char* p = (char*)integer(from); if (total && !p) raise(E_ValueError, "the address of an array is null"); n->mem = Mem(new Buf(p + (int64_t)lo, (size_t)(hi - lo), base)); n->data = p + at; n->write = write; }
+    n->base = base; if (dt == B1 && total && odd_bools(n->data + (int64_t)(lo - at), (size_t)(hi - lo))) {          // any other byte is True too, but the engine wants 1
+        if (n->write) raise(E_ValueError, "Viper cannot share memory as bool when it has other values than 0 and 1"); V c = convert(r, B1, 1); Nd& x = nd(c); for (int64_t i = 0; i < total; ++i) x.data[i] = x.data[i] != 0; x.write = false; return c;
+    }
+    return r;
+}
+// The memory of an array for others: C-contiguous, or with one dimension.
+static V buffer(const V& a) {
+    static const char F[] = {'?', 'b', 'h', 0, 0, 'B', 'H', 0, 0, 'e', 'f', 'd'}; Nd& n = nd(a); constexpr bool wide = sizeof(long) == 8;
+    char f = n.dt == I4 ? (wide ? 'i' : 'l') : n.dt == I8 ? (wide ? 'l' : 'q') : n.dt == U4 ? (wide ? 'I' : 'L') : n.dt == U8 ? (wide ? 'L' : 'Q') : n.dt < OB ? F[n.dt] : 0;
+    if (!f) raise(E_BufferError, "Viper cannot give the memory of an array of this type"); bool flat = n.nd() == 1; if (!flat && !contig(n)) raise(E_BufferError, "Viper cannot give the memory of an array with several dimensions that is not C-contiguous");
+    int64_t k = n.size(), step = flat ? n.st[0] : n.isz; int64_t span = k ? (k - 1) * std::abs(step) + n.isz : 0; char* low = k && step < 0 ? n.data + (k - 1) * step : n.data;
+    auto m = new MemObj(a, n.data - low, k, k > 1 ? step : n.isz, !n.write); V r(m); m->raw = low; m->size = span; m->owner = a; m->fmt = f; m->size1 = n.isz; if (!flat) { m->flat = false; m->dims = n.shape; } return r;
+}
 // Whether every element of an array with this shape and these strides is inside the memory of `a`.
 static bool inside(const Nd& a, int64_t at, const Dims& shape, const Dims& st, int isz) {
     if (shape.size() != st.size()) raise(E_ValueError, "strides must be the same length as shape"); few_dims(shape.size()); if (!count(shape)) return true;
@@ -150,7 +175,7 @@ static int str_size(const Nd& n, int dt) {         // item size needed to hold n
     else walk(n.shape, {n.data}, {n.st}, [&](char** p, const int64_t* s, int64_t k) { for (int64_t i = 0; i < k; ++i) m = std::max(m, len(str(to_str(plain(*(V*)(p[0] + i * s[0])))))); });
     return (int)(dt == US ? m * 4 : m);
 }
-static V convert(const V& a, int dt, int isz = 0) { Nd& n = nd(a); if ((dt == US || dt == SS) && !isz) isz = str_size(n, dt); V r = make(n.shape, dt, isz); assign(nd(r), n); return r; }
+static V convert(const V& a, int dt, int isz) { Nd& n = nd(a); if ((dt == US || dt == SS) && !isz) isz = str_size(n, dt); V r = make(n.shape, dt, isz); assign(nd(r), n); return r; }
 static V as_type(const V& a, int dt) { return nd(a).dt == dt ? a : convert(a, dt); }
 
 // ---- building from Python values ----
@@ -158,6 +183,7 @@ static bool is_seq_v(const V& v) { return v.is(K_LIST) || v.is(K_TUPLE) || v.is(
 static int scalar_dt(const V& v) { if (!v.is(K_INST)) return -1; Obj* c = v.as<InstObj>()->cls.o; for (int i = 0; i < DT_N; ++i) if (scalar_cls[i].o == c && scalar_cls[i].set()) return i; return -1; }
 static int dt_of(const V& v) {
     switch (v.t) { case BOOL: return B1; case INT: return I8; case FLOAT: return F8; default: break; }
+    if (v.is(K_MEM) || (v.is(K_BYTES) && v.as<BytesObj>()->mut)) raise(E_TypeError, "Viper cannot make an array from a list with a " + type_name(v) + ": give numpy.asarray() of it");
     if (v.is(K_STR)) return US; if (v.is(K_BYTES)) return SS; if (Nd* n = sub_nd(v)) return n->dt; int s = scalar_dt(v); if (s >= 0) return s;
     if (v.is(K_BIG)) { auto b = v.as<BigObj>(); return !b->neg && b->d.size() <= 2 ? U8 : OB; }
     if (v.is(K_INST) && v.as<InstObj>()->payload.set()) { const V& p = v.as<InstObj>()->payload; if (p.t == INT || p.t == FLOAT || p.t == BOOL || p.is(K_STR) || p.is(K_BYTES)) return dt_of(p); }
@@ -626,12 +652,14 @@ V mod_nd() {
         Nd& n = nd(a[0]); Dims s = dims_of(a[1]), st = dims_of(a[2]); int64_t at = integer(a[3]);
         if (!inside(n, at, s, st, n.isz)) raise(E_ValueError, "strides is incompatible with shape of requested array and size of buffer");
         return view_of(a[0], n.data + at, s, st); });
-    def(m, "retype", FN { Nd& n = nd(a[0]); int t = (int)integer(a[1]), z = (int)integer(a[2]); Dims s = n.shape, st = n.st; if ((t == OB) != (n.dt == OB)) raise(E_TypeError, "Cannot change data-type for array of references."); if (z <= 0) raise(E_ValueError, "itemsize cannot be zero in type"); if (z != n.isz) { if (s.empty() || st.back() != n.isz) raise(E_ValueError, "To change to a dtype of a different size, the last axis must be contiguous"); if (s.back() * n.isz % z) raise(E_ValueError, "When changing to a larger dtype, its size must be a divisor of the total size in bytes of the last axis of the array."); s.back() = s.back() * n.isz / z; st.back() = z; } V r = view_of(a[0], n.data, s, st); nd(r).dt = t; nd(r).isz = z; return r; });
+    def(m, "retype", FN { Nd& n = nd(a[0]); int t = (int)integer(a[1]), z = (int)integer(a[2]); Dims s = n.shape, st = n.st; if ((t == OB) != (n.dt == OB)) raise(E_TypeError, "Cannot change data-type for array of references."); if (z <= 0) raise(E_ValueError, "itemsize cannot be zero in type"); if (z != n.isz) { if (s.empty() || st.back() != n.isz) raise(E_ValueError, "To change to a dtype of a different size, the last axis must be contiguous"); if (s.back() * n.isz % z) raise(E_ValueError, "When changing to a larger dtype, its size must be a divisor of the total size in bytes of the last axis of the array."); s.back() = s.back() * n.isz / z; st.back() = z; } if (t == B1 && n.dt != B1) { V flat = contig(n) ? a[0] : convert(a[0], n.dt, n.isz); if (odd_bools(nd(flat).data, (size_t)(nd(flat).size() * n.isz))) raise(E_ValueError, "Viper cannot share memory as bool when it has other values than 0 and 1"); } V r = view_of(a[0], n.data, s, st); nd(r).dt = t; nd(r).isz = z; return r; });
     def(m, "broadcast", FN { std::vector<const Nd*> v; auto k = to_vec(a[0]); for (auto& x : k) v.push_back(&nd(x)); return dims_v(broadcast(v)); });
     def(m, "stretch", FN { Dims s = dims_of(a[1]); Nd& n = nd(a[0]); if (!can_stretch(n.shape, s)) raise(E_ValueError, "operands could not be broadcast together with remapped shapes [original->remapped]: " + shape_s(n.shape) + "  and requested shape " + shape_s(s)); V r = view_of(a[0], n.data, s, stretch(n, s)); nd(r).write = false; return r; });
     def(m, "transpose", FN { Nd& n = nd(a[0]); Dims o = dims_of(a[1]), s, t; std::vector<bool> seen(n.nd()); if ((int)o.size() != n.nd()) raise(E_ValueError, "axes don't match array"); for (auto x : o) { int k = norm_axis(x, n.nd()); if (seen[k]) raise(E_ValueError, "repeated axis in transpose"); seen[k] = true; s.push_back(n.shape[k]); t.push_back(n.st[k]); } return view_of(a[0], n.data, s, t); });
     def(m, "bytes", FN { V c = contig(nd(a[0])) ? a[0] : convert(a[0], nd(a[0]).dt, nd(a[0]).isz); return bytes(std::string(nd(c).data, nd(c).size() * nd(c).isz)); });
     def(m, "frombytes", FN { std::string s = data(a[0]); int t = (int)integer(a[1]), z = (int)integer(a[2]); if (t == OB) raise(E_ValueError, "cannot create an OBJECT array from memory buffer"); if (z <= 0) raise(E_ValueError, "itemsize cannot be zero in type"); V r = make({(int64_t)s.size() / z}, t, z); std::memcpy(nd(r).data, s.data(), s.size() / z * z); return r; });
+    def(m, "foreign", FN { return foreign(a[0], (int)integer(a[1]), (int)integer(a[2]), integer(a[3]), dims_of(a[4]), a[5], a[6], truth(a[7])); });     // (memoryview or address, type, item size, offset, shape, strides or None, base, writable)
+    def(m, "buffer", FN { return buffer(a[0]); }); def(m, "address", FN { return V::Int((int64_t)nd(a[0]).data); });
     def(m, "swap", FN { V r = convert(a[0], nd(a[0]).dt, nd(a[0]).isz); Nd& n = nd(r); int64_t z = n.dt == US ? 4 : n.dt == SS ? 1 : n.isz; if (n.dt == OB) raise(E_TypeError, "byteswap of object arrays is not supported"); for (int64_t i = 0; i < n.size() * n.isz / z; ++i) std::reverse(n.data + i * z, n.data + (i + 1) * z); return r; });
     def(m, "binary", FN { return binary((int)integer(a[0]), a[1], a[2], a[3], a[4], DT(5)); });
     def(m, "unary", FN { return unary((int)integer(a[0]), a[1], a[2], a[3], DT(4)); });

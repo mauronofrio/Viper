@@ -268,6 +268,11 @@ class ImportsByName(unittest.TestCase):
         "crypt/__init__.py": "try: from crypt._fast import NAME\nexcept ImportError: from crypt._plain import NAME\n",
         "crypt/_fast.py": "from orjson import __version__\nNAME = 'fast'\n", "crypt/_plain.py": "NAME = 'plain'\n",
         "events/__init__.py": "class Base:\n    def send(self, name):\n        method = f'on_{name}'\n        return type(self).__dict__.get(f'_{method}')(self)\nclass Box(Base):\n    def _on_mount(self): return 'mounted'\n",
+        "formats/__init__.py": "_plugins = ['Bmp', 'Gif']\nfrom formats import core\n",
+        "formats/core.py": "from . import _plugins\nOPEN = []\ndef init():\n    parent = __name__.rpartition('.')[0]\n    for p in _plugins: __import__(f'{parent}.{p}', globals(), locals(), [])\n    return OPEN\n",
+        "formats/Bmp.py": "from . import core\ncore.OPEN.append('bmp')\n", "formats/Gif.py": "from . import core\ncore.OPEN.append('gif')\n",
+        "config/__init__.py": "def my_exec(text, names): exec(text, names); return names\ndef get(): return my_exec('from config.defaults import *', {})['SIZE']\n",
+        "config/defaults.py": "SIZE = 12\n",
         "where/__init__.py": "NAME = f'{__spec__.parent}.x', __spec__.name\n",
     }
 
@@ -277,12 +282,12 @@ class ImportsByName(unittest.TestCase):
                 (Path(d) / "site" / name).parent.mkdir(parents=True, exist_ok=True)
                 (Path(d) / "site" / name).write_text(text)
             src, exe = Path(d) / "p.py", Path(d) / "p.exe"
-            src.write_text("import plug, tables, crypt, events, where\nfrom lazy import ToolTip\n"
-                           "print(plug.run(), tables.get(0), tables.get(31), ToolTip.__name__, crypt.NAME, events.Box().send('mount'), where.NAME)\n")
+            src.write_text("import plug, tables, crypt, events, where, config, formats\nfrom lazy import ToolTip\n"
+                           "print(plug.run(), tables.get(0), tables.get(31), ToolTip.__name__, crypt.NAME, events.Box().send('mount'), where.NAME, config.get(), formats.core.init())\n")
             made = subprocess.run([sys.executable, ROOT / "viper.py", src, "-I", Path(d) / "site", "-o", exe], capture_output=True, text=True)
             self.assertEqual(made.returncode, 0, made.stderr)
             ran = subprocess.run([exe], capture_output=True, text=True)
-            self.assertEqual(ran.stdout.strip(), "['first', 'second'] zero thirty-one ToolTip plain mounted ('where.x', 'where')", ran.stderr)
+            self.assertEqual(ran.stdout.strip(), "['first', 'second'] zero thirty-one ToolTip plain mounted ('where.x', 'where') 12 ['bmp', 'gif']", ran.stderr)
 
 
 class Size(unittest.TestCase):

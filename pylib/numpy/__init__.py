@@ -18,6 +18,8 @@ little_endian = sys.byteorder == "little"
 
 
 def __getattr__(name):
+    if name == "testing":
+        return __import__("numpy.testing", fromlist=["*"])      # part of the program only if it is named
     raise AttributeError(f"module 'numpy' has no attribute {name!r} in Viper")
 
 
@@ -443,6 +445,13 @@ class ndarray:
     @property
     def base(self): return _nd.info(self)[5]
     @property
+    def data(self): return _nd.buffer(self)
+    @property
+    def __array_interface__(self):
+        c = self.flags
+        return {"data": (_nd.address(self), not c.writeable), "strides": None if c.c_contiguous else self.strides, "descr": [("", self.dtype.str)],
+                "typestr": self.dtype.str, "shape": self.shape, "version": 3}
+    @property
     def flags(self): return flagsobj(self)
     @property
     def flat(self): return flatiter(self)
@@ -528,6 +537,7 @@ class ndarray:
         return str(self)
 
     def __array__(self, dtype=None, copy=None): return self if dtype is None else self.astype(dtype)
+    def __buffer__(self, flags): return _nd.buffer(self)
     def __copy__(self): return self.copy()
 
     def __deepcopy__(self, memo):
@@ -922,6 +932,38 @@ def ldexp(x, i): return asarray(x) * exp2(asarray(i).astype(float64))
 
 
 # ---- creation ----
+def _shared(buffer):
+    """The memory of an object as an array, or None if it has none."""
+    try:
+        m = memoryview(buffer)
+    except (TypeError, BufferError):
+        return None
+    c = "?bhiqBHIQefd".find(m.format)           # in the order of the types
+    if m.format in "lL":
+        c = (3 if m.itemsize == 4 else 4) + (4 if m.format == "L" else 0)
+    if c < 0:
+        return None
+    if m.ndim == 1 and not m.contiguous:
+        return None
+    return _nd.foreign(m, c, m.itemsize, 0, m.shape, None, m, True)
+
+
+def _interface(object, i):
+    """The array described by an __array_interface__."""
+    if not isinstance(i, dict):
+        raise ValueError("Invalid __array_interface__ value, must be a dict")
+    if "typestr" not in i:
+        raise ValueError("Missing __array_interface__ typestr")
+    c, z = _code(i["typestr"])
+    if "shape" not in i:
+        raise ValueError("Missing __array_interface__ shape")
+    where, shape, strides = i.get("data"), i["shape"], i.get("strides")
+    if isinstance(where, tuple):
+        return _nd.foreign(where[0], c, z or _SIZES[c], 0, shape, strides, object, not where[1])
+    owner = object if where is None else where
+    return _nd.foreign(memoryview(owner), c, z or _SIZES[c], i.get("offset", 0), shape, strides, owner, True)
+
+
 def array(object, dtype=None, *, copy=True, order="K", subok=False, ndmin=0, like=None):
     c, z = _code(dtype)
     if isinstance(object, ndarray):
@@ -930,9 +972,15 @@ def array(object, dtype=None, *, copy=True, order="K", subok=False, ndmin=0, lik
         else:
             r = object.astype(dtype) if dtype is not None else object.copy()
     else:
-        f = getattr(object, "__array__", None)
-        if f is not None and not isinstance(object, (type, generic)):
-            return array(f(), dtype, copy=False, ndmin=ndmin)
+        if not isinstance(object, (type, generic, bytes, str, int, float, list, tuple)):
+            r = _shared(object) if hasattr(object, "__buffer__") else None
+            if r is None and (i := getattr(object, "__array_interface__", None)) is not None:
+                r = _interface(object, i)
+            if r is None and (f := getattr(object, "__array__", None)) is not None:
+                r = f()
+                copy = False
+            if r is not None:
+                return array(r, dtype, copy=copy, ndmin=ndmin)
         if isinstance(object, (range, memoryview, bytearray)):
             object = list(object)
         r = _nd.array(object, c, z)
@@ -1075,20 +1123,20 @@ def frombuffer(buffer, dtype=float, count=-1, offset=0, device=None, like=None):
     z = z or _SIZES[c]
     if z <= 0:
         raise ValueError("itemsize cannot be zero in type")
-    data = bytes(buffer)
-    if offset < 0 or offset > len(data):
-        raise ValueError(f"offset must be non-negative and no greater than buffer length ({len(data)})")
-    data = data[offset:]
-    if count >= 0:
-        if len(data) < count * z:
-            raise ValueError("buffer is smaller than requested size")
-        data = data[:count * z]
-    elif len(data) % z:
-        raise ValueError("buffer size must be a multiple of element size")
-    r = _nd.frombytes(data, c, z)
-    if isinstance(buffer, bytes):
-        r.flags.writeable = False
-    return r
+    try:
+        m = memoryview(buffer)
+    except TypeError:
+        raise TypeError(f"a bytes-like object is required, not {type(buffer).__name__!r}") from None
+    size = m.nbytes
+    if offset < 0 or offset > size:
+        raise ValueError(f"offset must be non-negative and no greater than buffer length ({size})")
+    if count < 0:
+        if (size - offset) % z:
+            raise ValueError("buffer size must be a multiple of element size")
+        count = (size - offset) // z
+    elif size - offset < count * z:
+        raise ValueError("buffer is smaller than requested size")
+    return _nd.foreign(m, c, z, offset, (count,), None, buffer if isinstance(buffer, (bytes, ndarray)) else m, True)
 
 
 def fromstring(string, dtype=float, count=-1, *, sep):

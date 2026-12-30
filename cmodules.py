@@ -1,0 +1,191 @@
+"""Modules that packages have in C. Viper compiles the C sources of the package, as its author published them on PyPI,
+against its own version of Python's C API (runtime/capi): the program contains neither Python nor its library."""
+import functools
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import build
+
+WINDOWS = sys.platform == "win32"
+
+
+class SourceError(Exception):
+    pass
+
+
+class CModule:
+    """One module: its .c files, its options for the compiler, the headers of the libraries it uses and what to link."""
+    def __init__(self, name, folder, sources, flags=(), headers=(), libs=(), needs=()):
+        self.name, self.folder, self.sources, self.flags, self.headers, self.libs, self.needs = name, folder, sources, list(flags), tuple(headers), list(libs), needs
+
+    @property
+    def init(self):
+        return "PyInit_" + self.name.rpartition(".")[2]
+
+    def words(self):
+        """The strings of its sources that may be names of something in Python."""
+        return {x.decode() for f in self.sources for x in re.findall(rb'"([A-Za-z_]\w*)"', f.read_bytes())}
+
+
+def first(*names):
+    """The first of these headers that is installed."""
+    return next((n for n in names if include_dir(n)), None)
+
+
+@functools.lru_cache(None)
+def include_dirs():
+    """Where the compiler looks for headers."""
+    text = subprocess.run([build.find_compiler(), "-x", "c", "-E", "-v", os.devnull], capture_output=True, text=True, encoding="utf-8", errors="replace").stderr
+    return [Path(x.strip()) for x in re.search(r"<\.\.\.>.*?\n(.*?)\n\S", text, re.S)[1].splitlines()] if "<...>" in text else []
+
+
+def include_dir(header):
+    """The folder where a header is; some libraries keep theirs in one of their own. None if it is not installed."""
+    return next(((d / header).parent for d in include_dirs() if (d / header).is_file()), None)
+
+
+# What a static library of MSYS2 asks for in turn. On Linux the shared ones know it themselves.
+TIFF = ["-lwebp", "-lsharpyuv", "-lzstd", "-llzma", "-lLerc", "-ljpeg", "-ldeflate", "-lz"]
+HARFBUZZ = ["-lharfbuzz", "-lfreetype", "-lpng", "-lz", "-lbz2", "-lbrotlidec", "-lbrotlicommon", "-lgraphite2", "-lgdi32", "-lrpcrt4", "-luser32", "-lws2_32", "-lole32", "-lwinmm", "-lshlwapi", "-luuid", "-lntdll"]
+AVIF = ["-lyuv", "-lsharpyuv", "-ldav1d", "-lrav1e", "-lSvtAv1Enc", "-laom", "-lws2_32", "-luserenv", "-lntdll", "-lbcrypt"]
+
+
+def pillow(folder, version):
+    src = folder / "src"
+    names = {t: re.findall(r'"(\w+)"', m[1]) for t in ("_IMAGING", "_LIB_IMAGING") if (m := re.search(rf"^{t} = \((.*?)\)", (folder / "setup.py").read_text(encoding="utf-8"), re.M | re.S))}
+    if len(names) != 2:
+        raise SourceError(f"the sources of pillow {version} are not laid out as Viper expects")
+    flags, headers, libs = [f'-DPILLOW_VERSION="{version}"'], [], []
+
+    def use(header, define, *lib):
+        if header:
+            flags.append(f"-D{define}")
+            headers.append(header)
+            libs.extend(lib)
+        return header
+    if use(first("tiffio.h"), "HAVE_LIBTIFF", "-ltiff", *(TIFF if WINDOWS else ())) and WINDOWS:
+        flags.append("-DUSE_WIN32_FILEIO")
+    use(first("jpeglib.h"), "HAVE_LIBJPEG", "-ljpeg")
+    if jp2 := use(first(*(f"openjpeg-2.{n}/openjpeg.h" for n in range(9, 2, -1))), "HAVE_OPENJPEG", "-lopenjp2"):
+        flags += ["-DOPJ_STATIC", ("-include-dir", jp2)]
+    use(first("zlib.h"), "HAVE_LIBZ", "-lz")
+    if WINDOWS:
+        libs += ["-lgdi32", "-luser32", "-lole32"]
+    else:
+        use(first("xcb/xcb.h"), "HAVE_XCB", "-lxcb")
+    made = {"_imaging": CModule("PIL._imaging", folder, [src / "_imaging.c", *(src / f"{n}.c" for n in names["_IMAGING"]), *(src / "libImaging" / f"{n}.c" for n in dict.fromkeys(["Mode", *names["_LIB_IMAGING"]]) if (src / "libImaging" / f"{n}.c").is_file())], flags, headers, libs)}
+    mode = [m for m in [src / "libImaging" / "Mode.c"] if m.is_file()]
+    for n in ("_imagingmath", "_imagingmorph"):
+        made[n] = CModule(f"PIL.{n}", folder, [src / f"{n}.c", *mode])
+    if h := first("freetype2/ft2build.h"):
+        more = [("-include-dir", h)]
+        extra = []
+        if hb := first("harfbuzz/hb.h"):
+            more += [("-include-dir", hb), "-DHAVE_RAQM", "-I" + str(src / "thirdparty" / "raqm"), "-I" + str(src / "thirdparty" / "fribidi-shim")]
+            extra = [src / "thirdparty" / "raqm" / "raqm.c", src / "thirdparty" / "fribidi-shim" / "fribidi.c"]
+        made["_imagingft"] = CModule("PIL._imagingft", folder, [src / "_imagingft.c", *extra, *mode], more, [h] + [hb] * bool(hb), HARFBUZZ if WINDOWS else ["-lharfbuzz"] * bool(hb) + ["-lfreetype", "-ldl"])
+    if first("lcms2.h"):
+        made["_imagingcms"] = CModule("PIL._imagingcms", folder, [src / "_imagingcms.c", *mode], (), ["lcms2.h"], ["-llcms2", *(["-lgdi32", "-luser32"] if WINDOWS else [])], ("datetime",))
+    if first("webp/encode.h") and first("webp/mux.h"):
+        made["_webp"] = CModule("PIL._webp", folder, [src / "_webp.c", *mode], (), ["webp/encode.h", "webp/mux.h"], ["-lwebpmux", "-lwebpdemux", "-lwebp", *(["-lsharpyuv"] if WINDOWS else [])])
+    if first("avif/avif.h"):
+        made["_avif"] = CModule("PIL._avif", folder, [src / "_avif.c", *mode], (), ["avif/avif.h"], ["-lavif", *(AVIF if WINDOWS else [])])
+    return {m.name: m for m in made.values()}
+
+
+def regex(folder, version):
+    src = next((d for d in (folder / "src", folder / "regex_3") if (d / "_regex.c").is_file()), None)
+    if src is None:
+        raise SourceError(f"the sources of regex {version} are not laid out as Viper expects")
+    return {"regex._regex": CModule("regex._regex", folder, [src / "_regex.c", src / "_regex_unicode.c"])}
+
+
+# Package -> its name on PyPI, the oldest version that is known to work and what tells its modules
+PACKAGES = {"PIL": ("pillow", 12, pillow), "regex": ("regex", 2025, regex)}
+
+
+def folder_of(dist, version):
+    base = os.environ.get("VIPER_SOURCES")
+    return (Path(base) if base else build.cache_dir() / "sources") / f"{dist}-{version}"
+
+
+def download(dist, version):
+    """Puts the sources of a package, as published on PyPI, where the next builds find them."""
+    target = folder_of(dist, version)
+    if target.is_dir():
+        return target
+    try:
+        with urllib.request.urlopen(f"https://pypi.org/pypi/{dist}/{version}/json", timeout=60) as r:
+            found = [u for u in json.load(r)["urls"] if u["packagetype"] == "sdist" and u["filename"].endswith(".tar.gz")]
+        if not found:
+            raise SourceError(f"{dist} {version} has no sources on PyPI")
+        with urllib.request.urlopen(found[0]["url"], timeout=60) as r:
+            data = r.read()
+    except (OSError, ValueError, KeyError) as e:
+        raise SourceError(f"could not download the sources of {dist} {version}: {e}") from e
+    if hashlib.sha256(data).hexdigest() != found[0]["digests"]["sha256"]:
+        raise SourceError(f"the sources of {dist} {version} did not arrive intact")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(dir=target.parent))
+    try:
+        archive = tmp / "sources.tar.gz"
+        archive.write_bytes(data)
+        with tarfile.open(archive) as t:
+            t.extractall(tmp / "x", filter="data")
+        top = [p for p in (tmp / "x").iterdir() if p.is_dir()]
+        if len(top) != 1:
+            raise SourceError(f"the sources of {dist} {version} are not laid out as usual")
+        try:
+            os.rename(top[0], target)
+        except OSError:                     # another process was faster
+            if not target.is_dir():
+                raise
+    except (OSError, tarfile.TarError) as e:
+        raise SourceError(f"could not unpack the sources of {dist} {version}: {e}") from e
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"viper: downloaded the sources of {dist} {version}", file=sys.stderr)
+    return target
+
+
+def module_objects(cxx, module, each):
+    """The object files of a module; `each` runs its compilations side by side. All their global names but the PyInit_ function get
+    a prefix: modules that were libraries of their own have functions with the same names. (Joining the files and hiding the names
+    would be shorter, but on Windows the linker then writes wrong places in the table that exceptions need.)"""
+    flags = [x if isinstance(x, str) else "-I" + str(include_dir(x[1])) for x in module.flags]
+    flags = ["-x", "c", "-std=gnu17", "-O2", "-w", *(["-mcmodel=small"] if WINDOWS else ["-D_GNU_SOURCE"]), *flags]      # the other model shares sections between object files, and hiding names breaks them
+    ours = sorted((build.RUNTIME / "capi").glob("*.h"))
+    known = b"".join(f.read_bytes() for f in sorted(module.folder.rglob("*.h")) + ours)
+    known += b"".join((include_dir(h) / Path(h).name).read_bytes() for h in module.headers)
+    # no path of this machine may stay in the program, nor change what is in the cache
+    shown = " ".join(flags).replace(str(module.folder), ".").encode()
+
+    def make(source):
+        return build.cached(cxx, f"c-{module.name}-{source.stem}", shown + known + source.read_bytes(), lambda out: [
+            cxx, *flags, f"-ffile-prefix-map={module.folder}{os.sep}=", f"-fmacro-prefix-map={build.plain(build.RUNTIME)}{os.sep}=", "-I", build.RUNTIME / "capi", "-c", source, "-o", out])
+    parts = list(each(make, module.sources))
+
+    def tool(name):
+        return shutil.which(name, path=os.pathsep.join([str(Path(cxx).parent), os.environ.get("PATH", "")])) or name
+
+    listed = subprocess.run([tool("nm"), "-g", "--defined-only", "-P", *parts], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if listed.returncode:
+        raise build.BuildError(f"cannot read the object files of {module.name}: {listed.stderr.strip()[-500:]}")
+    names = sorted({line.split()[0] for line in listed.stdout.splitlines() if len(line.split()) > 2} - {module.init})
+    prefix = module.init[len("PyInit_"):] + "_viper_" + hashlib.sha256(module.name.encode()).hexdigest()[:8] + "_"
+    renames = "".join(f"{n} {prefix}{n}\n" for n in names)
+    with tempfile.TemporaryDirectory() as tmp:
+        table = Path(tmp) / "names.txt"
+        table.write_text(renames, encoding="utf-8", newline="\n")
+        return [build.cached(cxx, f"c-{module.name}-{p.stem.split('-')[-2]}", b"renamed" + p.name.encode() + renames.encode(), lambda out, p=p: [
+            tool("objcopy"), "--redefine-syms", table, p, out]) for p in parts]

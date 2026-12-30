@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Packages with compiled halves: cryptography and bcrypt, that Viper has its own versions of, and Pillow and regex, whose C code it compiles.
+The same output as with Python.
+The packages are those Python finds, or those in the folder VIPER_TEST_SITE; without recent ones there is nothing to test."""
+import importlib.metadata
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from compiler import CRYPTOGRAPHY  # noqa: E402
+
+SITE = os.environ.get("VIPER_TEST_SITE")
+
+
+def version(name):
+    try:
+        d = next(iter(importlib.metadata.distributions(name=name, path=[SITE])), None) if SITE else importlib.metadata.distribution(name)
+        return int(d.version.split(".")[0]) if d else 0
+    except importlib.metadata.PackageNotFoundError:
+        return 0
+
+
+def functions(exe):
+    """Begin and end of each function in the table with which Windows handles exceptions."""
+    d = exe.read_bytes()
+    pe = struct.unpack_from("<I", d, 60)[0]
+    n, optional = struct.unpack_from("<H", d, pe + 6)[0], struct.unpack_from("<H", d, pe + 20)[0]
+    sections = [struct.unpack_from("<8xIIII", d, pe + 24 + optional + 40 * i) for i in range(n)]
+    at, size = struct.unpack_from("<II", d, pe + 24 + 112 + 8 * 3)
+    start = next(at - address + offset for length, address, _, offset in sections if address <= at < address + length)
+    return [struct.unpack_from("<II", d, i) for i in range(start, start + size, 12)]
+
+
+class SameOutput(unittest.TestCase):
+    def check(self, program, *options, lacking=None):
+        program = ROOT / "tests" / program
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "program.exe"
+            r = subprocess.run([sys.executable, ROOT / "viper.py", program, *options, *(["-I", SITE] if SITE else []), "-o", exe], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            if sys.platform == "win32":
+                table = functions(exe)
+                self.assertEqual([(a, b) for a, b in zip(table, table[1:]) if b[0] < a[1]], [], "functions that overlap")
+            env = dict(os.environ, PYTHONUTF8="1", **({"PYTHONPATH": SITE} if SITE else {}))
+            want, got = (subprocess.run(c, capture_output=True, text=True, encoding="utf-8", env=env) for c in ([sys.executable, program], [exe]))
+        self.assertEqual(want.returncode, 0, want.stderr[-3000:])
+        self.maxDiff = 6000
+        got.lines, want.lines = got.stdout.splitlines(), want.stdout.splitlines()
+        if lacking:
+            lacking(got.lines, want.lines)
+        self.assertEqual(got.lines, want.lines, got.stderr[-3000:])
+        self.assertEqual(got.returncode, 0)
+
+    @unittest.skipUnless(version("cryptography") >= CRYPTOGRAPHY, f"needs cryptography {CRYPTOGRAPHY} or later")
+    def test_cryptography(self): self.check("crypto_program.py")
+
+    @unittest.skipUnless(version("bcrypt") >= 4, "needs bcrypt 4 or later")
+    def test_bcrypt(self): self.check("bcrypt_program.py")
+
+    @unittest.skipUnless(version("pillow") >= 13, "needs Pillow 13 or later")
+    def test_pillow(self):
+        def lacking(got, want):
+            """Lines of libraries that are not installed here, while Pillow's wheel has them all."""
+            ours, theirs = got[0].split()[1:], want[0].split()[1:]
+            missing = set(theirs) - set(ours)
+            if os.environ.get("CI"):
+                self.assertEqual(missing, set())
+            want[:] = [got[0]] + [x for x in want[1:] if not any(x.startswith(f"[{m}]") for m in missing)]
+        self.check("pillow_program.py", "--fetch", lacking=lacking)
+
+    @unittest.skipUnless(version("regex") >= 2025, "needs regex 2025 or later")
+    def test_regex(self): self.check("regex_program.py", "--fetch")
+
+
+if __name__ == "__main__":
+    unittest.main()

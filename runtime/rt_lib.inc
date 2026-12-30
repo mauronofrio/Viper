@@ -81,6 +81,7 @@ static V to_float(const Args& a) {
     }
     if (is_num(v)) return V::Flt(num(v)); static int fl = intern("__float__"), ix = intern("__index__"); if (a[0].is(K_INST) && (class_lookup(a[0], fl) || class_lookup(a[0], ix))) return V::Flt(num(a[0]));
     if (is_buffer(a[0])) { V q[] = {bytes(buffer_of(a[0]))}; try { return to_float(Args{q, 1, nullptr}); } catch (PyExc& e) { if (!exc_match(e.v, E_ValueError)) throw; } raise(E_ValueError, "could not convert string to float: " + repr(a[0])); }
+    if (a[0].is(K_MODULE) && a[0].as<ModuleObj>()->absent) not_translated(a[0], "");      // tkinter: float(_tkinter.TK_VERSION)
     raise(E_TypeError, "float() argument must be a string or a real number, not '" + tname(a[0]) + "'");
 }
 static std::string to_bytes(const V& v, const char* what) { if (v.is(K_MEM)) return to_bytes(uw(v), what); if (v.is(K_BYTES)) return v.as<BytesObj>()->s; if (is_int(v)) { if (v.is(K_BIG)) raise(E_OverflowError, "cannot fit 'int' into an index-sized integer"); int64_t n = index_of(v); if (n < 0) raise(E_ValueError, "negative count"); if (n > INT64_MAX / 32) raise(E_MemoryError); return std::string(n, '\0'); } if (v.is(K_STR)) raise(E_TypeError, "string argument without an encoding"); static int im = intern("__iter__"), gi = intern("__getitem__"); if (v.none() || v.t == FLOAT || v.is(K_CPLX) || (v.is(K_INST) && !v.as<InstObj>()->payload.set() && !class_lookup(v, im) && !class_lookup(v, gi))) raise(E_TypeError, "cannot convert '" + tname(v) + "' object to " + (what[4] ? "bytes" : "bytearray")); std::string s; V its; try { its = iter(v); } catch (PyExc& e) { if (not_iterable(e, v)) raise(E_TypeError, "cannot convert '" + tname(v) + "' object to " + (what[4] ? "bytes" : "bytearray")); throw; } ForIter it(its); V x; while (it.next(x)) { V w = as_int(x); int64_t n = w.t == INT ? w.i : -1; if (n < 0 || n > 255) raise(E_ValueError, std::string(what) + " must be in range(0, 256)"); s += (char)n; } return s; }
@@ -926,9 +927,11 @@ std::string format_time(const std::string& f, const std::tm& t) {
 }
 static V tm_tuple(const std::tm& t, std::time_t s) { char z[64]; std::strftime(z, 64, "%Z", &t); std::vector<V> r; for (int x : {t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, (t.tm_wday + 6) % 7, t.tm_yday + 1, t.tm_isdst}) r.push_back(V::Int(x)); r.push_back(str(z)); r.push_back(V::Int(utc_off(t, s))); return tuple(r); }
 static std::vector<V> atexit_fns; static V shutdown_fn;     // shutdown_fn waits for the threads
+static std::unordered_map<std::string, V (*)()>& natives();
 static V find_module(const std::string& n) {                            // by name, at run time
     auto i = compiled().find(n); if (i != compiled().end()) { if (size_t p = n.rfind('.'); p != std::string::npos && !modules().as<DictObj>()->get(str(n))) find_module(n.substr(0, p)); return i->second.get(); }      // the package first
     if (n == "sys" || n == "math" || n == "builtins") return native_module(n.c_str());
+    if (size_t p = n.rfind('.'); p != std::string::npos && natives().count(n)) { if (!modules().as<DictObj>()->get(str(n.substr(0, p)))) find_module(n.substr(0, p)); return native_module(n.c_str()); }      // written in C, in a package
     V* p = modules().as<DictObj>()->get(str(n)); return p ? *p : V();
 }
 static bool module_spec(const V& m, V& out) {                          // made when it is asked: programs that name it have importlib.util

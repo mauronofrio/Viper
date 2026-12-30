@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 
 import build
+import cmodules
 import compiler
 import fetch
 import licenses
@@ -45,7 +46,11 @@ def translate(src, args):
     missing, packages = set(), []
     while True:
         try:
-            return compiler.translate(src, args.path, packages)
+            units, warnings = compiler.translate(src, args.path, packages)
+            if not args.fetch or not units[-1].sourceless:
+                return units, warnings
+            for dist, version in sorted(units[-1].sourceless):
+                cmodules.download(dist, version)
         except compiler.MissingPackage as e:
             if not args.fetch:
                 raise compiler.CompileError(f"{e}\nInstall with pip, or use --fetch to download from PyPI") from e
@@ -97,7 +102,7 @@ def main():
                 return subprocess.run([str(exe.resolve()), *args.run]).returncode
             print(f"Built {exe}")
             return 0
-    except (OSError, compiler.CompileError, build.BuildError, fetch.FetchError) as e:
+    except (OSError, compiler.CompileError, build.BuildError, fetch.FetchError, cmodules.SourceError) as e:
         sys.exit(f"viper: {e}")
 
 

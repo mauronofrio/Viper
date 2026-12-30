@@ -37,3 +37,5 @@ t(setd, N(), {"a": 1}); t(setd, N(), 5); t(setd, SL(), {}); t(setd, N(), [])
 
 
 
+
+print(types.CapsuleType, isinstance(3, types.CapsuleType), show(types.CapsuleType) if "show" in globals() else "")
