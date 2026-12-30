@@ -28,7 +28,7 @@ jobs:
       - uses: actions/setup-python@v6                 # after MSYS2, which may bring a Python of its own
         with:
           python-version: "3.13.2"
-      - run: python -m pip install numpy==2.3.2 requests jinja2
+      - run: python -m pip install numpy==2.3.2 requests jinja2 cryptography==51.0.1
       - uses: actions/cache/restore@v5
         with:
           path: ~/AppData/Local/viper
@@ -42,6 +42,8 @@ jobs:
       - run: python tests/ci.py tests/test_fetch.py
         if: ${{ !cancelled() }}
       - run: python tests/ci.py tests/test_numpy_gaps.py
+        if: ${{ !cancelled() }}
+      - run: python tests/ci.py tests/test_cryptography.py
         if: ${{ !cancelled() }}
       - uses: actions/cache/save@v5            # also after a failure: the first build of the libraries is slow
         if: ${{ always() }}
@@ -60,7 +62,7 @@ jobs:
         with:
           python-version: "3.13.2"
       - run: sudo apt-get update && sudo apt-get install -y g++-14 libssl-dev zlib1g-dev libbz2-dev liblzma-dev libsqlite3-0
-      - run: python -m pip install numpy==2.3.2 requests jinja2
+      - run: python -m pip install numpy==2.3.2 requests jinja2 cryptography==51.0.1
       - uses: actions/cache/restore@v5
         with:
           path: ~/.cache/viper
@@ -76,6 +78,8 @@ jobs:
       - run: python tests/ci.py tests/test_fetch.py
         if: ${{ !cancelled() }}
       - run: python tests/ci.py tests/test_numpy_gaps.py
+        if: ${{ !cancelled() }}
+      - run: python tests/ci.py tests/test_cryptography.py
         if: ${{ !cancelled() }}
       - uses: actions/cache/save@v5            # also after a failure: the first build of the libraries is slow
         if: ${{ always() }}

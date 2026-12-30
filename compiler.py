@@ -29,9 +29,10 @@ NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builti
 C_HALVES = {"_asyncio": "asyncio", "_contextvars": "contextvars", "_datetime": "datetime", "_decimal": "decimal", "_elementtree": "xml.etree.ElementTree", "_io": "io", "_pickle": "pickle", "_queue": "queue",
             "_signal": "signal", "_statistics": "statistics", "_uuid": "uuid", "_warnings": "warnings", "_zoneinfo": "zoneinfo"}      # what a program that imports one of these gets
 OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem", "fcntl", "grp", "pwd", "resource", "syslog", "termios"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
-EXTENSIONS = {"_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
+EXTENSIONS = {"_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 # Packages that do nothing without their compiled half: those who import them "if there are" go on without.
+CRYPTOGRAPHY = 51            # the oldest version whose Rust half pylib/cryptography stands for
 COMPILED = {"cryptography": "Rust", "cffi": "C", "nacl": "C", "bcrypt": "Rust", "pydantic_core": "Rust", "orjson": "Rust", "tokenizers": "Rust"}
 LIBRARIES = {"_bz2": "bzlib.h", "_lzma": "lzma.h"}      # modules that need a C library which may not be there
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError"} | {"__import__"}
@@ -1100,7 +1101,30 @@ if sys.platform == "win32":
 ''')],
     # The console functions of Windows need ctypes; print() already writes Unicode.
     "click._compat": [(re.compile(r"from ?\._winconsole import _get_windows_console_stream"), "_get_windows_console_stream = lambda f, encoding, errors: None")],
-    "deepdiff.helper": [("= np.complex64", "= getattr(np, 'complex64', np.complex128)")],
+    "cryptography.utils": [("""    if not isinstance(module, _ModuleWithDeprecations):
+        sys.modules[module_name] = module = _ModuleWithDeprecations(module)
+    dv = _DeprecatedValue(value, message, warning_class)
+""", """    dv = _DeprecatedValue(value, message, warning_class)
+    if name is not None:
+        if "_deprecated_names" not in vars(module):
+            module._deprecated_names = {}
+            module.__getattr__ = _deprecated_getter(module)
+        vars(module).pop(name, None)
+        module._deprecated_names[name] = dv
+        return dv
+"""), ("def deprecated(\n", """def _deprecated_getter(module):          # a module cannot take the place of another
+    def __getattr__(name):
+        dv = module._deprecated_names.get(name)
+        if dv is None:
+            raise AttributeError(f"module {module.__name__!r} has no attribute {name!r}")
+        warnings.warn(dv.message, dv.warning_class, stacklevel=2)
+        return dv.value
+    return __getattr__
+
+
+def deprecated(\n""")],
+    **{f"cryptography.hazmat.primitives.asymmetric.{m}": [(re.compile(r"utils\.deprecated\(\n    \w+,(?=[^)]*\n    name=\"(\w+With\w+)\")"), lambda m: f"utils.deprecated(\n    {m[1]},")] for m in ("dh", "dsa")},      # the other name is gone by then
+    "deepdiff.helper": [(re.compile(r"= np\.(complex64|complex128|cdouble|complexfloating|datetime64)\b"), lambda m: f"= getattr(np, '{m[1]}', type('{m[1]}', (), {{}}))")],      # Viper's numpy has no complex numbers and dates
     "billiard.einfo": [(re.compile(r"= code\.(co_names|co_nlocals|co_stacksize)$", re.M), lambda m: f"= getattr(code, '{m[1]}', {'()' if m[1] == 'co_names' else 0})")],
     # It loads a second copy of html.parser to change it; here the program shares one, changed.
     "markdown.htmlparser": [("htmlparser = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(htmlparser)", "import html.parser as htmlparser")],
@@ -1377,6 +1401,15 @@ class Compiler:
             if d.is_dir() and self.same_case(base, d) and next(d.rglob("*.py"), None):
                 return d / "__init__.py", True
         return None
+
+    def closed(self, top):
+        """Why a package that does nothing without its compiled half cannot be used, or None."""
+        if top not in COMPILED:
+            return None
+        if top == "cryptography" and (base := next((b for b in self.external if (b / top / "__about__.py").is_file()), None)):
+            v = re.search(r'^__version__ = "([^"]+)"', (base / top / "__about__.py").read_text(encoding="utf-8"), re.M)[1]
+            return None if int(v.split(".")[0]) >= CRYPTOGRAPHY else f"Viper has its own version of the compiled half of 'cryptography' {CRYPTOGRAPHY} and later, and {v} is installed"
+        return f"'{top}' is a compiled library ({COMPILED[top]})"
 
     def compiled(self, folder):
         """Whether a package is mostly C (pandas, scipy): its Python part alone is of no use. A few C modules are usually only faster versions."""
@@ -1979,7 +2012,7 @@ class Compiler:
                 self.in_try = outer
                 if guarded:
                     self.optional.add(name)
-                elif self.in_try and (top := name.split(".")[0]) not in sys.stdlib_module_names and (top in COMPILED or self.find(top) is None or any(self.compiled(b / top) for b in self.external)):
+                elif self.in_try and (top := name.split(".")[0]) not in sys.stdlib_module_names and (self.closed(top) or self.find(top) is None or any(self.compiled(b / top) for b in self.external)):
                     self.lacking.add(name.split(".")[0])     # a module that another one can do without
                 elif self.external_module(mod) and (not self.installed(name) or isinstance(n, ast.ImportFrom) and n.names[0].name == "*"):
                     pass          # ImportError when the module runs
@@ -2028,8 +2061,8 @@ class Compiler:
             return
         if name in LIBRARIES and not build.has_header(LIBRARIES[name]):
             raise CompileError(f"module '{name}' needs {LIBRARIES[name]}: install the development files of that library")
-        if name.split(".")[0] in COMPILED:
-            raise CompileError(f"module '{name}' cannot be translated: '{name.split('.')[0]}' is a compiled library ({COMPILED[name.split('.')[0]]})")
+        if why := self.closed(name.split(".")[0]):
+            raise CompileError(f"module '{name}' cannot be translated: {why}")
         if name == "__main__":
             self.modules.setdefault(name, self.modules[self.main_path.stem])
             return
@@ -3494,7 +3527,7 @@ class Compiler:
             why, parts = "", name.split(".")
             for i in range(1, len(parts) + 1):          # the first part that is not there
                 part = ".".join(parts[:i])
-                if i == 1 and part in COMPILED or not (self.installed(part) if i == 1 else self.find(part)):
+                if i == 1 and self.closed(part) or not (self.installed(part) if i == 1 else self.find(part)):
                     above = ".".join(parts[:i - 1])
                     if above in self.modules and not self.modules[above].is_pkg or above in NATIVE_MODULES or above in sys.stdlib_module_names and importlib.util.find_spec(above).submodule_search_locations is None:
                         why = f"; '{above}' is not a package"
@@ -3685,7 +3718,7 @@ class Compiler:
         where = m.name.replace(".", "/") + ("/__init__.py" if m.is_pkg else ".py") if m is not self.main else m.path.name
         if not (m.path.is_relative_to(PYLIB) and m.name in sys.builtin_module_names):
             self.emit(f"{self.gvar('__file__')} = {'V::Nil()' if m.is_pkg and not m.path.is_file() else f'virtual_path({cstr(where)})'};")
-        if m.is_pkg and not (m.path.is_relative_to(PYLIB) and (s := importlib.util.find_spec(m.name)) and s.submodule_search_locations is None):      # os is one file in CPython
+        if m.is_pkg and not (m.path.is_relative_to(PYLIB) and m.name.split(".")[0] in sys.stdlib_module_names and (s := importlib.util.find_spec(m.name)) and s.submodule_search_locations is None):      # os is one file in CPython
             self.emit(f"{self.gvar('__path__')} = list({{virtual_path({cstr(where.rpartition('/')[0])})}});")
         shown = self.uses_doc or any(isinstance(x, ast.Name) and x.id == "__doc__" for x in walk(m.tree))
         self.emit(f"{self.gvar('__doc__')} = {self.const(docstring(m.tree) if shown else None)};")

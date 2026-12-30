@@ -91,8 +91,8 @@ def _at(fd, p, f, who=None):
     if isinstance(p, int):
         raise ValueError(f"{who}: can't specify dir_fd without matching path")
     p = fspath(p)
-    fstat(fd)                                           # a wrong descriptor is another error
     try:
+        fstat(fd)                                       # a wrong descriptor is another error
         return f(_below(fd, p))
     except OSError as e:
         e.filename = p
@@ -110,10 +110,10 @@ def _at_both(who, a, b, src, dst, f):
     if sys.platform == "win32":
         return _no_dir_fds(who, a, b)
     src, dst = fspath(src), fspath(dst)
-    for fd in (a, b):
-        if fd is not None:
-            fstat(fd)
     try:
+        for fd in (a, b):
+            if fd is not None:
+                fstat(fd)
         return f(_below(a, src), _below(b, dst))
     except OSError as e:
         e.filename, e.filename2 = src, dst

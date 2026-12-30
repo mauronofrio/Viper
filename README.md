@@ -69,16 +69,22 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 - Downloads are kept, checked again at every build, and looked up again after a day unless hashes fix them.
 - Only wheels are accepted, so no downloaded code runs on your machine while building. (An installed Jinja does run, to compile the templates of your program.) Still, check the spelling of what you import: a misspelled name may belong to a stranger's package.
 
-- **Packages tried** with small programs, comparing the output with CPython (about 110):
+- **Packages tried** with small programs, comparing the output with CPython (about 160):
   - web and network: `flask`, `django`, `requests`, `httpx`, `aiohttp`, `urllib3`, `tornado`, `starlette`, `uvicorn`, `bottle`, `websockets`, `h11`, `dnspython`,
-    `anyio`, `asgiref`, `graphql-core`, `feedparser`, `oauthlib`, `PyJWT`, `passlib`, `itsdangerous`, `WTForms`, `botocore`, `netaddr`;
+    `anyio`, `asgiref`, `graphql-core`, `feedparser`, `oauthlib`, `PyJWT`, `passlib`, `itsdangerous`, `WTForms`, `botocore`, `boto3`, `netaddr`,
+    `djangorestframework`, `Flask-SQLAlchemy`, `Flask-Login`, `Flask-WTF`, `quart`, `falcon`, `pyramid`, `stripe`, `slack_sdk`, `docker`, `python-telegram-bot`, `bleach`, `html5lib`;
   - data and storage: `SQLAlchemy`, `alembic`, `peewee`, `PyMySQL`, `redis`, `kombu`, `pika`, `paho-mqtt`, `sqlparse`, `openpyxl`, `XlsxWriter`, `fpdf2`, `pypdf`,
-    `pydantic` 1, `marshmallow`, `cerberus`, `voluptuous`, `attrs`, `PyYAML`, `tomlkit`, `simplejson`, `jmespath`, `jsonpatch`, `pyasn1`, `narwhals`;
+    `pydantic` 1, `marshmallow`, `cerberus`, `voluptuous`, `attrs`, `PyYAML`, `tomlkit`, `simplejson`, `jmespath`, `jsonpatch`, `pyasn1`, `narwhals`,
+    `pymongo`, `tinydb`, `pony`, `aiosqlite`, `aiofiles`, `jsonschema` 4.17, `ruamel.yaml`, `xmltodict`, `configobj`, `omegaconf`, `dynaconf`, `environs`, `deepdiff`, `glom`;
   - text and languages: `jinja2`, `mako`, `chevron`, `pystache`, `beautifulsoup4`, `docutils`, `Pygments`, `Markdown`, `pymdown-extensions`, `markdown-it-py`, `babel`,
-    `lark`, `ply`, `pyparsing`, `pycparser`, `parso`, `pyflakes`, `pycodestyle`, `isort`, `natsort`, `Unidecode`, `emoji`, `python-slugify`, `inflection`;
-  - terminal: `rich`, `textual`, `typer`, `click`, `fire`, `prompt_toolkit`, `tqdm`, `colorama`, `colorlog`, `loguru`, `structlog`, `prettytable`, `tabulate`, `humanize`, `pyfiglet`, `qrcode`, `segno`;
+    `lark`, `ply`, `pyparsing`, `pycparser`, `parso`, `pyflakes`, `pycodestyle`, `isort`, `natsort`, `Unidecode`, `emoji`, `python-slugify`, `inflection`,
+    `mistune`, `tinycss2`, `cssselect`, `ftfy`, `astroid`, `black`, `phonenumbers`, `validators`, `email-validator`;
+  - terminal: `rich`, `textual`, `typer`, `click`, `fire`, `prompt_toolkit`, `tqdm`, `colorama`, `colorlog`, `loguru`, `structlog`, `prettytable`, `tabulate`, `humanize`, `pyfiglet`, `qrcode`, `segno`, `termcolor`, `wcwidth`, `invoke`, `plumbum`;
   - mathematics and tools: `sympy`, `mpmath`, `networkx`, `simpy`, `more-itertools`, `sortedcontainers`, `toolz`, `boltons`, `transitions`, `blinker`, `anytree`, `pluggy`, `tenacity`,
-    `cachetools`, `schedule`, `python-dateutil`, `isodate`, `packaging`, `python-dotenv`, `rsa`, `m3u8`, `toml`, `pytest` (`raises`, `approx` and the like, not its runner).
+    `cachetools`, `schedule`, `python-dateutil`, `isodate`, `arrow`, `pytz`, `croniter`, `python-crontab`, `APScheduler`, `celery`,
+    `icalendar`, `watchdog`, `pyotp`, `packaging`, `python-dotenv`, `rsa`, `m3u8`, `toml`, `pytest` (`raises`, `approx` and the like, not its runner).
+- **`cryptography`** 51 or later: Viper has its own version of the half written in Rust, over the same OpenSSL. Hashes, ciphers, Fernet, key derivation and all kinds of keys (RSA, elliptic curves, Ed25519, X25519, DSA, DH, ML-DSA, ML-KEM),
+  read and written in PEM, DER and SSH formats, give the same results as the original on its own test vectors. Certificates (`x509`, `ocsp`, `pkcs7`, `pkcs12`) are not there yet: importing them is an `ImportError`. What OpenSSL on Linux is too old for is reported as unsupported.
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
   the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 80 MB (Flask: 52).
   See their [speed](#flask-and-django).
@@ -93,7 +99,7 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 - `asyncio`: tasks, streams, servers, UDP, child processes. On Windows every loop uses `select()`; named pipes are missing.
 - `subprocess` and `os.popen` work on Windows and Linux.
 - `ctypes`: types, structures, calls and callbacks on Windows x64; on Linux callbacks and structures passed by value are missing.
-- **Do not work**: `tkinter`, and packages made mostly of C such as `pandas`, `scipy`, `Pillow` (so `reportlab` too), `cryptography` and `pydantic` 2. If a library imports an
+- **Do not work**: `tkinter`, and packages made mostly of C such as `pandas`, `scipy`, `Pillow` (so `reportlab` too), `regex` (so `nltk` too) and `pydantic` 2. If a library imports an
   unsupported module, the program is built with a warning and gets an `ImportError` only if it uses it.
 
 The first build of a big package is slow (`requests`: about 3 minutes), then its modules come from a cache (6 seconds).
