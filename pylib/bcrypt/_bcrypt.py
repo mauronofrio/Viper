@@ -1,4 +1,6 @@
 """The compiled half of bcrypt."""
+import sys
+
 import _bcryptrt
 
 __author__ = "The Python Cryptographic Authority developers"
@@ -87,7 +89,7 @@ def kdf(password, salt, desired_key_bytes, rounds, ignore_few_rounds=False):
     from hashlib import sha512
     _bytes(password, "password")
     _bytes(salt, "salt")
-    size, rounds = _number(desired_key_bytes, "desired_key_bytes", 64), _number(rounds, "rounds", 32 if rounds.__class__ is int and rounds >= 0 else 64)
+    size, rounds = _number(desired_key_bytes, "desired_key_bytes", 64), _number(rounds, "rounds", 64 if sys.platform == "win32" and (rounds.__class__ is not int or rounds < 0) else 32)        # by way of a C long
     if not password or not salt:
         raise ValueError("password and salt must not be empty")
     if not 0 < size <= 512:

@@ -312,6 +312,23 @@ class Quiet(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "only Windows has the unwinder of Viper")
 class Exceptions(unittest.TestCase):
+    def test_functions_without_code_leave_the_table(self):
+        """GCC 16 makes them. With one before a function that raises, Windows does not find that function."""
+        from test_packages import functions
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "a.py").write_text("def f(n):\n    if n: raise ValueError(n)\n    return f(n + 1)\ntry: f(0)\nexcept ValueError as e: print('caught', e)\n", encoding="utf-8")
+            subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-o", d / "a.exe"], check=True, capture_output=True)
+            table = functions(d / "a.exe")
+            self.assertFalse([x for x in table if x[0] == x[1]])
+            data = bytearray((d / "a.exe").read_bytes())
+            i = data.index(b"".join(int.to_bytes(x, 4, "little") for x in table[7]))
+            data[i + 4:i + 8] = data[i:i + 4]                       # the eighth function becomes an empty one
+            (d / "b.exe").write_bytes(data)
+            build.drop_empty_functions(d / "b.exe")
+            self.assertEqual(functions(d / "b.exe"), table[:7] + table[8:])
+            self.assertEqual(subprocess.run([d / "b.exe"], capture_output=True, text=True).stdout, "caught 1\n")
+
     def test_many_places_take_no_more_memory(self):
         """What the unwinder remembers about an address stays, also when another address has the same place in its table."""
         with tempfile.TemporaryDirectory() as d:

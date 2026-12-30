@@ -6,7 +6,10 @@ __all__ = ("md5", "sha1", "sha224", "sha256", "sha384", "sha512", "blake2b", "bl
 _SIZES = {"md5": (16, 64), "sha1": (20, 64), "sha224": (28, 64), "sha256": (32, 64), "sha384": (48, 128), "sha512": (64, 128),
           "sha3_224": (28, 144), "sha3_256": (32, 136), "sha3_384": (48, 104), "sha3_512": (64, 72), "shake_128": (0, 168), "shake_256": (0, 136)}
 algorithms_guaranteed = {*_SIZES, "blake2b", "blake2s"}
-algorithms_available = set(algorithms_guaranteed)
+_SIZES |= {"ripemd160": (20, 64), "sm3": (32, 64), "sha512_224": (28, 128), "sha512_256": (32, 128), "md5-sha1": (36, 64)}      # those of OpenSSL
+_NAMES = {"ripemd-160": "ripemd160", "ripemd": "ripemd160", "rmd160": "ripemd160", "sha512-224": "sha512_224", "sha512-256": "sha512_256", "sha2-512/224": "sha512_224",
+          "sha2-512/256": "sha512_256", "sha2-224": "sha224", "sha2-256": "sha256", "sha2-384": "sha384", "sha2-512": "sha512"}
+algorithms_available = {*algorithms_guaranteed, *_SIZES}
 
 
 def _check(data):
@@ -58,6 +61,8 @@ def new(name, data=b"", *, usedforsecurity=True, **kwargs):
     if kwargs:
         raise TypeError(f"new() got an unexpected keyword argument '{next(iter(kwargs))}'")
     n = name if name in _SIZES else name.lower().replace("-", "_") if name.lower().startswith(("sha3", "shake")) else name.lower().replace("-", "")
+    if n not in _SIZES:
+        n = _NAMES.get(name.lower(), name.lower())
     sizes = _SIZES.get(n)
     if sizes is None:
         raise ValueError("unsupported hash type " + name)

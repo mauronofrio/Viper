@@ -741,14 +741,17 @@ PyObject* PyObject_GetIter(PyObject* o) { OBJECT(return box(iter(value(o)));); }
 PyObject* PyIter_Next(PyObject* it) { OBJECT(V x; return iter_next(value(it), x) ? box(x) : nullptr;); }
 int PyObject_Print(PyObject* o, FILE* f, int flags) { STATUS(std::string s = flags & Py_PRINT_RAW ? to_str(value(o)) : repr(value(o)); fwrite(s.data(), 1, s.size(), f); return 0;); }
 int PyObject_CheckBuffer(PyObject* o) { Py_buffer b; if (PyObject_GetBuffer(o, &b, PyBUF_SIMPLE)) { PyErr_Clear(); return 0; } PyBuffer_Release(&b); return 1; }
-int PyBuffer_FillInfo(Py_buffer* b, PyObject* o, void* buf, Py_ssize_t n, int readonly, int) { *b = {buf, o ? Py_NewRef(o) : nullptr, n, 1, readonly, 1, (char*)"B", nullptr, nullptr, nullptr, nullptr}; return 0; }
+int PyBuffer_FillInfo(Py_buffer* b, PyObject* o, void* buf, Py_ssize_t n, int readonly, int flags) {
+    if (flags & PyBUF_WRITABLE && readonly) { b->obj = nullptr; PyErr_SetString(PyExc_BufferError, "Object is not writable."); return -1; }
+    *b = {buf, o ? Py_NewRef(o) : nullptr, n, 1, readonly, 1, flags & PyBUF_FORMAT ? (char*)"B" : nullptr, nullptr, nullptr, nullptr, nullptr}; if (flags & PyBUF_ND) b->shape = &b->len; if ((flags & PyBUF_STRIDES) == PyBUF_STRIDES) b->strides = &b->itemsize; return 0;
+}
 struct Window { V m; std::vector<Py_ssize_t> shape, stride; char format[2]; };      // what a Py_buffer of a value holds
 int PyObject_GetBuffer(PyObject* o, Py_buffer* b, int flags) {
     b->obj = nullptr; if (o->kind == C_OBJECT && o->ob_type->tp_as_buffer && o->ob_type->tp_as_buffer->bf_getbuffer) return o->ob_type->tp_as_buffer->bf_getbuffer(o, b, flags);
     STATUS(V v = value(o); if (v.none() || v.t != OBJ || unwrapped(v).is(K_STR)) raise(E_TypeError, "a bytes-like object is required, not '" + type_name(v) + "'");
         V m = v; if (!v.is(K_MEM)) try { m = callv(bi("memoryview"), v); } catch (const PyExc&) { raise(E_TypeError, "a bytes-like object is required, not '" + type_name(v) + "'"); }
         auto x = m.as<MemObj>(); if (!x->open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (flags & PyBUF_WRITABLE && x->ro) raise(E_BufferError, "Object is not writable."); if (x->flat && x->n > 1 && x->step != x->size1) raise(E_BufferError, "memoryview: underlying buffer is not C-contiguous");
-        auto w = new Window{m, x->flat ? std::vector<Py_ssize_t>{x->n} : std::vector<Py_ssize_t>(x->dims.begin(), x->dims.end()), {}, {x->fmt, 0}}; w->stride.resize(w->shape.size()); for (size_t i = w->shape.size(), k = x->size1; i--;) { w->stride[i] = k; k *= w->shape[i]; } *b = {x->n ? x->item(0) : (char*)"", Py_NewRef(o), x->n * x->size1, x->size1, x->ro, flags & PyBUF_ND ? (int)w->shape.size() : 1, flags & PyBUF_FORMAT ? w->format : nullptr, flags & PyBUF_ND ? w->shape.data() : nullptr, (flags & PyBUF_STRIDES) == PyBUF_STRIDES ? w->stride.data() : nullptr, nullptr, w}; return 0;);
+        auto w = new Window{m, x->flat ? std::vector<Py_ssize_t>{x->n} : std::vector<Py_ssize_t>(x->dims.begin(), x->dims.end()), {}, {x->fmt, 0}}; w->stride.resize(w->shape.size()); for (size_t i = w->shape.size(), k = x->size1; i--;) { w->stride[i] = k; k *= w->shape[i]; } char* at = x->n ? x->item(0) : x->raw ? x->raw + x->off : x->base.is(K_BYTES) && x->off <= (int64_t)x->base.as<BytesObj>()->s.size() ? &x->base.as<BytesObj>()->s[0] + x->off : (char*)""; *b = {at, Py_NewRef(o), x->n * x->size1, x->size1, x->ro, flags & PyBUF_ND ? (int)w->shape.size() : 1, flags & PyBUF_FORMAT ? w->format : nullptr, flags & PyBUF_ND ? w->shape.data() : nullptr, (flags & PyBUF_STRIDES) == PyBUF_STRIDES ? w->stride.data() : nullptr, nullptr, w}; return 0;);
 }
 Py_buffer* PyMemoryView_GET_BUFFER(PyObject* o) {        // as long as the object lives
     auto& v = reinterpret_cast<Box*>(o)->view; if (v) return v.get(); v = std::shared_ptr<Py_buffer>(new Py_buffer(), [](Py_buffer* b) { delete static_cast<Window*>(b->internal); delete b; });

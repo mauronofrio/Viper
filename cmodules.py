@@ -25,8 +25,9 @@ class SourceError(Exception):
 
 class CModule:
     """One module: its .c files, its options for the compiler, the headers of the libraries it uses and what to link."""
-    def __init__(self, name, folder, sources, flags=(), headers=(), libs=(), needs=()):
+    def __init__(self, name, folder, sources, flags=(), headers=(), libs=(), needs=(), table=False):
         self.imports = sorted({n for f in sources for x in re.findall(rb'PyImport_ImportModule(?:NoBlock)?\(\s*"([\w.]+)"', f.read_bytes()) if (n := x.decode()).split(".")[0] in sys.stdlib_module_names})      # what it imports when it gets there
+        self.table = table         # not a module of Python but a library: a module with the addresses of its functions is made
         self.name, self.folder, self.sources, self.flags, self.headers, self.libs, self.needs = name, folder, sources, list(flags), tuple(headers), list(libs), needs
 
     @property
@@ -178,9 +179,21 @@ def bitarray(folder, version):
     return {n: CModule(n, folder, sources(folder, n.replace(".", "/") + ".c")) for n in ("bitarray._bitarray", "bitarray._util")}
 
 
+def pycryptodome(folder, version):
+    """Its C libraries know nothing of Python: pylib/_pycryptodome.py calls their functions."""
+    flags = ["-I" + str(folder / "src"), "-DNO_CPYTHON_MODULE", "-Ddllexport=unused", "-DHAVE_STDINT_H", "-DSYS_BITS=64", "-DHAVE_UINT128", "-DHAVE_CPUID_H", "-DHAVE_X86INTRIN_H", "-DUSE_SSE2", *([] if WINDOWS else ["-DHAVE_POSIX_MEMALIGN"])]
+    special = {"aesni": ["-maes"], "clmul": ["-mpclmul", "-mssse3", "-DHAVE_WMMINTRIN_H", "-DHAVE_TMMINTRIN_H"], "avx2_bmi2": ["-mavx2", "-mbmi", "-mbmi2"], "shani": ["-msha", "-msse4.1"], "bmi2_adx": ["-mbmi2", "-madx"]}
+    found = {}
+    for name, files in re.findall(r'Extension\(\s*"([\w.]+)".*?sources=\[(.*?)\]', (folder / "setup.py").read_text(encoding="utf-8"), re.S):
+        if not name.endswith(("_armv8", "_pmull")):
+            found[name] = CModule(name, folder, sources(folder, *re.findall(r'"(.*?)"', files)), flags + [x for k, v in special.items() if name.endswith("_" + k) for x in v], table=True)
+    return found
+
+
 # Package -> its name on PyPI, the oldest version that is known to work and what tells its modules
 PACKAGES = {"PIL": ("pillow", 12, pillow), "regex": ("regex", 2025, regex), "psutil": ("psutil", 7, psutil), "lz4": ("lz4", 4, lz4), "xxhash": ("xxhash", 3, xxhash), "mmh3": ("mmh3", 5, mmh3),
-            "ujson": ("ujson", 5, ujson), "zstandard": ("zstandard", 0, zstandard), "_brotli": ("brotli", 1, brotli), "hiredis": ("hiredis", 3, hiredis), "bitarray": ("bitarray", 3, bitarray)}
+            "ujson": ("ujson", 5, ujson), "zstandard": ("zstandard", 0, zstandard), "_brotli": ("brotli", 1, brotli), "hiredis": ("hiredis", 3, hiredis), "bitarray": ("bitarray", 3, bitarray),
+            "Crypto": ("pycryptodome", 3, pycryptodome), "Cryptodome": ("pycryptodomex", 3, pycryptodome)}
 
 
 def folder_of(dist, version):
@@ -250,6 +263,16 @@ def module_objects(cxx, module, each):
     listed = subprocess.run([tool("nm"), "-g", "--defined-only", "-P", *parts], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if listed.returncode:
         raise build.BuildError(f"cannot read the object files of {module.name}: {listed.stderr.strip()[-500:]}")
+    if module.table:
+        functions = sorted({x[0] for line in listed.stdout.splitlines() if len(x := line.split()) > 2 and x[1] == "T"})
+        text = ("#include <Python.h>\n" + "".join(f"extern void {n}(void);\n" for n in functions) + "static const struct { const char* name; void (*at)(void); } all[] = {" + "".join(f'{{"{n}", {n}}}, ' for n in functions)
+                + "{0, 0}};\nstatic struct PyModuleDef def = {PyModuleDef_HEAD_INIT, \"" + module.name + "\", 0, -1, 0};\nPyMODINIT_FUNC " + module.init
+                + "(void) {\n    PyObject *m = PyModule_Create(&def), *d = PyDict_New(), *x; int i;\n    for (i = 0; all[i].name; ++i) { x = PyLong_FromVoidPtr((void*)all[i].at); PyDict_SetItemString(d, all[i].name, x); Py_DECREF(x); }\n"
+                + "    PyModule_AddObject(m, \"_functions\", d); return m;\n}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "functions.c"
+            source.write_text(text, encoding="utf-8", newline="\n")
+            parts.append(build.cached(cxx, f"c-{module.name}-functions", known + text.encode(), lambda out: [cxx, "-x", "c", "-std=gnu17", "-O1", "-w", *(["-mcmodel=small"] if WINDOWS else []), f"-ffile-prefix-map={tmp}{os.sep}=", "-I", build.RUNTIME / "capi", "-c", source, "-o", out]))
     names = sorted({line.split()[0] for line in listed.stdout.splitlines() if len(line.split()) > 2 and not line.startswith("_Z")} - {module.init})         # C++ code has names of its own, some shared with the standard library
     prefix = module.init[len("PyInit_"):] + "_viper_" + hashlib.sha256(module.name.encode()).hexdigest()[:8] + "_"
     renames = "".join(f"{n} {prefix}{n}\n" for n in names)

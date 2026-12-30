@@ -170,10 +170,59 @@ template <class T> struct Blake2 : Hash {
     std::string end(size_t) override { count += have; std::memset(buf + have, 0, block - have); one(buf, true); std::string o; for (auto x : h) put(o, x, false); o.resize(size); return o; }
     Hash* copy() const override { return new Blake2(*this); }
 };
+struct Ripemd160 : Hash {
+    uint32_t h[5] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0}; Ripemd160() : Hash(64, 20) {}
+    void eat(const uint8_t* p, size_t k) override {
+        static const uint8_t W[2][80] = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9, 5, 2, 14, 11, 8, 3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12, 1, 9, 11, 10, 0, 8, 12, 4, 13, 3, 7, 15, 14, 5, 6, 2, 4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15, 13},
+            {5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12, 6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8, 12, 4, 9, 1, 2, 15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13, 8, 6, 4, 1, 3, 11, 15, 0, 5, 12, 2, 13, 9, 7, 10, 14, 12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9, 11}};
+        static const uint8_t R[2][80] = {{11, 14, 15, 12, 5, 8, 7, 9, 11, 13, 14, 15, 6, 7, 9, 8, 7, 6, 8, 13, 11, 9, 7, 15, 7, 12, 15, 9, 11, 7, 13, 12, 11, 13, 6, 7, 14, 9, 13, 15, 14, 8, 13, 6, 5, 12, 7, 5, 11, 12, 14, 15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12, 9, 15, 5, 11, 6, 8, 13, 12, 5, 12, 13, 14, 11, 8, 5, 6},
+            {8, 9, 9, 11, 13, 15, 15, 5, 7, 7, 8, 11, 14, 14, 12, 6, 9, 13, 15, 7, 12, 8, 9, 11, 7, 7, 12, 7, 6, 15, 13, 11, 9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5, 15, 5, 8, 11, 14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8, 8, 5, 12, 9, 12, 5, 14, 6, 8, 13, 6, 5, 15, 13, 11, 11}};
+        static const uint32_t C[2][5] = {{0, 0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xa953fd4e}, {0x50a28be6, 0x5c4dd124, 0x6d703ef3, 0x7a6d76e9, 0}};
+        for (; k; --k, p += 64) {
+            uint32_t w[16], v[2][5]; std::memcpy(w, p, 64);
+            for (int s = 0; s < 2; ++s) {
+                uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+                for (int i = 0; i < 80; ++i) { uint32_t f; switch (s ? 4 - i / 16 : i / 16) { case 0: f = b ^ c ^ d; break; case 1: f = d ^ (b & (c ^ d)); break; case 2: f = (b | ~c) ^ d; break; case 3: f = c ^ (d & (b ^ c)); break; default: f = b ^ (c | ~d); }
+                    uint32_t t = rol(a + f + w[W[s][i]] + C[s][i / 16], R[s][i]) + e; a = e; e = d; d = rol(c, 10); c = b; b = t; }
+                v[s][0] = a; v[s][1] = b; v[s][2] = c; v[s][3] = d; v[s][4] = e; }
+            uint32_t t = h[1] + v[0][2] + v[1][3]; h[1] = h[2] + v[0][3] + v[1][4]; h[2] = h[3] + v[0][4] + v[1][0]; h[3] = h[4] + v[0][0] + v[1][1]; h[4] = h[0] + v[0][1] + v[1][2]; h[0] = t;
+        }
+    }
+    std::string end(size_t) override { pad(8, false); std::string o; for (auto x : h) put(o, x, false); return o; }
+    Hash* copy() const override { return new Ripemd160(*this); }
+};
+struct Sm3 : Hash {
+    uint32_t h[8] = {0x7380166f, 0x4914b2b9, 0x172442d7, 0xda8a0600, 0xa96f30bc, 0x163138aa, 0xe38dee4d, 0xb0fb0e4e}; Sm3() : Hash(64, 32) {}
+    void eat(const uint8_t* p, size_t k) override {
+        for (; k; --k, p += 64) {
+            uint32_t w[68], v[8]; std::memcpy(v, h, sizeof v); for (int i = 0; i < 16; ++i) w[i] = big<uint32_t>(p + 4 * i);
+            for (int i = 16; i < 68; ++i) { uint32_t x = w[i - 16] ^ w[i - 9] ^ rol(w[i - 3], 15); w[i] = x ^ rol(x, 15) ^ rol(x, 23) ^ rol(w[i - 13], 7) ^ w[i - 6]; }
+            for (int i = 0; i < 64; ++i) {
+                uint32_t t = i < 16 ? 0x79cc4519 : 0x7a879d8a, r = rol(v[0], 12), q = r + v[4] + (i % 32 ? rol(t, i % 32) : t), s1 = rol(q, 7), s2 = s1 ^ r;
+                uint32_t a = (i < 16 ? v[0] ^ v[1] ^ v[2] : (v[0] & v[1]) | (v[2] & (v[0] | v[1]))) + v[3] + s2 + (w[i] ^ w[i + 4]), e = (i < 16 ? v[4] ^ v[5] ^ v[6] : v[6] ^ (v[4] & (v[5] ^ v[6]))) + v[7] + s1 + w[i];
+                v[3] = v[2]; v[2] = rol(v[1], 9); v[1] = v[0]; v[0] = a; v[7] = v[6]; v[6] = rol(v[5], 19); v[5] = v[4]; v[4] = e ^ rol(e, 9) ^ rol(e, 17); }
+            for (int i = 0; i < 8; ++i) h[i] ^= v[i];
+        }
+    }
+    std::string end(size_t) override { pad(8, true); std::string o; for (auto x : h) put(o, x, true); return o; }
+    Hash* copy() const override { return new Sm3(*this); }
+};
+struct Md5Sha1 : Hash {                                // one after the other, as in old TLS
+    Md5 a; Sha1 b; Md5Sha1() : Hash(64, 36) {}
+    void eat(const uint8_t* p, size_t n) override { a.eat(p, n); b.eat(p, n); }
+    std::string end(size_t) override { for (Hash* x : {(Hash*)&a, (Hash*)&b}) { std::memcpy(x->buf, buf, have); x->have = have; x->total = total; } return a.end(16) + b.end(20); }
+    Hash* copy() const override { return new Md5Sha1(*this); }
+};
+// SHA-512/t begins from the SHA-512 of its own name, made with other starting values
+Hash* sha512_t(size_t size) {
+    auto h = new Sha2<uint64_t>(size); Sha2<uint64_t> g(64); for (auto& x : g.h) x ^= 0xa5a5a5a5a5a5a5a5; std::string n = "SHA-512/" + std::to_string(size * 8); g.update(n.data(), n.size());
+    std::string d = g.end(64); for (int i = 0; i < 8; ++i) h->h[i] = big<uint64_t>((const uint8_t*)d.data() + 8 * i); return h;
+}
 std::unique_ptr<Hash> make(const std::string& n) {
     auto p = [](Hash* h) { return std::unique_ptr<Hash>(h); };
     if (n == "md5") return p(new Md5); if (n == "sha1") return p(new Sha1); if (n == "sha224") return p(new Sha2<uint32_t>(28)); if (n == "sha256") return p(new Sha2<uint32_t>(32)); if (n == "sha384") return p(new Sha2<uint64_t>(48)); if (n == "sha512") return p(new Sha2<uint64_t>(64));
-    if (n == "sha3_224") return p(new Sha3(144, 28, 6)); if (n == "sha3_256") return p(new Sha3(136, 32, 6)); if (n == "sha3_384") return p(new Sha3(104, 48, 6)); if (n == "sha3_512") return p(new Sha3(72, 64, 6)); if (n == "shake_128") return p(new Sha3(168, 0, 31)); if (n == "shake_256") return p(new Sha3(136, 0, 31)); return nullptr;
+    if (n == "sha3_224") return p(new Sha3(144, 28, 6)); if (n == "sha3_256") return p(new Sha3(136, 32, 6)); if (n == "sha3_384") return p(new Sha3(104, 48, 6)); if (n == "sha3_512") return p(new Sha3(72, 64, 6)); if (n == "shake_128") return p(new Sha3(168, 0, 31)); if (n == "shake_256") return p(new Sha3(136, 0, 31));
+    if (n == "ripemd160") return p(new Ripemd160); if (n == "sm3") return p(new Sm3); if (n == "md5-sha1") return p(new Md5Sha1); if (n == "sha512_224") return p(sha512_t(28)); if (n == "sha512_256") return p(sha512_t(32)); return nullptr;
 }
 std::string finish(const Hash& h, size_t n) { std::unique_ptr<Hash> c(h.copy()); return c->end(n); }
 struct Hmac {                                          // both keyed states, to start from again and again

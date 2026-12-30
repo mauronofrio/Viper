@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,7 @@ EXTENSIONS = {
     "_csvrt": ("ext_csv.cpp", [], []),
     "_capi": ("ext_capi.cpp", [], []),
     "_bcryptrt": ("ext_bcrypt.cpp", [], []),
+    "_rawcall": ("ext_rawcall.cpp", [], []),
     "_iter": ("ext_iter.cpp", [], []),
     "_membuf": ("ext_mem.cpp", [], []),
     "_picklert": ("ext_pickle.cpp", [], []),
@@ -305,6 +307,27 @@ def build(units, exe_path):
     clean_cache()
 
 
+def drop_empty_functions(exe):
+    """Take the functions without code out of the table with which Windows handles exceptions.
+
+    GCC 16 writes them for halves of functions that can never run, at the address where another one begins: the search could stop there, and an exception would end the program."""
+    data = bytearray(exe.read_bytes())
+    pe = struct.unpack_from("<I", data, 60)[0]
+    count, optional = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+    entry = pe + 24 + 112 + 8 * 3
+    if data[pe:pe + 6] != b"PE\0\0\x64\x86" or not (size := struct.unpack_from("<I", data, entry + 4)[0]):
+        return                                          # the entries of ARM64 are different
+    at = struct.unpack_from("<I", data, entry)[0]
+    sections = [struct.unpack_from("<8xIIII", data, pe + 24 + optional + 40 * i) for i in range(count)]
+    start = next(at - address + offset for _, address, length, offset in sections if address <= at < address + length)
+    table = [bytes(data[i:i + 12]) for i in range(start, start + size, 12)]
+    kept = b"".join(x for x in table if x[:4] != x[4:8])
+    if len(kept) < size:
+        data[start:start + size] = kept.ljust(size, b"\0")
+        struct.pack_into("<I", data, entry + 4, len(kept))
+        exe.write_bytes(data)
+
+
 def link(units, exe_path):
     cxx = find_compiler()
     import cmodules
@@ -334,6 +357,8 @@ def link(units, exe_path):
             if drop_damaged(objs):
                 raise DamagedCache from None
             raise
+        if sys.platform == "win32":
+            drop_empty_functions(made)
         shutil.move(made, exe.with_name(exe.name + ".exe") if sys.platform == "win32" and "." not in exe.name else exe)
 
 

@@ -565,6 +565,14 @@ static V class_vars(ClassObj* c) {
     if (dict_) setitem(d, name_val(di), V(new MemberObj(V(c), di))); if (weak) setitem(d, name_val(wk), V(new MemberObj(V(c), wk))); return d;
 }
 static bool module_spec(const V& m, V& out);
+// __basicsize__ and __itemsize__ of a class, as in CPython 3.13 (64 bits): what sys.getsizeof() starts from
+static std::pair<int, int> layout_of(ClassObj* c) {
+    static const std::unordered_map<std::string, std::pair<int, int>> N = {{"int", {24, 4}}, {"bool", {24, 4}}, {"float", {24, 0}}, {"complex", {32, 0}}, {"str", {64, 0}}, {"bytes", {33, 1}}, {"bytearray", {56, 0}}, {"tuple", {24, 8}}, {"list", {40, 0}}, {"dict", {48, 0}},
+        {"set", {200, 0}}, {"frozenset", {200, 0}}, {"object", {16, 0}}, {"range", {48, 0}}, {"slice", {40, 0}}, {"type", {928, 40}}, {"memoryview", {144, 8}}, {"property", {64, 0}}, {"staticmethod", {32, 0}}, {"classmethod", {32, 0}}, {"super", {40, 0}},
+        {"OSError", {120, 0}}, {"StopIteration", {80, 0}}, {"SystemExit", {80, 0}}, {"KeyError", {72, 0}}, {"ImportError", {120, 0}}, {"NameError", {80, 0}}, {"AttributeError", {88, 0}}, {"SyntaxError", {136, 0}}, {"UnicodeEncodeError", {112, 0}}, {"UnicodeDecodeError", {112, 0}}, {"UnicodeTranslateError", {112, 0}}, {"BaseExceptionGroup", {88, 0}}};
+    std::pair<int, int> r{16, 0}; for (auto k : c->mro) if (k->builtin) { if (auto i = N.find(k->name); i != N.end() && k != C_object) { r = i->second; break; } else if (k->is_exc && k->name == "BaseException") { r = {72, 0}; break; } }
+    static int di = intern("__dict__"), wr = intern("__weakref__"); for (int s : c->slots) if (s != di && s != wr) r.first += 8; return r;
+}
 static bool class_attr(ClassObj* c, const V& self, int id, V& out) {
     static int nm = intern("__name__"), qn = intern("__qualname__"), dc = intern("__dict__"), bs = intern("__bases__"), mr = intern("__mro__"), md = intern("__module__"), cl = intern("__class__"), doc = intern("__doc__");
     static int ab = intern("__abstractmethods__"); if (id == ab) { V* p = c->attrs.get(ab); if (p) out = *p; return p; }      // not inherited
@@ -576,6 +584,7 @@ static bool class_attr(ClassObj* c, const V& self, int id, V& out) {
     if (c->meta.set() && (id == cl || !defines("object", id))) if (const V* p = c->meta.as<ClassObj>()->lookup(id)) { out = bind_attr(V(*p), self); return true; }
     static int hs = intern("__hash__"); if (id == hs) for (auto k : c->mro) { if (k == C_object) break; if (k == C_list || k == C_dict || k == C_set || k == C_bytearray || k == C_view[0] || k == C_view[2]) { out = V::Nil(); return true; } }
     if (id == bs) { out = tuple(c->bases); return true; }
+    static int bz = intern("__basicsize__"), iz = intern("__itemsize__"); if (id == bz || id == iz) { auto l = layout_of(c); out = V::Int(id == bz ? l.first : l.second); return true; }
     static int ba = intern("__base__"), fg = intern("__flags__"); if (id == ba) { out = c->bases.empty() ? V::Nil() : c->bases[0]; for (auto& b : c->bases) if (auto k = b.is(K_CLASS) ? b.as<ClassObj>() : nullptr; k && (k->native != K_NONOBJ || k->subof(C_int) || k->subof(C_float))) { out = b; break; } return true; }
     if (id == fg) {                                // as CPython, for what a program can ask
         int64_t f = c->builtin ? 0x1102 : 0x561C; if (c->builtin && c != C_bool && c != C_range && c != C_mem && c != C_slice && c != C_none) f |= 1 << 10; if (c->core().abs) f |= 1 << 20;

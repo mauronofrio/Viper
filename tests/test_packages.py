@@ -96,6 +96,9 @@ class SameOutput(unittest.TestCase):
     @unittest.skipUnless(version("bitarray") >= 3, "needs bitarray 3 or later")
     def test_bitarray(self): self.check("bitarray_program.py", "--fetch")
 
+    @unittest.skipUnless(version("pycryptodome") >= 3, "needs pycryptodome 3 or later")
+    def test_pycryptodome(self): self.check("pycryptodome_program.py", "--fetch")
+
 
 if __name__ == "__main__":
     unittest.main()

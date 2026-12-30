@@ -92,7 +92,7 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
   `pacman -S mingw-w64-x86_64-{libjpeg-turbo,libtiff,openjpeg2,libwebp,libavif,lcms2,freetype,harfbuzz}`; on Ubuntu `apt install libjpeg-dev libtiff-dev libopenjp2-7-dev libwebp-dev libavif-dev liblcms2-dev libfreetype-dev libharfbuzz-dev libxcb1-dev`.
   In the 147 modules of its official tests run with both, one result is worse than with CPython: big-endian 16-bit images do not become numpy arrays. Not run: windows, clipboard, Qt, Tk, memory leaks.
 - **`regex`** 2025 or later, and so `nltk`: compiled from its C sources in the same way, also with `--fetch`. All its official tests pass, but the one that starts the Python interpreter.
-- **`psutil`** 7, **`zstandard`**, **`lz4`**, **`brotli`**, **`xxhash`**, **`mmh3`**, **`ujson`**, **`hiredis`** and **`bitarray`**: their C sources too, with `--fetch`.
+- **`psutil`** 7, **`zstandard`**, **`lz4`**, **`brotli`**, **`xxhash`**, **`mmh3`**, **`ujson`**, **`hiredis`**, **`bitarray`** and **`pycryptodome`**: their C sources too, with `--fetch`.
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
   the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 80 MB (Flask: 52).
   See their [speed](#flask-and-django).

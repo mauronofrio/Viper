@@ -31,7 +31,7 @@ NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builti
 C_HALVES = {"_asyncio": "asyncio", "_contextvars": "contextvars", "_datetime": "datetime", "_decimal": "decimal", "_elementtree": "xml.etree.ElementTree", "_io": "io", "_pickle": "pickle", "_queue": "queue",
             "_signal": "signal", "_statistics": "statistics", "_uuid": "uuid", "_warnings": "warnings", "_zoneinfo": "zoneinfo"}      # what a program that imports one of these gets
 OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem", "fcntl", "grp", "pwd", "resource", "syslog", "termios"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
-EXTENSIONS = {"_capi", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
+EXTENSIONS = {"_capi", "_rawcall", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 # Packages that do nothing without their compiled half: those who import them "if there are" go on without.
 CRYPTOGRAPHY = 51            # the oldest version whose Rust half pylib/cryptography stands for
@@ -1375,7 +1375,7 @@ class Compiler:
         self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
         self.made_names = {}                       # package or module -> beginnings and ends of the names its getattr() calls put together
         self.binary, self.dists, self.named, self.sites = {}, {}, set(), set()
-        self.c_words = set()
+        self.c_words, self.c_named = set(), set()
         self.in_c, self.sourceless = {}, set()      # modules in C of the packages; packages whose C sources are not here
         self.failed, self.full_opt, self.eval_ann, self.char_names = {}, False, False, False
         self.origin = {}
@@ -1453,7 +1453,7 @@ class Compiler:
     def compiled(self, folder):
         """Whether a package is mostly C (pandas, scipy): its Python part alone is of no use. A few C modules are usually only faster versions."""
         if folder not in self.binary:
-            self.binary[folder] = "site-packages" in folder.parts and folder.is_dir() and sum(1 for p in folder.rglob("*") if p.suffix in (".pyd", ".so")) > 12
+            self.binary[folder] = folder.name not in cmodules.PACKAGES and "site-packages" in folder.parts and folder.is_dir() and sum(1 for p in folder.rglob("*") if p.suffix in (".pyd", ".so")) > 12
         return self.binary[folder]
 
     def same_case(self, base, path):
@@ -1489,6 +1489,8 @@ class Compiler:
             for old, new in PATCHES.get("six" if name.endswith(".six") else vendored[1] if vendored and name not in PATCHES else name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
                 src = src.replace(old, new) if isinstance(old, str) else old.sub(new if callable(new) else lambda m: new, src)
             src = REPLACED.get(name, src)
+            if name in ("Crypto.Util._raw_api", "Cryptodome.Util._raw_api"):
+                src = (PYLIB / "_pycryptodome.py").read_text(encoding="utf-8")
             if name == "bcrypt._bcrypt":
                 src = src.replace('__version_ex__ = "0"', f"__version_ex__ = {self.bcrypt()!r}")
             if re.fullmatch(r"phonenumbers\.(geodata|carrierdata|tzdata)\.data\d+", name):
@@ -1502,6 +1504,8 @@ class Compiler:
             if path.is_relative_to(PYLIB) and "_host_constants_ = " in src:
                 src = re.sub(r"_host_constants_ = (None|'\w+'|\"\w+\")", lambda m: host_constants(name if m[1] == "None" else m[1][1:-1]), src, count=1)
             mod = Module(name, path, src, is_pkg)
+            if name.startswith(("Crypto.", "Cryptodome.")):         # it asks for its C libraries by name
+                self.c_named |= {x.value for x in walk(mod.tree) if isinstance(x, ast.Constant) and isinstance(x.value, str) and x.value.startswith(name.split(".")[0] + ".") and self.cmodule(x.value)}
             if src.count("\n") > 0x1FFFF:                # the line and the file share one number
                 for n in walk(mod.tree):
                     if getattr(n, "lineno", 0) > 0x1FFFF:
@@ -3865,7 +3869,7 @@ class Compiler:
             m.spelled.update(replaced)
         units = [self.compile_module(m) for m in self.order]
         exts = [x for x in sorted(EXTENSIONS) if any(f'native_module("{x}")' in u.code for u in units)]
-        in_c = [m for d in self.in_c.values() for m in d.values() if any(f'native_module("{m.name}")' in u.code for u in units)]
+        in_c = [m for d in self.in_c.values() for m in d.values() if m.name in self.c_named or any(f'native_module("{m.name}")' in u.code for u in units)]
         if in_c:
             exts.append("_capi")
         dynamic = any(x == "importlib" or x.startswith("encodings.") for x in self.modules) or "__import__" in self.mentioned
