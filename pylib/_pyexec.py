@@ -2318,9 +2318,24 @@ def _unit(source, mode, what):
     return _Unit(_parse(source, "<string>", mode), "<string>", text)
 
 
+class _Unknown(dict):
+    """The locals of a function that did not tell them."""
+    def __init__(self, g, what): self._g, self._what = g, what
+
+    def __missing__(self, name):
+        if name in self._g or hasattr(builtins, name):
+            raise KeyError(name)
+        raise NotImplementedError(f"Viper: {self._what}() does not know if '{name}' is a local name of the function that called it: give it the namespaces")
+
+
 def _spaces(g, l, what):
     if g is None:
-        raise NotImplementedError(f"Viper: {what}() reached through another name needs its globals")
+        names = _viper.caller_names(2)
+        if names is None:
+            raise NotImplementedError(f"Viper: {what}() reached through another name needs its globals")
+        g = names[0]
+        if l is None:
+            l = _Unknown(g, what) if names[1] is None else names[1]
     if not isinstance(g, dict) and not _viper.is_module_dict(g):
         raise TypeError(f"{what}() globals must be a dict, not {type(g).__name__}" if what == "exec" else "globals must be a dict")
     if l is None:
@@ -2332,12 +2347,16 @@ def _spaces(g, l, what):
     return g, l
 
 
-def eval(source, /, globals=None, locals=None):
+def eval(source=_viper, /, globals=None, locals=None):
+    if source is _viper:
+        raise TypeError("eval() takes at least 1 positional argument (0 given)")
     g, l = _spaces(globals, locals, "eval")
     return _unit(source, "eval", "eval").run(g, l)
 
 
-def exec(source, /, globals=None, locals=None, *, closure=None):
+def exec(source=_viper, /, globals=None, locals=None, *, closure=None):
+    if source is _viper:
+        raise TypeError("exec() takes at least 1 positional argument (0 given)")
     g, l = _spaces(globals, locals, "exec")
     _unit(source, "exec", "exec").run(g, l)
 

@@ -9,7 +9,7 @@ int add_file(const char* n) { file_names().push_back(n); return (int)file_names(
 struct FileModule { V m; bool in_c = false; }; static std::vector<FileModule>& file_modules() { static auto* v = new std::vector<FileModule>; return *v; }      // by index in file_names()
 static V module_of(int line) { auto& v = file_modules(); size_t f = (size_t)(line >> 20); return f < v.size() ? v[f].m : V(); }
 static bool line_in_c(int line) { auto& v = file_modules(); size_t f = (size_t)(line >> 20); return f < v.size() && v[f].in_c; }
-static V frame_at(int64_t depth); static void traceback_type(); static std::shared_ptr<std::vector<TbEntry>> calls_now(int64_t skip, size_t most);
+static V frame_at(int64_t depth); static void traceback_type(); static V caller_names(int skip); static std::shared_ptr<std::vector<TbEntry>> calls_now(int64_t skip, size_t most);
 // Constant displays written by the compiler: N T F i<int>; f<float>; s<size>;<text> b<size>;<bytes> t/l/e/d<count>;<items>
 static V lit_value(const char*& p) {
     char k = *p++; if (k == 'N') return V::Nil(); if (k == 'T' || k == 'F') return V::Bool(k == 'T');
@@ -1011,6 +1011,7 @@ static V mod_viper() {                                                 // hooks 
     mfn(m, "text_key", FN {                            // as fingerprint in templates.py
         const std::string& s = S(a[0]); unsigned __int128 h = (unsigned __int128)0x6C62272E07BB0142ull << 64 | 0x62B821756295C58Dull, p = (unsigned __int128)0x1000000ull << 64 | 0x13B;
         for (unsigned char c : s) h = (h ^ c) * p; char t[64]; std::snprintf(t, 64, ":%016llx%016llx", (unsigned long long)(h >> 64), (unsigned long long)h); return str(std::to_string(len(a[0])) + t); });
+    mfn(m, "caller_names", FN { return caller_names((int)index_of(a[0])); });
     mfn(m, "shows_docs", FN { return V::Bool(shows_docs); });
     mfn(m, "never_awaited", FN { never_awaited(S(a[1]), ("coroutine method '" + S(a[0]) + "' of").c_str()); return V::Nil(); });
     mfn(m, "warn", FN { warn_(S(a[0]).c_str(), S(a[1])); return V::Nil(); }); mfn(m, "class_put", FN { a[0].as<ClassObj>()->attrs.put(id_of(a[1]), a[2]); ++class_ver; return V::Nil(); });
@@ -1603,6 +1604,20 @@ static std::shared_ptr<std::vector<TbEntry>> calls_now(int64_t skip, size_t most
     auto r = std::make_shared<std::vector<TbEntry>>(); auto& files = file_modules(); int line = cur_line; if (skip < 0) skip = 0;
     for (Frame* f = Frame::top; f && r->size() < most; f = f->prev) { size_t i = (size_t)(line >> 20); if (f->fn && !(i < files.size() && files[i].in_c) && --skip < 0) r->push_back({line, f->fn}); line = f->saved; }
     if (r->empty()) raise(E_ValueError, "call stack is not deep enough"); return r;
+}
+static std::unordered_map<Frame*, LocalsOf*>& locals_of() { static auto* m = new std::unordered_map<Frame*, LocalsOf*>; return *m; }
+LocalsOf::LocalsOf() : at(Frame::top) { locals_of()[at] = this; } LocalsOf::~LocalsOf() { locals_of().erase(at); }
+LocalsOf* LocalsOf::of(Frame* f) { auto i = locals_of().find(f); return i == locals_of().end() ? nullptr : i->second; }
+static V caller_names(int skip) {                  // (module, locals or None if they are not known) of the code that called eval() or exec(), which are the first `skip` calls
+    auto& files = file_modules(); int line = cur_line;
+    for (Frame* f = Frame::top; f; f = f->prev) {
+        size_t i = (size_t)(line >> 20); if (f->fn && --skip < 0 && !(i < files.size() && files[i].in_c)) {
+            V m = module_of(line); if (!m.set()) break; V d = module_dict(m); if (m.as<ModuleObj>()->name == "_pyexec") break; if (!std::strcmp(function_names()[f->fn], "<module>")) return tuple({d, d});
+            auto x = LocalsOf::of(f); return tuple({d, x ? x->names() : V::Nil()});
+        }
+        line = f->saved;
+    }
+    return V::Nil();
 }
 struct FrameInst : InstObj { V gen;      /* of a generator */ std::shared_ptr<std::vector<TbEntry>> calls; size_t k = 0; bool running = true; };      // running: false in a traceback
 static V new_frame(std::shared_ptr<std::vector<TbEntry>> calls, size_t k, bool running) {

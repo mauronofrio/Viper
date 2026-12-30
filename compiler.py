@@ -143,6 +143,7 @@ class Module:
         self.tree = ast.parse(src, filename=str(path))
         self.scopes, self.uses = {}, []
         self.direct = {}
+        self.hands_eval = None
         self.ann = 0                # annotations: 0 left out, 1 kept as strings, 2 evaluated
         self.scope = None
 
@@ -2414,6 +2415,26 @@ class Compiler:
         self.loop(n, lambda: self.async_loop(it, body))
 
     # calls
+    def hands_eval(self, node):
+        """May what this function calls be eval or exec used as a value, as in map(eval, words)? All the functions if the value is kept somewhere."""
+        if self.mod.hands_eval is None:
+            tree, inside, kept = self.mod.tree, set(), False
+            called, given = {id(x.func) for x in ast.walk(tree) if isinstance(x, ast.Call)}, {id(a) for x in ast.walk(tree) if isinstance(x, ast.Call) for a in [*x.args, *[k.value for k in x.keywords]]}
+            def look(n, around):
+                nonlocal kept
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    around = [*around, id(n)]
+                if (isinstance(n, ast.Name) and n.id in ("eval", "exec") and id(n) not in called or isinstance(n, ast.Constant) and n.value in ("eval", "exec")
+                        or isinstance(n, ast.Attribute) and n.attr in ("eval", "exec") and isinstance(n.value, ast.Name) and n.value.id in ("builtins", "__builtins__")):
+                    inside.update(around)
+                    kept |= id(n) not in given and id(n) not in called or isinstance(n, ast.Constant)
+                for x in ast.iter_child_nodes(n):
+                    look(x, around)
+            if self.mod.name != "_pyexec":
+                look(tree, [])
+            self.mod.hands_eval = True if kept else inside
+        return self.mod.hands_eval is True or id(node) in self.mod.hands_eval
+
     def local_names(self):
         s = self.scope
         while s.kind == "comp":
@@ -2651,6 +2672,9 @@ class Compiler:
         if s.is_gen:
             mine = [x for x in s.bound if x not in s.nonlocals and x not in s.globals and x not in s.params]
             self.show_gc([self.var(s, x) for x in mine if x not in s.cells], [self.var(s, x)[2:-1] for x in [*mine, *s.params] if x in s.cells])
+        elif self.hands_eval(s.node):
+            self.emit("LocalsBy lo_([&]() -> V {")
+            self.emit(f"return {self.local_names()}; }});")
         if name == "lambda":
             self.f.line = s.node.lineno
             self.emit(f"cur_line = file_ | {s.node.lineno};")

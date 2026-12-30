@@ -396,6 +396,12 @@ struct Frame {
     ~Frame() { --rec_depth; if (__builtin_expect(tb_on, 0)) tb_add(fn); cur_line = saved; top = prev; }
 };
 
+// The local names of a function whose module hands eval or exec around: whoever calls them needs the names of this function.
+struct LocalsOf {
+    Frame* at; virtual V names() = 0; LocalsOf(); virtual ~LocalsOf(); static LocalsOf* of(Frame* f); LocalsOf(const LocalsOf&) = delete;
+};
+template <class F> struct LocalsBy : LocalsOf { F f; explicit LocalsBy(F g) : f(g) {} V names() override { return f(); } };
+
 // ---------- threads ----------
 // One thread at a time runs Python code, the holder of the global lock. It gives the lock away around calls that
 // block (Unlocked) and, when others wait, between iterations of compiled loops (tick).
