@@ -425,7 +425,7 @@ static const std::string& raw(const V& v) { if (v.is(K_MEM)) return uw(v).as<Byt
 static V same(const V& like, std::string s) { return like.is(K_BYTES) ? bytes_like(like, std::move(s)) : str(std::move(s)); }
 static V split(const Args& a, bool right) {
     args_kw(a, 0, 2, right ? "rsplit" : "split", {"sep", "maxsplit"}); V sep = a.opt(1, "sep"), mx = a.opt(2, "maxsplit"); int64_t m = mx.set() ? index_of(mx) : -1; if (m < 0) m = INT64_MAX; const std::string& s = raw(a[0]);
-    bool by = a[0].is(K_BYTES); std::vector<V> r; auto piece = [&](size_t p, size_t q) { r.push_back(by ? bytes_like(a[0], s.substr(p, q - p)) : str(s.substr(p, q - p))); };
+    bool by = a[0].is(K_BYTES); std::vector<V> r; r.reserve(4); auto piece = [&](size_t p, size_t q) { if (by) r.push_back(bytes_like(a[0], s.substr(p, q - p))); else if (q - p == 1 && !(s[p] & 0x80)) r.push_back(chr_v((unsigned char)s[p])); else r.push_back(str(s.substr(p, q - p))); };
     if (!sep.set() || sep.none()) {
         // length of the space that starts at / ends before a position, 0 if there is none
         auto after = [&](size_t p) -> size_t { unsigned char c = s[p]; if (c < 128) return c == ' ' || (c >= 9 && c <= 13) || (!by && c >= 28 && c <= 31); if (by || (c & 0xC0) == 0x80) return 0; size_t q = p; return is_ws(get_u8(s, q)) ? q - p : 0; };
@@ -1016,16 +1016,59 @@ static V chain_class() {
 }
 static V lru_call(const Args& a) {                                    // _lru_cache_wrapper.__call__ of pylib/_functools.py
     static const int F = intern("_f"), MAX = intern("_max"), TYPED = intern("_typed"), CACHE = intern("_cache"), HITS = intern("_hits"), MISSES = intern("_misses"), SLOW = intern("_call"); auto& at = a[0].as<InstObj>()->attrs;
-    V *max = at.get(MAX), *typed = at.get(TYPED), *cache = at.get(CACHE); const bool kw = a.kw && !a.kw->v.empty();
+    V *max = at.get(MAX, 1), *typed = at.get(TYPED, 2), *cache = at.get(CACHE, 3); const bool kw = a.kw && !a.kw->v.empty();
     if (!typed || truth(*typed) || !max || !(max->none() || (max->t == INT && max->i > 0)) || !cache || !cache->is(K_DICT)) { V f = getattr(a[0], SLOW); return call(f, Args{a.a + 1, a.n - 1, a.kw}); }
     V self = a[0], keep = *cache, key, limit = *max;
     if (kw) { static V* mark = new V(callv(V(C_object))); std::vector<V> k; k.reserve((size_t)a.n + 1 + 2 * a.kw->v.size()); k.assign(a.a + 1, a.a + a.n); k.push_back(*mark); for (auto& p : a.kw->v) { k.push_back(name_val(p.first)); k.push_back(p.second); } key = tuple(std::move(k)); }      // the mark is equal to no argument
     else key = a.n == 2 && (a[1].t == INT || a[1].is(K_STR)) ? a[1] : tuple(std::vector<V>(a.a + 1, a.a + a.n));
-    auto d = keep.as<DictObj>(); auto add = [&](int id) { V n = V::Int(1); if (V* x = at.get(id)) n = vp::add(*x, n); at.put(id, n); };
-    const int64_t h = hash(key); if (int64_t j = d->find(key, h); j >= 0) { V r = d->es[j].v; add(HITS); if (!limit.none() && d->live > 1 && j + 1 < (int64_t)d->es.size()) d->to_back(j); return r; }       // the most recent one goes last
-    add(MISSES); V f = *at.get(F), r = call(f, Args{a.a + 1, a.n - 1, a.kw});
+    auto d = keep.as<DictObj>(); auto add = [&](int id, size_t place) { V* x = at.get(id, place); if (x && x->t == INT) ++x->i; };
+    const int64_t h = hash(key); if (int64_t j = d->find(key, h); j >= 0) { V r = d->es[j].v; add(HITS, 4); if (!limit.none() && d->live > 1 && j + 1 < (int64_t)d->es.size()) d->to_back(j); return r; }       // the most recent one goes last
+    add(MISSES, 5); V f = *at.get(F, 0), r = call(f, Args{a.a + 1, a.n - 1, a.kw});
     if (!limit.none() && d->live >= limit.i && d->find(key, h) < 0) { V k = d->es[d->head].k; d->erase(k); }
     d->put(key, r, h); return r;
+}
+// functools.partial(...), its __new__ for the class itself and its __call__; the versions in pylib/_functools.py do the rest
+static V partial_new(const Args& a) {
+    static const int F = intern("_func"), A = intern("_args"), K = intern("_keywords"), SLOW = intern("_new"); static V* cls = nullptr;
+    if (a.n > 1 && a[0].is(K_CLASS)) {
+        if (!cls && a[0].as<ClassObj>()->name == "partial" && a[0].as<ClassObj>()->module.set() && a[0].as<ClassObj>()->mro.size() == 2 && to_str(a[0].as<ClassObj>()->module) == "functools") cls = new V(a[0]);
+        if (cls && a[0].o == cls->o && callable(a[1]) && !(a[1].is(K_INST) && a[1].as<InstObj>()->c()->subof(cls->as<ClassObj>()))) {
+            auto i = new InstObj; V r(i); i->cls = a[0]; V kw = dict(); if (a.kw) for (auto& p : a.kw->v) kw.as<DictObj>()->put(name_val(p.first), p.second); i->attrs.start({F, A, K}, {a[1], tuple(std::vector<V>(a.a + 2, a.a + a.n)), kw}); return r;
+        }
+    }
+    if (!a.n || !a[0].is(K_CLASS)) raise(E_TypeError, "functools.partial.__new__(): not enough arguments"); return call(getattr(a[0], SLOW), a);
+}
+static V partial_call(const Args& a) {
+    static const int F = intern("_func"), A = intern("_args"), K = intern("_keywords"); auto& at = a[0].as<InstObj>()->attrs; V *f = at.get(F), *p = at.get(A), *k = at.get(K); if (!f || !p || !p->is(K_TUPLE) || !k || !k->is(K_DICT)) raise(E_TypeError, "invalid partial state");
+    V fn = *f, held = *p, kd = *k; auto& first = T(held); std::vector<V> v; v.reserve(first.size() + (size_t)a.n); v.assign(first.begin(), first.end()); v.insert(v.end(), a.a + 1, a.a + a.n);
+    if (!kd.as<DictObj>()->live) return call(fn, Args{v.data(), (int)v.size(), a.kw}); KW kw; const size_t mine = (size_t)kd.as<DictObj>()->live;
+    for (auto& e : kd.as<DictObj>()->es) if (e.k.set()) { if (!e.k.is(K_STR)) raise(E_TypeError, "keywords must be strings"); kw.v.emplace_back(id_of(e.k), e.v); }
+    if (a.kw) for (auto& q : a.kw->v) { size_t i = 0; while (i < mine && kw.v[i].first != q.first) ++i; if (i < mine) kw.v[i].second = q.second; else kw.v.push_back(q); }
+    return call(fn, Args{v.data(), (int)v.size(), &kw});
+}
+static void one_object(const Args& a, const char* n) { if (a.kw && !a.kw->v.empty()) raise(E_TypeError, std::string(n) + "() takes no keyword arguments"); if (a.n != 2) raise(E_TypeError, std::string(n) + " expected 1 argument, got " + std::to_string(a.n - 1)); }
+static V attr_get(const Args& a) {                                    // operator.attrgetter
+    one_object(a, "attrgetter"); static const int P = intern("_attrs"), ONE = intern("_one"); auto& at = a[0].as<InstObj>()->attrs; V paths = *at.get(P); const bool one = truth(*at.get(ONE)); std::vector<V> r;
+    for (size_t i = 0; i < T(paths).size(); ++i) { V o = a[1]; for (auto& n : T(T(paths)[i])) o = getattr(o, name_id(n)); if (one) return o; r.push_back(std::move(o)); } return tuple(std::move(r));
+}
+static V item_get(const Args& a) {                                    // operator.itemgetter
+    one_object(a, "itemgetter"); static const int I = intern("_items"), ONE = intern("_one"); auto& at = a[0].as<InstObj>()->attrs; V items = *at.get(I); if (truth(*at.get(ONE))) return getitem(a[1], T(items)[0]);
+    std::vector<V> r; for (auto& k : T(items)) r.push_back(getitem(a[1], k)); return tuple(std::move(r));
+}
+static V method_call(const Args& a) {                                 // operator.methodcaller
+    static const int N = intern("_name"), A = intern("_args"), K = intern("_kw"); if (a.n != 2 || (a.kw && !a.kw->v.empty())) raise(E_TypeError, "methodcaller expected 1 argument, got " + std::to_string(a.n - 1));
+    auto& at = a[0].as<InstObj>()->attrs; V name = *at.get(N), held = *at.get(A), kd = *at.get(K); KW kw; for (auto& e : kd.as<DictObj>()->es) if (e.k.set()) kw.v.emplace_back(id_of(e.k), e.v); return call(getattr(a[1], name_id(name)), Args{T(held).data(), (int)T(held).size(), &kw});
+}
+// copy.copy of an object that leaves everything to `object` (but for __getstate__), or None: _viper.copy_plain(object, copy._reconstruct, copyreg.__newobj__)
+static V copy_plain(const Args& a) {
+    static const int no[] = {intern("__reduce_ex__"), intern("__reduce__"), intern("__getnewargs_ex__"), intern("__getnewargs__"), intern("__setstate__"), intern("__getattr__")}; static const int GS = intern("__getstate__");
+    if (!a[0].is(K_INST)) return V::Nil(); V x = a[0]; auto i = x.as<InstObj>(); auto c = i->c(); if (i->payload.set() || c->in_c || c->is_exc || c->own_get || c->native_scalar || c->native != K_NONOBJ || c->core().neu || c->core().abs || !plain_class(c)) return V::Nil();
+    for (auto k : c->mro) if (!k->slots.empty() || (k->slotted && k != C_object)) return V::Nil(); auto own = [&](int id) { const V* f = c->lookup(id); if (!f) return (const V*)nullptr; const V* o = C_object->attrs.get(id); return o && o->o == f->o ? nullptr : f; }; for (int id : no) if (own(id)) return V::Nil();
+    V state; if (const V* f = own(GS)) { state = call_unbound(*f, x); if (!state.none() && !state.is(K_DICT)) return callv(a[1], x, V::Nil(), a[2], tuple({V(c)}), state); }
+    else if (i->attrs.has_dict()) { state = i->attrs.d(); if (!state.is(K_DICT)) return V::Nil(); }
+    V r = obj_new(c, Args{nullptr, 0, nullptr}); auto y = r.as<InstObj>(); if (!state.set()) { y->attrs = i->attrs; return r; } if (state.none()) return r;
+    auto& es = state.as<DictObj>()->es; for (auto& e : es) if (e.k.set() && !e.k.is(K_STR)) { V d = dict(); merge_dict(d, state); y->attrs.set_dict(d); return r; }
+    y->attrs.reserve((size_t)std::max(state.as<DictObj>()->live, 1)); for (auto& e : es) if (e.k.set()) y->attrs.add(id_of(e.k), e.v); return r;
 }
 // The heap of heapq, with the comparisons in the order of CPython; Max: _heappop_max and the like
 template <bool Max> static bool heap_less(ListObj* l, const V& a, const V& b, size_t n) {
@@ -1050,7 +1093,7 @@ static void heap_functions(const V& m) {               // the list is one alread
 #undef HEAP
 }
 static V mod_viper() {                                                 // hooks for pylib
-    V m = new_module("_viper", {}); heap_functions(m); mfn(m, "import_main", FN { if (main_entry) main_entry(); return V::Nil(); }); m.as<ModuleObj>()->attrs.put(intern("chain"), chain_class()); { auto f = new NativeObj("__call__", lru_call); f->meth = true; m.as<ModuleObj>()->attrs.put(intern("lru_call"), V(f)); }
+    V m = new_module("_viper", {}); heap_functions(m); mfn(m, "partial_new", partial_new);  mfn(m, "copy_plain", copy_plain); mfn(m, "digits", FN { std::vector<V> r; for (char c : S(uw(a[0]))) { if (c < '0' || c > '9') return tuple(to_vec(callv(bi("map"), bi("int"), a[0]))); r.push_back(V::Int(c - '0')); } return tuple(std::move(r)); }); mfn(m, "import_main", FN { if (main_entry) main_entry(); return V::Nil(); }); m.as<ModuleObj>()->attrs.put(intern("chain"), chain_class()); for (auto& [n, fn] : std::initializer_list<std::pair<const char*, NF>>{{"lru_call", lru_call}, {"partial_call", partial_call}, {"attr_get", attr_get}, {"item_get", item_get}, {"method_call", method_call}}) { auto f = new NativeObj("__call__", fn); f->meth = true; m.as<ModuleObj>()->attrs.put(intern(n), V(f)); }
     mfn(m, "isinst", FN { return V::Bool(issub(class_of(a[0]), a[1].as<ClassObj>())); }); mfn(m, "issub", FN { return V::Bool(issub(a[0].as<ClassObj>(), a[1].as<ClassObj>())); });
     mfn(m, "abc_inst", FN {                            // ABCMeta.__instancecheck__; a[2]: ABCMeta.__subclasscheck__
         static int cl = intern("__class__"), sc = intern("__subclasscheck__"); auto c = a[0].as<ClassObj>(); V t = type_of(a[1]), k = a[1].is(K_INST) ? getattr(a[1], cl) : t; const V* f = c->meta.as<ClassObj>()->lookup(sc);
@@ -1581,8 +1624,25 @@ struct MT { uint32_t s[624]; int i = 625;                       // Mersenne Twis
 };
 struct MTObj : Obj { MT mt; MTObj() : Obj(K_ELLIPSIS) {} };
 static V mod_re() { V m = new_module("_re", {}); mfn(m, "compile", re_compile); mfn(m, "words", re_words); mfn(m, "lower", re_lower); mfn(m, "cased", re_cased); mfn(m, "run", re_run); mfn(m, "setup", re_setup); mfn(m, "findall", re_findall); mfn(m, "split", re_split); mfn(m, "sub", re_sub); mfn(m, "slice", re_slice); mfn(m, "finditer", re_finditer); mfn(m, "sub_calls", re_sub_calls); return m; }
+// random.Random: the usual calls; the Python versions in pylib/_random.py (names with an underscore more) say what is wrong with the others
+static MT* mt_of(const Args& a) {
+    static const int M = intern("_mt"); if (a.n < 1) raise(E_TypeError, "unbound method of Random needs an argument"); if (!a[0].is(K_INST) || (a.kw && !a.kw->v.empty())) return nullptr;
+    V* p = a[0].as<InstObj>()->attrs.get(M, 0); auto m = p && p->is(K_ELLIPSIS) ? dynamic_cast<MTObj*>(p->o) : nullptr; return m ? &m->mt : nullptr;
+}
+static V slow_method(const Args& a, int id) { return call(getattr(a[0], id), Args{a.a + 1, a.n - 1, a.kw}); }
+static V mt_random(const Args& a) {
+    static const int SLOW = intern("_random_"); MT* mt = mt_of(a); if (mt && a.n != 1) raise(E_TypeError, "Random.random() takes no arguments (" + std::to_string(a.n - 1) + " given)"); if (!mt || a.n != 1) return slow_method(a, SLOW); uint32_t x = mt->next() >> 5, y = mt->next() >> 6; return V::Flt((x * 67108864.0 + y) * (1.0 / 9007199254740992.0));
+}
+static V mt_bits(const Args& a) {
+    static const int SLOW = intern("_getrandbits_"); MT* mt = mt_of(a); if (mt && a.n != 2) raise(E_TypeError, "Random.getrandbits() takes exactly one argument (" + std::to_string(a.n - 1) + " given)"); if (!mt || a.n != 2 || a[1].t != INT || a[1].i < 1 || a[1].i > 32) return slow_method(a, SLOW); return V::Int(mt->next() >> (32 - a[1].i));
+}
+static V mt_below(const Args& a) {                   // random.Random._randbelow_with_getrandbits
+    static const int BITS = intern("getrandbits"), SLOW = intern("_below_"); MT* mt = mt_of(a); if (!mt || a.n != 2 || a[1].t != INT || a[1].i < 1 || a[1].i > INT32_MAX) return slow_method(a, SLOW);
+    const V* f = class_lookup(a[0], BITS); if (!f || !f->is(K_NATIVE) || f->as<NativeObj>()->fn != mt_bits || a[0].as<InstObj>()->attrs.get(BITS)) return slow_method(a, SLOW);
+    int k = 32 - __builtin_clz((uint32_t)a[1].i); int64_t r; do r = mt->next() >> (32 - k); while (r >= a[1].i); return V::Int(r);
+}
 static V mod_random() {                                               // every function takes the generator first
-    V m = new_module("_mt", {}); mfn(m, "new", FN { return V(new MTObj); });
+    V m = new_module("_mt", {}); for (auto& [n, name, fn] : std::initializer_list<std::tuple<const char*, const char*, NF>>{{"m_random", "random", mt_random}, {"m_bits", "getrandbits", mt_bits}, {"m_below", "_randbelow_with_getrandbits", mt_below}}) { auto f = new NativeObj(name, fn); f->meth = true; m.as<ModuleObj>()->attrs.put(intern(n), V(f)); } mfn(m, "new", FN { return V(new MTObj); });
 #define MT_ MT& mt = static_cast<MTObj*>(a[0].o)->mt
     mfn(m, "seed", FN { MT_; if (a[1].none()) { mt.i = 625; return V::Nil(); } const V& x = uw(a[1]); Big b; if (is_int(x)) b = to_big(x); else { uint64_t h = (uint64_t)hash(a[1]); b.d = {(uint32_t)h, (uint32_t)(h >> 32)}; if (!b.d[1]) b.d.pop_back(); if (!b.d[0] && b.d.size() == 1) b.d.clear(); } b.neg = false; if (b.d.empty()) b.d.push_back(0); mt.arr(b.d); return V::Nil(); });
     mfn(m, "random", FN { MT_; uint32_t x = mt.next() >> 5, y = mt.next() >> 6; return V::Flt((x * 67108864.0 + y) * (1.0 / 9007199254740992.0)); });

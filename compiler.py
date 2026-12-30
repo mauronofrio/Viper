@@ -847,6 +847,10 @@ IO_LAYERS = [       # (pattern, text) for io_layers
 
 
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
+    "random": [("import _random\n", "import _random\nimport _mt\n"),
+               ("    def _randbelow_with_getrandbits(self, n):", "    _randbelow_with_getrandbits = _mt.m_below\n\n    def _below_(self, n):")],
+    "copy": [("import weakref\n", "import weakref\nimport _viper\nfrom copyreg import __newobj__\n"),
+             ("        rv = reductor(x)\n    else:\n        reductor = getattr(x, \"__reduce_ex__\", None)\n        if reductor is not None:\n            rv = reductor(4)", "        rv = reductor(x)\n    else:\n        y = _viper.copy_plain(x, _reconstruct, __newobj__)\n        if y is not None:\n            return y\n        reductor = getattr(x, \"__reduce_ex__\", None)\n        if reductor is not None:\n            rv = reductor(4)")],
     "selectors": [("import select\n", "import select\nimport _net\n"),
                   (re.compile(r"(?<=        timeout = None if timeout is None else max\(timeout, 0\)\n).*?        return ready\n(?=\n\nclass _PollLike)", re.S), "        return _net.ready(self._readers, self._writers, self._fd_to_key, timeout)\n")],
     # With callbacks waiting and no file but its own to look at, the loop asks the system only now and then: nobody else can have news for it.
@@ -1022,7 +1026,8 @@ def _frozen_get_del_attr(cls, fields, func_builder):
                    ("        self.flags[error] = 1\n", "        self.flags[error] = True\n        if error is Overflow:                # both come with it\n            self.flags[Inexact] = self.flags[Rounded] = True\n"),
                    ("                return (context._raise_error(DivisionByZero, 'x // 0', sign),\n                        context._raise_error(InvalidOperation, 'x % 0'))",
                     "                r = context._raise_error(InvalidOperation, 'x % 0')\n                return (context._raise_error(DivisionByZero, 'x // 0', sign), r)"),
-                   ("import math as _math", "import math as _math; import _dec; from _viper import free_str as _str, free_int as _int"),
+                   ("import math as _math", "import math as _math; import _dec; from _viper import free_str as _str, free_int as _int, digits as _digits"),
+                   ("tuple(map(int, self._int))", "_digits(self._int)"),
                    (re.compile(r"\bstr\("), "_str("), (re.compile(r"\bint\("), "_int(")],
     "zoneinfo._zoneinfo": [('f"{self.__class__.__name__}(', 'f"{self.__class__.__module__}.{self.__class__.__name__}('), ("class ZoneInfo(tzinfo):\n", "class ZoneInfo(tzinfo):\n    __module__ = 'zoneinfo'\n")],
     "gettext": [(re.compile(r"        ns = \{'_as_int'.*?        return ns\['func'\]\n", re.S), "        from _plural import compile_rule\n        return compile_rule(result, _as_int)\n")],
@@ -1365,6 +1370,10 @@ class MissingPackage(CompileError):
         self.modules, self.sourceless = modules, sourceless         # sourceless: installed, but written in C and without their sources
 
 
+# Modules that CPython has loaded, or has inside it, before it looks into any folder: a file of the program with such a name is never imported.
+ALWAYS_FIRST = {*sys.builtin_module_names, "abc", "codecs", "io", "os", "site", "stat", "genericpath", "ntpath", "posixpath", "_collections_abc", "_sitebuiltins", "zipimport", "encodings"} - {"__main__"}
+
+
 class Compiler:
     def __init__(self, main_path, search=None, packages=None):
         self.main_path = Path(main_path).resolve()
@@ -1409,7 +1418,7 @@ class Compiler:
     def find(self, name):
         rel = name.replace(".", "/")
         for base in self.search + [PYLIB] + self.external:
-            if base in self.external and name in NATIVE_MODULES or base == PYLIB and name in OTHER_SYSTEM:
+            if base in self.external and name in NATIVE_MODULES or base == PYLIB and name in OTHER_SYSTEM or base in self.search and name in ALWAYS_FIRST:
                 continue
             if base in self.external and self.compiled(base / name.split(".")[0]):
                 return None

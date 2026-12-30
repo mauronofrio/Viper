@@ -28,3 +28,6 @@ for _ in range(2):
     except ValueError as e: print(e, bad.cache_info())
 try: fib(1, 2)
 except TypeError as e: print(e)
+print(sorted(vars(fib))); fib.tag = 1; print(fib.tag, "tag" in vars(fib), fib.__name__, fib.__wrapped__(1))
+import weakref
+print(weakref.ref(fib)() is fib, sorted(fib.cache_parameters().items()))

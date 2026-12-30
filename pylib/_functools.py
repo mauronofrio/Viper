@@ -32,12 +32,15 @@ def _read_only(slot):
 class partial:
     __slots__ = "_func", "_args", "_keywords", "__dict__", "__weakref__"
 
-    def __new__(cls, func=_missing, /, *args, **keywords):
+    __new__ = _viper.partial_new                  # the usual case; the others come here
+
+    @staticmethod
+    def _new(cls, func=_missing, /, *args, **keywords):
         if func is _missing:
             raise TypeError("type 'partial' takes at least one argument")
         if not callable(func):
             raise TypeError("the first argument must be callable")
-        self = super().__new__(cls)
+        self = object.__new__(cls)
         if isinstance(func, partial) and not func.__dict__:
             args = func._args + args
             keywords = {**func._keywords, **keywords}
@@ -45,8 +48,7 @@ class partial:
         self._func, self._args, self._keywords = func, args, keywords
         return self
 
-    def __call__(self, /, *args, **keywords):
-        return self._func(*self._args, *args, **({**self._keywords, **keywords} if self._keywords else keywords))
+    __call__ = _viper.partial_call
 
     def __get__(self, instance, owner=None, /):
         if instance is not None:
@@ -103,11 +105,12 @@ def cmp_to_key(mycmp): return lambda obj: _Key(obj, mycmp)
 
 
 class _lru_cache_wrapper:
+    __slots__ = "_f", "_max", "_typed", "_cache", "_hits", "_misses", "_info", "__dict__", "__weakref__"
+
     def __init__(self, user_function, maxsize, typed, cache_info_type):
         if not callable(user_function):
             raise TypeError("the first argument must be callable")
-        self._f, self._max, self._typed, self._info = user_function, maxsize, typed, cache_info_type
-        self._cache, self._hits, self._misses = {}, 0, 0
+        self._f, self._max, self._typed, self._cache, self._hits, self._misses, self._info = user_function, maxsize, typed, {}, 0, 0, cache_info_type
 
     __call__ = _viper.lru_call                    # the calls without keywords and `typed`; the others come here
 
@@ -157,4 +160,4 @@ _lru_cache_wrapper.__module__ = "functools"
 for _f in (reduce, cmp_to_key):
     _viper.nobind(_f)
 
-_lru_cache_wrapper._call                          # asked for by _viper.lru_call: named here, or it would be left out
+_lru_cache_wrapper._call, partial._new            # asked for by _viper.lru_call and partial_new: named here, or they would be left out

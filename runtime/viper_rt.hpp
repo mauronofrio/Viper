@@ -237,6 +237,9 @@ struct AttrMap {
         reserve(N); uint64_t s = 0; Attr* e = p->at(); for (size_t i = 0; i < N; ++i) { new (e + i) Attr{std::move(x[i])}; e[i].v.aux = (uint32_t)ids[i]; s |= uint64_t(1) << (ids[i] & 63); } p->n = N; p->seen = s;
     }
     V* get(int id, size_t place) const { if (p && place < p->n && p->at()[place].id() == id) return &p->at()[place].v; return get(id); }      // place: where it nearly always is
+    template <size_t N> const Attr* fixed(const int (&ids)[N]) const {      // the first attributes, if they are these in this order
+        if (!p || p->n < N) return nullptr; const Attr* e = p->at(); for (size_t i = 0; i < N; ++i) if (e[i].id() != ids[i]) return nullptr; return e;
+    }
     void reserve(size_t cap);                      // not after has_dict()
     void set_dict(const V& x, const std::vector<int>* slots = nullptr);      // from now on x holds the attributes, but for the slots
     const V& live(const std::vector<int>* slots = nullptr);      // the object's __dict__

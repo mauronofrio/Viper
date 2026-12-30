@@ -290,6 +290,22 @@ class ImportsByName(unittest.TestCase):
             self.assertEqual(ran.stdout.strip(), "['first', 'second'] zero thirty-one ToolTip plain mounted ('where.x', 'where') 12 ['bmp', 'gif']", ran.stderr)
 
 
+class NamesOfTheInterpreter(unittest.TestCase):
+    def test_a_file_never_replaces_a_builtin_module(self):
+        """CPython never looks into the folder of the program for the modules it has inside it; for the others it does."""
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("time", "stat", "_collections", "colorsys"):
+                (Path(d) / f"{name}.py").write_text("mine = True\n")
+            src, exe = Path(d) / "p.py", Path(d) / "p.exe"
+            src.write_text("import time, stat, _collections, colorsys\nprint([hasattr(m, 'mine') for m in (time, stat, _collections, colorsys)])\n")
+            expected = subprocess.run([sys.executable, src], capture_output=True, text=True)
+            made = subprocess.run([sys.executable, ROOT / "viper.py", src, "-o", exe], capture_output=True, text=True)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            ran = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(expected.stdout.strip(), "[False, False, False, True]")
+            self.assertEqual(ran.stdout, expected.stdout, ran.stderr)
+
+
 class Size(unittest.TestCase):
     def test_common_modules_do_not_bring_the_interpreter(self):
         """eval() needs a parser and an interpreter: 10 MB that `import re` must not cost."""

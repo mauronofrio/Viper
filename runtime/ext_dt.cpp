@@ -24,10 +24,19 @@ void civil(int64_t n, int64_t& y, int64_t& m, int64_t& d) {
 }
 bool exact(const V& v, V* cls) { return v.is(K_INST) && v.as<InstObj>()->c() == cls->as<ClassObj>(); }
 bool read(const V& v, Moment& r) {
-    if (!exact(v, cls_dt)) return false; int64_t p[7]; for (int i = 0; i < 7; ++i) if (!whole(v, N().part[i], p[i], (size_t)i)) return false; V* tz = field(v, N().tz, 7); if (!tz || !whole(v, N().fold, r.fold, 9)) return false;
+    if (!exact(v, cls_dt)) return false; static const int ids[] = {N().part[0], N().part[1], N().part[2], N().part[3], N().part[4], N().part[5], N().part[6], N().tz, N().hash, N().fold};
+    if (auto e = v.as<InstObj>()->attrs.fixed(ids)) {      // as moment() and __new__ leave it
+        int64_t q[10]; bool ok = true; for (int i = 0; i < 10; ++i) { q[i] = e[i].v.i; ok &= i == 7 || i == 8 || e[i].v.t == INT; }
+        if (ok) { r.day = ordinal(q[0], q[1], q[2]); r.sec = q[3] * 3600 + q[4] * 60 + q[5]; r.us = q[6]; r.fold = q[9]; r.tz = e[7].v; return true; }
+    }
+    int64_t p[7]; for (int i = 0; i < 7; ++i) if (!whole(v, N().part[i], p[i], (size_t)i)) return false; V* tz = field(v, N().tz, 7); if (!tz || !whole(v, N().fold, r.fold, 9)) return false;
     r.day = ordinal(p[0], p[1], p[2]); r.sec = p[3] * 3600 + p[4] * 60 + p[5]; r.us = p[6]; r.tz = *tz; return true;
 }
-bool read(const V& v, Span& r) { return exact(v, cls_td) && whole(v, N().days, r.day) && whole(v, N().secs, r.sec, 1) && whole(v, N().us, r.us, 2); }
+bool read(const V& v, Span& r) {
+    if (!exact(v, cls_td)) return false; static const int ids[] = {N().days, N().secs, N().us};
+    if (auto e = v.as<InstObj>()->attrs.fixed(ids); e && e[0].v.t == INT && e[1].v.t == INT && e[2].v.t == INT) { r.day = e[0].v.i; r.sec = e[1].v.i; r.us = e[2].v.i; return true; }
+    return exact(v, cls_td) && whole(v, N().days, r.day) && whole(v, N().secs, r.sec, 1) && whole(v, N().us, r.us, 2);
+}
 void carry(int64_t& hi, int64_t& lo, int64_t unit) { int64_t q = lo / unit; if (lo % unit < 0) --q; hi += q; lo -= q * unit; }
 // Comparisons. slow: the Python versions, for subclasses, other types and different time zones.
 bool order(int kind, const V& a, const V& b, int& r) {

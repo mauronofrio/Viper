@@ -209,11 +209,11 @@ V mod_accel() {
             if (r) { o.append(s, from, i - from); o += r; from = i + 1; }
         }
         if (!from) return v; o.append(s, from, std::string::npos); return str(std::move(o)); });
-    def(m, "b64_encode", FN {
-        std::string s = data(a[0]), o; o.reserve(s.size() / 3 * 4 + 5); const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; auto p = (const unsigned char*)s.data(); size_t n = s.size(), i = 0;
+    def(m, "b64_encode", FN {                      // (data[, line end])
+        std::string own; const bool plain = a[0].is(K_BYTES); if (!plain) own = data(a[0]); const std::string& s = plain ? a[0].as<BytesObj>()->s : own; std::string o; o.reserve(s.size() / 3 * 4 + 5); const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; auto p = (const unsigned char*)s.data(); size_t n = s.size(), i = 0;
         for (; i + 2 < n; i += 3) { uint32_t w = p[i] << 16 | p[i + 1] << 8 | p[i + 2]; char t[4] = {T[w >> 18], T[w >> 12 & 63], T[w >> 6 & 63], T[w & 63]}; o.append(t, 4); }
         if (n - i == 1) { uint32_t w = p[i] << 4; o += T[w >> 6]; o += T[w & 63]; o += "=="; } else if (n - i == 2) { uint32_t w = (p[i] << 8 | p[i + 1]) << 2; o += T[w >> 12]; o += T[w >> 6 & 63]; o += T[w & 63]; o += '='; }
-        return bytes(std::move(o)); });
+        if (a.n > 1 && truth(a[1])) o += '\n'; return bytes(std::move(o)); });
     def(m, "b64_decode", FN {                      // clean input only: None sends anything odd to the Python version
         const std::string s = data(a[0]); static signed char R[256]; static bool ready = false; if (!ready) { std::memset(R, -1, 256); const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; for (int i = 0; i < 64; ++i) R[(unsigned char)T[i]] = (signed char)i; ready = true; }
         size_t n = s.size(), pad = 0; if (n % 4) return V::Nil(); while (pad < 2 && n && s[n - 1] == '=') { --n; ++pad; } std::string o; o.reserve(n / 4 * 3 + 3); uint32_t w = 0;

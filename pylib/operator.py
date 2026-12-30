@@ -60,8 +60,7 @@ class itemgetter:
     def __init__(self, item, /, *items):
         self._items, self._one = (item,) + items, not items
 
-    def __call__(self, o, /):
-        return o[self._items[0]] if self._one else tuple([o[k] for k in self._items])
+    __call__ = _viper.item_get
 
     def __repr__(self): return f"operator.itemgetter({', '.join(map(repr, self._items))})"
     def __reduce__(self): return type(self), self._items
@@ -73,15 +72,9 @@ class attrgetter:
             if not isinstance(a, str):
                 raise TypeError("attribute name must be a string")
         self._names = (attr, *attrs)
-        self._attrs, self._one = [a.split(".") for a in (attr,) + attrs], not attrs
+        self._attrs, self._one = tuple([tuple(a.split(".")) for a in (attr,) + attrs]), not attrs
 
-    def _get(self, o, path):
-        for p in path:
-            o = getattr(o, p)
-        return o
-
-    def __call__(self, o, /):
-        return self._get(o, self._attrs[0]) if self._one else tuple([self._get(o, p) for p in self._attrs])
+    __call__ = _viper.attr_get
 
     def __repr__(self): return f"operator.attrgetter({', '.join(map(repr, self._names))})"
     def __reduce__(self): return type(self), self._names
@@ -93,8 +86,7 @@ class methodcaller:
             raise TypeError("method name must be a string")
         self._name, self._args, self._kw = name, args, kw
 
-    def __call__(self, o, /):
-        return getattr(o, self._name)(*self._args, **self._kw)
+    __call__ = _viper.method_call
 
     def __repr__(self): return f"operator.methodcaller({', '.join([repr(self._name), *map(repr, self._args), *[f'{k}={v!r}' for k, v in self._kw.items()]])})"
 

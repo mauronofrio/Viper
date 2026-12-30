@@ -12,6 +12,7 @@ class Incomplete(Exception):
 
 
 _none = object()
+_encode = _accel.b64_encode
 _B64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 _REV = {c: i for i, c in enumerate(_B64)}
 
@@ -27,9 +28,12 @@ def _ascii(s):
         raise TypeError(f"argument should be bytes, buffer or ASCII string, not '{type(s).__name__}'") from None
 
 
-def b2a_base64(data, /, *, newline=True):
-    out = _accel.b64_encode(_viper.buffer(data))
-    return out + b"\n" if newline else out
+def b2a_base64(data=_none, /, *, newline=True):
+    if type(data) is bytes:
+        return _encode(data, newline)
+    if data is _none:
+        raise TypeError("b2a_base64() takes exactly 1 positional argument (0 given)")
+    return _encode(_viper.buffer(data), newline)
 
 
 def a2b_base64(s, /, *, strict_mode=False):
