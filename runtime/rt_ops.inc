@@ -326,6 +326,10 @@ static V range_cut(const RangeObj* r, const SliceObj* s) {              // r[s] 
     V lo = up ? z : V::Int(-1), hi = up ? n : sub(n, V::Int(1)); auto fix = [&](const V& v, const V& def) { if (v.none()) return def; V i = as_int(v); if (lt(i, z)) i = add(i, n); return lt(i, lo) ? lo : gt(i, hi) ? hi : i; };
     V a = fix(s->a, up ? lo : hi), b = fix(s->b, up ? hi : lo); return range_v(r_at(r, a), r_at(r, b), mul(r->C, st));
 }
+bool item_near(const V& c, const V& k, V& out, V& ex, int& line, int fn) {
+    if (!c.is(K_DICT)) { out = getitem(c, k); return true; } if (V* x = c.as<DictObj>()->get(k)) { out = *x; return true; }
+    return raise_near(mkexc(E_KeyError, {k}), ex, line, fn);
+}
 V getitem_slow(const V& c, const V& k0) {
     if (c.is(K_INST)) {
         static int gid = intern("__getitem__"), mid = intern("__missing__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0);

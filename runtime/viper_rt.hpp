@@ -351,6 +351,14 @@ VP_EXC(X)
 [[noreturn]] void raise(const V& cls, const std::string& msg); [[noreturn]] void raise(const V& cls);
 [[noreturn]] void no_module(const char* name, const char* why = ""); [[noreturn]] void no_name(const V& m, int id);      // failed import
 [[noreturn]] void raise_key(const V& key);
+// An exception that this same function (fn) handles: false when ex and line have it, and the handlers can begin. Without a C++ throw.
+bool raise_near(const V& x, V& ex, int& line, int fn);      // always false: the code goes to the handlers
+bool item_near(const V& c, const V& k, V& out, V& ex, int& line, int fn);      // out = c[k], or false
+// A __getattr__ that was called only to know whether it finds something (getattr with a default, hasattr) may return V() instead of raising AttributeError.
+bool soft_raise(V& x); bool soft_again(const V& e, int line);
+bool find_attr(const V& o, int id, V& out);        // hasattr
+V getattr_tail(const V& o, int id);                // return getattr(o, name), in a __getattr__
+bool getattr_near(const V& o, int id, V& out, V& ex, int& line, int fn);      // as item_near
 [[noreturn]] void raise_stmt(const V& exc);
 [[noreturn]] void raise_from(const V& exc, const V& cause);
 bool bare_raise(const V& e);                       // e comes from a bare `raise`

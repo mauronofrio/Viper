@@ -7,6 +7,7 @@ as in Python. Type annotations are never required and never trusted.
 import gc
 import ast
 import copy
+import contextlib
 import os
 import builtins as _builtins
 import csv
@@ -649,6 +650,8 @@ class Fn:
     def __init__(self, scope):
         self.scope, self.lines, self.ind = scope, [], 1
         self.ctx, self.sure, self.line = [], set(), None
+        self.near = None                                # what a raise meets first: the number of a try with handlers, False for a finally or a with, None for nothing
+        self.near_used = set()
 
 
 REPLACED = {    # modules whose source only works with the interpreter's own import machinery
@@ -2681,6 +2684,10 @@ class Compiler:
 
     def x_Subscript(self, n):
         a, b = self.operands([n.value, n.slice])
+        if self.f.near:                                 # a key that is not there goes straight to the handlers
+            t = f"t{self.uid()}"
+            self.emit(f"V {t}; if (!item_near({a}, {b}, {t}, {self.near_place()};")
+            return t
         return self.tmp(f"getitem({a}, {b})")
 
     def x_Slice(self, n):
@@ -3321,7 +3328,27 @@ class Compiler:
                 return
         self.emit(f"{self.ret_kw()} {val};")
 
+    def plain_getattr(self, c):
+        """getattr(object, name), the builtin."""
+        return isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "getattr" and len(c.args) == 2 and not c.keywords and not any(isinstance(a, ast.Starred) for a in c.args) \
+            and "getattr" not in self.attr_stores and resolve(self.scope, "getattr") is None and "getattr" not in self.mod.scope.bound and "getattr" not in self.mod.spelled
+
     def s_Return(self, n):
+        c = n.value
+        if self.plain_getattr(c) and (self.f.near or self.f.near is False and self.f.ctx and self.f.ctx[-1][0] == "fin" or self.in_getattr()):
+            a, b = self.operands(c.args)
+            if self.f.near is None:
+                self.emit(f"return getattr_tail({a}, name_id({b}));")
+                return
+            t = f"t{self.uid()}"
+            if self.f.near:
+                self.emit(f"V {t}; if (!getattr_near({a}, name_id({b}), {t}, {self.near_place()};")
+            else:
+                k = self.f.ctx[-1][1]
+                self.f.ctx[-1][2].add(0)                # its label is needed
+                self.emit(f"V {t}; if (!getattr_near({a}, name_id({b}), {t}, ex_{k}, ln_{k}, {self.f.fn})) goto fin_{k};")
+            self.jump("return", t)
+            return
         self.jump("return", self.expr(n.value) if n.value else "V::Nil()")
 
     def s_Break(self, n):
@@ -3404,9 +3431,33 @@ class Compiler:
             m = self.expr(n.msg) if n.msg else None
             self.emit(f"raise_stmt(callv(E_AssertionError{', ' + m if m else ''}));")
 
+    def near_place(self):
+        k = self.f.near
+        self.f.near_used.add(k)
+        return f"ex_{k}, ln_{k}, {self.f.fn})) goto near_{k}"
+
+    @contextlib.contextmanager
+    def near(self, k):
+        old, self.f.near = self.f.near, k
+        try:
+            yield
+        finally:
+            self.f.near = old
+
+    def in_getattr(self):
+        """In a __getattr__, where nothing is left to do before the function ends: see SoftCall in the runtime."""
+        return self.f.near is None and not any(c[0] == "fin" for c in self.f.ctx) and getattr(self.scope.node, "name", None) == "__getattr__" and not self.scope.is_gen
+
     def s_Raise(self, n):
         if n.exc is None:
             self.emit("reraise();")
+        elif not n.cause and self.f.near:
+            self.emit(f"if (!raise_near({self.expr(n.exc)}, {self.near_place()};")
+        elif not n.cause and self.in_getattr():
+            t = self.expr(n.exc)
+            if not re.fullmatch(r"t\d+", t):            # soft_raise wants the only reference
+                t = self.tmp(t)
+            self.emit(f"if (soft_raise({t})) return V(); raise_stmt({t});")
         elif n.cause:
             a, b = self.operands([n.exc, n.cause])
             self.emit(f"raise_from({a}, {b});")
@@ -3419,7 +3470,7 @@ class Compiler:
         self.emit(f"int fl_{k} = 0; V r_{k}, ex_{k}; int ln_{k} = 0;")
         ctx = ("fin", k, set())
         self.f.ctx.append(ctx)
-        with self.block("try"):
+        with self.block("try"), self.near(False):
             body()
         self.emit(f"catch (PyExc& e) {{ ex_{k} = caught(e, {self.f.fn}); ln_{k} = e.line; }}")
         self.f.ctx.pop()
@@ -3439,7 +3490,7 @@ class Compiler:
         def cleanup(k):
             self.emit(f"ExcScope fs_{k}(ex_{k}.set() ? ex_{k} : current_exc());")
             self.stmts(n.finalbody)
-            self.emit(f"if (ex_{k}.set()) throw PyExc(ex_{k}, ln_{k});")
+            self.emit(f"if (ex_{k}.set()) {{ {f'if (soft_again(ex_{k}, ln_{k})) return V(); ' if self.in_getattr() else ''}throw PyExc(ex_{k}, ln_{k}); }}")
         self.protected(lambda: self.handlers(n) if n.handlers else self.nested(n.body), cleanup)
 
     s_TryStar = s_Try
@@ -3448,7 +3499,7 @@ class Compiler:
         """except*: class _Star of pylib/_exceptiongroup.py splits the group and puts together what is left."""
         k = self.uid()
         self.emit(f"V ex_{k}; int ln_{k} = 0;")
-        with self.block("try"):
+        with self.block("try"), self.near(False):
             self.nested(n.body)
         self.emit(f"catch (PyExc& e) {{ ex_{k} = caught(e, {self.f.fn}); ln_{k} = e.line; }}")
         with self.block(f"if (ex_{k}.set())"):
@@ -3461,7 +3512,7 @@ class Compiler:
                     x = self.uid()
                     with self.block(f"if (!{m}.none())"):
                         self.emit(f"V ex_{x};")
-                        with self.block("try"):
+                        with self.block("try"), self.near(False):
                             self.emit(f"ExcScope sc_{x}({m});")
                             sure = set(self.f.sure)
                             if h.name:
@@ -3509,11 +3560,11 @@ class Compiler:
         k = self.uid()
         ask = self.asks_attribute(n)
         self.emit(f"V ex_{k}; int ln_{k} = 0;" + (f" bool no_{k} = false;" if ask else ""))
-        with self.block("try"):
+        with self.block("try"), self.near(k):
             if ask:
                 o, name = self.operands(ask.args)
                 t = f"t{self.uid()}"
-                self.emit(f"V {t}; if (!try_getattr({o}, name_id({name}), {t})) no_{k} = true;")
+                self.emit(f"V {t}; if (!find_attr({o}, name_id({name}), {t})) no_{k} = true;")
                 with self.block("else"):
                     st = copy.copy(n.body[0])
                     st.value = ast.copy_location(Ready(t), ask)
@@ -3521,6 +3572,8 @@ class Compiler:
             else:
                 self.nested(n.body)
         self.emit(f"catch (PyExc& e) {{ ex_{k} = caught(e, {self.f.fn}); ln_{k} = e.line; }}")
+        if k in self.f.near_used:
+            self.emit(f"near_{k}:;")
         if ask:
             with self.block(f"if (no_{k})"):
                 self.nested(n.handlers[0].body)

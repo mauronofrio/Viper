@@ -354,8 +354,8 @@ static void init_builtins() {
     def("issubclass", FN { a.need(2, 2, "issubclass"); return V::Bool(issubclass(a[0], a[1])); });
     def("breakpoint", FN { V h; if (!try_getattr(native_module("sys"), intern("breakpointhook"), h)) raise(E_RuntimeError, "lost sys.breakpointhook"); return call(h, a); });
     def("callable", FN { a.need(1, 1, "callable"); return V::Bool(callable(a[0])); });
-    def("getattr", FN { a.need(2, 3, "getattr"); int id = id_of(a[1]); if (a.n == 2) return getattr(a[0], id); V r; try { if (try_getattr(a[0], id, r)) return r; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; } return a[2]; });
-    def("hasattr", FN { a.need(2, 2, "hasattr"); V r; try { return V::Bool(try_getattr(a[0], id_of(a[1]), r)); } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; return V::Bool(false); } });
+    def("getattr", FN { a.need(2, 3, "getattr"); int id = id_of(a[1]); if (a.n == 2) return getattr(a[0], id); V r; return find_attr(a[0], id, r) ? r : a[2]; });
+    def("hasattr", FN { a.need(2, 2, "hasattr"); V r; return V::Bool(find_attr(a[0], id_of(a[1]), r)); });
     def("setattr", FN { a.need(3, 3, "setattr"); setattr(a[0], id_of(a[1]), a[2]); return V::Nil(); }); def("delattr", FN { a.need(2, 2, "delattr"); delattr(a[0], id_of(a[1])); return V::Nil(); });
     def("iter", FN { a.take(1, 2, "iter"); if (a.n == 2) { if (!callable(a[0])) raise(E_TypeError, "iter(v, w): v must be callable"); return V(new CallIter(a[0], a[1])); } V r = iter(a[0]); return a[0].is(K_INST) && r.is(K_ITER) && is_same(r, uw(a[0])) ? V(a[0]) : r; });
     def("aiter", FN { a.need(1, 1, "aiter"); static int ai = intern("__aiter__"), an = intern("__anext__"); if (!a[0].is(K_INST) || !class_lookup(a[0], ai)) raise(E_TypeError, "'" + tname(a[0]) + "' object is not an async iterable"); V r = callm(a[0], ai); if (!r.is(K_INST) || !class_lookup(r, an)) raise(E_TypeError, "aiter() returned not an async iterator of type '" + tname(r) + "'"); return r; });

@@ -28,7 +28,7 @@ static void lock_drop(bool hand_over) {            // hand_over: wait until some
     LOCKED(false);     std::unique_lock<std::mutex> l(gl_m); uint64_t t = gl_turn; gl_held = false; gl_free.notify_one();
     if (hand_over) while (gl_waiting && gl_turn == t) gl_taken.wait(l);
 }
-static void state_out(Unlocked& u) { unfold(); u.fold = folds; folds = nullptr; u.line = cur_line; u.frame = Frame::top; u.depth = rec_depth; u.top = exc_base; u.gen = cur_gen; cur_gen = nullptr; u.exc = std::move(cur_exc); cur_exc = V(); }
+static void state_out(Unlocked& u) { unfold(); soft_ask = {}; soft_from = nullptr; u.fold = folds; folds = nullptr; u.line = cur_line; u.frame = Frame::top; u.depth = rec_depth; u.top = exc_base; u.gen = cur_gen; cur_gen = nullptr; u.exc = std::move(cur_exc); cur_exc = V(); }
 static void state_in(Unlocked& u) { folds = static_cast<Fold*>(u.fold); cur_line = u.line; Frame::top = u.frame; rec_depth = u.depth; exc_base = u.top; cur_gen = static_cast<GenObj*>(u.gen); cur_exc = std::move(u.exc); }
 Unlocked::Unlocked() : on(gl_used) { if (on) { state_out(*this); lock_drop(false); } }
 Unlocked::~Unlocked() {

@@ -130,11 +130,9 @@ void raise(const V& cls, const std::string& msg) { throw_exc(mkexc(cls, {str(msg
 void raise(const V& cls) { throw_exc(mkexc(cls, {})); }
 void raise_key(const V& k) { throw_exc(mkexc(E_KeyError, {k})); }
 static V new_exc(const V& cls) { V e = callv(cls); if (!is_exc_inst(e)) raise(E_TypeError, "calling " + repr(cls) + " should have returned an instance of BaseException, not " + repr(type_of(e))); return e; }
-void raise_stmt(const V& e) {
-    if (e.is(K_CLASS) && e.as<ClassObj>()->is_exc) throw_exc(new_exc(e));
-    if (!is_exc_inst(e)) raise(E_TypeError, "exceptions must derive from BaseException");
-    throw_exc(e);
-}
+static V to_raise(const V& e) { if (e.is(K_CLASS) && e.as<ClassObj>()->is_exc) return new_exc(e); if (!is_exc_inst(e)) raise(E_TypeError, "exceptions must derive from BaseException"); return e; }
+void raise_stmt(const V& e) { throw_exc(to_raise(e)); }
+bool raise_near(const V& x, V& out, int& line, int fn) { V e = to_raise(x); PyExc p(link_exc(e)); out = caught(p, fn); line = p.line; return false; }
 void raise_from(const V& e0, const V& cause) { V e = e0.is(K_CLASS) && e0.as<ClassObj>()->is_exc ? new_exc(e0) : e0; if (!is_exc_inst(e)) raise(E_TypeError, "exceptions must derive from BaseException"); V c = cause.is(K_CLASS) && cause.as<ClassObj>()->is_exc ? new_exc(cause) : cause; if (!c.none() && !is_exc_inst(c)) raise(E_TypeError, "exception causes must derive from BaseException"); ex(e)->cause = c; ex(e)->hide = true; throw_exc(e); }
 bool bare_raise(const V& e) { return is_exc_inst(e) && ex(e)->bare; }
 void reraise() { V h = handled(); if (h.t != OBJ) raise(E_RuntimeError, "No active exception to reraise"); ex(h)->bare = true; throw PyExc(h, cur_line); }
@@ -163,7 +161,8 @@ void tb_start(const V& e, bool again) {
 void tb_add(int fn) {
     if (!lost_names.set() && fn) if (auto lo = LocalsOf::of(Frame::top)) lost_names = lo->names();      // caught where it can still change them
     if (tb_skip) { tb_skip = false; if (lost_names.set() && !tb_now.empty()) tb_now.back().names = std::move(lost_names); } else if (fn && tb_now.size() < 100000) tb_now.push_back({cur_line, fn, 0, std::move(lost_names)}); lost_names = V(); }
-const V& caught(const PyExc& e, int fn) { if (tb_on) { tb_add(fn); tb_on = false; if (auto t = trace_of(e.v)) t->swap(tb_now); } return e.v; }
+static const V& caught(const V& e, int fn) { if (tb_on) { tb_add(fn); tb_on = false; if (auto t = trace_of(e)) t->swap(tb_now); } return e; }
+const V& caught(const PyExc& e, int fn) { return caught(e.v, fn); }
 struct TbSaved { bool on, skip; std::vector<TbEntry> t; TbSaved() : on(tb_on), skip(tb_skip), t(std::move(tb_now)) { tb_on = false; tb_now.clear(); } ~TbSaved() { tb_on = on; tb_skip = skip; tb_now = std::move(t); } };   // around code that runs while an exception travels
 // ---------- calls ----------
 V Args::kwget(const char* name) const { if (!kw) return V(); int id = intern(name); for (auto& p : kw->v) if (p.first == id) return p.second; return V(); }
@@ -631,12 +630,12 @@ struct BareOn { Bare old = bare; BareOn(Obj* o, int id) { bare = {o, id}; } ~Bar
 static const V* asks(ClassObj* c, const V& o, int id) { static int ga = intern("__getattr__"); const V* g = c->lookup(ga); return g && bare.o == o.o && bare.id == id ? nullptr : g; }
 static V own_getattr(const V& o, int id) { static int gt = intern("__getattribute__"); V f = *o.as<InstObj>()->c()->lookup(gt); 
     try { return call_unbound(f, o, name_val(id)); }
-    catch (PyExc& e) { static int ga = intern("__getattr__"); const V* g = exc_match(e.v, E_AttributeError) ? o.as<InstObj>()->c()->lookup(ga) : nullptr; if (!g) throw; f = *g; }
+    catch (PyExc& e) { static int ga = intern("__getattr__"); const V* g = o.as<InstObj>()->c()->lookup(ga); if (!g || !exc_match(e.v, E_AttributeError)) throw; f = *g; }
     return call_unbound(f, o, name_val(id));
 }
 // The value of a property or descriptor; when it raises AttributeError the class's __getattr__ is asked.
 static V described(const V& f, const V& o, int id) {
-    V g; try { return bind_attr(f, o); } catch (PyExc& e) { auto c = o.as<InstObj>()->c(); const V* p = c->own_get || !exc_match(e.v, E_AttributeError) ? nullptr : asks(c, o, id); if (!p) throw; g = *p; }
+    V g; try { return bind_attr(f, o); } catch (PyExc& e) { auto c = o.as<InstObj>()->c(); const V* p = c->own_get ? nullptr : asks(c, o, id); if (!p || !exc_match(e.v, E_AttributeError)) throw; g = *p; }
     return call_unbound(g, o, name_val(id));
 }
 static const V* module_getattr(const V& o, int id) {     // the module's own __getattr__ (PEP 562)
@@ -650,6 +649,25 @@ static const CommonIds& common_ids() { static const CommonIds c{intern("__class_
 static V wrap_dict(const V& o) {                         // __dict__ of a staticmethod or classmethod
     auto w = o.as<WrapObj>(); if (!w->dict.set()) { V d = dict(), x; for (const char* n : {"__module__", "__name__", "__qualname__", "__doc__", "__annotations__"}) if (try_getattr(w->fn, intern(n), x)) d.as<DictObj>()->put(name_val(intern(n)), x); w->dict = d; }
     return w->dict;
+}
+// AttributeError without a C++ throw, for getattr with a default, hasattr and getattr near a handler: the __getattr__ they call returns V() and leaves the exception in soft_exc, with its traceback under way.
+// soft_ask: the question; soft_from: the frame that called the __getattr__.
+static Bare soft_ask; static Frame* soft_from = nullptr; static V soft_exc; static int soft_line = 0;
+static bool soft_here() { return soft_from && Frame::top->prev == soft_from; }
+static bool is_attr_error(const V& e) { return e.as<InstObj>()->c()->subof(E_AttributeError.as<ClassObj>()); }
+bool soft_raise(V& x) { if (!soft_here()) return false; x = to_raise(x); if (!is_attr_error(x)) return false; PyExc p(link_exc(x)); soft_exc = x; soft_line = p.line; return true; }
+bool soft_again(const V& e, int line) { if (!soft_here() || !is_attr_error(e)) return false; PyExc p(e, line); soft_exc = e; soft_line = line; return true; }
+static bool soft_getattr(const V& o, int id, V& out) { struct End { ~End() { soft_ask = {}; } } end; if (o.is(K_INST)) soft_ask = {o.o, id}; return try_getattr(o, id, out); }      // false: soft_exc, or nothing found
+bool find_attr(const V& o, int id, V& out) {            // false also when AttributeError is raised
+    try { if (soft_getattr(o, id, out)) return true; if (soft_exc.set()) { V e = std::move(soft_exc); soft_exc = V(); caught(e, 0); } return false; } catch (PyExc& e) { if (!is_attr_error(e.v)) throw; caught(e, 0); return false; }      // the program may have kept the exception
+}
+static void attr_context(const V& e, const V& o, int id);
+V getattr_tail(const V& o, int id) {
+    if (!soft_here()) return getattr(o, id); V r; if (soft_getattr(o, id, r)) return r; if (!soft_exc.set()) return getattr(o, id); attr_context(soft_exc, o, id); return V();
+}
+bool getattr_near(const V& o, int id, V& out, V& ex, int& line, int fn) {
+    if (soft_getattr(o, id, out)) return true; if (!soft_exc.set()) { out = getattr(o, id); return true; }
+    V e = std::move(soft_exc); soft_exc = V(); attr_context(e, o, id); ex = caught(e, fn); line = soft_line; return false;
 }
 bool try_getattr(const V& o, int id, V& out) {
     const auto& [cl, dc, nm, qn, doc, ga, ar, sf, fu, wr, mod, tb, val] = common_ids();
@@ -676,7 +694,10 @@ bool try_getattr(const V& o, int id, V& out) {
             static int hide[] = {intern("__call__"), intern("mro"), intern("__subclasses__"), intern("__instancecheck__"), intern("__subclasscheck__"), intern("with_traceback"), intern("add_note")};
             bool hidden = false; for (int k = 0; k < 7; ++k) if (id == hide[k] && (k < 5 || !c->is_exc)) hidden = true;
             if (NF f = hidden ? nullptr : object_method(id)) { static int nw = intern("__new__"); V n(new NativeObj(name_str(id).c_str(), f)); out = id == nw ? n : V(new BoundObj(o, n)); return true; }
-            if (const V* g = asks(c, o, id)) { out = call_unbound(*g, o, name_val(id)); return true; }
+            if (const V* g = asks(c, o, id)) {
+                if (soft_ask.o == o.o && soft_ask.id == id && g->is(K_FUNC)) { struct Call { Frame* old = soft_from; Call() { soft_ask = {}; soft_from = Frame::top; } ~Call() { soft_from = old; } } call; V r = call_unbound(*g, o, name_val(id)); if (!r.set()) return false; out = r; return true; }
+                out = call_unbound(*g, o, name_val(id)); return true;
+            }
             if (!c->is_exc && !c->builtin && c->native == K_NONOBJ && !c->native_scalar && !i->payload.set() && !p && !c->lookup(ga)) none = {id, class_ver};
             return false;
         }

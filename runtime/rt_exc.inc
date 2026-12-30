@@ -156,7 +156,7 @@ static std::string exc_str(const V& v) {              // BaseException.__str__ a
 }
 
 // ---- raising
-[[noreturn]] static void throw_exc(const V& e) {
+static const V& link_exc(const V& e) {               // what was being handled becomes its __context__
     ex(e)->bare = false;
     const V& h = handled();
     if (h.t == OBJ && h.o != e.o) {      // the chain of contexts must not become a ring
@@ -164,5 +164,6 @@ static std::string exc_str(const V& v) {              // BaseException.__str__ a
         while (is_exc_inst(x->ctx)) { if (x->ctx.o == e.o) { x->ctx = V(); break; } x = ex(x->ctx); if (odd) { slow = ex(slow->ctx); if (slow == x) break; } odd = !odd; }
         ex(e)->ctx = h;
     }
-    throw PyExc(e);
+    return e;
 }
+[[noreturn]] static void throw_exc(const V& e) { throw PyExc(link_exc(e)); }
