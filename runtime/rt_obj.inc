@@ -47,7 +47,7 @@ AttrMap& FuncObj::of(int id) {
     return (size_t)id < has.size() && has[id] ? own : attrs;
 }
 static std::string c_name(ClassObj* c) {
-    static const std::unordered_set<std::string> known = {"datetime.datetime", "datetime.date", "datetime.time", "datetime.timedelta", "datetime.timezone", "decimal.Decimal", "decimal.Context", "collections.OrderedDict", "collections.defaultdict",
+    static const std::unordered_set<std::string> known = {"_thread._local", "datetime.datetime", "datetime.date", "datetime.time", "datetime.timedelta", "datetime.timezone", "decimal.Decimal", "decimal.Context", "collections.OrderedDict", "collections.defaultdict",
         "functools.partial", "functools._lru_cache_wrapper", "functools.KeyWrapper", "re.Pattern", "re.Match", "_io.BytesIO", "_io.StringIO", "_io.TextIOWrapper", "_io.BufferedReader", "_io.BufferedWriter", "_io.FileIO", "array.array", "_struct.Struct", "itertools.count",
         "itertools.chain", "itertools.cycle", "itertools.repeat", "_thread.lock", "_thread.RLock", "operator.itemgetter", "operator.attrgetter", "operator.methodcaller", "types.SimpleNamespace", "_contextvars.ContextVar", "_contextvars.Context", "_hashlib.HASH", "sqlite3.Connection", "sqlite3.Cursor", "sqlite3.Row", "zlib.Decompress", "zlib.Compress"};
     if (c->tp_name) return c->tp_name; if (!c->module.is(K_STR)) return c->name; std::string m = to_str(c->module); if (m == "numpy" && !c->builtin) return "numpy." + c->name; if (m.rfind("cryptography.hazmat.", 0) == 0 && !c->builtin && (m.compare(20, 14, "bindings._rust") == 0 || c->name.ends_with("Numbers"))) return m + "." + c->name;      // its Rust half
@@ -700,11 +700,7 @@ static void add_builtin_names(ClassObj* c, V& d) {
     for (int id : it->second) { V x; if (id != dc && !d.as<DictObj>()->get(name_val(id)) && class_attr(c, V(c), id, x)) d.as<DictObj>()->put(name_val(id), of_vars(c, id, x)); } }
 static std::string class_qual(ClassObj* c) { return c->qual.empty() ? c->name : c->qual; }
 static const V* asks(ClassObj* c, const V& o, int id) { static int ga = intern("__getattr__"); const V* g = c->lookup(ga); return g && bare.o == o.o && bare.id == id ? nullptr : g; }
-static V own_getattr(const V& o, int id) { static int gt = intern("__getattribute__"); ClassObj* c = o.is(K_CLASS) ? o.as<ClassObj>()->meta.as<ClassObj>() : o.as<InstObj>()->c(); V f = *c->lookup(gt); 
-    try { return call_unbound(f, o, name_val(id)); }
-    catch (PyExc& e) { static int ga = intern("__getattr__"); const V* g = c->lookup(ga); if (!g || !exc_match(e.v, E_AttributeError)) throw; f = *g; }
-    return call_unbound(f, o, name_val(id));
-}
+static V own_getattr(const V& o, int id); static bool found_attr(const V& o, int id, V& r);
 // The value of a property or descriptor; when it raises AttributeError the class's __getattr__ is asked.
 static V described(const V& f, const V& o, int id) {
     V g; try {
@@ -725,24 +721,66 @@ static V wrap_dict(const V& o) {                         // __dict__ of a static
     auto w = o.as<WrapObj>(); if (!w->dict.set()) { V d = dict(), x; for (const char* n : {"__module__", "__name__", "__qualname__", "__doc__", "__annotations__"}) if (try_getattr(w->fn, intern(n), x)) d.as<DictObj>()->put(name_val(intern(n)), x); w->dict = d; }
     return w->dict;
 }
-// AttributeError without a C++ throw, for getattr with a default, hasattr and getattr near a handler: the __getattr__ they call returns V() and leaves the exception in soft_exc, with its traceback under way.
-// soft_ask: the question; soft_from: the frame that called the __getattr__.
-static Bare soft_ask; static Frame* soft_from = nullptr; static V soft_exc; static int soft_line = 0;
-static bool soft_here() { return soft_from && Frame::top->prev == soft_from; }
+// An exception without a C++ throw, for the questions that expect one: getattr with a default, hasattr, getattr and o[k] near a handler, and the __getattr__ that follows a __getattribute__.
+// The __getattr__, __getitem__ or __getattribute__ that they call returns V() and leaves the exception in the question, with its traceback under way.
+struct Soft {
+    Bare ask{}; Frame *at = Frame::top, *from = nullptr; V ex; int line = 0; bool item = false, drop = false, dropped = false; Soft* old; static inline Soft* now = nullptr;      // from: the frame that called the method; drop: nobody will look at the exception
+    Soft() : old(now) { now = this; } ~Soft() { now = old; } Soft(const Soft&) = delete;
+    static Soft* here() { return now && now->from && Frame::top->prev == now->from ? now : nullptr; }
+    bool takes(const V& e) const { return e.as<InstObj>()->c()->subof((item ? E_LookupError : E_AttributeError).as<ClassObj>()); }
+};
 static bool is_attr_error(const V& e) { return e.as<InstObj>()->c()->subof(E_AttributeError.as<ClassObj>()); }
-bool soft_raise(V& x) { if (!soft_here()) return false; x = to_raise(x); if (!is_attr_error(x)) return false; PyExc p(link_exc(x)); soft_exc = x; soft_line = p.line; return true; }
-bool soft_again(const V& e, int line) { if (!soft_here() || !is_attr_error(e)) return false; PyExc p(e, line); soft_exc = e; soft_line = line; return true; }
-static bool soft_getattr(const V& o, int id, V& out) { struct End { ~End() { soft_ask = {}; } } end; if (o.is(K_INST)) soft_ask = {o.o, id}; return try_getattr(o, id, out); }      // false: soft_exc, or nothing found
+bool soft_raise(V& x) { if (!Soft::here()) return false; x = to_raise(x); Soft* s = Soft::here(); if (!s || !s->takes(x)) return false; PyExc p(link_exc(x)); s->ex = x; s->line = p.line; return true; }
+bool soft_again(const V& e, int line) { Soft* s = Soft::here(); if (!s || !s->takes(e)) return false; PyExc p(e, line); s->ex = e; s->line = line; return true; }
+static bool pass_on(Soft& s) { Soft::now = s.old; Soft* q = Soft::here(); if (!q || !q->takes(s.ex)) { caught(s.ex, 0); PyExc p(s.ex, s.line); tb_skip = false; throw p; } q->ex = s.ex; q->line = s.line; return false; }
+static bool soft_getattr(const V& o, int id, V& out, Soft& s) { if (o.is(K_INST)) s.ask = {o.o, id}; const bool r = try_getattr(o, id, out); s.ask = {}; return r; }      // false: s.ex, or nothing found
 bool find_attr(const V& o, int id, V& out) {            // false also when AttributeError is raised
-    try { if (soft_getattr(o, id, out)) return true; if (soft_exc.set()) { V e = std::move(soft_exc); soft_exc = V(); caught(e, 0); } return false; } catch (PyExc& e) { if (!is_attr_error(e.v)) throw; caught(e, 0); return false; }      // the program may have kept the exception
+    try { Soft s; if (soft_getattr(o, id, out, s)) return true; if (s.ex.set()) caught(s.ex, 0); return false; } catch (PyExc& e) { if (!is_attr_error(e.v)) throw; caught(e, 0); return false; }      // the program may have kept the exception
 }
 static void attr_context(const V& e, const V& o, int id);
 V getattr_tail(const V& o, int id) {
-    if (!soft_here()) return getattr(o, id); V r; if (soft_getattr(o, id, r)) return r; if (!soft_exc.set()) return getattr(o, id); attr_context(soft_exc, o, id); return V();
+    if (!Soft::here()) return getattr(o, id); V r; Soft s; if (soft_getattr(o, id, r, s)) return r; if (!s.ex.set()) { Soft::now = s.old; return getattr(o, id); }
+    attr_context(s.ex, o, id); pass_on(s); return V();
 }
 bool getattr_near(const V& o, int id, V& out, V& ex, int& line, int fn) {
-    if (soft_getattr(o, id, out)) return true; if (!soft_exc.set()) { out = getattr(o, id); return true; }
-    V e = std::move(soft_exc); soft_exc = V(); attr_context(e, o, id); ex = caught(e, fn); line = soft_line; return false;
+    Soft s; if (soft_getattr(o, id, out, s)) return true; if (!s.ex.set()) { out = getattr(o, id); return true; }
+    attr_context(s.ex, o, id); ex = caught(s.ex, fn); line = s.line; return false;
+}
+// out = c[k]; false: the exception is in s, with its traceback under way.
+static bool soft_item(const V& c, const V& k, V& out, Soft& s) {
+    static int gid = intern("__getitem__"), mid = intern("__missing__"); const V* p = &c;
+    if (c.is(K_INST)) {
+        if (const V* f = class_lookup(c, gid)) {
+            if (!f->is(K_FUNC)) { out = call_unbound(*f, c, k); return true; }
+            V g = *f; s.item = true; s.from = s.at; out = callv(g, c, k); s.from = nullptr; return out.set();
+        }
+        p = &uw(c); if (p != &c && p->is(K_DICT) && class_lookup(c, mid)) { out = getitem(c, k); return true; }
+    }
+    if (!p->is(K_DICT)) { out = getitem(c, k); return true; } if (V* x = p->as<DictObj>()->get(k)) { out = *x; return true; }
+    PyExc e(link_exc(mkexc(E_KeyError, {k}))); s.ex = e.v; s.line = e.line; return false;
+}
+bool item_near(const V& c, const V& k, V& out, V& ex, int& line, int fn) { Soft s; if (soft_item(c, k, out, s)) return true; ex = caught(s.ex, fn); line = s.line; return false; }
+bool item_tail(const V& c, const V& k, V& out) { if (!Soft::here()) { out = getitem(c, k); return true; } Soft s; return soft_item(c, k, out, s) || pass_on(s); }
+// super().__getitem__(k) where the class of the language that follows is a dict: the dict itself.
+static const V* super_dict(const V& o) {
+    static int gid = intern("__getitem__"), mid = intern("__missing__"); if (!o.is(K_SUPER)) return nullptr; auto s = o.as<SuperObj>(); if (!s->self.is(K_INST) || !s->cls.is(K_CLASS)) return nullptr;
+    const V& d = s->self.as<InstObj>()->payload; if (!d.is(K_DICT)) return nullptr; auto start = s->cls.as<ClassObj>(); auto& mro = s->self.as<InstObj>()->c()->mro; size_t i = 0; while (i < mro.size() && mro[i] != start) ++i;
+    for (++i; i < mro.size(); ++i) { if (mro[i] == C_dict) return class_lookup(s->self, mid) ? nullptr : &d; if (mro[i]->builtin || mro[i]->attrs.get(gid)) return nullptr; } return nullptr;
+}
+bool super_item(const V& o, const V& k, V& out, V& ex, int& line, int fn) {
+    static int gid = intern("__getitem__"); if (const V* d = super_dict(o)) return item_near(*d, k, out, ex, line, fn); out = callm(o, gid, k); return true;
+}
+// super().__getattribute__(name) in a __getattribute__; V(): there is nothing, and the class's __getattr__ is asked next.
+V super_get(const V& o, const V& name) {
+    static int gt = intern("__getattribute__"); Soft* s = Soft::here(); if (!s || !s->drop || !o.is(K_SUPER) || !name.is(K_STR) || !plain_super(o.as<SuperObj>(), gt)) return callm(o, gt, name);
+    V self = o.as<SuperObj>()->self, r; const int id = id_of(name); plain_get = self.as<InstObj>()->c()->own_get; BareOn b(self.o, id); if (found_attr(self, id, r)) return r;
+    if (Soft::here() != s) return getattr(self, id); s->dropped = true; return V();
+}
+static V own_getattr(const V& o, int id) { static int gt = intern("__getattribute__"); ClassObj* c = o.is(K_CLASS) ? o.as<ClassObj>()->meta.as<ClassObj>() : o.as<InstObj>()->c(); V f = *c->lookup(gt); 
+    static int ga = intern("__getattr__"); const V* g = c->lookup(ga); if (!g) return call_unbound(f, o, name_val(id));
+    try { Soft s; if (f.is(K_FUNC)) { s.from = s.at; s.drop = true; } V r = call_unbound(f, o, name_val(id)); s.from = nullptr; if (r.set()) return r; if (s.ex.set()) caught(s.ex, 0); }
+    catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; }
+    g = c->lookup(ga); if (!g) raise(E_AttributeError, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'"); f = *g; return call_unbound(f, o, name_val(id));
 }
 // The last names that numbers, None, strings, lists, dicts and tuples were found not to have: hasattr(x, "__html__") is asked of every value of a page.
 static int* never_had(const V& o, int id) {
@@ -775,7 +813,7 @@ bool try_getattr(const V& o, int id, V& out) {
             bool hidden = false; for (int k = 0; k < 7; ++k) if (id == hide[k] && (k < 5 || !c->is_exc)) hidden = true;
             if (NF f = hidden ? nullptr : object_method(id)) { static int nw = intern("__new__"); V n(new NativeObj(name_str(id).c_str(), f)); out = id == nw ? n : V(new BoundObj(o, n)); return true; }
             if (const V* g = asks(c, o, id)) {
-                if (soft_ask.o == o.o && soft_ask.id == id && g->is(K_FUNC)) { struct Call { Frame* old = soft_from; Call() { soft_ask = {}; soft_from = Frame::top; } ~Call() { soft_from = old; } } call; V r = call_unbound(*g, o, name_val(id)); if (!r.set()) return false; out = r; return true; }
+                if (Soft* q = Soft::now; q && q->ask.o == o.o && q->ask.id == id && q->at == Frame::top && g->is(K_FUNC)) { q->ask = {}; q->from = q->at; V r = call_unbound(*g, o, name_val(id)); q->from = nullptr; if (!r.set()) return false; out = r; return true; }
                 out = call_unbound(*g, o, name_val(id)); return true;
             }
             if (!c->is_exc && !c->builtin && c->native == K_NONOBJ && !c->native_scalar && !i->payload.set() && !p && !c->lookup(ga)) none = {id, class_ver};
@@ -783,7 +821,7 @@ bool try_getattr(const V& o, int id, V& out) {
         }
         case K_CLASS: { auto& m = o.as<ClassObj>()->meta; const bool plain = bare.o == o.o && bare.id == id;
             if (m.set() && m.as<ClassObj>()->own_get && !plain) { try { out = own_getattr(o, id); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; return false; } }
-            const V* g = m.set() && !plain ? m.as<ClassObj>()->lookup(ga) : nullptr; if (!g) return class_attr(o.as<ClassObj>(), o, id, out); try { if (class_attr(o.as<ClassObj>(), o, id, out)) return true; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; } { V f = *g; out = call_unbound(f, o, name_val(id)); return true; } return false; }
+            const V* g = m.set() && !plain ? m.as<ClassObj>()->lookup(ga) : nullptr; if (!g) { auto c = o.as<ClassObj>(); auto& none = c->lacks[id & 7]; if (none.id == id && none.ver == class_ver) return false; if (class_attr(c, o, id, out)) return true; static int ab = intern("__abstractmethods__"); if (id != ab) none = {id, class_ver}; return false; } try { if (class_attr(o.as<ClassObj>(), o, id, out)) return true; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; } { V f = *g; out = call_unbound(f, o, name_val(id)); return true; } return false; }
         case K_MODULE: { auto m = o.as<ModuleObj>(); if (V* x = m->place(id); x && x->set()) { out = *x; return true; } if (V* p = m->attrs.get(id)) { out = *p; return true; } if (id == nm) { out = str(m->name); return true; } if (id == dc) { out = module_dict(o); return true; } if (static int sp = intern("__spec__"); id == sp && module_spec(o, out)) return true; break; }
         case K_SUPER: {
             auto s = o.as<SuperObj>(); auto start = s->cls.as<ClassObj>(); bool past = false; ClassObj* c = s->self.none() ? nullptr : super_kind(start, s->self);

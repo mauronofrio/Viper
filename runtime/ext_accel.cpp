@@ -301,6 +301,64 @@ template <int kind> V hook_struct(const V& cls, const V& function, const char* n
     slow[0][kind] = new V(function); if (kind != CALCSIZE) { auto& at = cls.as<ClassObj>()->attrs; int id = intern(name); V* p = at.get(id); if (p) { slow[1][kind] = new V(*p); auto n = new NativeObj(name, fast<kind, true>); n->meth = true; at.put(id, V(n)); } }
     return V(new NativeObj(name, fast<kind, false>));
 }
+// ---------- addresses: the functions of urllib.parse for plain texts; None: let the Python version decide ----------
+bool plain(const V& v) { return v.is(K_STR); }
+const std::string& chars(const V& v) { return v.as<StrObj>()->s; }
+V url_host(const V& netloc) {                       // (host, port or None) of a netloc
+    const std::string& s = chars(netloc); size_t at = s.rfind('@'); std::string_view h = std::string_view(s).substr(at == std::string::npos ? 0 : at + 1), port; const size_t none = std::string_view::npos;
+    if (size_t b = h.find('['); b != none) { h = h.substr(b + 1); size_t e = h.find(']'); if (e != none) { port = h.substr(e + 1); h = h.substr(0, e); size_t c = port.find(':'); port = c == none ? std::string_view() : port.substr(c + 1); } }
+    else if (size_t c = h.find(':'); c != none) { port = h.substr(c + 1); h = h.substr(0, c); }
+    return tuple({str(std::string(h)), port.empty() ? V::Nil() : str(std::string(port))});
+}
+V url_split(const V& url, const V& scheme0, bool fragments) {
+    if (!plain(url) || !plain(scheme0)) return V::Nil(); std::string s, scheme = chars(scheme0); const std::string& all = chars(url); const size_t none = std::string::npos;
+    for (unsigned char c : scheme) if (c <= ' ' || c >= 128) return V::Nil();
+    size_t from = 0; while (from < all.size() && (unsigned char)all[from] <= ' ') ++from; s.reserve(all.size() - from);
+    for (size_t i = from; i < all.size(); ++i) { unsigned char c = all[i]; if (c >= 128 || c == '[' || c == ']') return V::Nil(); if (c != '\t' && c != '\r' && c != '\n') s += (char)c; }
+    auto letter = [](char c) { return (c | 32) >= 'a' && (c | 32) <= 'z'; }; std::string netloc, query, fragment; size_t i = s.find(':');
+    if (i != none && i > 0 && letter(s[0])) { bool ok = true; for (size_t k = 0; k < i && ok; ++k) ok = letter(s[k]) || (s[k] >= '0' && s[k] <= '9') || s[k] == '+' || s[k] == '-' || s[k] == '.'; if (ok) { scheme = s.substr(0, i); for (char& c : scheme) if (c >= 'A' && c <= 'Z') c |= 32; s.erase(0, i + 1); } }
+    if (s.compare(0, 2, "//") == 0) { size_t e = s.find_first_of("/?#", 2); netloc = s.substr(2, e == none ? none : e - 2); s = e == none ? "" : s.substr(e); }
+    if (size_t e; fragments && (e = s.find('#')) != none) { fragment = s.substr(e + 1); s.erase(e); }
+    if (size_t e = s.find('?'); e != none) { query = s.substr(e + 1); s.erase(e); }
+    return tuple({str(std::move(scheme)), str(std::move(netloc)), str(std::move(s)), str(std::move(query)), str(std::move(fragment))});
+}
+V url_unsplit(const V& parts) {
+    const V& t = unwrapped(parts); if (!t.is(K_TUPLE)) return V::Nil(); auto v = to_vec(t); if (v.size() != 5) return V::Nil(); for (auto& x : v) if (!plain(x)) return V::Nil();
+    const std::string &scheme = chars(v[0]), &netloc = chars(v[1]), &path = chars(v[2]), &query = chars(v[3]), &fragment = chars(v[4]); std::string o; o.reserve(scheme.size() + netloc.size() + path.size() + query.size() + fragment.size() + 6); if (!scheme.empty()) { o += scheme; o += ':'; }
+    if (!netloc.empty()) { o += "//"; o += netloc; if (!path.empty() && path[0] != '/') o += '/'; } else if (path.compare(0, 2, "//") == 0) o += "//"; else if (!scheme.empty() && (path.empty() || path[0] == '/')) return V::Nil();      // the list uses_netloc says
+    o += path; if (!query.empty()) { o += '?'; o += query; } if (!fragment.empty()) { o += '#'; o += fragment; } return str(std::move(o));
+}
+V url_quote(const V& text, const V& safe) {         // of a str or of bytes
+    if (!plain(safe) || !(plain(text) || text.is(K_BYTES))) return V::Nil(); const std::string& s = plain(text) ? chars(text) : text.as<BytesObj>()->s; bool ok[256] = {}; for (int c = 0; c < 128; ++c) ok[c] = std::isalnum(c) || c == '_' || c == '.' || c == '-' || c == '~'; for (unsigned char c : chars(safe)) if (c < 128) ok[c] = true;
+    size_t n = 0; for (size_t i = 0; i < s.size(); ++i) { unsigned char c = s[i]; n += !ok[c]; if (c == 0xED && plain(text) && i + 1 < s.size() && (unsigned char)s[i + 1] >= 0xA0) return V::Nil(); }      // half of a surrogate pair cannot be encoded
+    if (!n) return plain(text) ? text : str(s); std::string o; o.reserve(s.size() + 2 * n); for (unsigned char c : s) if (ok[c]) o += (char)c; else { o += '%'; o += "0123456789ABCDEF"[c >> 4]; o += "0123456789ABCDEF"[c & 15]; } return str(std::move(o));
+}
+bool utf8(const std::string& s) {
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = s[i]; if (c < 128) { ++i; continue; } const int n = c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : 0; if (!n || i + (size_t)n >= s.size()) return false;
+        const unsigned char d = s[i + 1]; if (d < (c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80) || d > (c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF)) return false; for (int k = 2; k <= n; ++k) if (((unsigned char)s[i + k] & 0xC0) != 0x80) return false; i += n + 1;
+    }
+    return true;
+}
+V url_unquote(const V& text) {                      // as UTF-8; each run of ASCII characters is decoded by itself
+    if (!plain(text)) return V::Nil(); const std::string& s = chars(text); auto hex = [](unsigned char c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; };
+    std::string o, run; o.reserve(s.size()); for (size_t i = 0; i < s.size();) {
+        if ((unsigned char)s[i] >= 128) { o += s[i++]; continue; } run.clear(); bool high = false;
+        for (; i < s.size() && (unsigned char)s[i] < 128; ++i) { int a, b; if (s[i] == '%' && i + 2 < s.size() && (a = hex(s[i + 1])) >= 0 && (b = hex(s[i + 2])) >= 0) { run += (char)(a << 4 | b); high = high || a > 7; i += 2; } else run += s[i]; }
+        if (high && !utf8(run)) return V::Nil(); o += run;
+    }
+    return str(std::move(o));
+}
+// ---------- texts for HTML ----------
+V escaped(const V& x, int64_t mode) {
+    const V& v = unwrapped(x); std::string own; const bool plain = v.is(K_STR); if (!plain) own = data(v); const std::string& s = plain ? v.as<StrObj>()->s : own; std::string o; size_t from = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char* r; switch (s[i]) { case '&': r = "&amp;"; break; case '<': r = "&lt;"; break; case '>': r = "&gt;"; break; case '"': r = mode == 0 ? nullptr : mode == 1 ? "&quot;" : "&#34;"; break; case '\'': r = mode == 0 ? nullptr : mode == 1 ? "&#x27;" : "&#39;"; break; default: continue; }
+        if (r) { o.append(s, from, i - from); o += r; from = i + 1; }
+    }
+    if (!from) return v; o.append(s, from, std::string::npos); return str(std::move(o));
+}
+V text_of(const V& cls, const V& text) { auto o = new InstObj; V r(o); o->cls = cls; o->payload = unwrapped(text); return r; }
 }
 V mod_accel() {
     V m = new_module("_accel", {});
@@ -361,13 +419,11 @@ V mod_accel() {
     def(m, "json_string", FN { Reader r{unwrapped(a[0]).as<StrObj>()->s, truth(a[2]), V::Nil(), V::Nil(), V::Nil(), V::Nil(), V::Nil(), a[3]}; size_t i = offset(r.s, integer(a[1])); std::string t = r.text(i); return tuple({str(t), V::Int(r.index(i))}); });
     def(m, "json_quote", FN { const V& s = unwrapped(a[0]); if (!s.is(K_STR)) raise(E_TypeError, "first argument must be a string, not " + to_str(getattr(type_of(a[0]), intern("__name__")))); std::string o; quote(o, s.as<StrObj>()->s, truth(a[1])); return str(o); });
     def(m, "json_write", FN { Writer w{a[1], a[2], a[3], data(a[4]), data(a[5]), truth(a[6]), truth(a[7]), truth(a[8]), (int)integer(a[9]), a[10]}; w.value(a[0]); return str(w.o); });
-    def(m, "escape", FN {                          // (text, 0 | 1 html.escape with quotes | 2 markupsafe)
-        const V& v = unwrapped(a[0]); const std::string s = data(v); int64_t mode = integer(a[1]); std::string o; size_t from = 0;
-        for (size_t i = 0; i < s.size(); ++i) {
-            const char* r; switch (s[i]) { case '&': r = "&amp;"; break; case '<': r = "&lt;"; break; case '>': r = "&gt;"; break; case '"': r = mode == 0 ? nullptr : mode == 1 ? "&quot;" : "&#34;"; break; case '\'': r = mode == 0 ? nullptr : mode == 1 ? "&#x27;" : "&#39;"; break; default: continue; }
-            if (r) { o.append(s, from, i - from); o += r; from = i + 1; }
-        }
-        if (!from) return v; o.append(s, from, std::string::npos); return str(std::move(o)); });
+    def(m, "escape", FN { return escaped(a[0], integer(a[1])); });      // (text, 0 | 1 html.escape with quotes | 2 markupsafe)
+    def(m, "url_host", FN { return url_host(a[0]); }); def(m, "url_split", FN { return url_split(a[0], a[1], truth(a[2])); }); def(m, "url_unsplit", FN { return url_unsplit(a[0]); });
+    def(m, "url_quote", FN { return url_quote(a[0], a[1]); }); def(m, "url_unquote", FN { return url_unquote(a[0]); });
+    def(m, "text_of", FN { return text_of(a[0], a[1]); });              // (class that derives from str, text): what str.__new__ does
+    def(m, "escaped", FN { return text_of(a[0], escaped(a[1], integer(a[2]))); });      // (class that derives from str, text, as above)
     def(m, "b64_encode", FN {                      // (data[, line end])
         std::string own; const bool plain = a[0].is(K_BYTES); if (!plain) own = data(a[0]); const std::string& s = plain ? a[0].as<BytesObj>()->s : own; std::string o; o.reserve(s.size() / 3 * 4 + 5); const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; auto p = (const unsigned char*)s.data(); size_t n = s.size(), i = 0;
         for (; i + 2 < n; i += 3) { uint32_t w = p[i] << 16 | p[i + 1] << 8 | p[i + 2]; char t[4] = {T[w >> 18], T[w >> 12 & 63], T[w >> 6 & 63], T[w & 63]}; o.append(t, 4); }

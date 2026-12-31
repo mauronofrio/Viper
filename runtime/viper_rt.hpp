@@ -299,7 +299,7 @@ struct ClassObj : Obj {
     __attribute__((always_inline)) const V* lookup(int id) { Fast& q = fast[id & 63]; return __builtin_expect(q.id == id && cache_ver == class_ver, 1) ? q.p : lookup_slow(id); }
     const V* lookup_slow(int id);
     struct Core { int64_t ver = -1; const V *init, *neu, *del, *seta, *hash; bool abs; char hashed; } core_;   // what creating, dropping and hashing instances needs; hashed: see fill_core
-    struct Miss { int id = -1; int64_t ver = -1; } miss[32];       // names that neither the class nor __getattr__ nor object know: see try_getattr
+    struct Miss { int id = -1; int64_t ver = -1; } miss[32], lacks[8];       // names that neither the class nor __getattr__ nor object know: see try_getattr
     const Core& core() { if (__builtin_expect(core_.ver != class_ver, 0)) fill_core(); return core_; }
     void fill_core();
     bool subof(const ClassObj* c) const { for (auto m : mro) if (m == c) return true; return false; }
@@ -365,6 +365,8 @@ VP_EXC(X)
 bool raise_near(const V& x, V& ex, int& line, int fn);      // always false: the code goes to the handlers
 bool item_near(const V& c, const V& k, V& out, V& ex, int& line, int fn);      // out = c[k], or false
 // A __getattr__ that was called only to know whether it finds something (getattr with a default, hasattr) may return V() instead of raising AttributeError.
+bool item_tail(const V& c, const V& k, V& out); V super_get(const V& o, const V& name);      // in a __getitem__, a __getattribute__; false and V(): return V()
+bool super_item(const V& o, const V& k, V& out, V& ex, int& line, int fn);      // item_near of super().__getitem__(k)
 bool soft_raise(V& x); bool soft_again(const V& e, int line);
 bool find_attr(const V& o, int id, V& out);        // hasattr
 V getattr_tail(const V& o, int id);                // return getattr(o, name), in a __getattr__

@@ -124,6 +124,12 @@ class SameOutput(unittest.TestCase):
     @unittest.skipUnless(full_version("pydantic_core").startswith(PYDANTIC_CORE + ".") and all(map(installed, ("openai", "anthropic", "jiter"))), "needs openai, anthropic, jiter and their pydantic")
     def test_sdks(self): self.check("sdk_program.py")
 
+    @unittest.skipUnless(version("django") >= 5, "needs Django 5 or later")
+    def test_django(self): self.check("django_program.py")
+
+    @unittest.skipUnless(version("flask") >= 3, "needs Flask 3")
+    def test_flask(self): self.check("flask_program.py")
+
 
 if __name__ == "__main__":
     unittest.main()

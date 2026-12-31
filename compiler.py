@@ -240,7 +240,7 @@ class Module:
         self.tree = ast.parse(src, filename=str(path))
         self.scopes, self.uses = {}, []
         self.direct = {}
-        self.hands_eval = None
+        self.hands_eval, self.says_django = None, "django" in src
         self.ann = 0                # annotations: 0 left out, 1 kept as strings, 2 evaluated
         self.scope = None
 
@@ -908,6 +908,13 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
             event_list = self._selector.select(timeout)
 """), ("class BaseEventLoop(events.AbstractEventLoop):\n", "class BaseEventLoop(events.AbstractEventLoop):\n    _unasked = 0\n"),
         ("        ntodo = len(self._ready)\n", "        ntodo = _aio.run_ready(self, len(self._ready))\n"), ("import collections\n", "import collections\nimport _aio\n"), (re.compile(r"\Z"), "\n\n_aio.setup_loop(BaseEventLoop)\n")],
+    "urllib.parse": [("import functools\n", "import functools\nimport _accel\n"),
+                     ("        netloc = self.netloc\n        _, _, hostinfo = netloc.rpartition('@')\n", "        netloc = self.netloc\n        if type(netloc) is str:\n            return _accel.url_host(netloc)\n        _, _, hostinfo = netloc.rpartition('@')\n"),
+                     ("        separator = '%' if isinstance(hostname, str) else b'%'\n", "        if type(hostname) is str and '%' not in hostname:\n            return hostname.lower()\n        separator = '%' if isinstance(hostname, str) else b'%'\n"),
+                     ("    url, scheme, _coerce_result = _coerce_args(url, scheme)\n    # Only lstrip", "    parts = _accel.url_split(url, scheme, allow_fragments)\n    if parts is not None:\n        return SplitResult(*parts)\n    url, scheme, _coerce_result = _coerce_args(url, scheme)\n    # Only lstrip"),
+                     ("    scheme, netloc, url, query, fragment, _coerce_result = (\n", "    whole = _accel.url_unsplit(components)\n    if whole is not None:\n        return whole\n    scheme, netloc, url, query, fragment, _coerce_result = (\n"),
+                     ("            encoding = 'utf-8'\n        if errors is None:\n            errors = 'strict'\n", "            if errors is None:\n                quoted = _accel.url_quote(string, safe)\n                if quoted is not None:\n                    return quoted\n            encoding = 'utf-8'\n        if errors is None:\n            errors = 'strict'\n"),
+                     ("    if encoding is None:\n        encoding = 'utf-8'\n    if errors is None:\n        errors = 'replace'\n    return ''.join(", "    if encoding is None:\n        encoding = 'utf-8'\n    if errors is None:\n        errors = 'replace'\n    if encoding == 'utf-8':\n        text = _accel.url_unquote(string)\n        if text is not None:\n            return text\n    return ''.join(")],
     "asyncio.events": [("    running_loop, pid = _running_loop.loop_pid\n    if running_loop is not None and pid == os.getpid():\n        return running_loop\n", "    return _own.running_loop()\n"),
                        ("    _running_loop.loop_pid = (loop, os.getpid())\n", "    _own.set_running_loop(loop)\n"), ("class _RunningLoop(threading.local):\n    loop_pid = (None, None)\n\n\n_running_loop = _RunningLoop()\n", "import _lock as _own\n"),
                        ("        try:\n            self._context.run(self._callback, *self._args)\n        except (SystemExit, KeyboardInterrupt):\n            raise\n        except BaseException as exc:\n", "        try:\n            self._context.run(self._callback, *self._args)\n        except (SystemExit, KeyboardInterrupt):\n            raise\n        except BaseException as exc:\n            self._failed(exc)\n\n    def _failed(self, exc):\n        if True:\n"),
@@ -961,6 +968,17 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
         ("            real_func = func.__argmap__.compile(func.__wrapped__)\n", "            real_func = func.__dict__.get('_viper_real')\n            if real_func is None:\n"
          "                real_func = func.__dict__['_viper_real'] = func.__argmap__.compile(func.__wrapped__)\n                real_func.__defaults__ = func.__defaults__\n                real_func.__kwdefaults__ = func.__kwdefaults__\n            return real_func\n")],
     "shutil": [("    else:\n        if dir_fd is not None:\n            raise NotImplementedError(\"dir_fd unavailable", "    else:\n        if isinstance(path, bytes) and os.name != \"nt\":\n            path = os.fsdecode(path)\n        if dir_fd is not None:\n            raise NotImplementedError(\"dir_fd unavailable")],
+    # The small functions that a page calls for each of its values. The classes of texts are made as their __new__ would, for the text itself.
+    "markupsafe": [("    if type(s) is str:\n        return Markup(_escape_inner(s))\n", "    if type(s) is str:\n        return _accel.escaped(Markup, s, 2)\n"), ("import string\n", "import string\nimport _accel\n"),
+                   ("        if hasattr(object, \"__html__\"):\n            object = object.__html__()\n\n        if encoding is None:\n", "        if encoding is None and type(object) is str:\n            return _accel.text_of(cls, object)\n\n        if hasattr(object, \"__html__\"):\n            object = object.__html__()\n\n        if encoding is None:\n")],
+    "django.utils.html": [("    if isinstance(text, Promise):\n        text = str(text)\n    if hasattr(text, \"__html__\"):\n        return text.__html__()\n", "    if type(text) is str:\n        return _accel.escaped(SafeString, text, 1)\n    if isinstance(text, Promise):\n        text = str(text)\n    if hasattr(text, \"__html__\"):\n        return text.__html__()\n"),
+                          ("    return SafeString(html.escape(str(text)))\n", "    text = str(text)\n    return _accel.escaped(SafeString, text, 1) if type(text) is str else SafeString(html.escape(text))\n"), ("import html\n", "import html\nimport _accel\n")],
+    "django.utils.safestring": [("    if hasattr(s, \"__html__\"):\n        return s\n", "    if type(s) is str:\n        return _accel.text_of(SafeString, s)\n    if hasattr(s, \"__html__\"):\n        return s\n"), ("from functools import wraps\n", "from functools import wraps\nimport _accel\n")],
+    "django.utils.functional": [("            if any(\n                isinstance(arg, Promise)\n                for arg in itertools.chain(args, kwargs.values())\n            ):\n                return lazy_func(*args, **kwargs)\n",
+                                 "            for arg in args:\n                if isinstance(arg, Promise):\n                    return lazy_func(*args, **kwargs)\n            if kwargs:\n                for arg in kwargs.values():\n                    if isinstance(arg, Promise):\n                        return lazy_func(*args, **kwargs)\n")],
+    "django.template.defaultfilters": [("    try:\n        input_val = str(text)\n        d = Decimal(input_val)\n", "    number = _dec.half_up(text, arg)\n    if number is not None:\n        return mark_safe(formats.number_format(number, abs(arg) if \".\" in number else 0, use_l10n=use_l10n, force_grouping=force_grouping))\n    try:\n        input_val = str(text)\n        d = Decimal(input_val)\n"),
+                                       ("import re\n", "import re\nimport _dec\n")],
+    "asgiref.local": [("        try:\n            return self._storage().data[key]\n", "        storage = self._data.get(None)\n        try:\n            return ({} if storage is None or storage.thread_id != threading.get_ident() else storage.data)[key]\n")],
     "markupsafe._native": [(re.compile(r"(?s)^def _escape_inner\(.*"), "import _accel\n\n\ndef _escape_inner(s, /): return _accel.escape(s, 2)\n")],
     "collections": [(re.compile(r"    namespace = \{\n        '_tuple_new'.*?        __new__\.__defaults__ = defaults\n", re.S), """    __new__ = _nt_new(typename, field_names, defaults)
     __new__.__doc__ = f'Create new instance of {typename}({arg_list})'
@@ -1991,7 +2009,7 @@ class Compiler:
                 words += c.func.value.value.replace(",", " ").split()
         words = {x.lower().replace("-", "").replace("_", "") for x in words}
         for codec in {"idna", "punycode"} & words:
-            if not mod.name.startswith("encodings"):
+            if mod.name not in ("encodings", "encodings.aliases", "encodings." + codec):
                 attempt("encodings." + codec)
                 self.mention("getregentry")
         if not stdlib and "codecs" in src:              # codecs.encode(data, "base64")
@@ -2301,7 +2319,7 @@ class Compiler:
                 self.made_name(mod, n.value)             # cls.handler_name = f"on_{name}"
             if isinstance(n, (ast.Assign, ast.AugAssign, ast.keyword)) and not self.external_module(mod):
                 target = n.arg if isinstance(n, ast.keyword) else getattr(n.targets[0] if isinstance(n, ast.Assign) else n.target, "id", None)
-                if target == "INSTALLED_APPS":
+                if target in ("INSTALLED_APPS", "ROOT_URLCONF", "DATABASES", "TEMPLATES") and mod.says_django:
                     self.django_app(mod, "django.core")
                     self.django_app(mod, "django.conf")
                     self.django_app(mod, "django.templatetags")
@@ -3057,6 +3075,10 @@ class Compiler:
             t = f"t{self.uid()}"
             self.emit(f"V {t}; if (!item_near({a}, {b}, {t}, {self.near_place()};")
             return t
+        if self.in_soft("__getitem__"):
+            t = f"t{self.uid()}"
+            self.emit(f"V {t}; if (!item_tail({a}, {b}, {t})) return V();")
+            return t
         return self.tmp(f"getitem({a}, {b})")
 
     def x_Slice(self, n):
@@ -3258,6 +3280,14 @@ class Compiler:
                 return self.tmp(f"{b}.gom({m})")
             if plain:
                 a = self.operands([fn.value] + args)
+                if len(args) == 1 and isinstance(fn.value, ast.Call) and isinstance(fn.value.func, ast.Name) and fn.value.func.id == "super":
+                    t = f"t{self.uid()}"
+                    if fn.attr == "__getitem__" and self.f.near:
+                        self.emit(f"V {t}; if (!super_item({a[0]}, {a[1]}, {t}, {self.near_place()};")
+                        return t
+                    if fn.attr == "__getattribute__" and self.in_soft("__getattribute__"):
+                        self.emit(f"V {t} = super_get({a[0]}, {a[1]}); if (!{t}.set()) return V();")
+                        return t
                 return self.tmp(f"callm({a[0]}, {self.nid(self.mg(fn.attr))}{''.join(', ' + x for x in a[1:])})")
             if self.only_names(args, n.keywords):
                 a = self.operands([fn.value] + args + [k.value for k in n.keywords])
@@ -3910,9 +3940,12 @@ class Compiler:
         finally:
             self.f.near = old
 
+    def in_soft(self, *names):
+        """In a method of these, where nothing is left to do before the function ends: see Soft in the runtime."""
+        return self.f.near is None and getattr(self.scope.node, "name", None) in names and not self.scope.is_gen and not any(c[0] == "fin" for c in self.f.ctx)
+
     def in_getattr(self):
-        """In a __getattr__, where nothing is left to do before the function ends: see SoftCall in the runtime."""
-        return self.f.near is None and not any(c[0] == "fin" for c in self.f.ctx) and getattr(self.scope.node, "name", None) == "__getattr__" and not self.scope.is_gen
+        return self.in_soft("__getattr__", "__getitem__", "__getattribute__")
 
     def s_Raise(self, n):
         if n.exc is None:

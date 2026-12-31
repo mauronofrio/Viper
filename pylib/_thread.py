@@ -248,14 +248,19 @@ class _local:
 
     def __setattr__(self, name, value):
         if name == "__dict__":
-            raise AttributeError(f"'{type(self).__name__}' object attribute '__dict__' is read-only")
+            raise AttributeError(f"'{_kind(self)}' object attribute '__dict__' is read-only")
         _values(self)[name] = value
 
     def __delattr__(self, name):
+        if name == "__dict__":
+            raise AttributeError(f"'{_kind(self)}' object attribute '__dict__' is read-only")
         d = _values(self)
         if name not in d:
-            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+            raise AttributeError(f"'{_kind(self)}' object has no attribute '{name}'", name=name, obj=self)
         del d[name]
+
+
+def _kind(o): return "_thread._local" if type(o) is _local else type(o).__name__
 
 
 def _values(o):

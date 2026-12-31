@@ -252,6 +252,21 @@ V mod_dec() {
         hook(d, M_EQ, "__eq__", relation<M_EQ>); hook(d, M_LT, "__lt__", relation<M_LT>); hook(d, M_LE, "__le__", relation<M_LE>); hook(d, M_GT, "__gt__", relation<M_GT>); hook(d, M_GE, "__ge__", relation<M_GE>);
         pair<M_OPS, 0>(d, "__add__", "__radd__"); pair<M_OPS + 2, 1>(d, "__sub__", "__rsub__"); pair<M_OPS + 4, 2>(d, "__mul__", "__rmul__"); pair<M_OPS + 6, 3>(d, "__truediv__", "__rtruediv__"); pair<M_OPS + 8, 4>(d, "__floordiv__", "__rfloordiv__"); pair<M_OPS + 10, 5>(d, "__mod__", "__rmod__");
         return V::Nil(); });
+    // (number, places): floatformat of Django up to number_format(), for ints and floats: with a "." and |places| digits rounded half up, or whole when it is and places is not above 0. None: let the Python version decide.
+    def(m, "half_up", FN {
+        if (a[1].t != INT || a[1].i > 20 || a[1].i < -20 || !cls_decimal) return V::Nil(); const int places = (int)std::abs(a[1].i); bool neg; U c = 0; int e = 0;
+        if (a[0].t == INT) { neg = a[0].i < 0; c = neg ? 0 - (uint64_t)a[0].i : (uint64_t)a[0].i; if (c >= ten(16)) return V::Nil(); }
+        else if (a[0].t == FLOAT) {
+            const double x = std::fabs(a[0].f); neg = std::signbit(a[0].f); if (!(x < 1e16) || (x && x < 1e-20)) return V::Nil(); char b[40]; auto r = std::to_chars(b, b + 40, x, std::chars_format::scientific); bool dot = false; char* p = b;
+            for (; p < r.ptr && *p != 'e'; ++p) if (*p == '.') dot = true; else { c = c * 10 + (unsigned)(*p - '0'); e -= dot; } int k = 0; std::from_chars(p + (p[1] == '+' ? 2 : 1), r.ptr, k); e += k; while (e < 0 && c % 10 == 0 && c) { c /= 10; ++e; } if (!c) e = 0;
+        } else return V::Nil();
+        for (const V& given : {context_of(V()), *default_context}) {      // one that rounds more, or that stops when digits are lost
+            Context x(given); if (!x.ok || x.prec < 28 || x.emin > -1000 || x.emax < 1000) return V::Nil(); V* t = field(given, N().traps); if (!t || !t->is(K_DICT)) return V::Nil();
+            for (V* s : {sig_inexact, sig_rounded}) { V* on = t->as<DictObj>()->get(*s); if (!on || truth(*on)) return V::Nil(); }
+        }
+        const bool whole = e >= 0; if (whole) { c *= ten(e); e = 0; if (a[1].i <= 0) return str((neg && c ? "-" : "") + text(c)); }
+        if (-e > places) cut(c, -e - places, neg, UP5); else c *= ten(places + e);
+        std::string t = text(c); if ((int)t.size() <= places) t.insert(0, (size_t)(places + 1) - t.size(), '0'); t.insert(t.size() - (size_t)places, 1, '.'); return str(neg && c ? "-" + t : t); });
     return m;
 }
 }

@@ -330,10 +330,6 @@ static V range_cut(const RangeObj* r, const SliceObj* s) {              // r[s] 
     V lo = up ? z : V::Int(-1), hi = up ? n : sub(n, V::Int(1)); auto fix = [&](const V& v, const V& def) { if (v.none()) return def; V i = as_int(v); if (lt(i, z)) i = add(i, n); return lt(i, lo) ? lo : gt(i, hi) ? hi : i; };
     V a = fix(s->a, up ? lo : hi), b = fix(s->b, up ? hi : lo); return range_v(r_at(r, a), r_at(r, b), mul(r->C, st));
 }
-bool item_near(const V& c, const V& k, V& out, V& ex, int& line, int fn) {
-    if (!c.is(K_DICT)) { out = getitem(c, k); return true; } if (V* x = c.as<DictObj>()->get(k)) { out = *x; return true; }
-    return raise_near(mkexc(E_KeyError, {k}), ex, line, fn);
-}
 V getitem_slow(const V& c, const V& k0) {
     if (c.is(K_INST)) {
         static int gid = intern("__getitem__"), mid = intern("__missing__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0);
@@ -428,7 +424,9 @@ bool contains(const V& c, const V& x) {
         case K_INST: case K_CLASS: { static int id = intern("__contains__"), iid = intern("__iter__"); const V* f = class_lookup(c, id); if (f && f->none()) raise(E_TypeError, "'" + tname(c) + "' object is not a container"); if (f) return truth(call_unbound(*f, c, x)); const V& p = uw(c); if (&p != &c && (p.is(K_STR) || p.is(K_BYTES) || p.is(K_LIST) || p.is(K_TUPLE) || p.is(K_DICT) || p.is(K_SET) || !class_lookup(c, iid))) return contains(p, x); break; }
         default: break;
     }
-    ForIter it(c); V y; while (it.next(y)) if (is_same(y, x) || eq(y, x)) return true; return false;
+    V each; try { each = iter(c); } catch (PyExc& e) { if (!exc_match(e.v, E_TypeError)) throw; }
+    if (!each.set()) raise(E_TypeError, "argument of type '" + tname(c) + "' is not iterable");
+    ForIter it(each); V y; while (it.next(y)) if (is_same(y, x) || eq(y, x)) return true; return false;
 }
 
 // ---------- str / repr / format ----------
@@ -442,8 +440,11 @@ static std::string addr(const V& v) {
     for (int i = n; i--; p >>= 4) b[2 + i] = (win ? "0123456789ABCDEF" : "0123456789abcdef")[p & 15]; return std::string(b, 2 + n);
 }      // as printf("%p") of the system
 static std::string file_repr(const V& f);
-static std::string class_text(ClassObj* c) { return "<class '" + ((c->builtin && !c->module.set()) || (c->module.is(K_STR) && to_str(c->module) == "builtins") ? "" : (c->module.set() ? to_str(c->module) : main_name) + ".") + (c->qual.empty() ? c->name : c->qual) + "'>"; }
-static std::string object_text(ClassObj* c, const V& v) { std::string t = class_text(c); return "<" + t.substr(8, t.size() - 10) + " object at " + addr(v) + ">"; }      // object.__repr__()
+static std::string class_text(ClassObj* c, const char* before = "<class '", const char* after = "'>") {
+    std::string s = before; if (!((c->builtin && !c->module.set()) || (c->module.is(K_STR) && c->module.as<StrObj>()->s == "builtins"))) { if (c->module.is(K_STR)) s += c->module.as<StrObj>()->s; else s += c->module.set() ? to_str(c->module) : main_name; s += '.'; }
+    s += c->qual.empty() ? c->name : c->qual; s += after; return s;
+}
+static std::string object_text(ClassObj* c, const V& v) { std::string s = class_text(c, "<", " object at "); s += addr(v); s += '>'; return s; }      // object.__repr__()
 static bool is_getset(const V& m);
 std::string repr(const V& v) {
     switch (v.t) { case NONE: return "None"; case BOOL: return v.b ? "True" : "False"; case INT: return std::to_string(v.i); case FLOAT: return float_repr(v.f); case UNDEF: return "<undef>"; default: break; }
