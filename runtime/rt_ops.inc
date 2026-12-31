@@ -434,9 +434,13 @@ bool contains(const V& c, const V& x) {
 // ---------- str / repr / format ----------
 struct ReprGuard { Obj* o; ReprGuard* up; bool again = false; static thread_local ReprGuard* top; explicit ReprGuard(Obj* x) : o(x), up(top) { for (auto g = up; g && !again; g = g->up) again = g->o == x; top = this; } ~ReprGuard() { top = up; } }; thread_local ReprGuard* ReprGuard::top = nullptr;      // what this thread is showing
 template <class C> static std::string join_repr(const C& v) { std::string s; for (size_t i = 0; i < v.size(); ++i) { if (i) s += ", "; V k = v[i]; s += repr(k); } return s; }
-static std::string addr(const V& v) { char b[32]; std::snprintf(b, 32, sizeof(long) == 4 ? "0x%016llX" : "0x%llx", (unsigned long long)(uintptr_t)v.o); return b; }      // as printf("%p") of the system
+static std::string addr(const V& v) {
+    char b[18] = {'0', 'x'}; uint64_t p = (uintptr_t)v.o; const bool win = sizeof(long) == 4; int n = 16; if (!win) for (n = 1; n < 16 && p >> 4 * n; ++n) {}
+    for (int i = n; i--; p >>= 4) b[2 + i] = (win ? "0123456789ABCDEF" : "0123456789abcdef")[p & 15]; return std::string(b, 2 + n);
+}      // as printf("%p") of the system
 static std::string file_repr(const V& f);
 static std::string class_text(ClassObj* c) { return "<class '" + ((c->builtin && !c->module.set()) || (c->module.is(K_STR) && to_str(c->module) == "builtins") ? "" : (c->module.set() ? to_str(c->module) : main_name) + ".") + (c->qual.empty() ? c->name : c->qual) + "'>"; }
+static std::string object_text(ClassObj* c, const V& v) { std::string t = class_text(c); return "<" + t.substr(8, t.size() - 10) + " object at " + addr(v) + ">"; }      // object.__repr__()
 static bool is_getset(const V& m);
 std::string repr(const V& v) {
     switch (v.t) { case NONE: return "None"; case BOOL: return v.b ? "True" : "False"; case INT: return std::to_string(v.i); case FLOAT: return float_repr(v.f); case UNDEF: return "<undef>"; default: break; }
@@ -464,7 +468,7 @@ std::string repr(const V& v) {
             auto c = v.as<InstObj>()->c(); const V& p = v.as<InstObj>()->payload;
             if (c->is_exc) return c->name + "(" + join_repr(T(p)) + ")";
             if (p.is(K_DEQUE)) return deque_repr(p, c->name, g.again); if (p.is(K_BYTES) && p.as<BytesObj>()->mut) return c->name + repr(p).substr(9); if (p.is(K_SET) && g.again) return c->name + "(...)"; if (p.set()) return p.is(K_SET) ? c->name + "(" + (p.as<SetObj>()->used ? repr(copy_set(p, false)) : "") + ")" : repr(p);
-            return "<" + (c->module.set() ? to_str(c->module) : main_name) + "." + (c->qual.empty() ? c->name : c->qual) + " object at " + addr(v) + ">";
+            return object_text(c, v);
         }
         case K_ITER: { if (std::string s = v.as<IterObj>()->show(); !s.empty()) return s; static int id = intern("__qualname__"); V q; if (v.o->kind == K_ITER && try_getattr(v, id, q) && q.is(K_STR)) return "<" + tname(v) + " object " + to_str(q) + " at " + addr(v) + ">"; return "<" + tname(v) + " object at " + addr(v) + ">"; }
         default: return "<" + tname(v) + " object at " + addr(v) + ">";

@@ -1,4 +1,4 @@
-// Allocator behind operator new. Python programs create and drop small objects all the time: blocks up to 512 bytes
+// Allocator behind operator new. Python programs create and drop small objects all the time: blocks up to 1 KiB
 // come from per-size free lists, which is several times faster than the system heap. Bigger ones go to malloc.
 // Not thread safe: whoever allocates or frees must hold the global lock (inside `Unlocked`, and on helper threads, use malloc).
 // With VIPER_CXXFLAGS=-DVIPER_CHECK_LOCK a program stops where this is not so.
@@ -14,7 +14,7 @@ extern "C" __declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, uns
 #include <sys/mman.h>
 #endif
 namespace vp_alloc {
-constexpr size_t REGION = size_t(1) << 36, CHUNK = size_t(1) << 18, STEP = 16, MAX = 512;
+constexpr size_t REGION = size_t(1) << 36, CHUNK = size_t(1) << 18, STEP = 16, MAX = 1024;
 struct Free { Free* next; };
 static Free* lists[MAX / STEP];                        // blocks given back
 static char *bump[MAX / STEP], *stop[MAX / STEP];      // rest of the current chunk of every size

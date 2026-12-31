@@ -28,7 +28,12 @@ static std::unordered_map<std::string, std::vector<int>>& builtin_names() {
     static std::unordered_map<std::string, std::vector<int>> m; if (m.empty()) for (auto& p : BUILTIN_NAMES) { auto& v = m[p.first]; std::string s = p.second; size_t i = 0; while (i < s.size()) { size_t j = std::min(s.find(' ', i), s.size()); v.push_back(intern(s.substr(i, j - i))); i = j + 1; } } return m;
 }
 static bool defines(const char* type, int id) { auto& v = builtin_names()[type]; return std::find(v.begin(), v.end(), id) != v.end(); }
-static bool has_builtin_name(ClassObj* c, int id) { for (auto k : c->mro) if (k->builtin && k != C_object && defines(k->name.c_str(), id)) return true; return false; }
+// The same of a class of the language, which always stays: asked again and again for the same few names.
+static bool defines(ClassObj* c, int id) {
+    static struct { ClassObj* c; int id; bool yes; } known[256]; auto& k = known[((uintptr_t)c >> 5 ^ (uintptr_t)id * 7) & 255];
+    if (k.c != c || k.id != id) k = {c, id, defines(c->name.c_str(), id)}; return k.yes;
+}
+static bool has_builtin_name(ClassObj* c, int id) { for (auto k : c->mro) if (k->builtin && k != C_object && defines(k, id)) return true; return false; }
 static void init_dunders() {
     auto all = [](std::initializer_list<Kind> ks, const char* n, NF f) { for (Kind k : ks) reg(k, n, f); };
     const std::initializer_list<Kind> NUM = {K_NONOBJ, K_BIG, K_CPLX}, VAL = {K_NONOBJ, K_BIG, K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_VIEW, K_SLICE, K_CPLX, K_DEQUE}, BOX = {K_STR, K_BYTES, K_LIST, K_TUPLE, K_DICT, K_SET, K_RANGE, K_VIEW, K_DEQUE};

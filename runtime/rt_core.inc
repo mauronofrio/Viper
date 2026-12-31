@@ -8,12 +8,12 @@ int intern(const std::string& s) {
     return id;
 }
 const std::string& name_str(int id) { return names()[id]; }
-V name_val(int id) {
-    static std::vector<V>* c = new std::vector<V>();
-    if ((int)c->size() <= id) c->resize(id + 64);
-    if (!(*c)[id].set()) { V s = str(names()[id]); s.as<StrObj>()->know_id(id); (*c)[id] = s; }
-    return (*c)[id];
+static std::vector<V*> name_vals;                  // in blocks of 256, which never move
+__attribute__((noinline)) static const V& name_made(int id) {
+    size_t b = (size_t)id >> 8; while (name_vals.size() <= b) name_vals.push_back(nullptr);
+    if (!name_vals[b]) name_vals[b] = new V[256]; V& x = name_vals[b][id & 255]; if (!x.set()) { V s = str(names()[id]); s.as<StrObj>()->know_id(id); x = s; } return x;
 }
+const V& name_val(int id) { size_t b = (size_t)id >> 8; if (b < name_vals.size() && name_vals[b]) { const V& x = name_vals[b][id & 255]; if (x.set()) return x; } return name_made(id); }
 // std::string_view::find(), which compares again and again what it has seen already; when that costs too much, Knuth-Morris-Pratt goes on from there.
 static size_t find_in(std::string_view s, std::string_view d, size_t p = 0) {
     const size_t N = s.size(), M = d.size(), none = std::string_view::npos; if (M < 32) return s.find(d, p); if (p > N || M > N - p) return none;
@@ -381,6 +381,8 @@ static std::string int_str(const V& v, int base = 10, bool free = false) {
     return bstr(big_i(small(v)), base);
 }
 static std::string str_repr(const std::string& s) {
+    size_t n = s.size(), i = 0; while (i < n && s[i] >= ' ' && s[i] < 0x7F && s[i] != '\'' && s[i] != '\\') ++i;
+    if (i == n) { std::string o; o.reserve(n + 2); o += '\''; o += s; o += '\''; return o; }
     char q = s.find('\'') != std::string::npos && s.find('"') == std::string::npos ? '"' : '\''; std::string o(1, q);
     for (size_t p = 0; p < s.size();) {
         size_t st = p; uint32_t c = get_u8(s, p); char t[16];
@@ -503,7 +505,7 @@ static int eq_safe(const V& a, const V& b) {
     auto plain = [](const V& v) { return v.t != OBJ || v.o->kind == K_BIG || v.o->kind == K_STR || v.o->kind == K_BYTES; }; return plain(a) && plain(b) ? eq(a, b) : -1; }
 static inline size_t slot(int64_t h, size_t m) { return (size_t)h * 0x9E3779B97F4A7C15ull >> __builtin_clzll(m); }
 void DictObj::Index::make(size_t size) {
-    if (size != n) { auto q = (int32_t*)std::malloc(size * 4); if (!q) throw std::bad_alloc(); std::free(p); p = q; n = (uint32_t)size; }
+    if (size != n) { auto q = (int32_t*)::operator new(size * 4); if (p) ::operator delete(p); p = q; n = (uint32_t)size; }
     std::memset(p, 0xFF, size * 4);
 }
 // Entry j has the hash of k. 1: it is the one; 0: it is not; -1: comparing changed the dict, look again.

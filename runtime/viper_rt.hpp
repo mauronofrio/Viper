@@ -83,7 +83,7 @@ struct V {
 // ---------- interned attribute names ----------
 int intern(const std::string& s);
 const std::string& name_str(int id);
-V name_val(int id);
+const V& name_val(int id);                      // the str; it stays where it is
 
 // ---------- calls ----------
 struct KW { std::vector<std::pair<int, V>> v; };
@@ -160,9 +160,9 @@ struct DictObj : Obj {
     };
     struct Index {                                 // hash table of places in `es`: -1 free, -2 dead
         int32_t* p = nullptr; uint32_t n = 0;
-        Index() {} Index(const Index& x) { *this = x; } ~Index() { std::free(p); }
+        Index() {} Index(const Index& x) { *this = x; } ~Index() { if (p) ::operator delete(p); }
         Index& operator=(const Index& x) { if (&x != this) { clear(); if (x.n) { make(x.n); std::copy(x.p, x.p + n, p); } } return *this; }
-        void make(size_t size); void clear() { std::free(p); p = nullptr; n = 0; }
+        void make(size_t size); void clear() { if (p) ::operator delete(p); p = nullptr; n = 0; }
         bool empty() const { return !n; } size_t size() const { return n; } int32_t& operator[](size_t i) const { return p[i]; }
     };
     static constexpr size_t FEW = 8;               // up to here there is no index: looking at every entry is as fast
@@ -574,7 +574,7 @@ V getattr(const V& o, int id);
 void setattr(const V& o, int id, const V& v);
 // One per `x.name` in the source: where the attribute was found last time. Valid while the instance has the same
 // class and no class has changed; it never caches properties, descriptors or anything found in the class.
-struct Site { const Obj* cls = nullptr; int64_t ver = -1; size_t slot = 0; };
+struct Site { const Obj* cls = nullptr; int64_t ver = -1; size_t slot = 0; const Obj* key = nullptr; };      // key: the name, when slot is a place in __dict__ (IN_DICT)
 V getattr_miss(const V& o, int id, Site& s);
 void setattr_miss(const V& o, int id, const V& v, Site& s);
 inline V* site_hit(const V& o, int id, const Site& s) {

@@ -58,12 +58,12 @@ V type_of(const V& v) { return V(class_of(v)); }
 static const V& uw_slow(const V& v) { if (v.is(K_MEM)) return mem_snap(v); if (v.is(K_INST)) { auto o = v.as<InstObj>(); if (o->payload.set() && !o->c()->is_exc) return o->payload; } return v; }
 SMALL const V& uw(const V& v) { return v.t == OBJ && (v.o->kind == K_INST || v.o->kind == K_MEM) ? uw_slow(v) : v; }
 SMALL bool is_same(const V& a, const V& b) { if (a.t == OBJ && b.t == OBJ) return a.o == b.o; if (a.t == FLOAT && b.t == FLOAT) return std::memcmp(&a.f, &b.f, 8) == 0; if (a.t != b.t) return false; if (a.t == OBJ) return a.o == b.o; if (a.t == NONE) return true; return a.t == BOOL ? a.b == b.b : a.i == b.i; }
-static bool defines(const char* type, int id);
+static bool defines(const char* type, int id); static bool defines(ClassObj* c, int id);
 const V* ClassObj::lookup_slow(int id) {
     Fast& q = fast[id & 63];
     if (cache_ver != class_ver) { cache.clear(); for (auto& f : fast) f.id = -1; cache_ver = class_ver; }
     auto it = cache.find(id); if (it != cache.end()) { q.id = id; return q.p = it->second.set() ? &it->second : nullptr; }
-    V r; for (auto c : mro) { if (V* p = c->attrs.get(id)) { r = *p; break; } if (c->builtin && !builtin && c != C_object && defines(c->name.c_str(), id)) break; }      // class I(int, Mixin): the methods of int come first
+    V r; for (auto c : mro) { if (V* p = c->attrs.get(id)) { r = *p; break; } if (c->builtin && !builtin && c != C_object && defines(c, id)) break; }      // class I(int, Mixin): the methods of int come first
     auto& s = cache[id]; s = r; q.id = id; return q.p = s.set() ? &s : nullptr;
 }
 void ClassObj::fill_core() {
@@ -411,7 +411,7 @@ static V call_other(const V& f, const Args& a) {
     raise(E_TypeError, "'" + tname(f) + "' object is not callable");
 }
 static std::vector<NF> mtab[K_COUNT];
-static bool defines(const char* type, int id); static bool has_builtin_name(ClassObj* c, int id);      // rt_dunder.inc
+static bool defines(const char* type, int id); static bool defines(ClassObj* c, int id); static bool has_builtin_name(ClassObj* c, int id);      // rt_dunder.inc
 static bool num_has(bool flt, int id) {                             // ints and floats share one method table
     static std::vector<char> known[2]; auto& k = known[flt]; if (id >= (int)k.size()) k.resize(id + 256); if (!k[id]) k[id] = 1 + (defines(flt ? "float" : "int", id) || defines("object", id)); return k[id] == 2;
 }
@@ -468,6 +468,21 @@ static const V* super_method(const SuperObj* s, int id) {
     if (!s->self.is(K_INST) || !s->cls.is(K_CLASS)) return nullptr; auto start = s->cls.as<ClassObj>(); auto& mro = s->self.as<InstObj>()->c()->mro; size_t i = 0; while (i < mro.size() && mro[i] != start) ++i;
     for (++i; i < mro.size(); ++i) { if (mro[i]->builtin) return nullptr; if (const V* p = mro[i]->attrs.get(id)) return binds(*p) ? p : nullptr; } return nullptr;
 }
+static bool plain_get = false;                     // the next lookup is object.__getattribute__ itself
+struct Bare { Obj* o; int id; }; static thread_local Bare bare{};      // object.__getattribute__() is looking for this one: the class's __getattr__ is not asked
+struct BareOn { Bare old = bare; BareOn(Obj* o, int id) { bare = {o, id}; } ~BareOn() { bare = old; } };
+// After the class of this super() there is only object: no class of the program has the name.
+static bool plain_super(const SuperObj* s, int id) {
+    if (!s->self.is(K_INST) || !s->cls.is(K_CLASS) || s->self.as<InstObj>()->payload.set()) return false; auto start = s->cls.as<ClassObj>(); auto& mro = s->self.as<InstObj>()->c()->mro; size_t i = 0; while (i < mro.size() && mro[i] != start) ++i;
+    for (++i; i < mro.size(); ++i) if (mro[i]->builtin ? mro[i] != C_object : mro[i]->attrs.get(id) != nullptr) return false;
+    return true;
+}
+static NF new_of(ClassObj* c);
+// What super().__new__ is, when it is that of a class of the language.
+static NF super_new(const SuperObj* s, int id) {
+    if (!s->self.is(K_CLASS) || !s->cls.is(K_CLASS)) return nullptr; auto start = s->cls.as<ClassObj>(); auto& mro = s->self.as<ClassObj>()->mro; size_t i = 0; while (i < mro.size() && mro[i] != start) ++i;
+    for (++i; i < mro.size(); ++i) { if (mro[i]->attrs.get(id)) return nullptr; if (mro[i]->builtin) return mro[i] == C_object ? nullptr : new_of(mro[i]); } return nullptr;
+}
 V call_method(const V* a, int n, int id, const KW* kw) {
     const V& o = a[0];
     switch (o.kind()) {
@@ -477,7 +492,8 @@ V call_method(const V* a, int n, int id, const KW* kw) {
             if (!c && i->payload.set() && !i->c()->is_exc && !i->attrs.get(id)) { NF m = kind_method(i->payload, id) ? native_method(i->payload, id) : nullptr; if (m) { if (kw) no_names(o, id, kw); std::vector<V> b(a, a + n); if (!keeps_self(id, i->payload)) b[0] = i->payload; return m(Args{b.data(), n, kw}); } }
             break;
         }
-        case K_SUPER: if (static const int nw = intern("__new__"); n <= 8 && id != nw) if (const V* p = super_method(o.as<SuperObj>(), id)) { V f = *p, b[8]; b[0] = o.as<SuperObj>()->self; for (int i = 1; i < n; ++i) b[i] = a[i]; return call(f, Args{b, n, kw}); } break;
+        case K_SUPER: if (static const int nw = intern("__new__"); id == nw) { if (NF f = super_new(o.as<SuperObj>(), id)) return f(Args{a + 1, n - 1, kw}); } else if (n <= 8) if (const V* p = super_method(o.as<SuperObj>(), id)) { V f = *p, b[8]; b[0] = o.as<SuperObj>()->self; for (int i = 1; i < n; ++i) b[i] = a[i]; return call(f, Args{b, n, kw}); }
+            if (static const int gt = intern("__getattribute__"); id == gt && n == 2 && !kw && a[1].is(K_STR) && plain_super(o.as<SuperObj>(), id)) { V self = o.as<SuperObj>()->self; const int name = id_of(a[1]); plain_get = self.as<InstObj>()->c()->own_get; BareOn b(self.o, name); return getattr(self, name); } break;      // as object.__getattribute__ does
         case K_MODULE: if (V* x = o.as<ModuleObj>()->place(id); x && x->set()) { V f = *x; return call(f, Args{a + 1, n - 1, kw}); } break;
         case K_CLASS: case K_FUNC: case K_NATIVE: case K_BOUND: break;
         case K_FILE: if (file_attrs(o).get(id)) break; [[fallthrough]];
@@ -683,9 +699,6 @@ static void add_builtin_names(ClassObj* c, V& d) {
     if (it == names.end()) { V x; if (class_attr(c, V(c), nx, x)) for (int id : {itr, nx}) if (class_attr(c, V(c), id, x)) d.as<DictObj>()->put(name_val(id), x); return; }      // an iterator
     for (int id : it->second) { V x; if (id != dc && !d.as<DictObj>()->get(name_val(id)) && class_attr(c, V(c), id, x)) d.as<DictObj>()->put(name_val(id), of_vars(c, id, x)); } }
 static std::string class_qual(ClassObj* c) { return c->qual.empty() ? c->name : c->qual; }
-static bool plain_get = false;                     // the next lookup is object.__getattribute__ itself
-struct Bare { Obj* o; int id; }; static thread_local Bare bare{};      // object.__getattribute__() is looking for this one: the class's __getattr__ is not asked
-struct BareOn { Bare old = bare; BareOn(Obj* o, int id) { bare = {o, id}; } ~BareOn() { bare = old; } };
 static const V* asks(ClassObj* c, const V& o, int id) { static int ga = intern("__getattr__"); const V* g = c->lookup(ga); return g && bare.o == o.o && bare.id == id ? nullptr : g; }
 static V own_getattr(const V& o, int id) { static int gt = intern("__getattribute__"); ClassObj* c = o.is(K_CLASS) ? o.as<ClassObj>()->meta.as<ClassObj>() : o.as<InstObj>()->c(); V f = *c->lookup(gt); 
     try { return call_unbound(f, o, name_val(id)); }
@@ -773,7 +786,7 @@ bool try_getattr(const V& o, int id, V& out) {
             if (!c) {                                  // super(C), which waits for an instance
                 static int tc = intern("__thisclass__"), sc = intern("__self_class__"); if (id == tc) { out = s->cls; return true; } if (id == sf || id == sc) { out = V::Nil(); return true; } break;
             }
-            for (auto k : c->mro) { if (k == start) { past = true; continue; } if (past && k->builtin && k != C_object && !k->attrs.get(id) && defines(k->name.c_str(), id)) break; if (past) if (V* p = k->attrs.get(id)) { V f = *p; static int nid = intern("__new__"); if (id == nid) { out = f.is(K_STATICM) ? f.as<WrapObj>()->fn : f; return true; } if (s->self.is(K_CLASS) && c == s->self.as<ClassObj>()) { if (static int gid = intern("__get__"); f.is(K_INST)) { const V* g = class_lookup(f, gid); out = g ? call_unbound(*g, f, V::Nil(), V(c)) : f; return true; } if (!f.is(K_CLASSM) && !f.is(K_STATICM)) { out = f; return true; } } out = bind_attr(f, s->self); return true; } }
+            for (auto k : c->mro) { if (k == start) { past = true; continue; } if (past && k->builtin && k != C_object && !k->attrs.get(id) && defines(k, id)) break; if (past) if (V* p = k->attrs.get(id)) { V f = *p; static int nid = intern("__new__"); if (id == nid) { out = f.is(K_STATICM) ? f.as<WrapObj>()->fn : f; return true; } if (s->self.is(K_CLASS) && c == s->self.as<ClassObj>()) { if (static int gid = intern("__get__"); f.is(K_INST)) { const V* g = class_lookup(f, gid); out = g ? call_unbound(*g, f, V::Nil(), V(c)) : f; return true; } if (!f.is(K_CLASSM) && !f.is(K_STATICM)) { out = f; return true; } } out = bind_attr(f, s->self); return true; } }
             static int ts = intern("__thisclass__"), so = intern("__self__"), sc = intern("__self_class__"); if (id == ts) { out = s->cls; return true; } if (id == so) { out = s->self; return true; } if (id == sc) { out = V(c); return true; }
             if (id == cl) { out = V(C_super); return true; } if (id == doc) { out = V::Nil(); return true; }
             const V& p = uw(s->self); static int in = intern("__init__"), nw = intern("__new__");
@@ -831,16 +844,20 @@ static void attr_context(const V& e, const V& o, int id) {
     if (exc_kind(ex(e)->c()) != X_ATTR) return; auto& f = ex(e)->f; for (auto& v : f) if (v.set() && !v.none()) return;
     static int nm = intern("name"), ob = intern("obj"); exc_put(e, nm, name_val(id)); exc_put(e, ob, o);
 }
-V getattr(const V& o, int id) try {
-    if (o.is(K_CLASS) && o.as<ClassObj>()->meta.set() && o.as<ClassObj>()->meta.as<ClassObj>()->own_get && !(bare.o == o.o && bare.id == id)) return own_getattr(o, id);
-    if (o.is(K_INST)) { auto i = o.as<InstObj>(); if (i->c()->own_get && !plain_get) return own_getattr(o, id); const V* p = i->c()->lookup(id); if (p && p->is(K_PROP)) { plain_get = false; V f = *p; return described(f, o, id); } if (!p || !(p->is(K_INST) || (p->is(K_MEMBER) && i->attrs.has_dict()))) if (V* x = i->attrs.get(id)) { plain_get = false; return *x; } }
-    V r; if (try_getattr(o, id, r)) return r;
+static bool found_attr(const V& o, int id, V& r) try {
+    if (o.is(K_CLASS) && o.as<ClassObj>()->meta.set() && o.as<ClassObj>()->meta.as<ClassObj>()->own_get && !(bare.o == o.o && bare.id == id)) { r = own_getattr(o, id); return true; }
+    if (o.is(K_INST)) { auto i = o.as<InstObj>(); if (i->c()->own_get && !plain_get) { r = own_getattr(o, id); return true; } const V* p = i->c()->lookup(id); if (p && p->is(K_PROP)) { plain_get = false; V f = *p; r = described(f, o, id); return true; } if (!p || !(p->is(K_INST) || (p->is(K_MEMBER) && i->attrs.has_dict()))) if (V* x = i->attrs.get(id)) { plain_get = false; r = *x; return true; } }
+    if (try_getattr(o, id, r)) return true;
+    if (o.is(K_MODULE) && !(o.as<ModuleObj>()->absent && name_str(id).rfind("__", 0) != 0)) if (const V* f = module_getattr(o, id)) { r = callv(*f, str(name_str(id))); return true; }      // raises its own message
+    return false;
+} catch (PyExc& e) { attr_context(e.v, o, id); throw; }
+V getattr(const V& o, int id) {
+    V r; if (found_attr(o, id, r)) return r;            // the error for a name that is not there is made here, where nothing has to pass it on
     if (o.is(K_CLASS)) raise_attr(o, id, "type object '" + o.as<ClassObj>()->name + "' has no attribute '" + name_str(id) + "'");
     if (o.is(K_MODULE) && o.as<ModuleObj>()->absent && name_str(id).rfind("__", 0) != 0) return absent((o.as<ModuleObj>()->name + "." + name_str(id)).c_str());   // stops when called
-    if (o.is(K_MODULE)) if (const V* f = module_getattr(o, id)) return callv(*f, str(name_str(id)));      // raises its own message
     if (o.is(K_MODULE)) { bool part = o.as<ModuleObj>()->loading; raise_attr(o, id, std::string(part ? "partially initialized " : "") + "module '" + o.as<ModuleObj>()->name + "' has no attribute '" + name_str(id) + "'" + (part ? CIRCULAR : "")); }
     raise_attr(o, id, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'");
-} catch (PyExc& e) { attr_context(e.v, o, id); throw; }
+}
 static void find_own_get(ClassObj* c) { static int gt = intern("__getattribute__"); c->own_get = false; for (auto k : c->mro) if ((!k->builtin || k->name == "GenericAlias" || k == C_super) && k->attrs.get(gt)) c->own_get = true; }
 static void class_changed(ClassObj* c, int id) {      // attribute `id` of c was set or deleted
     static int gt = intern("__getattribute__"); ++class_ver; for (auto& f : c->fast) f.id = -1; std::unordered_map<int, V> old; old.swap(c->cache); if (id == gt) for (auto k : ClassObj::all()) if (k->subof(c)) find_own_get(k);
@@ -900,12 +917,12 @@ void setattr(const V& o, int id, const V& v) { if (o.is(K_INST)) { if (const V* 
 static bool sets(const V& p) { static const int se = intern("__set__"), de = intern("__delete__"); return p.is(K_PROP) || (p.is(K_INST) && (class_lookup(p, se) || class_lookup(p, de))); }
 static bool plain_attr(InstObj* i, int id) { const V* p = i->c()->lookup(id); return !p || !sets(*p); }
 static const size_t IN_DICT = size_t(1) << 40;      // in a Site: the place is one of the entries of the object's __dict__
-static V* site_dict(const V& o, int id, const Site& s) {
+__attribute__((always_inline)) static inline V* site_dict(const V& o, const Site& s) {
     if (!(s.slot & IN_DICT) || !o.is(K_INST)) return nullptr; auto i = o.as<InstObj>(); if (i->cls.o != s.cls || s.ver != class_ver || !i->attrs.has_dict() || !i->attrs.d().is(K_DICT)) return nullptr;
-    auto& es = i->attrs.d().as<DictObj>()->es; size_t k = s.slot & ~IN_DICT; return k < es.size() && es[k].k.t == OBJ && es[k].k.o == name_val(id).o ? &es[k].v : nullptr;
+    auto& es = i->attrs.d().as<DictObj>()->es; size_t k = s.slot & ~IN_DICT; return k < es.size() && es[k].k.t == OBJ && es[k].k.o == s.key ? &es[k].v : nullptr;
 }
 static V* site_fill(InstObj* i, int id, Site& s) {
-    V* p = i->attrs.get(id); if (p && i->attrs.has_dict()) { if (!i->attrs.d().is(K_DICT)) return p; auto& es = i->attrs.d().as<DictObj>()->es; auto e = reinterpret_cast<DictObj::E*>(reinterpret_cast<char*>(p) - offsetof(DictObj::E, v)); if (!es.empty() && e >= &es[0] && e <= &es.back()) { s.cls = i->cls.o; s.ver = class_ver; s.slot = (size_t)(e - &es[0]) | IN_DICT; } return p; }
+    V* p = i->attrs.get(id); if (p && i->attrs.has_dict()) { if (!i->attrs.d().is(K_DICT)) return p; auto& es = i->attrs.d().as<DictObj>()->es; auto e = reinterpret_cast<DictObj::E*>(reinterpret_cast<char*>(p) - offsetof(DictObj::E, v)); if (!es.empty() && e >= &es[0] && e <= &es.back()) { s.cls = i->cls.o; s.ver = class_ver; s.slot = (size_t)(e - &es[0]) | IN_DICT; s.key = name_val(id).o; } return p; }
     if (p) { s.cls = i->cls.o; s.ver = class_ver; s.slot = (size_t)(reinterpret_cast<Attr*>(p) - i->attrs.begin()); } return p;
 }
 // A method that only this kind of iterator has: see ext::iter_type
@@ -913,7 +930,7 @@ static bool iter_own(const V& o, int id, V& out) {
     if (!o.is(K_ITER) || o.as<IterObj>()->role) return false; const V* p = class_of(o)->attrs.get(id); if (!p || !p->is(K_NATIVE) || !p->as<NativeObj>()->meth || p->as<NativeObj>()->owner) return false; out = V(new BoundObj(o, *p)); return true;
 }
 V getattr_miss(const V& o, int id, Site& s) {
-    if (V* x = site_dict(o, id, s)) return *x;
+    if (V* x = site_dict(o, s)) return *x;
     if (o.is(K_INST) && !o.as<InstObj>()->c()->own_get) {
         auto i = o.as<InstObj>(); const V* p = i->c()->lookup(id); if (p && p->is(K_PROP)) { V f = *p; return described(f, o, id); }
         if (!p || !(sets(*p) || (p->is(K_MEMBER) && i->attrs.has_dict()))) {
@@ -927,7 +944,7 @@ void setattr_miss(const V& o, int id, const V& v, Site& s) {
     if (o.is(K_INST) && o.as<InstObj>()->cls.o == s.cls && s.ver == class_ver) {      // the commonest: one more attribute, as in __init__
         auto& a = o.as<InstObj>()->attrs; if (a.p && a.p->n == s.slot && a.p->n < a.p->cap && !a.get(id)) { a.add(id, v); return; }
     }
-    if (V* x = site_dict(o, id, s)) { V old = v; std::swap(*x, old); return; }
+    if (V* x = site_dict(o, s)) { V old = v; std::swap(*x, old); return; }
     if (o.is(K_INST) && o.as<InstObj>()->cls.o == s.cls && s.ver == class_ver) {      // attribute being created, as in __init__
         auto& a = o.as<InstObj>()->attrs;
         if (a.size() == s.slot && !a.has_dict() && !a.get(id)) { if (!s.slot) a.reserve(o.as<InstObj>()->c()->nattr); a.add(id, v); return; }
