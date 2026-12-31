@@ -29,7 +29,7 @@ def shown(f, *a, **k):
         return type(e).__name__, str(e)
 
 
-for x in "plain", "<a href='x'>\"&\"</a>", "", "è <ü>", "\U0001f600<", Markup("<i>"), Sub("<sub>"), Html(), Text(), Mine("<m>"), 5, 1.5, None, [1, "<"], b"<b>":
+for x in "plain", "<a href='x'>\"&\"</a>", "", "è <ü>", "\U0001f600<", Markup("<i>"), Sub("<sub>"), Html(), Text(), Mine("<m>"), 5, 1.5, 10 ** 30, -1e300, float("inf"), True, None, [1, "<"], b"<b>":
     print([shown(f, x) for f in (escape, escape_silent, soft_str, Markup, Mine, Markup.escape, Mine.escape)])
 print(shown(escape), shown(escape, s="x"), shown(Markup), shown(Markup, b"x\xc3\xa8", "utf-8"), shown(Markup, b"x\xff", "ascii", "ignore"), shown(Markup, "x", "utf-8"), shown(Markup, 1, 2, 3, 4), shown(Markup, object="<o>"))
 m = escape("<x>")
@@ -80,3 +80,27 @@ for url in "/page/<h>", "/page/x?n=0", "/json/5?q=a&q=%3Cb%3E", "/count", "/coun
 print(c.post("/json/1", data={"f": "<form>"}, base_url="http://xn--e1aybc.example").get_json(), c.post("/count").status)
 with app.test_request_context("/x?y=1"):
     print(url_for("data", n=3, _external=True), request.args)
+
+# --- addresses and headers: Viper has a shorter way for the common ones
+from werkzeug.datastructures import Headers
+from werkzeug.urls import iri_to_uri, uri_to_iri
+
+
+def shown(f, *a, **k):
+    try:
+        return f(*a, **k)
+    except Exception as e:
+        return type(e).__name__, str(e)
+
+
+for url in ("http://localhost/", "http://xn--n3h.net/p%C3%A5th?q=%C3%A8ry%DF", "http://XN--N3H.net/", "http://a.xn--zzzz9999.b/", "http://\u2603.net/p\xe5th?q=\xe8ry%DF", "/a%2Fb%20c%25?x=%26&y=1#f%41", "//u%40s:p%3A@h:80/", "http://[::1]:5000/x",
+            "http://a..b/", "http://" + "a" * 64 + ".it/", "http://" + "a" * 63 + ".it./", "", "?%zz%4", "http://h:0/%E2%82", "HTTP://User@EXAMPLE.com:8/A?B#C", "http://h:x/"):
+    print(url, shown(uri_to_iri, url), shown(iri_to_uri, url))
+
+
+class Mine(Headers):
+    def _get_key(self, key): return "mine " + key if key != "none" else super()._get_key(key)
+
+
+for h in Headers([("Content-Type", "a"), ("X-N", "5"), ("x-n", "6"), ("X-Bad", "z")]), Mine([("none", "1")]), Mine(), Headers():
+    print([shown(h.get, k) for k in ("content-type", "X-N", "no", "none", "")], shown(h.get, "x-n", type=int), shown(h.get, "x-bad", 7, type=int), shown(h.get, "zz", 8, int), ["X-n" in h, "no" in h, "none" in h], shown(h.get, 5), shown(lambda: 5 in h), shown(lambda: h["no"]))

@@ -228,7 +228,14 @@ static V codec_decode(const V& b, const std::string& enc, const std::string& er)
     return str(d.out);
     } catch (Resume& r) { d.at = r.at; }
 }
+// A host name that idna leaves as it is: ASCII, with labels of 1-63 letters (the last may be empty).
+static bool plain_host(const std::string& s) {
+    size_t from = 0; if (s.empty()) return false;
+    for (size_t i = 0; i <= s.size(); ++i) { if (i < s.size() && s[i] != '.') continue; if (i - from > 63 || (i == from && i < s.size())) return false; from = i + 1; } return true;
+}
 static V codec_encode(const V& v, const std::string& enc, const std::string& er) {
+    static bool idna = false;          // the codec has worked once: the first name goes through it, and loads encodings.idna
+    const bool host = enc == "idna" && er == "strict" && v.is(K_STR) && v.as<StrObj>()->ascii() && plain_host(v.as<StrObj>()->s); if (host && idna) return bytes(v.as<StrObj>()->s);
     if (v.is(K_STR) && v.as<StrObj>()->ascii() && ascii_based(enc)) return bytes(v.as<StrObj>()->s);
     std::string k = enc_key(enc), n = enc_native(k); const std::string& s = S(v); std::string out, name = n; const char* why = "";
     if (n == "utf-8" || n == "utf-8-sig") { std::string pre = n == "utf-8" ? "" : "\xef\xbb\xbf"; bool bad = false; for (size_t p = s.find('\xed'); p != std::string::npos && !bad; p = s.find('\xed', p + 1)) bad = p + 1 < s.size() && (unsigned char)s[p + 1] >= 0xA0; if (!bad || er == "surrogatepass") return bytes(pre + s); out = pre; name = "utf-8"; }
@@ -241,8 +248,8 @@ static V codec_encode(const V& v, const std::string& enc, const std::string& er)
         static std::unordered_map<const Charmap*, std::unordered_map<uint32_t, char>> back; auto& t = back[m]; if (t.empty()) for (int i = 0; i < 256; ++i) if (m->to[i] != 0xFFFE) t[m->to[i]] = (char)i;
         name = "charmap"; why = "character maps to <undefined>"; put = [&](uint32_t c) { auto i = t.find(c); if (i == t.end()) return false; out += i->second; return true; };
     }
-    else if (auto h = find_hook(k)) { V e = h->enc; return getitem(callv(e, v, str(er)), V::Int(0)); }
-    else return searched(enc, v, er, false);
+    else if (auto h = find_hook(k)) { V e = h->enc, r = getitem(callv(e, v, str(er)), V::Int(0)); idna |= host; return r; }
+    else { V r = searched(enc, v, er, false); idna |= host; return r; }
     auto u = cps(s); int64_t z = u.size();
     for (int64_t i = 0; i < z; ++i) {
         if (put(u[i])) continue; if (er == "ignore") continue;

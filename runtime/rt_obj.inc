@@ -471,7 +471,9 @@ V* ModuleObj::place(int id) {
     auto& x = module_places[((uintptr_t)this >> 6 ^ (uintptr_t)id) & 255]; if (x.m == this && x.id == id) return x.p; auto it = ext.find(id); if (it == ext.end()) return nullptr; x = {this, id, it->second}; return x.p;
 }
 // What module o has for a name, without asking its __getattr__; or null
-static const V* module_attr(const V& o, int id) { auto m = o.as<ModuleObj>(); if (V* x = m->place(id); x && x->set()) return x; return m->attrs.get(id); }
+static const V* module_attr(const V& o, int id) { auto m = o.as<ModuleObj>(); if (V* x = m->place(id); x && x->set()) return x;
+    static uint32_t recent[1024]; uint32_t& k = recent[id & 1023]; V* x = m->attrs.get(id, k); if (x && !m->attrs.has_dict()) k = (uint32_t)(reinterpret_cast<Attr*>(x) - m->attrs.begin()); return x;      // recent: the place of the name the last time: a module written in C++ has many
+}
 // The method that super() finds for its instance, when a class of the program has it and it only wants the instance first; else null.
 static const V* super_method(const SuperObj* s, int id) {
     if (!s->self.is(K_INST) || !s->cls.is(K_CLASS)) return nullptr; auto start = s->cls.as<ClassObj>(); auto& mro = s->self.as<InstObj>()->c()->mro; size_t i = 0; while (i < mro.size() && mro[i] != start) ++i;
@@ -502,7 +504,8 @@ V call_method(const V* a, int n, int id, const KW* kw) {
             if (!c && i->payload.set() && !i->c()->is_exc && !i->attrs.get(id)) { NF m = kind_method(i->payload, id) ? native_method(i->payload, id) : nullptr; if (m) { if (kw) no_names(o, id, kw); std::vector<V> b(a, a + n); if (!keeps_self(id, i->payload)) b[0] = i->payload; return m(Args{b.data(), n, kw}); } }
             break;
         }
-        case K_SUPER: if (static const int nw = intern("__new__"); id == nw) { if (NF f = super_new(o.as<SuperObj>(), id)) return f(Args{a + 1, n - 1, kw}); } else if (n <= 8) if (const V* p = super_method(o.as<SuperObj>(), id)) { V f = *p, b[8]; b[0] = o.as<SuperObj>()->self; for (int i = 1; i < n; ++i) b[i] = a[i]; return call(f, Args{b, n, kw}); }
+        case K_SUPER: if (static const int in = intern("__init__"); id == in && n == 1 && !kw && plain_super(o.as<SuperObj>(), id) && !o.as<SuperObj>()->self.as<InstObj>()->c()->is_exc) return V::Nil();      // that of object
+            if (static const int nw = intern("__new__"); id == nw) { if (NF f = super_new(o.as<SuperObj>(), id)) return f(Args{a + 1, n - 1, kw}); } else if (n <= 8) if (const V* p = super_method(o.as<SuperObj>(), id)) { V f = *p, b[8]; b[0] = o.as<SuperObj>()->self; for (int i = 1; i < n; ++i) b[i] = a[i]; return call(f, Args{b, n, kw}); }
             if (static const int gt = intern("__getattribute__"); id == gt && n == 2 && !kw && a[1].is(K_STR) && plain_super(o.as<SuperObj>(), id)) { V self = o.as<SuperObj>()->self; const int name = id_of(a[1]); plain_get = self.as<InstObj>()->c()->own_get; BareOn b(self.o, name); return getattr(self, name); } break;      // as object.__getattribute__ does
         case K_MODULE: if (const V* x = module_attr(o, id)) { V f = *x; return call(f, Args{a + 1, n - 1, kw}); } break;
         case K_CLASS: if (static const int nw = intern("__new__"); id == nw && o.o == C_object) return new_checked<&C_object>(Args{a + 1, n - 1, kw}); break;
@@ -588,7 +591,10 @@ void CallBuf::dstar(const V& v0) { V v = uw(v0); if (!v.is(K_DICT)) { static int
 
 // ---------- attributes ----------
 static V n_ctor_as_unbound(const V& cls, int id);
-V* AttrMap::live_get(int id) const { return uw(d()).as<DictObj>()->get(name_val(id)); }
+V* AttrMap::live_get(int id) const {              // recent: where the name was the last time, in whatever object: those that have it have it nearly always in the same place
+    static uint32_t recent[1024]; uint32_t& k = recent[id & 1023]; const V& n = name_val(id); auto m = uw(d()).as<DictObj>(); auto& es = m->es;
+    if (k < es.size() && es[k].k.t == OBJ && es[k].k.o == n.o) return &es[k].v; V* p = m->get(n); if (p) k = (uint32_t)(reinterpret_cast<DictObj::E*>(reinterpret_cast<char*>(p) - offsetof(DictObj::E, v)) - es.data()); return p;
+}
 void AttrMap::live_put(int id, const V& x) { V m = d(); if (m.is(K_INST)) setitem(m, name_val(id), x); else m.as<DictObj>()->put(name_val(id), x); }
 void AttrMap::reserve(size_t cap) {
     if (p && cap <= p->cap) return; auto q = (Block*)operator new(sizeof(Block) + cap * sizeof(Attr)); q->n = size(); q->cap = (uint32_t)cap; q->seen = p ? p->seen : 0;
@@ -737,11 +743,12 @@ static V wrap_dict(const V& o) {                         // __dict__ of a static
 // An exception without a C++ throw, for the questions that expect one: getattr with a default, hasattr, getattr and o[k] near a handler, and the __getattr__ that follows a __getattribute__.
 // The __getattr__, __getitem__ or __getattribute__ that they call returns V() and leaves the exception in the question, with its traceback under way.
 struct Soft {
-    Bare ask{}; Frame *at = Frame::top, *from = nullptr; V ex; int line = 0, fn = -1; bool item = false, drop = false, dropped = false; ClassObj* any = nullptr; Soft* old; static inline Soft* now = nullptr;      // from: the frame that called the method; drop: nobody will look at the exception; any, fn: see soft_call
+    Bare ask{}; Frame *at = Frame::top, *from = nullptr; V ex; int line = 0, fn = -1; bool item = false, drop = false, dropped = false, lost = false; ClassObj* any = nullptr; Soft* old; static inline Soft* now = nullptr;      // from: the frame that called the method; drop, lost: nobody will look at the exception; any, fn: see soft_call
     Soft() : old(now) { now = this; } ~Soft() { now = old; } Soft(const Soft&) = delete;
     static Soft* here() { return now && now->from && Frame::top->prev == now->from && (now->fn < 0 || Frame::top->fn == now->fn) ? now : nullptr; }
     bool takes(const V& e) const { return e.as<InstObj>()->c()->subof(any ? any : (item ? E_LookupError : E_AttributeError).as<ClassObj>()); }
 };
+bool unseen() { Soft* s = Soft::here(); return s && s->lost; }
 V raise_soft(V&& x) { if (soft_raise(x)) return V(); raise_stmt(x); }
 // Calls f. False: s.ex is what f raised, a `kind`, at a place where it had nothing left to do; what others raise is thrown as always.
 static bool soft_call(Soft& s, const V& f, const Args& a, V& out, const V& kind) {
@@ -764,7 +771,7 @@ bool soft_again(const V& e, int line) { Soft* s = Soft::here(); if (!s || !s->ta
 static bool pass_on(Soft& s) { Soft::now = s.old; Soft* q = Soft::here(); if (!q || !q->takes(s.ex)) { caught(s.ex, 0); PyExc p(s.ex, s.line); tb_skip = false; throw p; } q->ex = s.ex; q->line = s.line; return false; }
 static bool soft_getattr(const V& o, int id, V& out, Soft& s) { if (o.is(K_INST)) s.ask = {o.o, id}; const bool r = try_getattr(o, id, out); s.ask = {}; return r; }      // false: s.ex, or nothing found
 bool find_attr(const V& o, int id, V& out) {            // false also when AttributeError is raised
-    try { Soft s; if (soft_getattr(o, id, out, s)) return true; if (s.ex.set()) caught(s.ex, 0); return false; } catch (PyExc& e) { if (!is_attr_error(e.v)) throw; caught(e, 0); return false; }      // the program may have kept the exception
+    try { Soft s; s.lost = true; if (soft_getattr(o, id, out, s)) return true; if (s.ex.set()) caught(s.ex, 0); return false; } catch (PyExc& e) { if (!is_attr_error(e.v)) throw; caught(e, 0); return false; }      // the program may have kept the exception
 }
 static void attr_context(const V& e, const V& o, int id);
 V getattr_tail(const V& o, int id) {
@@ -988,6 +995,10 @@ void setattr(const V& o, int id, const V& v) { if (o.is(K_INST)) { if (const V* 
 // The class has no say on plain attribute `id`: neither property nor descriptor.
 static bool sets(const V& p) { static const int se = intern("__set__"), de = intern("__delete__"); return p.is(K_PROP) || (p.is(K_INST) && (class_lookup(p, se) || class_lookup(p, de))); }
 static bool plain_attr(InstObj* i, int id) { const V* p = i->c()->lookup(id); return !p || !sets(*p); }
+const V* plain_value(const V& o, int id, bool items) {      // what o holds with that name, when nothing of the program has a say; items: nullptr too if it has o[k]
+    static const int gi = intern("__getitem__"); if (!o.is(K_INST)) return nullptr; auto i = o.as<InstObj>(); if (i->payload.set() || (items && i->c()->lookup(gi)) || !plain_attr(i, id)) return nullptr;
+    const V* p = i->c()->lookup(id); return p && p->is(K_MEMBER) ? nullptr : i->attrs.get(id);
+}
 static const size_t IN_DICT = size_t(1) << 40;      // in a Site: the place is one of the entries of the object's __dict__
 __attribute__((always_inline)) static inline V* site_dict(const V& o, const Site& s) {
     if (!(s.slot & IN_DICT) || !o.is(K_INST)) return nullptr; auto i = o.as<InstObj>(); if (i->cls.o != s.cls || s.ver != class_ver || !i->attrs.has_dict() || !i->attrs.d().is(K_DICT)) return nullptr;
@@ -1007,7 +1018,8 @@ V getattr_miss(const V& o, int id, Site& s) {
         auto i = o.as<InstObj>(); const V* p = i->c()->lookup(id); if (p && p->is(K_PROP)) { V f = *p; return described(f, o, id); }
         if (!p || !(sets(*p) || (p->is(K_MEMBER) && i->attrs.has_dict()))) {
             if (V* x = site_fill(i, id, s)) return *x;
-            if (p && !p->is(K_MEMBER) && !p->is(K_INST)) { V f = *p; return bind_attr(f, o); }      // an empty slot goes on to __getattr__
+            static const int gt = intern("__get__"), cl = intern("__class__"); if (p && !p->is(K_MEMBER) && !p->is(K_INST)) { V f = *p; return bind_attr(f, o); }      // an empty slot goes on to __getattr__
+            if (p ? p->is(K_INST) && !p->as<InstObj>()->payload.set() && !class_lookup(*p, gt) : id == cl) return p ? *p : i->cls;
         }
     }
     return getattr(o, id);
@@ -1249,6 +1261,9 @@ static V iters_reduce(const char* n, std::vector<ForIter>& it, const V& f);
 template <class F> struct RefIter : IterObj { std::vector<ForIter> it; V f; F step; V reduce() override { return iters_reduce(tname, it, f); } void seek(const V& s) override { f = V::Bool(truth(s)); } RefIter(std::vector<ForIter> i, const V& g, F s, const char* n) : it(std::move(i)), f(g), step(std::move(s)) { tname = n; gc_track(this); } bool next(V& o) override { return step(it, f, o); } void gc_visit(const Visitor& g) override { g(f); for (auto& i : it) g(i.src); } };
 template <class F> static V over(std::vector<ForIter> it, const V& f, F step, const char* n) { return V(new RefIter<F>(std::move(it), f, std::move(step), n)); }      // zip, map and the like
 template <class F> static V mkiter(F f, const char* n = "iterator") { return V(new FnIter<F>(std::move(f), n)); }
+// The tuple that a loop had before, if nobody else has it: the next one can take its place.
+static V* spent(V& o, size_t n) { if (o.t != OBJ || o.o->kind != K_TUPLE || o.o->rc != 1) return nullptr; auto& v = static_cast<TupleObj*>(o.o)->v; return v.size() == n ? v.data() : nullptr; }
+static void pair_to(V& o, V a, V b) { if (V* p = spent(o, 2)) { std::swap(p[0], a); std::swap(p[1], b); } else o = tuple({std::move(a), std::move(b)}); }
 // The same over an object that the function gets back, so that the collector sees it.
 template <class F> struct SrcIter : IterObj { V v; F f; SrcIter(const V& x, F g, const char* n) : v(x), f(std::move(g)) { tname = n; gc_track(this); } bool next(V& o) override { return f(v, o); } void gc_visit(const Visitor& g) override { g(v); } };
 template <class F> static V mkiter(const V& v, F f, const char* n = "iterator") { return V(new SrcIter<F>(v, std::move(f), n)); }
@@ -1258,14 +1273,14 @@ static std::vector<V> rest_of(IterObj* it) { std::vector<V> r; V x; while (it->n
 struct DictIter : IterObj {
     V v; size_t i = 0; int64_t n, left; int what;                      // left: how many it still expects
     DictIter(const V& d, int w) : v(d), n(d.as<DictObj>()->live), left(n), what(w) { static const char* N[] = {"dict_keyiterator", "dict_valueiterator", "dict_itemiterator"}; tname = N[w]; gc_track(this); } void gc_visit(const Visitor& g) override { g(v); }
-    bool next(V& o) override { auto m = v.as<DictObj>(); if (n < 0 || m->live != n) { n = -1; raise(E_RuntimeError, "dictionary changed size during iteration"); } if (i < m->head) i = m->head; while (i < m->es.size() && !m->es[i].k.set()) ++i; if (i >= m->es.size()) return false; if (!left--) { left = 0; raise(E_RuntimeError, "dictionary keys changed during iteration"); } auto& e = m->es[i++]; if (what == 0) o = e.k; else if (what == 1) o = e.v; else o = tuple({e.k, e.v}); return true; }
+    bool next(V& o) override { auto m = v.as<DictObj>(); if (n < 0 || m->live != n) { n = -1; raise(E_RuntimeError, "dictionary changed size during iteration"); } if (i < m->head) i = m->head; while (i < m->es.size() && !m->es[i].k.set()) ++i; if (i >= m->es.size()) return false; if (!left--) { left = 0; raise(E_RuntimeError, "dictionary keys changed during iteration"); } auto& e = m->es[i++]; if (what == 0) o = e.k; else if (what == 1) o = e.v; else pair_to(o, e.k, e.v); return true; }
     V hint() override { auto m = v.as<DictObj>(); int64_t k = 0; if (m->live == n) for (size_t j = i; j < m->es.size(); ++j) k += m->es[j].k.set(); return V::Int(k); }
     V reduce() override { DictIter c(v, what); c.rc = 1; c.i = i; c.n = n; c.left = left; return again("iter", {list(rest_of(&c))}); }
 };
 struct DictBack : IterObj {                         // reversed(); i: just after the next one to give
     V v; size_t i; int64_t n; int what;
     DictBack(const V& d, int w) : v(d), i(d.as<DictObj>()->es.size()), n(d.as<DictObj>()->live), what(w) { static const char* N[] = {"dict_reversekeyiterator", "dict_reversevalueiterator", "dict_reverseitemiterator"}; tname = N[w]; gc_track(this); } void gc_visit(const Visitor& g) override { g(v); }
-    bool next(V& o) override { auto m = v.as<DictObj>(); if (n < 0 || m->live != n) { n = -1; raise(E_RuntimeError, "dictionary changed size during iteration"); } i = std::min(i, m->es.size()); while (i > m->head && !m->es[i - 1].k.set()) --i; if (i <= m->head) return false; auto& e = m->es[--i]; if (what == 0) o = e.k; else if (what == 1) o = e.v; else o = tuple({e.k, e.v}); return true; }
+    bool next(V& o) override { auto m = v.as<DictObj>(); if (n < 0 || m->live != n) { n = -1; raise(E_RuntimeError, "dictionary changed size during iteration"); } i = std::min(i, m->es.size()); while (i > m->head && !m->es[i - 1].k.set()) --i; if (i <= m->head) return false; auto& e = m->es[--i]; if (what == 0) o = e.k; else if (what == 1) o = e.v; else pair_to(o, e.k, e.v); return true; }
     V hint() override { auto m = v.as<DictObj>(); int64_t k = 0; if (m->live == n) for (size_t j = std::min(i, m->es.size()); j-- > m->head;) k += m->es[j].k.set(); return V::Int(k); }
     V reduce() override { DictBack c(v, what); c.rc = 1; c.i = i; c.n = n; return again("iter", {list(rest_of(&c))}); }
 };

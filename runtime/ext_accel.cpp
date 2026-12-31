@@ -436,6 +436,20 @@ V mod_accel() {
     def(m, "escape", FN { return escaped(a[0], integer(a[1])); });      // (text, 0 | 1 html.escape with quotes | 2 markupsafe)
     def(m, "url_host", FN { return url_host(a[0]); }); def(m, "url_split", FN { return url_split(a[0], a[1], truth(a[2])); }); def(m, "url_unsplit", FN { return url_unsplit(a[0]); });
     def(m, "url_quote", FN { return url_quote(a[0], a[1]); }); def(m, "url_unquote", FN { return url_unquote(a[0]); });
+    def(m, "unseen", FN { return V::Bool(unseen()); });
+    def(m, "plain_value", FN { const V* p = a[1].is(K_STR) ? plain_value(a[0], name_id(a[1]), false) : nullptr; return p ? *p : a[2]; });      // (object, name, what to give back when Python has to look)
+    def(m, "field_value", FN { const V* p = a[1].is(K_STR) ? plain_value(a[0], name_id(a[1]), true) : nullptr; return p ? *p : a[2]; });      // the same, but nothing for objects with o[k]
+    def(m, "from_dicts", FN {                      // (list of dicts, key, none): the value in the last one that has it; none: nobody has it, or one is no simple dict
+        static const int in = intern("__contains__"), gi = intern("__getitem__"); if (!a[0].is(K_LIST) || !a[1].is(K_STR)) return a[2]; auto& v = a[0].as<ListObj>()->v;
+        for (size_t i = v.size(); i--;) {
+            const V& d = v[i]; if (d.is(K_INST)) for (int id : {in, gi}) { const V* f = d.as<InstObj>()->c()->lookup(id); if (f && f->is(K_FUNC)) return a[2]; }
+            const V& u = unwrapped(d); if (!u.is(K_DICT)) return a[2]; if (const V* x = u.as<DictObj>()->get(a[1])) return *x;
+        }
+        return a[2]; });
+    def(m, "number_text", FN {                     // (digits, decimal separator, places or None), None: not so simple
+        if (!a[0].is(K_STR) || !a[1].is(K_STR) || (a[2].t != INT && !a[2].none())) return V::Nil(); const std::string& s = a[0].as<StrObj>()->s; const size_t p = s.find('.'), end = p == std::string::npos ? s.size() : p;
+        if (s.empty() || (p != s.npos && s.find('.', p + 1) != s.npos) || std::any_of(s.begin(), s.end(), [](char c) { return c & 128; }) || (a[2].t == INT && (a[2].i < 0 || a[2].i > 1000))) return V::Nil();
+        std::string o(s, 0, end), d = p == s.npos ? std::string() : s.substr(p + 1); if (a[2].t == INT) d.resize((size_t)a[2].i, '0'); if (!d.empty()) { o += a[1].as<StrObj>()->s; o += d; } return str(std::move(o)); });
     def(m, "text_of", FN { return text_of(a[0], a[1]); });              // (class that derives from str, text): what str.__new__ does
     def(m, "escaped", FN { return text_of(a[0], escaped(a[1], integer(a[2]))); });      // (class that derives from str, text, as above)
     def(m, "b64_encode", FN {                      // (data[, line end])

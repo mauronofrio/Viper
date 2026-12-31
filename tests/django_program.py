@@ -151,3 +151,125 @@ try:
     Item(nothing=1)
 except TypeError as e:
     print(e)
+
+# --- what a template finds for a name
+from django.template import Context
+from django.test import override_settings
+from django.utils import formats, numberformat
+
+
+class Odd:
+    held = "class"
+
+    def __init__(self):
+        self.asked = []
+        self.held2 = "own"
+        self.call = lambda: "called"
+
+    @property
+    def fails(self):
+        self.asked.append("fails")
+        raise AttributeError("inside")
+
+    @property
+    def wrong(self): raise TypeError("inside")
+    @property
+    def value(self): return "<property>"
+    def method(self): return "method & more"
+    def needs(self, x): return x
+    def deletes(self): return "deleted"
+    deletes.alters_data = True
+
+    def __getattr__(self, name):
+        if name.startswith("made"):
+            return name
+        raise AttributeError(name)
+
+
+class Items(Odd):
+    def __getitem__(self, key):
+        if key == "held2":
+            return "item"
+        raise KeyError(key)
+
+
+class Texts(dict):
+    def __contains__(self, key): return key != "no" and super().__contains__(key)
+
+
+class Slots:
+    __slots__ = ("a", "b")
+
+    def __init__(self): self.a = 1
+
+
+def rendered(text, values, **more):
+    try:
+        return engines["django"].engine.from_string(text).render(Context(values, **more))
+    except Exception as e:
+        return type(e).__name__, str(e)
+
+
+for o in Odd(), Items():
+    for name in "held", "held2", "call", "fails", "wrong", "value", "method", "needs", "deletes", "made_up", "nothing", "asked", "__class__", "_x":
+        print(name, rendered("[{{ o." + name + " }}]", {"o": o}))
+print(rendered("{{ s.a }}{{ s.b }}|{{ d.keys }}|{{ d.items.0 }}|{{ l.1 }}|{{ l.9 }}|{{ t.no }}{{ t.yes }}", {"s": Slots(), "d": {"keys": "k"}, "l": "ab", "t": Texts(no=1, yes=2)}))
+print(rendered("{{ no }}{{ yes }}{% with yes=3 %}{{ yes }}{{ dicts }}{{ template }}{% endwith %}{{ autoescape }}{{ None }}{{ True }}", Texts(no=1, yes=2)))
+c = Context({"a": 1, "b": None})
+c.push(a=2)
+print(c["a"], c["b"], "a" in c, "z" in c, c.get("z", 5), [k in c for k in ("True", 1, None)])
+for key in "z", 1, []:
+    try:
+        print(c[key])
+    except Exception as e:
+        print(type(e).__name__, e)
+values = {"i": 1234567, "f": 1234567.5, "t": True, "n": None, "s": "<é>", "m": mark_safe("<b>"), "d": decimal.Decimal("1234.50"), "z": lazystr("<z>"), "l": [1, "<"], "h": Html() if "Html" in globals() else ""}
+for more in {}, {"autoescape": False}, {"use_l10n": False}, {"use_l10n": True, "use_tz": False}:
+    print(rendered("{{ i }} {{ f }} {{ t }} {{ n }} {{ s }} {{ m }} {{ d }} {{ z }} {{ l }}", values, **more))
+
+# --- numbers
+for number in "", "0", "-1.5", "12", "12.", ".5", "-", "1.2.3", "é.1", "1234567.125", 1234567, 12.5, decimal.Decimal("0.001"), mark_safe("1.25"), None:
+    print(number, [shown(numberformat.format, number, sep, places) for sep in (".", ",") for places in (None, 0, 2, 5)], shown(numberformat.format, number, ",", 2, 3, ".", True), shown(numberformat.format, number, ",", -1))
+print(formats.number_format(1234.5, 2), formats.number_format("1234.5", 2, use_l10n=False), formats.number_format(1234.5, 2, force_grouping=True))
+for language in "de", "en", "it":
+    with translation.override(language):
+        print(formats.number_format(1234.5, 2), rendered("{{ f }} {{ f|floatformat:2 }}", values))
+        with override_settings(USE_THOUSAND_SEPARATOR=True):
+            print(formats.number_format(1234.5, 2), rendered("{{ f }} {{ f|floatformat:2 }} {{ i }}", values))
+        with override_settings(THOUSAND_SEPARATOR="_", DECIMAL_SEPARATOR="!", USE_THOUSAND_SEPARATOR=True):
+            print(formats.number_format(1234.5, 2), formats.number_format(1234.5, 2, use_l10n=False))
+translation.deactivate_all()
+print(translation.get_language(), formats.number_format(1234.5, 2))
+translation.deactivate()
+
+# --- settings and signals
+print(hasattr(settings, "NOT_THERE"), getattr(settings, "NOT_THERE", 1), settings.USE_TZ, type(settings.DATABASES).__name__, settings.is_overridden("USE_TZ"))
+try:
+    settings.NOT_THERE
+except AttributeError as e:
+    print(e)
+seen = []
+
+
+def before(sender, args, kwargs, **more): seen.append(("before", sender.__name__, args, sorted(kwargs)))
+def after(sender, instance, **more): seen.append(("after", instance.name))
+
+
+Kind = next(m for m in vars().copy().values() if isinstance(m, type) and issubclass(m, models.Model))
+models.signals.pre_init.connect(before)
+models.signals.post_init.connect(after, sender=Kind)
+Kind(name="one")
+row = Kind.objects.order_by("pk").first()
+print(seen[0], seen[1], len(seen), row._state.adding, row._state.db, row._state.fields_cache)
+models.signals.pre_init.disconnect(before)
+models.signals.post_init.disconnect(after, sender=Kind)
+Kind(name="two")
+print(len(seen))
+local = Local()
+print(getattr(local, "x", 5), hasattr(local, "x"))
+try:
+    local.x
+except AttributeError as e:
+    print(str(e).split(" at ")[0], str(e).split("> ")[-1])
+local.x = 6
+print(local.x, getattr(local, "x", 5))

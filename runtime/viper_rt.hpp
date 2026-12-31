@@ -365,6 +365,7 @@ VP_EXC(X)
 [[noreturn]] void no_module(const char* name, const char* why = ""); [[noreturn]] void no_name(const V& m, int id);      // failed import
 [[noreturn]] void raise_key(const V& key);
 // An exception that this same function (fn) handles: false when ex and line have it, and the handlers can begin. Without a C++ throw.
+bool unseen();                                     // the AttributeError that this function is about to raise is for hasattr() or a getattr() with a default
 V raise_soft(V&& x);                               // raise, in a function where nothing is left to do: see Soft in the runtime
 bool call_near(const V& f, const V* a, int n, V& out, V& ex, int& line, int fn); bool callm_near(const V* a, int n, int id, V& out, V& ex, int& line, int fn); bool next_near(const V& next, const V& it, V& out, V& ex, int& line, int fn);
 bool raise_near(const V& x, V& ex, int& line, int fn);      // always false: the code goes to the handlers
@@ -591,7 +592,7 @@ void setattr(const V& o, int id, const V& v);
 // One per `x.name` in the source: where the attribute was found last time. Valid while the instance has the same
 // class and no class has changed; it never caches properties, descriptors or anything found in the class.
 struct Site { const Obj* cls = nullptr; int64_t ver = -1; size_t slot = 0; const Obj* key = nullptr; };      // key: the name, when slot is a place in __dict__ (IN_DICT)
-V getattr_miss(const V& o, int id, Site& s);
+V getattr_miss(const V& o, int id, Site& s); const V* plain_value(const V& o, int id, bool items);
 void setattr_miss(const V& o, int id, const V& v, Site& s);
 inline V* site_hit(const V& o, int id, const Site& s) {
     if (!o.is(K_INST)) return nullptr;

@@ -512,7 +512,10 @@ static std::string fmt_float(double d, char ty, int prec, bool alt) {
     char f[16]; std::snprintf(f, 16, alt ? "%%#.*%c" : "%%.*%c", ty); int n = std::snprintf(nullptr, 0, f, prec, d); std::string s(n + 1, 0); std::snprintf(&s[0], n + 1, f, prec, d); s.resize(n); return s;
 }
 static size_t room(int64_t n) { if (n > INT64_MAX / 32) raise(E_MemoryError); return (size_t)n; }
+// d with p decimals, without exponent: the usual price. Only for numbers that need no other care.
+static bool plain_fixed(std::string& o, double d, int p) { if (!(std::fabs(d) < 1e15) || p > 9) return false; char t[40]; auto r = std::to_chars(t, t + 40, d, std::chars_format::fixed, p); if (r.ec != std::errc()) return false; o.append(t, r.ptr - t); return true; }
 std::string format(const V& v0, const std::string& spec) {
+    if (v0.t == FLOAT && spec.size() == 3 && spec[0] == '.' && spec[2] == 'f' && spec[1] >= '0' && spec[1] <= '9') { std::string o; if (plain_fixed(o, v0.f, spec[1] - '0')) return o; }
     if (has_class(v0)) { static int id = intern("__format__"); const V* f = class_lookup(v0, id); if (f) { V r = call_unbound(*f, v0, str(spec)); if (!uw(r).is(K_STR)) raise(E_TypeError, "__format__ must return a str, not " + tname(r)); return S(uw(r)); } }
     if (spec.empty()) return to_str(v0);
     const V& v = uw(v0); static int sid = intern("__str__"); bool as_str = v0.is(K_INST) && (&v == &v0);
@@ -615,6 +618,7 @@ static V pct_format(const std::string& f, const V& args, bool by) {
         while (i < f.size() && std::strchr("hlL", f[i])) ++i; if (i >= f.size()) raise(E_ValueError, "incomplete format"); char c = f[i]; std::string b;
         if (!std::strchr("diouxXeEfFgGcrsa", c)) { size_t p = i; uint32_t u = get_u8(f, p); char t[80]; std::snprintf(t, 80, "' (0x%x) at index %lld", u, (long long)u8len(f.substr(0, i))); raise(E_ValueError, "unsupported format character '" + (u >= 32 && u < 127 ? std::string(1, c) : "?") + t); }
         if (v.t == INT && (c == 'd' || c == 's' || c == 'i') && !w && pr < 0 && !plus && !sp && !alt) { o += std::to_string(v.i); continue; }
+        if (v.t == FLOAT && c == 'f' && !w && !zero && !plus && !sp && !alt && plain_fixed(o, v.f, pr < 0 ? 6 : pr)) continue;
         if (c == 's' || c == 'r' || c == 'a') { b = c == 's' ? to_str(v) : c == 'r' ? repr(v) : S(callv(bi("ascii"), v)); if (pr >= 0) b = b.substr(0, u8off(b, pr)); zero = false; }
         else if (c == 'c') { const V& u = uw(v); static int ix = intern("__index__"); if (u.is(K_STR) ? u8len(S(u)) != 1 : !is_int(u) && !(v.is(K_INST) && class_lookup(v, ix))) raise(E_TypeError, "%c requires int or char"); if (u.is(K_STR)) b = S(u); else { int64_t n = u.is(K_BIG) ? -1 : index_of(v); if (n < 0 || n > 0x10FFFF) raise(E_OverflowError, "%c arg not in range(0x110000)"); b = S(chr_v((uint32_t)n)); } }
         else {
