@@ -1,4 +1,6 @@
 """The compiled half of tiktoken: byte pair encoding is in C++ (ext_tik.cpp)."""
+import sys
+
 import _tik
 
 __all__ = ["CoreBPE"]
@@ -35,9 +37,11 @@ def _rank(x, name):
     if not hasattr(type(x), "__index__"):
         raise _wrong(TypeError(f"'{type(x).__name__}' object cannot be interpreted as an integer"), name)
     n = x.__index__()
-    if n < 0:
+    if n < 0 and sys.platform == "win32":            # elsewhere a C long has room for it
         raise _wrong(OverflowError("can't convert negative int to unsigned"), name)
-    if n >> 32:
+    if sys.platform != "win32" and not -1 << 63 <= n < 1 << 63:
+        raise _wrong(OverflowError("Python int too large to convert to C long"), name)
+    if n < 0 or n >> 32:
         raise _wrong(OverflowError("out of range integral type conversion attempted"), name)
     return n
 

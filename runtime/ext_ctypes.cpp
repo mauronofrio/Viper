@@ -336,7 +336,7 @@ V mod_ctypes_rt() {
     def(m, "free", FN { if (!FreeLibrary((HMODULE)mask(a[0]))) win_error((int)GetLastError()); return V::Nil(); });
     def(m, "symbol", FN { FARPROC p = a[1].is(K_STR) || a[1].is(K_BYTES) ? GetProcAddress((HMODULE)mask(a[0]), data(a[1]).c_str()) : GetProcAddress((HMODULE)mask(a[0]), MAKEINTRESOURCEA(integer(a[1]))); return p ? u64((uint64_t)p) : V::Nil(); });
     def(m, "message", FN { wchar_t* p = nullptr; DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, (DWORD)mask(a[0]), MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPWSTR)&p, 0, nullptr);
-        if (!n) return str("<no description>"); while (n && (p[n - 1] <= L' ' || p[n - 1] == L'.')) --n; V r = str(narrow(p, n)); LocalFree(p); return r; });
+        if (!n) return str("<no description>"); while (n && p[n - 1] <= L' ') --n; V r = str(narrow(p, n)); LocalFree(p); return r; });
 #else
     def(m, "load", FN { std::string n = a[0].none() ? "" : data(a[0]); void* h; { Unlocked u; h = dlopen(a[0].none() ? nullptr : n.c_str(), (int)integer(a[1]) | RTLD_NOW); } if (!h) raise(E_OSError, dlerror()); return u64((uint64_t)h); });
     def(m, "free", FN { if (dlclose((void*)mask(a[0]))) raise(E_OSError, dlerror()); return V::Nil(); });

@@ -14,3 +14,17 @@ class Lazy(types.ModuleType):
         self.n += 1; return k * 2
 l = Lazy("lazy"); print(l.__name__, l.ab, l.n, isinstance(l, types.ModuleType), type(l).__name__)
 sys.modules["fake"] = m; print(sys.modules["fake"].x)
+
+
+def swapped():
+    from modpkg import swapped
+    import modpkg.swapped as again
+    return swapped.answer(), type(again).__name__, again is swapped
+
+
+from modpkg import swapped as first
+print(first.answer(), swapped(), type(sys.modules["modpkg.swapped"]).__name__)
+import modpkg.objectlike as tool
+import modpkg.objectlike
+from modpkg import objectlike
+print(tool.x, tool(), modpkg.objectlike.y, objectlike is tool)

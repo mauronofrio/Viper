@@ -736,11 +736,27 @@ static V wrap_dict(const V& o) {                         // __dict__ of a static
 // An exception without a C++ throw, for the questions that expect one: getattr with a default, hasattr, getattr and o[k] near a handler, and the __getattr__ that follows a __getattribute__.
 // The __getattr__, __getitem__ or __getattribute__ that they call returns V() and leaves the exception in the question, with its traceback under way.
 struct Soft {
-    Bare ask{}; Frame *at = Frame::top, *from = nullptr; V ex; int line = 0; bool item = false, drop = false, dropped = false; Soft* old; static inline Soft* now = nullptr;      // from: the frame that called the method; drop: nobody will look at the exception
+    Bare ask{}; Frame *at = Frame::top, *from = nullptr; V ex; int line = 0, fn = -1; bool item = false, drop = false, dropped = false; ClassObj* any = nullptr; Soft* old; static inline Soft* now = nullptr;      // from: the frame that called the method; drop: nobody will look at the exception; any, fn: see soft_call
     Soft() : old(now) { now = this; } ~Soft() { now = old; } Soft(const Soft&) = delete;
-    static Soft* here() { return now && now->from && Frame::top->prev == now->from ? now : nullptr; }
-    bool takes(const V& e) const { return e.as<InstObj>()->c()->subof((item ? E_LookupError : E_AttributeError).as<ClassObj>()); }
+    static Soft* here() { return now && now->from && Frame::top->prev == now->from && (now->fn < 0 || Frame::top->fn == now->fn) ? now : nullptr; }
+    bool takes(const V& e) const { return e.as<InstObj>()->c()->subof(any ? any : (item ? E_LookupError : E_AttributeError).as<ClassObj>()); }
 };
+V raise_soft(V&& x) { if (soft_raise(x)) return V(); raise_stmt(x); }
+// Calls f. False: s.ex is what f raised, a `kind`, at a place where it had nothing left to do; what others raise is thrown as always.
+static bool soft_call(Soft& s, const V& f, const Args& a, V& out, const V& kind) {
+    const V& g = f.is(K_BOUND) ? f.as<BoundObj>()->fn : f; if (g.is(K_FUNC)) if (auto x = g.as<FuncObj>(); x->code && !x->fi->gen) { s.any = kind.as<ClassObj>(); s.fn = x->fn; s.from = s.at; }
+    out = call(f, a); s.from = nullptr; return !s.ex.set();
+}
+[[noreturn]] static void throw_soft(Soft& s) { Soft::now = s.old; caught(s.ex, 0); PyExc p(s.ex, s.line); tb_skip = false; throw p; }
+// f(...) in a short try: straight to the handlers with what it raises.
+bool call_near(const V& f, const V* a, int n, V& out, V& ex, int& line, int fn) {
+    Soft s; if (soft_call(s, f, Args{a, n, nullptr}, out, E_BaseException)) return true; ex = caught(s.ex, fn); line = s.line; return false;
+}
+bool callm_near(const V* a, int n, int id, V& out, V& ex, int& line, int fn) {
+    if (a[0].is(K_MODULE)) { if (const V* x = module_attr(a[0], id)) { V f = *x; return call_near(f, a + 1, n - 1, out, ex, line, fn); } }
+    else if (a[0].is(K_INST)) { auto i = a[0].as<InstObj>(); if (!i->c()->own_get) if (const V* c = i->c()->lookup(id); c && c->is(K_FUNC) && !i->attrs.get(id)) { V f = *c; return call_near(f, a, n, out, ex, line, fn); } }
+    out = call_method(a, n, id, nullptr); return true;
+}
 static bool is_attr_error(const V& e) { return e.as<InstObj>()->c()->subof(E_AttributeError.as<ClassObj>()); }
 bool soft_raise(V& x) { if (!Soft::here()) return false; x = to_raise(x); Soft* s = Soft::here(); if (!s || !s->takes(x)) return false; PyExc p(link_exc(x)); s->ex = x; s->line = p.line; return true; }
 bool soft_again(const V& e, int line) { Soft* s = Soft::here(); if (!s || !s->takes(e)) return false; PyExc p(e, line); s->ex = e; s->line = line; return true; }
@@ -768,6 +784,7 @@ static bool soft_item(const V& c, const V& k, V& out, Soft& s) {
         }
         p = &uw(c); if (p != &c && p->is(K_DICT) && class_lookup(c, mid)) { out = getitem(c, k); return true; }
     }
+    if (k.t == INT && (c.is(K_LIST) || c.is(K_TUPLE))) if (const int64_t n = (int64_t)(c.is(K_LIST) ? L(c) : T(c)).size(); k.i >= n || k.i < -n) { PyExc e(link_exc(mkexc(E_IndexError, {str(c.is(K_LIST) ? "list index out of range" : "tuple index out of range")}))); s.ex = e.v; s.line = e.line; return false; }
     if (!p->is(K_DICT)) { out = getitem(c, k); return true; } if (V* x = p->as<DictObj>()->get(k)) { out = *x; return true; }
     PyExc e(link_exc(mkexc(E_KeyError, {k}))); s.ex = e.v; s.line = e.line; return false;
 }
@@ -1277,7 +1294,7 @@ struct LongRangeIter : IterObj {
 };
 struct ItemIter : IterObj {                         // an object with __getitem__ only
     V v; int64_t i = 0; explicit ItemIter(const V& x) : v(x) { gc_track(this); } void gc_visit(const Visitor& g) override { g(v); }
-    bool next(V& o) override { if (i < 0) return false; V keep = v; try { o = getitem(keep, V::Int(i++)); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_IndexError) && !exc_match(e.v, E_StopIteration)) throw; i = -1; return false; } }
+    bool next(V& o) override { if (i < 0) return false; V keep = v; try { Soft s; V r; if (soft_item(keep, V::Int(i++), r, s)) { o = std::move(r); return true; } if (!exc_match(s.ex, E_IndexError)) throw_soft(s); caught(s.ex, 0); i = -1; return false; } catch (PyExc& e) { if (!exc_match(e.v, E_IndexError) && !exc_match(e.v, E_StopIteration)) throw; i = -1; return false; } }
     V hint() override { if (i < 0) return V::Int(0); static int ln = intern("__len__"); if (!class_lookup(v, ln)) return V(new Obj(K_NOTIMPL)); return V::Int(std::max<int64_t>(0, len(v) - i)); }
     V reduce() override { return i < 0 ? again("iter", {tuple({})}) : again("iter", v, V::Int(i)); } void seek(const V& s) override { if (i >= 0) i = std::max<int64_t>(0, index_of(s)); }
 };
@@ -1334,6 +1351,7 @@ bool iter_next(const V& it, V& out) {
     if (it.is(K_ITER)) return it.as<IterObj>()->next(out);
     if (it.is(K_FILE)) return file_next(it, out);
     static int nid = intern("__next__"); const V* f = class_lookup(it, nid); if (!f) raise(E_TypeError, "'" + tname(it) + "' object is not an iterator");
+    if (f->is(K_FUNC)) { V g = *f, r; try { Soft s; if (soft_call(s, g, Args{&it, 1, nullptr}, r, E_StopIteration)) { out = std::move(r); return true; } caught(s.ex, 0); return false; } catch (PyExc& e) { if (!exc_match(e.v, E_StopIteration)) throw; return false; } }
     try { V r = call_unbound(*f, it); out = r; return true; } catch (PyExc& e) { if (!exc_match(e.v, E_StopIteration)) throw; return false; }
 }
 std::vector<V> to_vec(const V& v) {
@@ -1462,6 +1480,11 @@ static V agen_class;                               // async_generator of pylib/_
 V mkgen(GenCo g, const char* n, int kind, int fn, int line) { bool plain = kind & 8; kind &= 7; V r(new GenObj(g, n, kind, fn)); r.as<GenObj>()->plain = plain; r.as<GenObj>()->first = r.as<GenObj>()->line = line; if (kind == 2 && origin_depth) r.as<GenObj>()->origin = coro_origin(); return kind == 3 ? callv(agen_class, r, str(n)) : r; }
 struct CoroIter : IterObj { V co; explicit CoroIter(const V& c) : co(c) { tname = "coroutine_wrapper"; role = 2; gc_track(this); } void gc_visit(const Visitor& g) override { g(co); } bool next(V& o) override { return co.as<IterObj>()->next(o); } };      // what coroutine.__await__() gives
 static GenObj* as_gen(const V& v) { if (!v.is(K_ITER)) return nullptr; auto i = v.as<IterObj>(); return i->role & 1 ? static_cast<GenObj*>(i) : i->role == 2 ? as_gen(static_cast<CoroIter*>(i)->co) : nullptr; }
+bool next_near(const V& next, const V& it, V& out, V& ex, int& line, int fn) {
+    if (it.is(K_ITER) && !is_coro(it)) { if (iter_next(it, out)) return true; if (auto g = as_gen(it)) g->stop(); V r = it.as<IterObj>()->value(); return raise_near(mkexc(E_StopIteration, r.none() ? std::vector<V>{} : std::vector<V>{r}), ex, line, fn); }
+    static const int nx = intern("__next__"); if (it.is(K_INST)) if (const V* p = class_lookup(it, nx); p && p->is(K_FUNC)) { V f = *p; return call_near(f, &it, 1, out, ex, line, fn); }
+    out = call(next, Args{&it, 1, nullptr}); return true;
+}
 template <class F> static bool step_result(F f, V& out, V& res) {
     static int v = intern("value"); try { out = f(); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_StopIteration)) throw; res = getattr(e.v, v); return false; }
 }

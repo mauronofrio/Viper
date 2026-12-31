@@ -482,6 +482,7 @@ class Cursor:
                 if st.dml:
                     self.rowcount = _sqlite.changes(c._db)
                 self._drop()
+                return out
         while len(out) != n or not n:
             r = next(self, self)
             if r is self:

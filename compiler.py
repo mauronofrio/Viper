@@ -21,6 +21,7 @@ import math
 import operator
 import re
 import sys
+import tokenize
 import sysconfig
 import types
 from pathlib import Path
@@ -41,11 +42,12 @@ NATIVE_MODULES |= EXTENSIONS
 # Packages that do nothing without their compiled half: those who import them "if there are" go on without.
 CRYPTOGRAPHY = 51            # the oldest version whose Rust half pylib/cryptography stands for
 MAKE_MODELS = {"TypeAdapter", "create_model", "model_rebuild", "rebuild", "rebuild_dataclass", "validate_call"}      # of pydantic: names_types
+PYWIN32 = {"pywintypes", "win32api", "win32job"}      # what pylib has of pywin32, for programs that have pywin32
 SPARE = {"typing_extensions"}      # pylib has them only for when they are not installed
 PYDANTIC_CORE = "2.50"       # the versions whose Rust half pylib/pydantic_core stands for
 COMPILED = {"cryptography": "Rust", "cffi": "C", "nacl": "C", "OpenSSL": "C, by way of cffi", "bcrypt": "Rust", "pydantic_core": "Rust", "orjson": "Rust", "tokenizers": "Rust"}
 LIBRARIES = {"_bz2": "bzlib.h", "_lzma": "lzma.h"}      # modules that need a C library which may not be there
-BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError"} | {"__import__"}
+BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError", "copyright", "credits", "license"} | {"__import__"}
 GROUPS = {"ExceptionGroup": "_exceptiongroup", "BaseExceptionGroup": "_exceptiongroup", "anext": "_asyncgen", "eval": "_pyexec", "exec": "_pyexec", "compile": "_pyexec"}      # builtins written in pylib
 UNSUPPORTED_BUILTINS = {"globals", "locals", "help"}
 OPS = {ast.Add: "ADD", ast.Sub: "SUB", ast.Mult: "MUL", ast.Div: "DIV", ast.FloorDiv: "FDIV", ast.Mod: "MOD",
@@ -698,6 +700,7 @@ class Fn:
         self.ctx, self.sure, self.line = [], set(), None
         self.near = None                                # what a raise meets first: the number of a try with handlers, False for a finally or a with, None for nothing
         self.near_used = set()
+        self.near_call = None                           # the call that a short try is about
         self.copied = []                                # (variable, place) of the parameters that get other values, until declare()
 
 
@@ -910,6 +913,13 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
 """), ("class BaseEventLoop(events.AbstractEventLoop):\n", "class BaseEventLoop(events.AbstractEventLoop):\n    _unasked = 0\n"),
         ("        ntodo = len(self._ready)\n", "        ntodo = _aio.run_ready(self, len(self._ready))\n"), ("import collections\n", "import collections\nimport _aio\n"), (re.compile(r"\Z"), "\n\n_aio.setup_loop(BaseEventLoop)\n")],
     # Its languages are modules, not folders
+    **dict.fromkeys(("cohere.client", "cohere.bedrock_client", "cohere.manually_maintained.tokenizers"), [("from tokenizers import Tokenizer  # type: ignore", (      # only to count tokens here; without it the server does
+        "try:\n    from tokenizers import Tokenizer\nexcept ImportError:\n    class Tokenizer:\n        @staticmethod\n        def from_str(text): raise ImportError('Viper does not have the package tokenizers')"))]),
+    "holidays.registry": [("                self.entity = getattr(importlib.import_module(self.module_name), self.entity_name)", """                try:
+                    self.entity = getattr(importlib.import_module(self.module_name), self.entity_name)
+                except ModuleNotFoundError as e:
+                    raise NotImplementedError(f"a program made by Viper has only the countries and markets that are written in its source: {self.entity_name} is not there") from e""")],
+    "neo4j._optional_deps": [("    import numpy as np", "    raise ImportError")], "neo4j._codec.hydration.http.v2.temporal": [("    import numpy\n", "    raise ImportError\n")],      # it wants its dates
     "faker.factory": [("Invalid configuration for faker locale `{locale}`", "Invalid configuration for faker locale `{locale}` (a program made by Viper has only en_US and those written in its source)")],
     "sanic.config": [('"TOUCHUP": _default', '"TOUCHUP": False')],         # it rewrites its own source code, to leave out the signals that nobody waits for
     "pendulum.locales.locale": [("import import_module, resources", "import import_module, util"), ("        locale_path = cast(Path, resources.files(__package__).joinpath(actual_locale))\n", ""),
@@ -1702,6 +1712,12 @@ def dense(lines):
     return bound_first(lines)
 
 
+def source_text(path):
+    """A Python source, in the encoding that its first lines name."""
+    with tokenize.open(path) as f:
+        return f.read()
+
+
 class Compiler:
     def __init__(self, main_path, search=None, packages=None):
         self.main_path = Path(main_path).resolve()
@@ -1710,6 +1726,7 @@ class Compiler:
         self.search = [self.main_path.parent] + [p for p in given if p not in installed]
         self.external = [Path(p) for p in dict.fromkeys(
             [*installed, *(packages or ()), sysconfig.get_path("purelib"), sysconfig.get_path("platlib"), sysconfig.get_path("stdlib")]) if p]
+        self.external[-1:-1] = self.pywin32 = [d for b in self.external if (d := b / "win32" / "lib").is_dir()]      # its .pth file adds this folder
         self.fetched = [Path(p) for p in packages or ()]
         self.modules, self.order = {}, []
         self.n = 0
@@ -1724,6 +1741,8 @@ class Compiler:
         self.asked = set()                                       # attributes and imported names in the program's own files
         self.mentioned = {"keys", "write"}                       # the runtime itself calls these: dict(x), print(file=x)
         self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
+        self.table_words = set()                         # the constants of tables of names to load: they mention nothing
+        self.padded = set()                              # packages that put _ before a name
         self.made_names = {}                       # package or module -> beginnings and ends of the names its getattr() calls put together
         self.binary, self.dists, self.named, self.sites = {}, {}, set(), set()
         self.c_words, self.c_named = set(), set()
@@ -1749,10 +1768,14 @@ class Compiler:
         for base in self.search + [PYLIB] + self.external:
             if base in self.external and name in NATIVE_MODULES or base == PYLIB and name in OTHER_SYSTEM or base in self.search and name in ALWAYS_FIRST:
                 continue
+            if base == PYLIB and name in PYWIN32 and not self.pywin32:
+                continue
             if base == PYLIB and name in SPARE and any((b / (name + ".py")).is_file() for b in self.external):
                 continue
             if base in self.external and self.compiled(base / name.split(".")[0]):
                 return None
+            if name == "multipart" and (base / "multipart.py").is_file():      # python-multipart's package of the same name gives way to it
+                return base / "multipart.py", False
             for p, pkg in ((base / rel / "__init__.py", True), (base / (rel + ".py"), False)):
                 if p.is_file() and self.same_case(base, p):
                     return p, pkg
@@ -1854,7 +1877,7 @@ class Compiler:
         self.loading.append(name)
         before, done = list(self.modules), len(self.order)
         try:
-            src = self.written[name] if name in self.written else path.read_text(encoding="utf-8-sig") if path.is_file() or not is_pkg else ""
+            src = self.written[name] if name in self.written else source_text(path) if path.is_file() or not is_pkg else ""
             vendored = re.fullmatch(r".+\.(?:_?vendor(?:ed)?|_?extern(?:als)?|packages)\.(.+)", name)      # dynaconf.vendor.click
             for old, new in PATCHES.get("six" if name.endswith(".six") else vendored[1] if vendored and name not in PATCHES else name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
                 src = src.replace(old, new) if isinstance(old, str) else old.sub(new if callable(new) else lambda m: new, src)
@@ -2001,9 +2024,11 @@ class Compiler:
             self.wait_dynamic(mod, src)
         if ("importlib.resources" in src or "importlib_resources" in src or re.search(r"\bfrom importlib import .*\bresources\b", src) or "get_data(" in src or "__file__" in src) and mod.package and not stdlib and self.external_module(mod):
             top = mod.path.parent
+            if "resources" in src and self.reads_for_others(mod):
+                top = top.parents[mod.package.count(".") - 1] if "." in mod.package else top
             for f in sorted(top.rglob("*")):
                 if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed", ".po") and not any(x[0] == "." or x == "__pycache__" or x[-1] == "~" for x in f.relative_to(top).parts):
-                    self.resources[f"{mod.package.replace('.', '/')}/{f.relative_to(top).as_posix()}"] = f
+                    self.resources[f"{'/'.join(mod.package.split('.')[:mod.package.count('.') + 1 - len(mod.path.parent.relative_to(top).parts)])}/{f.relative_to(top).as_posix()}"] = f
                     self.template_words(f)
         if not self.external_module(mod) and re.search(r"^\s*(?:from|import)\s+(?:flask|django|jinja2)\b", src, re.M):
             self.site_files(mod, embed=not re.search(r"^\s*(?:from|import)\s+jinja2\b", src, re.M))
@@ -2060,6 +2085,17 @@ class Compiler:
             for part in re.findall(r"\{\{.*?\}\}|\{%.*?%\}", path.read_text("utf-8", "replace"), re.S):
                 for word in re.findall(r"[A-Za-z_]\w*", part):
                     self.mention(word)
+
+    @staticmethod
+    def reads_for_others(mod):
+        """Whether the module reads the data of the package that it is told: def load(name, package): resources.read_text(package, name)."""
+        for f in walk(mod.tree):
+            if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                params = {a.arg for a in [*f.args.posonlyargs, *f.args.args, *f.args.kwonlyargs]}
+                if any(isinstance(c, ast.Call) and c.args and isinstance(c.args[0], ast.Name) and c.args[0].id in params and ast.unparse(c.func).split(".")[-1] in ("read_text", "read_binary", "open_text", "open_binary", "files", "path")
+                       and (isinstance(c.func, ast.Name) or "resources" in ast.unparse(c.func)) for c in walk(f)):
+                    return True
+        return False
 
     def site_files(self, mod, embed=True):
         """The templates and the static files of a site, next to the modules of the user that make it."""
@@ -2202,11 +2238,19 @@ class Compiler:
             self.wait(mod, word, name, table)
         if mod.name == "faker.config":
             self.faker_locales(mod)
+        if mod.name == "holidays.registry":             # {"italy": ("Italy", "IT", "ITA")}: the countries that the program names
+            for d in [c for c in walk(mod.tree) if isinstance(c, ast.Dict)]:
+                for k, v in zip(d.keys, d.values):
+                    for folder in ("countries", "financial"):
+                        if isinstance(v, ast.Tuple) and self.find(f"holidays.{folder}.{k.value}"):
+                            for word in [x.value for x in v.elts] + [k.value]:
+                                self.wait(mod, word, f"holidays.{folder}.{k.value}", self.waiting_for_user)
         self.field_docs |= "use_attribute_docstrings" in src and mod.name.split(".")[0] != "pydantic"
         if "import_module(" in src or "__import__(" in src or "import_string(" in src:
             self.mentioned.update(("import", "import " + mod.name.split(".")[0]))
             self.mentioned.update("import ." + x for x in re.findall(r"""import_module\(\s*f?["'](?:%s|\{\w+\})\.(\w+)["']""", src))
             tails = {}                               # import_module(f"pkg.{name}.module")
+            inner = {}                               # __import__(f"pkg.{name}", ..., ["module"])
             numbered, listed = set(), set()          # listed: names in lists of the package, imported one after the other
             heads = {c.value for c in walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str) and re.fullmatch(r"[\w.]*\w\.", c.value)
                      and c.value.split(".")[0] in ("", mod.name.split(".")[0])}
@@ -2231,6 +2275,9 @@ class Compiler:
                         numbered.add("." * level.value + head.value.split("%")[0])
                     if isinstance(head, ast.Constant) and isinstance(head.value, str) and "." in head.value:
                         heads.add(head.value.split("%")[0])
+                        given = next((k.value for k in c.keywords if k.arg == "fromlist"), c.args[3] if len(c.args) > 3 else None)
+                        if isinstance(given, (ast.List, ast.Tuple)):
+                            inner[head.value.split("%")[0]] = [e.value for e in given.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
                         if isinstance(arg, ast.JoinedStr) and len(arg.values) == 3 and isinstance(arg.values[2], ast.Constant) and re.fullmatch(r"(\.\w+)+", arg.values[2].value):
                             tails[head.value] = arg.values[2].value
                         if re.fullmatch(r"[^%]*%0?\d*[dxX]", head.value):
@@ -2246,6 +2293,9 @@ class Compiler:
                             # a plugin for another package (anyio._backends._trio) is there for programs that name it
                             if "_" in src and "snake" in src:       # import_module(f"._{camel_to_snake(name)}")
                                 wait("".join(x.capitalize() for x in leaf[len(start):].split("_")), f"{pkg}.{leaf}")
+                            for x in inner.get(head, ()):
+                                if self.find(f"{pkg}.{leaf}.{x}"):
+                                    wait(leaf[len(start):], f"{pkg}.{leaf}.{x}")
                             more = tails.get(head, "")
                             wait("import" if head in numbered or leaf in listed else leaf[len(start):], f"{pkg}.{leaf}" + (more if more and self.find(f"{pkg}.{leaf}{more}") else ""), self.waiting_for_user if self.wants_others(f if f.suffix == ".py" else f / "__init__.py", leaf) else self.waiting)
         for c in walk(mod.tree):                    # @preload_module("pkg.module")
@@ -2277,6 +2327,16 @@ class Compiler:
                             if isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value != first.value:
                                 wait(c.value, name, self.waiting_for_user)
 
+    def lazy_tables(self, mod):
+        """load_lazily(globals(), {"module": ("Name", "Other")}) in a package: a module is loaded once one of its names is mentioned elsewhere."""
+        for c in walk(mod.tree) if mod.is_pkg and self.external_module(mod) else ():
+            if isinstance(c, ast.Call) and len(c.args) > 1 and isinstance(c.args[1], ast.Dict) and ast.unparse(c.args[0]) == "globals()":
+                for k, v in zip(c.args[1].keys, c.args[1].values):
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str) and isinstance(v, (ast.Tuple, ast.List)) and self.find(f"{mod.name}.{k.value}"):
+                        for word in [k.value] + [x.value for x in v.elts if isinstance(x, ast.Constant)]:
+                            self.wait(mod, word, f"{mod.name}.{k.value}", *([self.waiting_for_user] if len(word) < 4 else []))
+                            self.table_words |= {id(x) for x in (k, *v.elts)}
+
     def load_imports(self, mod):
         """Load every module reachable from `mod`; missing ones are fatal unless guarded by try.
 
@@ -2284,6 +2344,7 @@ class Compiler:
         that can run (see `load_reachable`); until then their imports are not loaded, and in
         the end those never mentioned are left out of the generated program.
         """
+        self.lazy_tables(mod)
         self.scan(mod, mod.tree.body, False, self.external_module(mod) and mod.name != "_pyexec")       # its methods are found by the kind of node
 
     def written_builtin(self, mod, name):
@@ -2319,6 +2380,8 @@ class Compiler:
                 self.written_builtin(mod, n.id)
             elif isinstance(n, ast.Attribute):
                 self.mention(n.attr)
+                if not self.external_module(mod):
+                    self.user_words.add(n.attr)
                 if n.attr == "testing" and isinstance(n.value, ast.Name) and n.value.id in ("np", "numpy"):
                     self.mentioned.add("np.testing")
                 if n.attr in ("eval", "exec") and isinstance(n.value, ast.Name) and n.value.id == "builtins":
@@ -2332,7 +2395,7 @@ class Compiler:
                     self.user_words.add(n.value)
                     for x in re.findall(r"\b([a-z]\w*)(?:\+([a-z]\w*))?://", n.value):      # "sqlite+aiosqlite:///file.db"
                         self.mentioned.update(filter(None, x))
-                if n.value.isidentifier():
+                if n.value.isidentifier() and id(n) not in self.table_words:
                     self.mention(n.value)
                     if n.value.endswith("_") and len(n.value) > 2:      # getattr(self, "visit_" + name)
                         self.prefixes.add(n.value)
@@ -2346,6 +2409,8 @@ class Compiler:
                         self.mention(x)
                 elif "%s" in n.value and n.value.split("%s")[0].isidentifier() and n.value.split("%s")[0].endswith("_") and len(n.value.split("%s")[0]) > 2:
                     self.prefixes.add(n.value.split("%s")[0])
+                elif n.value in ("_{}", "_%s") and not self.is_stdlib(mod):      # "_{}".format(name): that name is somewhere else
+                    self.padded.add(mod.name.split(".")[0])
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "getattr" and len(n.args) > 1 and self.external_module(mod):
                 self.made_name(mod, n.args[1], n.args[0])
             elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "get" and isinstance(n.func.value, ast.Attribute) and n.func.value.attr == "__dict__" and n.args \
@@ -2363,6 +2428,8 @@ class Compiler:
                         if isinstance(c, ast.Constant) and isinstance(c.value, str):
                             self.django_app(mod, c.value)
             if isinstance(n, (ast.Import, ast.ImportFrom)):
+                if not self.external_module(mod):
+                    self.user_words.update(a.name for a in n.names)
                 for a in n.names:
                     if a.asname not in (None, a.name) or not self.external_module(mod):      # a library that only passes a function on does not use it
                         self.mention(a.name)
@@ -2415,7 +2482,8 @@ class Compiler:
                 self.made_names.setdefault((mod.name,), set()).add(ends)
 
     def can_be_made(self, mod, name):
-        return any(name.startswith(a) and name.endswith(b) for k in (mod.name.split(".")[0], (mod.name,)) for a, b in self.made_names.get(k, ()))
+        return any(name.startswith(a) and name.endswith(b) for k in (mod.name.split(".")[0], (mod.name,)) for a, b in self.made_names.get(k, ())) or (
+            name[0] == "_" and name[1:] in self.mentioned and mod.name.split(".")[0] in self.padded)
 
     def mention(self, name):
         self.mentioned.add(name)
@@ -3272,6 +3340,8 @@ class Compiler:
                 return self.eat(args[0], fn.id)
             args = [Ready(self.eat(args[0], "list"))]
         plain = not n.keywords and not any(isinstance(a, ast.Starred) for a in args)
+        if n is self.f.near_call and plain and self.f.near and (t := self.call_near(fn, args)):
+            return t
         if isinstance(fn, ast.Name):
             name = self.mg(fn.id)
             d = resolve(self.scope, name)
@@ -3346,6 +3416,29 @@ class Compiler:
             return self.tmp(f"callk({a[0]}, {self.keys(n.keywords)}, {', '.join(a[1:])})")
         f = self.tmp(self.expr(fn))
         return self.tmp(f"{self.callbuf(args, n.keywords, called='&' + f)}.go({f})")
+
+    def call_near(self, fn, args):
+        """A call that is all of a try: what it raises goes to the handlers, without a C++ exception when the function was at its end."""
+        t = f"t{self.uid()}"
+        if isinstance(fn, ast.Name):
+            name = self.mg(fn.id)
+            if resolve(self.scope, name) is None and name not in self.mod.scope.bound:
+                if name != "next" or len(args) != 1 or name in self.attr_stores or name in self.mod.spelled:
+                    return None
+                a = self.operands([fn] + args)
+                self.emit(f"V {t}; if (!next_near({a[0]}, {a[1]}, {t}, {self.near_place()};")
+                return t
+            a = self.operands([fn] + args)
+            f = a.pop(0)
+        elif isinstance(fn, ast.Attribute) and fn.attr not in ("eval", "exec") and all(map(self.simple, args)) and not (isinstance(fn.value, ast.Call) and isinstance(fn.value.func, ast.Name) and fn.value.func.id == "super"):
+            a, f = self.operands([fn.value] + args), None
+        else:
+            return None
+        q = f"q{self.uid()}"
+        self.emit(f"V {t}; {{ " + (f"V {q}[] = {{{', '.join(a)}}}; " if a else ""))
+        call = f"call_near({f}, " if f else "callm_near("
+        self.emit(f"if (!{call}{q if a else 'nullptr'}, {len(a)}, {'' if f else self.nid(self.mg(fn.attr)) + ', '}{t}, {self.near_place()}; }}")
+        return t
 
     @staticmethod
     def only_names(args, keywords):
@@ -3999,7 +4092,11 @@ class Compiler:
 
     def in_soft(self, *names):
         """In a method of these, where nothing is left to do before the function ends: see Soft in the runtime."""
-        return self.f.near is None and getattr(self.scope.node, "name", None) in names and not self.scope.is_gen and not any(c[0] == "fin" for c in self.f.ctx)
+        return self.at_end() and self.scope.node.name in names
+
+    def at_end(self):
+        s = self.scope
+        return self.f.near is None and s.kind == "function" and isinstance(s.node, ast.FunctionDef) and not s.is_gen and not any(c[0] == "fin" for c in self.f.ctx)
 
     def in_getattr(self):
         return self.in_soft("__getattr__", "__getitem__", "__getattribute__")
@@ -4009,11 +4106,11 @@ class Compiler:
             self.emit("reraise();")
         elif not n.cause and self.f.near:
             self.emit(f"if (!raise_near({self.expr(n.exc)}, {self.near_place()};")
-        elif not n.cause and self.in_getattr():
+        elif not n.cause and self.at_end():
             t = self.expr(n.exc)
-            if not re.fullmatch(r"t\d+", t):            # soft_raise wants the only reference
+            if not re.fullmatch(r"t\d+", t):            # raise_soft wants the only reference
                 t = self.tmp(t)
-            self.emit(f"if (soft_raise({t})) return V(); raise_stmt({t});")
+            self.emit(f"return raise_soft(std::move({t}));")
         elif n.cause:
             a, b = self.operands([n.exc, n.cause])
             self.emit(f"raise_from({a}, {b});")
@@ -4126,7 +4223,9 @@ class Compiler:
                     st.value = ast.copy_location(Ready(t), ask)
                     self.nested([st])
             else:
+                old, self.f.near_call = self.f.near_call, n.body[0].value if len(n.body) == 1 and isinstance(n.body[0], (ast.Expr, ast.Assign, ast.Return)) and isinstance(n.body[0].value, ast.Call) else None
                 self.nested(n.body)
+                self.f.near_call = old
         self.emit(f"catch (PyExc& e) {{ ex_{k} = caught(e, {self.f.fn}); ln_{k} = e.line; }}")
         if k in self.f.near_used:
             self.emit(f"near_{k}:;")
@@ -4240,7 +4339,7 @@ class Compiler:
                 self.store_name(self.mg(a.asname or top), t)
                 continue
             top, leaf = self.import_module(a.name)
-            self.store_name(self.mg(a.asname or a.name.split(".")[0]), leaf if a.asname else top)
+            self.store_name(self.mg(a.asname or a.name.split(".")[0]), self.tmp(f"imported({leaf if a.asname else top})"))
 
     def s_ImportFrom(self, n):
         if self.missing(n):

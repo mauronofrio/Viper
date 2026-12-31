@@ -362,6 +362,8 @@ VP_EXC(X)
 [[noreturn]] void no_module(const char* name, const char* why = ""); [[noreturn]] void no_name(const V& m, int id);      // failed import
 [[noreturn]] void raise_key(const V& key);
 // An exception that this same function (fn) handles: false when ex and line have it, and the handlers can begin. Without a C++ throw.
+V raise_soft(V&& x);                               // raise, in a function where nothing is left to do: see Soft in the runtime
+bool call_near(const V& f, const V* a, int n, V& out, V& ex, int& line, int fn); bool callm_near(const V* a, int n, int id, V& out, V& ex, int& line, int fn); bool next_near(const V& next, const V& it, V& out, V& ex, int& line, int fn);
 bool raise_near(const V& x, V& ex, int& line, int fn);      // always false: the code goes to the handlers
 bool item_near(const V& c, const V& k, V& out, V& ex, int& line, int fn);      // out = c[k], or false
 // A __getattr__ that was called only to know whether it finds something (getattr with a default, hasattr) may return V() instead of raising AttributeError.
@@ -741,7 +743,7 @@ V native_module(const char* name);                 // UNDEF if unknown
 void forget_module(const V& m); void add_module(const V& m, int file, bool in_c);   // in sys.modules; file: from add_file, << LINE_BITS; in_c: written in C in CPython, so without frames
 void bind_submodule(const V& m);                       // a.b becomes the attribute b of a, once loaded
 bool star_has(const V& m, int id);                     // whether __all__ has that name
-bool from_replaced(const V& m, int id, V& out);        // `from m import x` when the module put something else in sys.modules
+V imported(const V& m); bool from_replaced(const V& m, int id, V& out);        // `from m import x` when the module put something else in sys.modules
 V virtual_path(const char* rel);                       // the path a source or data file would have next to the executable
 extern bool shows_docs;                                // may something in the program show docstrings?
 void python_version(int major, int minor, int micro);   // version whose standard library was translated

@@ -762,11 +762,12 @@ void add_module(const V& m, int file, bool in_c) {
     if (auto x = m.as<ModuleObj>(); x->name == "__main__" && main_name != x->name) { x->name = main_name; add_module(m); }      // both names, as in CPython
 }
 void bind_submodule(const V& m) {
-    const std::string& n = m.as<ModuleObj>()->name; size_t i = n.rfind('.'); V* p = i == std::string::npos ? nullptr : modules().as<DictObj>()->get(str(n.substr(0, i))); if (p) setattr(V(*p), intern(n.substr(i + 1)), m);
+    const std::string& n = m.as<ModuleObj>()->name; size_t i = n.rfind('.'); V* p = i == std::string::npos ? nullptr : modules().as<DictObj>()->get(str(n.substr(0, i))); if (!p) return; V parent = *p; V* own = modules().as<DictObj>()->get(str(n)); setattr(parent, intern(n.substr(i + 1)), own ? V(*own) : m);      // a module can put something else in its place
 }
 const V& (*main_entry)() = nullptr;
 bool mp_child() { auto& v = L(py_argv); if (v.size() < 3 || !v[1].is(K_STR) || S(v[1]).rfind("--multiprocessing-", 0) != 0) return false; std::strcpy(main_name, "__mp_main__"); return true; }
 bool star_has(const V& m, int id) { static int al = intern("__all__"); V a; std::string n = name_str(id); return try_getattr(m, al, a) ? contains(a, str(n)) : n[0] != '_'; }
+V imported(const V& m) { V* p = modules().as<DictObj>()->get(str(m.as<ModuleObj>()->name)); return p ? V(*p) : m; }      // `import m`
 bool from_replaced(const V& m, int id, V& out) { V* p = modules().as<DictObj>()->get(str(m.as<ModuleObj>()->name)); return p && p->o != m.o && try_getattr(V(*p), id, out); }
 
 static int py_ver[3] = {3, 12, 0};

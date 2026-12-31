@@ -55,7 +55,7 @@ class SameOutput(unittest.TestCase):
             if sys.platform == "win32":
                 table = functions(exe)
                 self.assertEqual([(a, b) for a, b in zip(table, table[1:]) if b[0] < a[1]], [], "functions that overlap")
-            env = dict(os.environ, PYTHONUTF8="1", **({"PYTHONPATH": SITE} if SITE else {}))
+            env = dict(os.environ, PYTHONUTF8="1", **({"PYTHONPATH": os.pathsep.join([SITE, *(os.path.join(SITE, d) for d in ("win32", "win32/lib", "pywin32_system32"))])} if SITE else {}))
             want, got = (subprocess.run(c, capture_output=True, text=True, encoding="utf-8", env=env, timeout=1200) for c in ([sys.executable, program], [exe]))
         self.assertEqual(want.returncode, 0, want.stderr[-3000:])
         self.maxDiff = 6000
@@ -144,6 +144,21 @@ class SameOutput(unittest.TestCase):
 
     @unittest.skipUnless(installed("jellyfish"), "needs jellyfish")
     def test_jellyfish(self): self.check("jellyfish_program.py")
+
+    @unittest.skipUnless(installed("msgspec"), "needs msgspec")
+    def test_msgspec(self): self.check("msgspec_program.py")
+
+    @unittest.skipUnless(installed("litestar"), "needs litestar")
+    def test_litestar(self): self.check("litestar_program.py")
+
+    @unittest.skipUnless(installed("mcp"), "needs mcp")
+    def test_mcp(self): self.check("mcp_program.py")
+
+    @unittest.skipUnless(installed("twisted"), "needs twisted")
+    def test_twisted(self): self.check("twisted_program.py")
+
+    @unittest.skipUnless(installed("pywin32"), "needs pywin32")
+    def test_pywin32(self): self.check("pywin32_program.py")
 
     @unittest.skipUnless(installed("faker"), "needs faker")
     def test_faker(self): self.check("faker_program.py")

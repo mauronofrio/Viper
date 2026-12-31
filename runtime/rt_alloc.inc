@@ -14,10 +14,11 @@ extern "C" __declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, uns
 #include <sys/mman.h>
 #endif
 namespace vp_alloc {
-constexpr size_t REGION = size_t(1) << 36, CHUNK = size_t(1) << 18, STEP = 16, MAX = 1024;
+constexpr size_t REGION = size_t(1) << 36, CHUNK = size_t(1) << 18, STEP = 16, MAX = 1024, FIRST = size_t(1) << 14;
 struct Free { Free* next; };
 static Free* lists[MAX / STEP];                        // blocks given back
 static char *bump[MAX / STEP], *stop[MAX / STEP];      // rest of the current chunk of every size
+static char *first[MAX / STEP], *usable[MAX / STEP];      // that chunk: where it begins, and up to where it has memory: 16 KiB at first, then twice as much each time, for many sizes are rare
 static char *base, *next_chunk; static bool ready;
 static uint8_t size_of[REGION / CHUNK];                // size class of every chunk
 static void* slow(size_t c) {
@@ -30,14 +31,17 @@ static void* slow(size_t c) {
 #endif
         next_chunk = base;
     }
-    if (!base || next_chunk == base + REGION) return nullptr;
+    const size_t sz = (c + 1) * STEP; char* at = usable[c]; const bool fresh = !at || at == first[c] + CHUNK;
+    if (fresh) { if (!base || next_chunk == base + REGION) return nullptr; at = next_chunk; }
+    const size_t more = fresh ? FIRST : (size_t)(at - first[c]);
 #ifdef _WIN32
-    if (!VirtualAlloc(next_chunk, CHUNK, 0x1000, 4)) return nullptr;
+    if (!VirtualAlloc(at, more, 0x1000, 4)) return nullptr;
 #else
-    if (mprotect(next_chunk, CHUNK, PROT_READ | PROT_WRITE)) return nullptr;
+    if (mprotect(at, more, PROT_READ | PROT_WRITE)) return nullptr;
 #endif
-    size_t sz = (c + 1) * STEP; size_of[(next_chunk - base) / CHUNK] = (uint8_t)c;
-    char* p = next_chunk; next_chunk += CHUNK; bump[c] = p + sz; stop[c] = p + CHUNK / sz * sz; return p;
+    if (fresh) { first[c] = bump[c] = at; size_of[(at - base) / CHUNK] = (uint8_t)c; next_chunk += CHUNK; }
+    usable[c] = at + more; stop[c] = first[c] + (size_t)(usable[c] - first[c]) / sz * sz;
+    char* p = bump[c]; bump[c] += sz; return p;
 }
 static void* big(size_t n) {
     for (;;) { if (void* p = std::malloc(n)) return p; if (auto h = std::get_new_handler()) h(); else throw std::bad_alloc(); }

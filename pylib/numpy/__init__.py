@@ -128,6 +128,17 @@ class floating(inexact):
 
 class complexfloating(inexact): pass
 class flexible(generic): pass
+
+
+class _Date(generic):                # nothing is of these types: enough for who asks whether something is
+    def __new__(cls, *args, **kwargs):
+        raise NotImplementedError(f"Viper's numpy does not have {cls.__name__}")
+
+
+class datetime64(_Date): pass
+class timedelta64(_Date): pass
+
+
 class character(flexible): pass
 
 

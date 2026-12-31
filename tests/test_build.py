@@ -590,5 +590,60 @@ class MissingHalf(unittest.TestCase):
             self.assertEqual(got.stdout, "the other way\n", got.stderr)
 
 
+class ReachedByName(unittest.TestCase):
+    def test_a_name_with_an_underscore_put_before(self):
+        """Functions of a package that nothing names are left out; not those whose name is made of another one."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "site-packages" / "padded").mkdir(parents=True)
+            (d / "site-packages" / "padded-1.0.dist-info").mkdir()
+            (d / "site-packages" / "padded" / "__init__.py").write_text(
+                "def pad(name, old):\n    return '_{}'.format(name) if name in old else name\n\n\n"
+                "class Request:\n    def __getattr__(self, name):\n        return self.__getattribute__(pad(name, ['prepare_body']))\n\n"
+                "    def _prepare_body(self, n=0):\n        return 'prepared', n\n\n    def _never(self):\n        return 1\n", encoding="utf-8")
+            (d / "a.py").write_text("import padded\nprint(padded.Request().prepare_body())\n", encoding="utf-8")
+            subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-I", d / "site-packages", "-o", d / "a.exe"], check=True, capture_output=True)
+            got = subprocess.run([d / "a.exe"], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(got.stdout, "('prepared', 0)\n", got.stderr)
+
+    def test_data_of_the_package_that_asks(self):
+        """A module of a package that reads the data of whoever calls it."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            top = d / "site-packages" / "datapkg"
+            (top / "tools").mkdir(parents=True)
+            (top / "part").mkdir()
+            (d / "site-packages" / "datapkg-1.0.dist-info").mkdir()
+            (top / "__init__.py").write_text("", encoding="utf-8")
+            (top / "tools" / "__init__.py").write_text("import importlib.resources\n\n\ndef load(name, package):\n    return importlib.resources.read_text(package, name + '.json')\n", encoding="utf-8")
+            (top / "part" / "__init__.py").write_text("from datapkg.tools import load\nword = load('one', __package__)\n", encoding="utf-8")
+            (top / "part" / "one.json").write_text("[1]", encoding="utf-8")
+            (d / "a.py").write_text("import datapkg.part\nprint(datapkg.part.word)\n", encoding="utf-8")
+            subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-I", d / "site-packages", "-o", d / "a.exe"], check=True, capture_output=True)
+            (top / "part" / "one.json").unlink()
+            got = subprocess.run([d / "a.exe"], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(got.stdout, "[1]\n", got.stderr)
+
+    def test_names_loaded_by_a_helper(self):
+        """load_lazily(globals(), {"module": ("Name",)}) in a package: only the modules whose names are used are there."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            top = d / "site-packages" / "lazypkg"
+            top.mkdir(parents=True)
+            (d / "site-packages" / "lazypkg-1.0.dist-info").mkdir()
+            (top / "helper.py").write_text(
+                "import importlib\n\n\ndef load_lazily(scope, modules):\n    names = {n: m for m, x in modules.items() for n in x}\n\n"
+                "    def load(name):\n        if name not in names:\n            raise AttributeError(name)\n"
+                "        return getattr(importlib.import_module(f\"{scope['__name__']}.{names[name]}\"), name)\n    scope['__getattr__'] = load\n", encoding="utf-8")
+            (top / "__init__.py").write_text("from lazypkg.helper import load_lazily\nload_lazily(globals(), {'first_part': ('FirstThing',), 'second_part': ('SecondThing',)})\n", encoding="utf-8")
+            (top / "first_part.py").write_text("class FirstThing:\n    word = 'one'\n", encoding="utf-8")
+            (top / "second_part.py").write_text("class SecondThing:\n    word = 'the other one'\n", encoding="utf-8")
+            (d / "a.py").write_text("from lazypkg import FirstThing\nprint(FirstThing.word)\n", encoding="utf-8")
+            subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-I", d / "site-packages", "-o", d / "a.exe"], check=True, capture_output=True)
+            got = subprocess.run([d / "a.exe"], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(got.stdout, "one\n", got.stderr)
+            self.assertNotIn(b"the other one", (d / "a.exe").read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()

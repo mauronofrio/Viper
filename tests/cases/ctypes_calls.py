@@ -90,3 +90,4 @@ main = threading.get_ident(); k32.CreateThread.restype = w.HANDLE; th = k32.Crea
 k32.WaitForSingleObject(w.HANDLE(th), 5000); code = w.DWORD(); k32.GetExitCodeThread(w.HANDLE(th), byref(code)); print(out[-1], code.value)
 ole = oledll.ole32; print(attempt(ole.CLSIDFromString, "nonsense", create_string_buffer(16))[0], ole.CoInitialize(None) in (0, 1))
 print(CFUNCTYPE(c_int)(lambda: CFUNCTYPE(c_int, c_int)(lambda v: v + 1)(41))(), cast(CB(print), c_void_p).value > 0)
+print(repr(FormatError(6)), repr(FormatError(99999)), repr(WinError(6)), repr(FormatError(317)))
