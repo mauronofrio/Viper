@@ -897,6 +897,19 @@ IO_LAYERS = [       # (pattern, text) for io_layers
 
 
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
+    "typeguard._decorators": [("""    module_source = _get_module_source(f)
+    if module_source is None:
+""", """    try:                         # its way without the source, there for the tests of pytest
+        return wrap_with_type_checks(f)
+    except TypeError:
+        module_source = None
+    if module_source is None:
+"""), ("""    type_hints = get_type_hints(f, f.__globals__, include_extras=True)
+""", """    try:
+        type_hints = get_type_hints(f, f.__globals__, include_extras=True)
+    except NameError:            # the class that is being made: looked up when the function is called
+        type_hints = {k: ForwardRef(v) if isinstance(v, str) else v for k, v in f.__annotations__.items()}
+""")],
     "random": [("import _random\n", "import _random\nimport _mt\n"),
                ("    def _randbelow_with_getrandbits(self, n):", "    _randbelow_with_getrandbits = _mt.m_below\n\n    def _below_(self, n):")],
     "copy": [("import weakref\n", "import weakref\nimport _viper\nfrom copyreg import __newobj__\n"),
@@ -1718,6 +1731,29 @@ def source_text(path):
         return f.read()
 
 
+def climbs(tree):
+    """How many folders up from its own file a module looks: 1 for Path(__file__).parent, 2 for dirname(dirname(__file__))."""
+    most = 0
+    for n in walk(tree):
+        k, e = 0, n
+        while not isinstance(e, ast.Name):
+            if isinstance(e, ast.Attribute):
+                k += e.attr == "parent"
+                e = e.value
+            elif isinstance(e, ast.Subscript) and isinstance(e.value, ast.Attribute) and e.value.attr == "parents" and isinstance(e.slice, ast.Constant) and isinstance(e.slice.value, int):
+                k += e.slice.value + 1
+                e = e.value.value
+            elif isinstance(e, ast.Call):
+                k += ast.unparse(e.func).split(".")[-1] == "dirname"
+                k += sum(isinstance(a, ast.Constant) and a.value in ("..", "../") for a in e.args[1:])
+                e = e.args[0] if e.args else e.func
+            else:
+                break
+        if isinstance(e, ast.Name) and e.id == "__file__":
+            most = max(most, k)
+    return most
+
+
 class Compiler:
     def __init__(self, main_path, search=None, packages=None):
         self.main_path = Path(main_path).resolve()
@@ -1741,6 +1777,7 @@ class Compiler:
         self.asked = set()                                       # attributes and imported names in the program's own files
         self.mentioned = {"keys", "write"}                       # the runtime itself calls these: dict(x), print(file=x)
         self.prefixes, self.suffixes, self.waiting, self.dead = set(), set(), {}, set()
+        self.dotted, self.undots = set(), False          # "websocket.connect", for a package that calls the method websocket_connect: name.replace(".", "_")
         self.table_words = set()                         # the constants of tables of names to load: they mention nothing
         self.padded = set()                              # packages that put _ before a name
         self.made_names = {}                       # package or module -> beginnings and ends of the names its getattr() calls put together
@@ -2022,11 +2059,19 @@ class Compiler:
                     attempt(m[1])
         if not stdlib:
             self.wait_dynamic(mod, src)
-        if ("importlib.resources" in src or "importlib_resources" in src or re.search(r"\bfrom importlib import .*\bresources\b", src) or "get_data(" in src or "__file__" in src) and mod.package and not stdlib and self.external_module(mod):
+        if ("importlib.resources" in src or "importlib_resources" in src or re.search(r"\bfrom importlib import .*\bresources\b", src) or "get_data(" in src or "__file__" in src or "getsourcefile(" in src) and mod.package and not stdlib and self.external_module(mod):
             top = mod.path.parent
             if "resources" in src and self.reads_for_others(mod):
                 top = top.parents[mod.package.count(".") - 1] if "." in mod.package else top
-            for f in sorted(top.rglob("*")):
+            files = sorted(top.rglob("*"))
+            if "__file__" in src and top == mod.path.parent:       # Path(__file__).parent.parent / "data.txt": what stands there, and the folders that the module names
+                strings = {c.value for c in walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str)}
+                for up in list(top.parents)[:max(0, min(climbs(mod.tree) - 1, mod.package.count(".")))]:      # never above the package
+                    if not (up / "__init__.py").is_file() or not any(up != b and up.is_relative_to(b) for b in self.external):
+                        break
+                    files += [f for f in sorted(up.iterdir()) for f in (sorted(f.rglob("*")) if f.is_dir() and f.name in strings else [f])]
+                    top = up
+            for f in files:
                 if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed", ".po") and not any(x[0] == "." or x == "__pycache__" or x[-1] == "~" for x in f.relative_to(top).parts):
                     self.resources[f"{'/'.join(mod.package.split('.')[:mod.package.count('.') + 1 - len(mod.path.parent.relative_to(top).parts)])}/{f.relative_to(top).as_posix()}"] = f
                     self.template_words(f)
@@ -2304,7 +2349,7 @@ class Compiler:
                     if isinstance(x, ast.Constant) and isinstance(x.value, str) and re.fullmatch(r"\w+(\.\w+)+", x.value) \
                             and x.value.split(".")[0] == mod.name.split(".")[0] and self.find(x.value):
                         wait(x.value.split(".")[0], x.value)
-        lazy = mod.is_pkg and any(isinstance(n, ast.FunctionDef) and n.name == "__getattr__" for n in mod.tree.body)
+        lazy = mod.is_pkg and any(isinstance(n, ast.FunctionDef) and n.name == "__getattr__" for s in mod.tree.body for n in (s.body if isinstance(s, ast.If) else [s]))      # if not TYPE_CHECKING:
         for d in [c for c in walk(mod.tree) if isinstance(c, ast.Dict)]:      # {"Name": "pkg.module"}, {"Name": ("pkg.module", label, aliases)}
             for k, v in zip(d.keys, d.values):
                 first = v.elts[0] if isinstance(v, (ast.Tuple, ast.List)) and v.elts else v
@@ -2336,6 +2381,12 @@ class Compiler:
                         for word in [k.value] + [x.value for x in v.elts if isinstance(x, ast.Constant)]:
                             self.wait(mod, word, f"{mod.name}.{k.value}", *([self.waiting_for_user] if len(word) < 4 else []))
                             self.table_words |= {id(x) for x in (k, *v.elts)}
+            elif isinstance(c, ast.Call) and len(c.args) > 1 and ast.unparse(c.args[0]) == "__name__":        # relative_import(__name__, [".module"], [".module.Name"])
+                for x in [x.value for v in c.args[1:] if isinstance(v, (ast.Tuple, ast.List)) for x in v.elts if isinstance(x, ast.Constant) and isinstance(x.value, str)]:
+                    if re.fullmatch(r"(\.\w+)+", x):
+                        name = mod.name + x if self.find(mod.name + x) else mod.name + x.rpartition(".")[0]
+                        if name != mod.name and self.find(name):
+                            self.wait(mod, x.rpartition(".")[2], name)
 
     def load_imports(self, mod):
         """Load every module reachable from `mod`; missing ones are fatal unless guarded by try.
@@ -2391,6 +2442,8 @@ class Compiler:
                 if n.value in ("eval", "exec", "compile") and self.takes_builtin(mod, n.value) and GROUPS[n.value] not in self.preload:
                     self.written_builtin(mod, n.value)
                     self.preload.append(GROUPS[n.value])
+                if "." in n.value and re.fullmatch(r"[a-z]\w*(\.[a-z]\w*)+", n.value):
+                    self.dotted.add(n.value.replace(".", "_"))
                 if not self.external_module(mod):
                     self.user_words.add(n.value)
                     for x in re.findall(r"\b([a-z]\w*)(?:\+([a-z]\w*))?://", n.value):      # "sqlite+aiosqlite:///file.db"
@@ -2411,6 +2464,8 @@ class Compiler:
                     self.prefixes.add(n.value.split("%s")[0])
                 elif n.value in ("_{}", "_%s") and not self.is_stdlib(mod):      # "_{}".format(name): that name is somewhere else
                     self.padded.add(mod.name.split(".")[0])
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "replace" and [x.value for x in n.args if isinstance(x, ast.Constant)] == [".", "_"] and not self.is_stdlib(mod):
+                self.undots = True
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "getattr" and len(n.args) > 1 and self.external_module(mod):
                 self.made_name(mod, n.args[1], n.args[0])
             elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "get" and isinstance(n.func.value, ast.Attribute) and n.func.value.attr == "__dict__" and n.args \
@@ -2493,6 +2548,8 @@ class Compiler:
     def load_reachable(self):
         alive = set()
         while True:
+            if self.undots:
+                self.mentioned |= self.dotted
             for word in [w for w in self.waiting if w.startswith("import ") and w not in self.mentioned]:      # plugins of a package that imports by name: names of modules in a text of theirs count
                 top = word[7:]
                 if any(m.name.split(".")[0] == top and not self.importers.isdisjoint(self.tops(m)) for m in list(self.modules.values()) if hasattr(m, "tree")):
@@ -2869,7 +2926,7 @@ class Compiler:
                     return self.tmp(f"module_name({self.imp(self.mod)}(), {self.nid(name)})")
                 self.builtins_used.add(name)
                 return f"b_{name}"
-            if not skip and not self.external_module(self.mod):
+            if not skip and not self.external_module(self.mod) and all(getattr(x, "viper_sure", True) for x in self.mod.tree.body if isinstance(x, ast.ImportFrom)):
                 self.warnings.append(f"{self.mod.path}:{self.f.line}: undefined name '{name}'")
             if self.scope.kind == "class":                # the metaclass may have put it in the namespace
                 t = f"t{self.uid()}"
@@ -3771,7 +3828,9 @@ class Compiler:
         self.emit(f"{ns}.put({self.nid('__module__')}, {'str(main_name)' if self.mod is self.main else self.const(self.shown_name(self.mod))});")
         s.qual = self.qualname(n.name)
         self.emit(f"{ns}.put({self.nid('__qualname__')}, {self.const(s.qual)});")
-        own = not self.external_module(self.mod)
+        own = getattr(self.mod, "whole_classes", None)
+        if own is None:                                 # set(dir(Empty)): what every class has
+            own = self.mod.whole_classes = not self.external_module(self.mod) or any(isinstance(x, ast.Call) and isinstance(x.func, ast.Name) and x.func.id == "dir" for x in walk(self.mod.tree))
         if own:
             self.emit(f"{ns}.put({self.nid('__firstlineno__')}, V::Int({min([n.lineno] + [d.lineno for d in n.decorator_list])}));")
         anns = [st for st in n.body if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name)]
@@ -4372,6 +4431,8 @@ class Compiler:
                 with self.block(f"if ({test}(try_getattr({m}, {self.nid(x)}, {t}) || from_replaced({m}, {self.nid(x)}, {t})))"):
                     self.store_name(x, t)
                 self.f.sure = before                # a name can be missing
+            if not getattr(n, "viper_sure", True):
+                self.emit(f"star_rest({m}, {self.modref(self.mod.name)});")
             return
         for src, dst in names:
             sub = f"{name}.{src}"
@@ -4628,15 +4689,19 @@ class Compiler:
         used = sorted({*used, self.imp(self.main)})
         out = ["namespace vpu { " + " ".join(f"const vp::V& {x}();" for x in used) + " }",
                "namespace vp { " + " ".join(f"V mod{x}();" for x in exts) + " }" if exts else "",
-               *(f'extern "C" struct _object* {m.init}();' for m in in_c), "namespace vp::capi { V load(const char* name, struct _object* (*init)()); }" if in_c else "",
+               *(f'extern "C" struct _object* {m.start}();' for m in in_c), "namespace vp::capi { V load(const char* name, struct _object* (*init)()); }" if in_c else "",
                "static void program() {", f"    using namespace vp; using namespace vpu; python_version({', '.join(map(str, sys.version_info[:3]))}); shows_docs = {str(self.uses_doc).lower()};"]
         out += [f'    add_native("{x}", mod{x});' for x in exts]
-        out += [f'    add_native("{m.name}", [] {{ V m = capi::load("{m.name}", {m.init}); setattr(m, intern("__file__"), virtual_path("{m.name.replace(".", "/")}{sysconfig.get_config_var("EXT_SUFFIX")}")); bind_submodule(m); return m; }});' for m in in_c]
+        out += [f'    add_native("{m.name}", [] {{ V m = capi::load("{m.name}", {m.start}); setattr(m, intern("__file__"), virtual_path("{m.name.replace(".", "/")}{sysconfig.get_config_var("EXT_SUFFIX")}")); bind_submodule(m); return m; }});' for m in in_c]
         if dynamic:
             out += [f"    add_compiled({cstr(m.name)}, {self.imp(m)}, {0 if not m.is_pkg else 1 if m.path.is_file() else 2});" for m in self.order]
         if "importlib.metadata" in self.modules:
             self.package_metadata()
+        homes = [Path(x).resolve() for x in [*self.search, *self.external, self.main_path.parent]]
+        homes += [Path(importlib.util.find_spec("tzdata").origin).resolve().parent] if any(x.startswith("tzdata/") for x in self.resources) else []
         for name, path in self.resources.items():
+            if not isinstance(path, bytes) and not any(path.resolve().is_relative_to(h) for h in homes):      # whatever the rules above say, no other file of this machine goes into a program
+                raise CompileError(f"{path} belongs neither to the program nor to a package")
             data = path if isinstance(path, bytes) else path.read_bytes()
             out.append(f"    add_resource({cstr(name)}, std::string({tables.lit(data)}, {len(data)}));")
         out += [f"    {self.imp(self.modules[x])}();" for x in self.preload]

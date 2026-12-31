@@ -752,6 +752,7 @@ void add_resource(const char* name, std::string data);     // package data files
 V native_module(const char* name);                 // UNDEF if unknown
 void forget_module(const V& m); void add_module(const V& m, int file, bool in_c);   // in sys.modules; file: from add_file, << LINE_BITS; in_c: written in C in CPython, so without frames
 void bind_submodule(const V& m);                       // a.b becomes the attribute b of a, once loaded
+void star_rest(const V& m, const V& to);               // the names that m gave itself while it ran
 bool star_has(const V& m, int id);                     // whether __all__ has that name
 V imported(const V& m); bool from_replaced(const V& m, int id, V& out);        // `from m import x` when the module put something else in sys.modules
 V virtual_path(const char* rel);                       // the path a source or data file would have next to the executable

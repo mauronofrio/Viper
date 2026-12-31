@@ -606,6 +606,65 @@ class ReachedByName(unittest.TestCase):
             got = subprocess.run([d / "a.exe"], capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(got.stdout, "('prepared', 0)\n", got.stderr)
 
+    def test_a_table_next_to_a_hidden_getattr(self):
+        """{"Name": "module"} of a package whose __getattr__ is hidden from type checkers."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "site-packages" / "lazies").mkdir(parents=True)
+            (d / "site-packages" / "lazies-1.0.dist-info").mkdir()
+            (d / "site-packages" / "lazies" / "__init__.py").write_text(
+                "from importlib import import_module\nimport typing\n_EXPORTS = {'Shape': '_shapes', 'Never': '_never'}\n\nif not typing.TYPE_CHECKING:\n    def __getattr__(name):\n"
+                "        if name in _EXPORTS:\n            return getattr(import_module(f'.{_EXPORTS[name]}', __name__), name)\n        raise AttributeError(name)\n", encoding="utf-8")
+            (d / "site-packages" / "lazies" / "_shapes.py").write_text("class Shape:\n    sides = 4\n", encoding="utf-8")
+            (d / "site-packages" / "lazies" / "_never.py").write_text("class Never:\n    pass\n", encoding="utf-8")
+            (d / "a.py").write_text("from lazies import Shape\nprint(Shape.sides)\n", encoding="utf-8")
+            subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-I", d / "site-packages", "-o", d / "a.exe"], check=True, capture_output=True)
+            got = subprocess.run([d / "a.exe"], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(got.stdout, "4\n", got.stderr)
+
+    def test_a_name_whose_points_become_underscores(self):
+        """A method called for the text "socket.opened", as the consumers of channels do."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "site-packages" / "consumers").mkdir(parents=True)
+            (d / "site-packages" / "consumers-1.0.dist-info").mkdir()
+            (d / "site-packages" / "consumers" / "__init__.py").write_text(
+                "class Consumer:\n    def dispatch(self, message):\n        name = message['type'].replace('.', '_')\n        return getattr(self, name)(message)\n\n"
+                "    def socket_opened(self, message):\n        return 'opened', len(message)\n\n    def socket_other(self, message):\n        return 1\n", encoding="utf-8")
+            (d / "a.py").write_text("import consumers\nprint(consumers.Consumer().dispatch({'type': 'socket.opened'}))\n", encoding="utf-8")
+            subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-I", d / "site-packages", "-o", d / "a.exe"], check=True, capture_output=True)
+            got = subprocess.run([d / "a.exe"], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(got.stdout, "('opened', 1)\n", got.stderr)
+
+    def test_data_above_the_module(self):
+        """Path(__file__).parent.parent / "units.txt", which names another file in the same folder."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            pkg = d / "site-packages" / "measures"
+            (pkg / "deep").mkdir(parents=True)
+            (pkg / "tables").mkdir()
+            (pkg / "unused").mkdir()
+            (d / "site-packages" / "measures-1.0.dist-info").mkdir()
+            (pkg / "__init__.py").write_text("from .deep.reader import read, table\n", encoding="utf-8")
+            (pkg / "deep" / "__init__.py").write_text("", encoding="utf-8")
+            (pkg / "units.txt").write_text("more.txt", encoding="utf-8")
+            (pkg / "more.txt").write_text("metre", encoding="utf-8")
+            (pkg / "tables" / "t.dat").write_text("table", encoding="utf-8")
+            (pkg / "unused" / "u.dat").write_text("never read", encoding="utf-8")
+            (pkg / "deep" / "reader.py").write_text(
+                "import os.path\nfrom pathlib import Path\n\ndef read():\n    here = Path(__file__).parent.parent / 'units.txt'\n    return (here.parent / here.read_text()).read_text()\n\n"
+                "def table():\n    with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), 'tables', 't.dat')) as f:\n        return f.read()\n", encoding="utf-8")
+            (pkg / "deep" / "other.py").write_text("name = __file__\n", encoding="utf-8")         # looks at no folder: nothing above may come in
+            (d / "private.txt").write_text("a private file", encoding="utf-8")
+            (d / "site-packages" / "beside.txt").write_text("a private file", encoding="utf-8")
+            (pkg / "far.py").write_text("import os.path\nhere = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))\n", encoding="utf-8")
+            (d / "a.py").write_text("import measures.deep.other, measures.far\nfrom measures import read, table\nprint(read(), table())\n", encoding="utf-8")
+            subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-I", d / "site-packages", "-o", d / "a.exe"], check=True, capture_output=True)
+            got = subprocess.run([d / "a.exe"], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(got.stdout, "metre table\n", got.stderr)
+            self.assertNotIn(b"never read", (d / "a.exe").read_bytes())
+            self.assertNotIn(b"a private file", (d / "a.exe").read_bytes())
+
     def test_data_of_the_package_that_asks(self):
         """A module of a package that reads the data of whoever calls it."""
         with tempfile.TemporaryDirectory() as d:

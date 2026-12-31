@@ -473,6 +473,10 @@ std::string repr(const V& v) {
             auto c = v.as<InstObj>()->c(); const V& p = v.as<InstObj>()->payload;
             if (c->is_exc) return c->name + "(" + join_repr(T(p)) + ")";
             if (p.is(K_DEQUE)) return deque_repr(p, c->name, g.again); if (p.is(K_BYTES) && p.as<BytesObj>()->mut) return c->name + repr(p).substr(9); if (p.is(K_SET) && g.again) return c->name + "(...)"; if (p.set()) return p.is(K_SET) ? c->name + "(" + (p.as<SetObj>()->used ? repr(copy_set(p, false)) : "") + ")" : repr(p);
+            if (c->native == K_MODULE) {
+                static int nm = intern("__name__"), fi = intern("__file__"), lo = intern("__loader__"); V n, f; std::string s = "<module " + (try_getattr(v, nm, n) ? repr(n) : std::string("'?'"));
+                return s + (try_getattr(v, fi, f) ? " from " + repr(f) : try_getattr(v, lo, f) && !f.none() ? " (" + repr(f) + ")" : std::string()) + ">";
+            }
             return object_text(c, v);
         }
         case K_ITER: { if (std::string s = v.as<IterObj>()->show(); !s.empty()) return s; static int id = intern("__qualname__"); V q; if (v.o->kind == K_ITER && try_getattr(v, id, q) && q.is(K_STR)) return "<" + tname(v) + " object " + to_str(q) + " at " + addr(v) + ">"; return "<" + tname(v) + " object at " + addr(v) + ">"; }

@@ -291,10 +291,11 @@ static V obj_new(ClassObj* c, const Args& a) {                       // object._
     return r;
 }
 void no_module(const char* name, const char* why) { static int nm = intern("name"); V e = mkexc(E_ModuleNotFoundError, {str("No module named " + str_repr(name) + why)}); exc_put(e, nm, str(name)); throw_exc(e); }
+static void module_args(const Args& a, V* q);
 static void obj_init(const V& self, const Args& a) {                 // object.__init__ and friends; a excludes self
     auto o = self.as<InstObj>(); auto c = o->c();
     if (c->is_exc) return exc_init(self, a);
-    if (c->native == K_MODULE) { a.need(1, 2, "module"); o->attrs.put(intern("__name__"), a[0]); o->attrs.put(intern("__doc__"), a.opt(1, "doc").set() ? a.opt(1, "doc") : V::Nil()); return; }
+    if (c->native == K_MODULE) { V q[2]; module_args(a, q); o->attrs.put(intern("__name__"), q[0]); o->attrs.put(intern("__doc__"), q[1]); return; }
     if (c->native == K_PROP) return prop_init(self, a);
     if (c->native == K_SUPER) { o->payload = C_super->ctor(a); return; }
     if (c->native == K_STATICM || c->native == K_CLASSM) { a.need(1, 1, c->native == K_STATICM ? "staticmethod" : "classmethod"); o->payload = V(new WrapObj(c->native, a[0])); return; }

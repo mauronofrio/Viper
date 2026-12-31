@@ -352,14 +352,22 @@ class Cursor:
         self.description = tuple(d) if d else None
 
     def execute(self, sql, parameters=(), /):
-        self._check()
+        try:
+            self._check()
+        except ProgrammingError:
+            self.rowcount = -1
+            raise
         if not isinstance(sql, str):
             raise TypeError(f"execute() argument 1 must be str, not {type(sql).__name__}")
         self._drop()
         return self._run(sql, (parameters,), False)
 
     def executemany(self, sql, seq_of_parameters, /):
-        self._check()
+        try:
+            self._check()
+        except ProgrammingError:
+            self.rowcount = -1
+            raise
         if not isinstance(sql, str):
             raise TypeError(f"executemany() argument 1 must be str, not {type(sql).__name__}")
         self._drop()
@@ -716,6 +724,9 @@ class Connection:
 
     def _check(self):
         self._own_thread()
+        self._open()
+
+    def _open(self):
         if self._db is None:
             raise ProgrammingError("Cannot operate on a closed database.")
 
@@ -760,7 +771,9 @@ class Connection:
             _sqlite.finalize(st.handle)
 
     @property
-    def isolation_level(self): return self._isolation
+    def isolation_level(self):
+        self._open()
+        return self._isolation
 
     @isolation_level.setter
     def isolation_level(self, v):
@@ -770,12 +783,16 @@ class Connection:
             if v.upper() not in _LEVELS:
                 raise ValueError("isolation_level string must be '', 'DEFERRED', 'IMMEDIATE', or 'EXCLUSIVE'")
             v = v.upper()
+        if v is None and hasattr(self, "_isolation"):
+            self._check()
+            if not _sqlite.autocommit(self._db):
+                self._exec("COMMIT")
         self._isolation = v
-        if v is None and self._db is not None and not _sqlite.autocommit(self._db):
-            self._exec("COMMIT")
 
     @property
-    def autocommit(self): return self._autocommit
+    def autocommit(self):
+        self._check()
+        return self._autocommit
 
     @autocommit.setter
     def autocommit(self, v):
@@ -788,12 +805,12 @@ class Connection:
 
     @property
     def in_transaction(self):
-        self._check()
+        self._open()
         return not _sqlite.autocommit(self._db)
 
     @property
     def total_changes(self):
-        self._check()
+        self._open()
         return _sqlite.total_changes(self._db)
 
     def cursor(self, factory=Cursor):
@@ -945,7 +962,7 @@ class Connection:
         return now
 
     def interrupt(self):
-        self._check()
+        self._open()
         _sqlite.interrupt(self._db)
 
     def getlimit(self, category, /): return self.setlimit(category, -1)

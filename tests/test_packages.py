@@ -154,6 +154,12 @@ class SameOutput(unittest.TestCase):
     @unittest.skipUnless(installed("mcp"), "needs mcp")
     def test_mcp(self): self.check("mcp_program.py")
 
+    @unittest.skipUnless(version("typeguard") >= 4, "needs typeguard 4 or later")
+    def test_typeguard(self): self.check("typeguard_program.py")
+
+    @unittest.skipUnless(version("pycryptodomex") >= 3, "needs pycryptodomex 3 or later")
+    def test_pycryptodomex(self): self.check("pycryptodomex_program.py", "--fetch")
+
     @unittest.skipUnless(installed("twisted"), "needs twisted")
     def test_twisted(self): self.check("twisted_program.py")
 

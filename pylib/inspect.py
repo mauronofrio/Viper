@@ -71,8 +71,9 @@ def getfile(object):
 
 
 def getsourcefile(object):
+    """The path of the file, which is not there, as for a program in an archive."""
     try:
-        getfile(object)             # a TypeError for what comes from no file
+        return getfile(object)      # a TypeError for what comes from no file
     except OSError:
         pass
 

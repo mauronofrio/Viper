@@ -284,3 +284,6 @@ def coroutine(func):
     if isinstance(func, FunctionType) and _viper.func_info(func)[6] == 1:
         _viper.coroutine_code(wrapped, func.__code__)
     return wrapped
+
+
+__all__ = [n for n in globals() if n[:1] != "_" and n != "sys"]

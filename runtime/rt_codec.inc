@@ -171,6 +171,7 @@ static V codec_text;                               // _codecs._text: the encodin
 static const Hook* find_hook(const std::string& key) {
     auto i = hooks().find(key); if (i != hooks().end()) return &i->second;
     if (codec_text.set()) return nullptr; auto j = compiled().find("encodings." + key); if (j == compiled().end() || j->second.package) return nullptr;     // translated standard codec: idna, punycode
+    if (auto p = compiled().find("encodings"); p != compiled().end()) p->second.get();      // the package first, so that it gets the name of the module
     V info = callm(j->second.get(), intern("getregentry")); return &(hooks()[key] = Hook{getattr(info, intern("encode")), getattr(info, intern("decode")), to_str(getattr(info, intern("name")))});
 }
 static V searched(const std::string& enc, const V& v, const std::string& er, bool back) {

@@ -34,6 +34,11 @@ class CModule:
     def init(self):
         return "PyInit_" + self.name.rpartition(".")[2]
 
+    @property
+    def start(self):
+        """The name of that function in the program: two packages may have modules with the same last name."""
+        return "PyInit_" + self.name.replace("_", "__").replace(".", "_")
+
     def words(self):
         """The strings of its sources that may be names of something in Python."""
         found, files, i = set(), list(self.sources), 0
@@ -181,12 +186,14 @@ def bitarray(folder, version):
 
 def pycryptodome(folder, version):
     """Its C libraries know nothing of Python: pylib/_pycryptodome.py calls their functions."""
-    flags = ["-I" + str(folder / "src"), "-DNO_CPYTHON_MODULE", "-Ddllexport=unused", "-DHAVE_STDINT_H", "-DSYS_BITS=64", "-DHAVE_UINT128", "-DHAVE_CPUID_H", "-DHAVE_X86INTRIN_H", "-DUSE_SSE2", *([] if WINDOWS else ["-DHAVE_POSIX_MEMALIGN"])]
+    flags = ["-I" + str(folder / "src"), "-I" + str(folder / "src" / "libtom"), "-DNO_CPYTHON_MODULE", "-Ddllexport=unused", "-DHAVE_STDINT_H", "-DSYS_BITS=64", "-DHAVE_UINT128", "-DHAVE_CPUID_H", "-DHAVE_X86INTRIN_H", "-DUSE_SSE2", *([] if WINDOWS else ["-DHAVE_POSIX_MEMALIGN"])]
     special = {"aesni": ["-maes"], "clmul": ["-mpclmul", "-mssse3", "-DHAVE_WMMINTRIN_H", "-DHAVE_TMMINTRIN_H"], "avx2_bmi2": ["-mavx2", "-mbmi", "-mbmi2"], "shani": ["-msha", "-msse4.1"], "bmi2_adx": ["-mbmi2", "-madx"]}
     found = {}
     for name, files in re.findall(r'Extension\(\s*"([\w.]+)".*?sources=\[(.*?)\]', (folder / "setup.py").read_text(encoding="utf-8"), re.S):
+        if folder.name.startswith("pycryptodomex"):        # its setup.py renames them
+            name = name.replace("Crypto.", "Cryptodome.", 1)
         if not name.endswith(("_armv8", "_pmull")):
-            found[name] = CModule(name, folder, sources(folder, *re.findall(r'"(.*?)"', files)), flags + [x for k, v in special.items() if name.endswith("_" + k) for x in v], table=True)
+            found[name] = CModule(name, folder, sources(folder, *[x[1] for x in re.findall(r"""(["'])(.*?)\1""", files)]), flags + [x for k, v in special.items() if name.endswith("_" + k) for x in v], table=True)
     return found
 
 
@@ -284,7 +291,7 @@ def module_objects(cxx, module, each):
             parts.append(build.cached(cxx, f"c-{module.name}-functions", known + text.encode(), lambda out: [cxx, "-x", "c", "-std=gnu17", "-O1", "-w", *(["-mcmodel=small"] if WINDOWS else []), f"-ffile-prefix-map={tmp}{os.sep}=", "-I", build.RUNTIME / "capi", "-c", source, "-o", out]))
     names = sorted({line.split()[0] for line in listed.stdout.splitlines() if len(line.split()) > 2 and not line.startswith("_Z")} - {module.init})         # C++ code has names of its own, some shared with the standard library
     prefix = module.init[len("PyInit_"):] + "_viper_" + hashlib.sha256(module.name.encode()).hexdigest()[:8] + "_"
-    renames = "".join(f"{n} {prefix}{n}\n" for n in names)
+    renames = "".join(f"{n} {prefix}{n}\n" for n in names) + f"{module.init} {module.start}\n" * (module.start != module.init)
     with tempfile.TemporaryDirectory() as tmp:
         table = Path(tmp) / "names.txt"
         table.write_text(renames, encoding="utf-8", newline="\n")

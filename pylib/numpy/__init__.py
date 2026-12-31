@@ -782,6 +782,11 @@ ndarray._after = staticmethod(_after)
 ndarray._type_error = UFuncTypeError
 
 
+class matrix(ndarray):                              # a class to derive from or to compare with, no more
+    def __init__(self, *args, **kwargs): raise NotImplementedError("Viper's numpy does not have matrix")
+    I = property(lambda self: None)                 # its getter() is used by those who derive from it
+
+
 def seterr(all=None, divide=None, over=None, under=None, invalid=None):
     old = dict(_err)
     for k, v in (("divide", divide), ("over", over), ("under", under), ("invalid", invalid)):
@@ -2284,6 +2289,7 @@ def _nanfix(a, v):
 
 def nansum(a, axis=None, dtype=None, out=None, keepdims=False): return sum(_nanfix(a, 0)[0], axis, dtype, out, keepdims)
 def nanprod(a, axis=None, dtype=None, out=None, keepdims=False): return prod(_nanfix(a, 1)[0], axis, dtype, out, keepdims)
+def nancumprod(a, axis=None, dtype=None, out=None): return cumprod(_nanfix(a, 1)[0], axis, dtype, out)
 def nancumsum(a, axis=None, dtype=None, out=None): return cumsum(_nanfix(a, 0)[0], axis, dtype, out)
 
 
