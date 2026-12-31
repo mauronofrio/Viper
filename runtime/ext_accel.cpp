@@ -85,6 +85,67 @@ struct Reader {
         for (;;) { o.push_back(inner(i)); ws(i); if (at(i) == ']') { ++i; return list(std::move(o)); } if (at(i) != ',') error("Expecting ',' delimiter", i); size_t comma = i++; ws(i); if (at(i) == ']') error("Illegal trailing comma before end of array", comma); }
     }
 };
+// ---------- json as pydantic reads it, from bytes ----------
+// Only texts with nothing to say about: for any other the parser in pylib/pydantic_core/_pydantic_core/_json.py starts again, with its messages.
+struct Quick {
+    struct GiveUp {}; const char *p, *end; bool keep; std::unordered_map<std::string_view, V> keys; int depth = 0;
+    [[noreturn]] static void no() { throw GiveUp(); }
+    char ws() { while (p < end && (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r')) ++p; if (p == end) no(); return *p; }
+    static void check(const char* b, const char* e) {      // is it UTF-8, without surrogates?
+        for (auto q = (const unsigned char*)b, z = (const unsigned char*)e; q < z;) {
+            uint64_t w; if (z - q >= 8 && (std::memcpy(&w, q, 8), !(w & 0x8080808080808080ull))) { q += 8; continue; }
+            unsigned c = *q++; if (c < 0x80) continue; int n = c >= 0xC2 && c < 0xE0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : 0; if (!n || z - q < n) no();
+            if ((c == 0xE0 && *q < 0xA0) || (c == 0xED && *q > 0x9F) || (c == 0xF0 && *q < 0x90) || (c == 0xF4 && *q > 0x8F)) no(); while (n--) if ((*q++ & 0xC0) != 0x80) no();
+        }
+    }
+    std::string_view plain() {                     // the text up to the closing quote; empty data(): there are escapes
+        const char* b = p; while (p < end && *p != '"' && *p != '\\' && (unsigned char)*p >= 32) ++p; if (p == end || (unsigned char)*p < 32) no(); if (*p == '\\') { p = b; return {}; } check(b, p); return {b, (size_t)(p++ - b)};
+    }
+    uint32_t hex4() { if (end - p < 4) no(); uint32_t n = 0; for (int k = 0; k < 4; ++k) { char c = *p++; int d = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; if (d < 0) no(); n = n << 4 | d; } return n; }
+    std::string escaped() {
+        std::string o; for (;;) {
+            const char* b = p; while (p < end && *p != '"' && *p != '\\' && (unsigned char)*p >= 32) ++p; if (p == end || (unsigned char)*p < 32) no(); check(b, p); o.append(b, p); if (*p++ == '"') return o; if (p == end) no();
+            switch (char c = *p++) {
+                case '"': case '\\': case '/': o += c; break; case 'b': o += '\b'; break; case 'f': o += '\f'; break; case 'n': o += '\n'; break; case 'r': o += '\r'; break; case 't': o += '\t'; break;
+                case 'u': { uint32_t n = hex4(); if (n >= 0xD800 && n < 0xE000) { if (n >= 0xDC00 || end - p < 6 || p[0] != '\\' || p[1] != 'u') no(); p += 2; uint32_t lo = hex4(); if (lo < 0xDC00 || lo > 0xDFFF) no(); n = 0x10000 + ((n - 0xD800) << 10 | (lo - 0xDC00)); } put_utf8(o, n); break; }
+                default: no();
+            }
+        }
+    }
+    V text() { auto t = plain(); return t.data() ? str(std::string(t)) : str(escaped()); }
+    V key() { auto t = plain(); if (!t.data()) return str(escaped()); auto f = keys.find(t); if (f != keys.end()) return f->second; V v = str(std::string(t)); keys.emplace(t, v); return v; }
+    V number() {
+        const char* b = p; bool neg = *p == '-', fl = false; if (neg) ++p; auto digit = [&] { return p < end && *p >= '0' && *p <= '9'; }; if (!digit()) no();
+        if (*p == '0') { ++p; if (digit()) no(); } else while (digit()) ++p; size_t digits = p - b - neg;
+        if (p < end && *p == '.') { fl = true; ++p; if (!digit()) no(); while (digit()) ++p; }
+        if (p < end && (*p | 32) == 'e') { fl = true; ++p; if (p < end && (*p == '+' || *p == '-')) ++p; if (!digit()) no(); while (digit()) ++p; }
+        if (!fl) { if (digits > 18) { if (digits > 4000) no(); return bigint(std::string(b, p).c_str()); } int64_t x = 0; for (const char* k = b + neg; k < p; ++k) x = x * 10 + (*k - '0'); return V::Int(neg ? -x : x); }
+        if (digits > 4000) no(); return V::Flt(std::strtod(std::string(b, p).c_str(), nullptr));
+    }
+    bool word(const char* w, size_t n) { if ((size_t)(end - p) < n || std::memcmp(p, w, n)) no(); p += n; return true; }
+    V value(char c) {
+        switch (c) {
+            case '"': ++p; return text();
+            case '{': {
+                if (++depth > 190) no(); V d = dict(); auto o = d.as<DictObj>(); ++p; c = ws(); if (c == '}') { ++p; --depth; return d; }
+                for (int64_t n = 1;; ++n) {
+                    if (c != '"') no(); ++p; V k = key(); if (ws() != ':') no(); ++p; o->put(k, value(ws())); if (o->live < n) { if (keep) no(); --n; }
+                    c = ws(); ++p; if (c == '}') break; if (c != ',') no(); c = ws();
+                }
+                --depth; return d;
+            }
+            case '[': {
+                if (++depth > 190) no(); std::vector<V> o; ++p; c = ws(); if (c == ']') { ++p; --depth; return list(std::move(o)); }
+                for (;;) { o.push_back(value(c)); c = ws(); ++p; if (c == ']') break; if (c != ',') no(); c = ws(); }
+                --depth; return list(std::move(o));
+            }
+            case 'n': word("null", 4); return V::Nil(); case 't': word("true", 4); return V::Bool(true); case 'f': word("false", 5); return V::Bool(false);
+            case '-': case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': case '9': return number();
+        }
+        no();
+    }
+    V whole() { V v = value(ws()); while (p < end && (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r')) ++p; if (p != end) no(); return v; }
+};
 size_t offset(const std::string& s, int64_t idx) { size_t i = 0; while (i < s.size() && idx > 0) { ++i; while (i < s.size() && (s[i] & 0xC0) == 0x80) ++i; --idx; } return idx > 0 ? s.size() + 1 : i; }
 // ---------- json: writing ----------
 void quote(std::string& o, const std::string& s, bool ascii) {
@@ -199,6 +260,20 @@ V mod_accel() {
         Reader r{unwrapped(a[0]).as<StrObj>()->s, truth(a[2]), a[3], a[4], a[5], a[6], a[7], a[8]}; bool ascii = (int64_t)r.s.size() == len(a[0]); int64_t idx = integer(a[1]);
         if (idx < 0) raise(E_ValueError, "idx cannot be negative"); size_t i = ascii ? (size_t)idx : offset(r.s, idx);
         try { V v = r.value(i); return tuple({v, V::Int(ascii ? (int64_t)i : r.index(i))}); } catch (Stop& e) { return V::Int(ascii ? (int64_t)e.at : r.index(e.at)); } });
+    def(m, "json_quick", FN {                      // (bytes, keep) -> (value,), or None when the slow parser is needed; keep: also for a key twice in an object
+        if (!a[0].is(K_BYTES)) return V::Nil(); V hold = a[0]; std::string t = data(a[0]); Quick q{t.data(), t.data() + t.size(), truth(a[1])}; try { return tuple({q.whole()}); } catch (Quick::GiveUp&) { return V::Nil(); } });
+    def(m, "iso_quick", FN {                       // (bytes, 0 datetime, 1 date, 2 time) -> its parts and the offset in seconds or None; None: not in the usual form, or out of range
+        const std::string t = data(a[0]); const char *p = t.data(), *e = p + t.size(); const int what = (int)integer(a[1]); int64_t v[7] = {0, 0, 0, 0, 0, 0, 0}; V off = V::Nil();
+        auto two = [&](int64_t& x) { if (e - p < 2 || p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9') return false; x = (p[0] - '0') * 10 + p[1] - '0'; p += 2; return true; }; auto is = [&](char c) { return p < e && *p == c && ++p; };
+        if (what != 2) {
+            int64_t hi, lo; if (!two(hi) || !two(lo) || !is('-') || !two(v[1]) || !is('-') || !two(v[2])) return V::Nil(); int64_t y = v[0] = hi * 100 + lo; static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+            if (!y || v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > days[v[1] - 1] + (v[1] == 2 && y % 4 == 0 && (y % 100 || y % 400 == 0))) return V::Nil();
+            if (what == 1) return p == e ? tuple({V::Int(y), V::Int(v[1]), V::Int(v[2])}) : V::Nil(); if (!is('T') && !is(' ') && !is('t') && !is('_')) return V::Nil();
+        }
+        if (!two(v[3]) || !is(':') || !two(v[4]) || v[3] > 23 || v[4] > 59) return V::Nil();
+        if (is(':')) { if (!two(v[5]) || v[5] > 59) return V::Nil(); if (is('.')) { int n = 0; while (p < e && *p >= '0' && *p <= '9') { if (++n > 6) return V::Nil(); v[6] = v[6] * 10 + *p++ - '0'; } if (!n) return V::Nil(); while (n++ < 6) v[6] *= 10; } }
+        if (p < e) { if (is('Z') || is('z')) off = V::Int(0); else { int64_t h, n, sign = is('+') ? 1 : is('-') ? -1 : 0; if (!sign || !two(h)) return V::Nil(); is(':'); if (!two(n) || n > 59 || h > 23) return V::Nil(); off = V::Int(sign * (h * 3600 + n * 60)); } if (p != e) return V::Nil(); }
+        if (what == 2) return tuple({V::Int(v[3]), V::Int(v[4]), V::Int(v[5]), V::Int(v[6]), off}); return tuple({V::Int(v[0]), V::Int(v[1]), V::Int(v[2]), V::Int(v[3]), V::Int(v[4]), V::Int(v[5]), V::Int(v[6]), off}); });
     def(m, "json_string", FN { Reader r{unwrapped(a[0]).as<StrObj>()->s, truth(a[2]), V::Nil(), V::Nil(), V::Nil(), V::Nil(), V::Nil(), a[3]}; size_t i = offset(r.s, integer(a[1])); std::string t = r.text(i); return tuple({str(t), V::Int(r.index(i))}); });
     def(m, "json_quote", FN { const V& s = unwrapped(a[0]); if (!s.is(K_STR)) raise(E_TypeError, "first argument must be a string, not " + to_str(getattr(type_of(a[0]), intern("__name__")))); std::string o; quote(o, s.as<StrObj>()->s, truth(a[1])); return str(o); });
     def(m, "json_write", FN { Writer w{a[1], a[2], a[3], data(a[4]), data(a[5]), truth(a[6]), truth(a[7]), truth(a[8]), (int)integer(a[9]), a[10]}; w.value(a[0]); return str(w.o); });

@@ -36,7 +36,7 @@ class State:
         self.field_name = field_name
         self.data = None
         self.self_instance = self_instance
-        self.guard = set()
+        self.guard = None
         self.depth = 0
         self.repeated = False
 
@@ -133,7 +133,8 @@ def enum_value(v):
 
 def v_str(v, strict, st, coerce=False):
     if type(v) is str:
-        st.floor(EXACT if st.kind == 0 else STRICT)
+        if st.kind and st.exact > STRICT:
+            st.exact = STRICT
         return v
     if st.kind:
         if st.kind == 1 and coerce and not strict and type(v) in (int, float):
@@ -408,8 +409,7 @@ def ratio_int(x, v):
 def v_int(v, strict, st):
     k = st.kind
     if type(v) is int and k != 2:
-        st.floor(EXACT)
-        return v
+        return v                                   # EXACT is the highest: no floor to lower
     if k == 2:
         if isinstance(v, str):
             r = str_int(utf8(v), v)
@@ -478,7 +478,6 @@ def str_float(s, v):
 def v_float(v, strict, st):
     k = st.kind
     if type(v) is float:
-        st.floor(EXACT)
         return v
     if k == 2:
         if isinstance(v, str):

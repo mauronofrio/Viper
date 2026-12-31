@@ -1,6 +1,11 @@
 """JSON as the crate jiter reads it: its messages with line and column, and text that stops half way."""
 import re
 
+try:
+    from _accel import json_quick
+except ImportError:                                # in CPython, for the tests
+    json_quick = None
+
 OFF, ON, TRAILING = 0, 1, 2
 
 
@@ -65,6 +70,10 @@ class Parser:
         self.repeated = False
 
     def run(self):
+        if json_quick is not None and self.inf and not self.partial:
+            v = json_quick(self.b, self.keep)
+            if v is not None:
+                return v[0]
         c = self.peek()
         if c < 0:
             raise JsonError(EOF_VALUE, self.i, True)

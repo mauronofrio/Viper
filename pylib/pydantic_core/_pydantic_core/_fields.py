@@ -256,19 +256,28 @@ class ModelFieldsValidator(Validator):
         st.has_field_error = False
         count = 0
         by_alias = self.loc_by_alias
+        simple = how == 0 and st.kind != 2
         try:
             for f in self.fields:
                 name = f.name
-                try:
-                    r = find(how, d, f.paths.ways[way], st)
-                except ValError as e:
-                    errors.extend(e.outer(name).lines)
-                    continue
+                path = key = f.paths.keys[way] if simple else None
+                if key is not None:
+                    x = dict.get(d, key, NOTHING)
+                else:
+                    try:
+                        r = find(how, d, f.paths.ways[way], st)
+                    except ValError as e:
+                        errors.extend(e.outer(name).lines)
+                        continue
+                    if r is None:
+                        x = NOTHING
+                    else:
+                        path, x = r
+                        key = path[0]
                 st.field_name = name
-                if r is not None:
-                    path, x = r
+                if x is not NOTHING:
                     if used is not None:
-                        used.add(path[0])
+                        used.add(key)
                     try:
                         out[name] = f.validator.validate(x, st)
                         there.add(name)
@@ -281,7 +290,7 @@ class ModelFieldsValidator(Validator):
                         continue
                     except ValError as e:
                         st.has_field_error = True
-                        errors.extend(at_path(e, path, by_alias, name).lines)
+                        errors.extend(at_path(e, (key,) if path is key else path, by_alias, name).lines)
                         continue
                 try:
                     r = f.validator.default_value(name, st)

@@ -120,7 +120,7 @@ class SchemaValidator:
 
     def validate_python(self, input, *, strict=None, extra=None, from_attributes=None, context=None, self_instance=None, allow_partial=False, by_alias=None,
                         by_name=None):
-        st = State(0, strict, _extra(extra), from_attributes, context, by_alias, by_name, partial_mode(allow_partial), None, self_instance)
+        st = State(0, strict, None if extra is None else _extra(extra), from_attributes, context, by_alias, by_name, 0 if allow_partial is False else partial_mode(allow_partial), None, self_instance)
         try:
             return self._validator.validate(input, st)
         except (ValError, Omit, UseDefault) as e:
@@ -128,7 +128,7 @@ class SchemaValidator:
         raise x
 
     def isinstance_python(self, input, *, strict=None, extra=None, from_attributes=None, context=None, self_instance=None, by_alias=None, by_name=None):
-        st = State(0, strict, _extra(extra), from_attributes, context, by_alias, by_name, 0, None, self_instance)
+        st = State(0, strict, None if extra is None else _extra(extra), from_attributes, context, by_alias, by_name, 0, None, self_instance)
         try:
             self._validator.validate(input, st)
             return True
@@ -139,8 +139,8 @@ class SchemaValidator:
         raise x
 
     def validate_json(self, input, *, strict=None, extra=None, context=None, self_instance=None, allow_partial=False, by_alias=None, by_name=None):
-        partial = partial_mode(allow_partial)
-        st = State(1, strict, _extra(extra), None, context, by_alias, by_name, partial, None, self_instance)
+        partial = 0 if allow_partial is False else partial_mode(allow_partial)
+        st = State(1, strict, None if extra is None else _extra(extra), None, context, by_alias, by_name, partial, None, self_instance)
         try:
             b = W.json_bytes(input, _python)
             p = Parser(b, True, partial, True)
@@ -167,7 +167,7 @@ class SchemaValidator:
     def validate_assignment(self, obj, field_name, field_value, *, strict=None, extra=None, from_attributes=None, context=None, by_alias=None, by_name=None):
         if not isinstance(field_name, str):
             raise not_a(field_name, "str")
-        st = State(0, strict, _extra(extra), from_attributes, context, by_alias, by_name, 0, field_name)
+        st = State(0, strict, None if extra is None else _extra(extra), from_attributes, context, by_alias, by_name, 0, field_name)
         try:
             return self._validator.validate_assignment(obj, field_name, field_value, st)
         except (ValError, Omit, UseDefault) as e:

@@ -290,7 +290,9 @@ class DefinitionRef(Validator):
 
     def enter(self, v, st):
         key = (id(v), id(self.slot))
-        if key in st.guard:
+        if st.guard is None:
+            st.guard = set()
+        elif key in st.guard:
             raise bad("recursion_loop", v)
         if st.depth >= RECURSION_LIMIT:
             raise bad("recursion_depth_exceeded", v)

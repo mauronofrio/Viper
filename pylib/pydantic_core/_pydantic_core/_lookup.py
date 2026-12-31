@@ -43,13 +43,14 @@ def path_text(p):
 
 class Paths:
     """The paths of a field for each way of looking, and the place its absence is reported at."""
-    __slots__ = ("name", "ways", "first")
+    __slots__ = ("name", "ways", "first", "keys")
 
     def __init__(self, alias, name):
         self.name = name
         by_alias = () if alias is None else alias_paths(alias)
         by_name = ((name,),)
         self.ways = (None, by_name, by_alias or by_name, by_alias + by_name)
+        self.keys = [w[0][0] if w and len(w) == 1 and len(w[0]) == 1 else None for w in self.ways]      # the key, for the ways that are just one
         self.first = by_alias[0] if by_alias else by_name[0]
 
     def missing_loc(self, way, by_alias):

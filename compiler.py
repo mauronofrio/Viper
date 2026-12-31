@@ -16,6 +16,8 @@ import importlib.util
 import inspect
 import json
 import keyword
+import math
+import operator
 import re
 import sys
 import sysconfig
@@ -141,6 +143,39 @@ PRIVATE = re.compile(r"""(?ix) ^\. | ~$ | ^\#.*\#$ | ^id_(rsa|dsa|ecdsa|ed25519)
 def is_private(path):
     """A file, relative to its folder, that is not meant to be given away with the program."""
     return any(PRIVATE.search(x) for x in path.parts)
+
+
+_folds = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.LShift: operator.lshift, ast.RShift: operator.rshift,
+          ast.BitAnd: operator.and_, ast.BitOr: operator.or_, ast.BitXor: operator.xor, ast.USub: operator.neg, ast.UAdd: operator.pos, ast.Invert: operator.invert}
+
+
+def constant_of(n):
+    """The number an expression of constant numbers gives (60 * 60, -2**31), None for the others, for those that fail and for numbers above 128 bits."""
+    if isinstance(n, ast.Constant):
+        return n.value if type(n.value) in (int, float) else None
+    if isinstance(n, ast.UnaryOp):
+        args = [constant_of(n.operand)]
+    elif isinstance(n, ast.BinOp):
+        args = [constant_of(n.left)]
+        if args[0] is None:
+            return None
+        args.append(constant_of(n.right))
+    else:
+        return None
+    if None in args:
+        return None
+    try:
+        if isinstance(n.op, (ast.Pow, ast.LShift)):
+            a, b = args
+            if type(a) is int and type(b) is int and (b > 128 or a.bit_length() * (b if isinstance(n.op, ast.Pow) else 1) > 128):
+                return None
+            r = a ** b if isinstance(n.op, ast.Pow) else a << b
+        else:
+            r = _folds[type(n.op)](*args)
+    except (KeyError, TypeError, ArithmeticError, ValueError):
+        return None
+    ok = r.bit_length() <= 128 if type(r) is int else type(r) is float and r - r == 0 and (r != 0 or math.copysign(1, r) > 0)
+    return r if ok else None
 
 
 class CompileError(Exception):
@@ -1068,10 +1103,16 @@ def _frozen_get_del_attr(cls, fields, func_builder):
     "zoneinfo._zoneinfo": [('f"{self.__class__.__name__}(', 'f"{self.__class__.__module__}.{self.__class__.__name__}('), ("class ZoneInfo(tzinfo):\n", "class ZoneInfo(tzinfo):\n    __module__ = 'zoneinfo'\n")],
     "gettext": [(re.compile(r"        ns = \{'_as_int'.*?        return ns\['func'\]\n", re.S), "        from _plural import compile_rule\n        return compile_rule(result, _as_int)\n")],
     "_strptime": [("skip_file_prefixes=(os.path.dirname(__file__),)", "skip_file_prefixes=tuple([os.path.join(os.path.dirname(__file__), x) for x in ('_strptime.py', 'time.py', 'datetime.py', '_pydatetime.py')])"), ("import calendar\n", "import calendar\nimport _dt\n"), ("    for index, arg in enumerate([data_string, format]):\n", "    r = _dt.strptime(None, data_string, format)\n    if r is not None:\n        return r\n    for index, arg in enumerate([data_string, format]):\n")],
-    "_pydatetime": [("from operator import index as _index\n", "from operator import index as _to_int\n\n_same = object()\n\ndef _index(v):\n    v = _to_int(v)\n    if -2**31 <= v < 2**31:\n        return v\n    if sys.platform != 'win32' and -2**63 <= v < 2**63:      # a C long has 64 bits there\n        raise OverflowError('signed integer is greater than maximum' if v > 0 else 'signed integer is less than minimum')\n    raise OverflowError('Python int too large to convert to C long')\n"),
+    "_pydatetime": [("from operator import index as _index\n", "from operator import index as _to_int\n\n_same = object()\n\ndef _given(year, month, day):\n    if day is _same and isinstance(year, (bytes, str)):\n        return year, None if month is _same else month, None\n    for i, (n, x) in enumerate((('year', year), ('month', month), ('day', day)), 1):\n        if x is _same:\n            raise TypeError(f\"function missing required argument '{n}' (pos {i})\")\n    return year, month, day\n\ndef _index(v):\n    v = _to_int(v)\n    if -2**31 <= v < 2**31:\n        return v\n    if sys.platform != 'win32' and -2**63 <= v < 2**63:      # a C long has 64 bits there\n        raise OverflowError('signed integer is greater than maximum' if v > 0 else 'signed integer is less than minimum')\n    raise OverflowError('Python int too large to convert to C long')\n"),
                     (re.compile(r"    def replace\(self.*?(?=\n    __replace__)", re.S), lambda m: m[0].replace("=None", "=_same").replace(" is None", " is _same")),
                     ("        y, m, d = _ord2ymd(n)\n        return cls(y, m, d)\n", "        n = _index(n)\n        if n < 1:\n            raise ValueError('ordinal must be >= 1')\n        y, m, d = _ord2ymd(n)\n        return cls(y, m, d)\n"),
                     ("    # Year is bounded this way because 9999-12-31 is (9999, 52, 5)\n", "    try:\n        year, week, day = _index(year), _index(week), _index(day)\n    except OverflowError:\n        raise ValueError('ISO calendar component out of range') from None\n"),
+                    # the common forms, made natively
+                    (re.compile(r"(?<=def __new__\(cls, )year, month=None, day=None"), "year=_same, month=_same, day=_same"), ("    microsecond = _index(microsecond)\n", "    microsecond = _index(microsecond)\n    fold = _index(fold)\n"),
+                    ('        if (month is None and\n            isinstance(year, (bytes, str)) and len(year) == 4', '        r = _dt.new_date(cls, year, month, day)\n        if r is not None:\n            return r\n        year, month, day = _given(year, month, day)\n        if (month is None and\n            isinstance(year, (bytes, str)) and len(year) == 4'),
+                    ('        if (isinstance(year, (bytes, str)) and len(year) == 10', '        r = _dt.new_datetime(cls, year, month, day, hour, minute, second, microsecond, tzinfo, fold)\n        if r is not None:\n            return r\n        year, month, day = _given(year, month, day)\n        if (isinstance(year, (bytes, str)) and len(year) == 10'),
+                    ('        if (isinstance(hour, (bytes, str)) and len(hour) == 6', '        r = _dt.new_time(cls, hour, minute, second, microsecond, tzinfo, fold)\n        if r is not None:\n            return r\n        if (isinstance(hour, (bytes, str)) and len(hour) == 6'),
+                    (re.compile(r"(?<=milliseconds=0, minutes=0, hours=0, weeks=0\):\n)"), "        r = _dt.new_timedelta(cls, days, seconds, microseconds, milliseconds, minutes, hours, weeks)\n        if r is not None:\n            return r\n        for n, x in (('microseconds', microseconds), ('milliseconds', milliseconds), ('seconds', seconds), ('minutes', minutes), ('hours', hours), ('days', days), ('weeks', weeks)):\n            if not isinstance(x, (int, float)):\n                raise TypeError(f'unsupported type for timedelta {n} component: {type(x).__name__}')\n"),
                     ("Invalid weekday: {day}", "Invalid day: {day}"), ("        return (f'{self.__class__.__name__}'", "        return (f'datetime.{self.__class__.__name__}'"),
                     ("        if isinstance(other, date):\n            days1", "        if isinstance(other, date) and not isinstance(other, datetime):\n            days1"),
                     ("subclass\")\n", "subclass, not type '%s'\" % type(tz).__name__)\n"),
@@ -1083,7 +1124,7 @@ def _frozen_get_del_attr(cls, fields, func_builder):
             raise TypeError(f"isoformat() argument 2 must be str, not {type(timespec).__name__}")
         s = ("%04d-%02d-%02d%c" %"""),
                     (re.compile(r"def _get_class_module\(self\):\n(?:    .*\n)+"), "def _get_class_module(self): return 'datetime.' if self.__class__.__module__ == 'datetime' else ''\n"), (re.compile(r'"%s\.%s\('), '"%s%s('),
-                    ('__all__ = ("date"', '__name__ = "datetime"\nimport _dt\n__all__ = ("date"'), (re.compile(r"\Z"), "\n_dt.setup(datetime, timedelta, date)\n"),
+                    ('__all__ = ("date"', '__name__ = "datetime"\nimport _dt\n__all__ = ("date"'), (re.compile(r"\Z"), "\n_dt.setup(datetime, timedelta, date, time, tzinfo)\n"),
                     ("        import _strptime\n", "        for i, a in ((1, date_string), (2, format)):\n            if not isinstance(a, str):\n                raise TypeError(f'strptime() argument {i} must be str, not {type(a).__name__}')\n        r = _dt.strptime(cls, date_string, format)\n        if r is not None:\n            return r\n        import _strptime\n"),
                     ("        return _wrap_strftime(self, format, self.timetuple())\n", "        r = _dt.strftime(self, format)\n        if r is not None:\n            return r\n        if not isinstance(format, str):\n            raise TypeError(f'strftime() argument 1 must be str, not {type(format).__name__}')\n        return _wrap_strftime(self, format, self.timetuple())\n"),
                     ("        frac, t = _math.modf(t)\n", "        if t != t:\n            raise ValueError('Invalid value NaN (not a number)')\n        if not -2**63 <= t < 2**63:\n            raise OverflowError('timestamp out of range for platform time_t')\n        if not utc:\n            r = _dt.from_timestamp(cls, t, tz)\n            if r is not None:\n                return r\n        frac, t = _math.modf(t)\n"),
@@ -1200,6 +1241,8 @@ def deprecated(\n""")],
                         ("        from hypothesis.internal.reflection import get_pretty_function_description\n", "        get_pretty_function_description = None\n")],
     "trio.testing._raises_group": [("        from pytest import ExceptionInfo  # noqa: PT013\n", "        raise ImportError\n")],
     "pydantic._internal._core_utils": [("    from rich.pretty import pprint\n", "    raise NotImplementedError('pretty_print_core_schema() needs rich, which is not in programs made by Viper')\n    pprint = None\n")],
+    "fastapi.routing": [("inspect.getsourcefile(func)", "getattr(getattr(inspect.unwrap(func), '__code__', None), 'co_filename', None)"),
+                        ("inspect.getsourcelines(func)[1]", "getattr(getattr(inspect.unwrap(func), '__code__', None), 'co_firstlineno', None)")],
     "httpx": [("    from ._main import main\n", "    raise ImportError\n"), ("because the required \"\n            \"dependencies were not installed.\\nMake sure you've installed \"\n            \"everything with: pip install 'httpx[cli]'\"", "because \"\n            \"it is not in programs made by Viper.\"")],
     "pydantic._internal._docs_extraction": [("    if use_inspect or sys.version_info >= (3, 13):\n", "    import _viper\n    return _viper.field_docs(cls.__module__, cls.__qualname__)\n    if use_inspect or sys.version_info >= (3, 13):\n")],
     "typing": [("import types\n", "import types\nimport _annoteval\n"), ("compile(arg_to_compile, '<string>', 'eval')", "_annoteval.parse(arg_to_compile)"),
@@ -2598,6 +2641,9 @@ class Compiler:
         return self.load_name(self.mg(n.id))
 
     def x_BinOp(self, n):
+        v = constant_of(n)
+        if v is not None:
+            return self.const(v)
         a, b = self.operands([n.left, n.right])
         op = type(n.op)
         return self.tmp(f"{FAST[op]}({a}, {b})" if op in FAST else f"binop({OPS[op]}, {a}, {b})")
@@ -2607,6 +2653,9 @@ class Compiler:
             return self.tmp(f"V::Bool(!{self.cond(n.operand)})")
         if isinstance(n.op, ast.USub) and isinstance(n.operand, ast.Constant) and type(n.operand.value) in (int, float) and n.operand.value:
             return self.const(-n.operand.value)
+        v = constant_of(n)
+        if v is not None:
+            return self.const(v)
         f = {ast.USub: "neg", ast.UAdd: "pos", ast.Invert: "invert"}[type(n.op)]
         return self.tmp(f"{f}({self.expr(n.operand)})")
 

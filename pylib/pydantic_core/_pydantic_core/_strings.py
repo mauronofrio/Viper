@@ -21,6 +21,8 @@ class StrValidator(Validator):
         self.coerce = coerce
 
     def validate(self, v, st):
+        if type(v) is str and st.kind == 0:
+            return v
         return v_str(v, self.strict if st.strict is None else st.strict, st, self.coerce)
 
 
@@ -424,7 +426,7 @@ class InternalValidator:
         s.data = st.data
         s.exact = st.exact
         s.fields_set_count = st.fields_set_count
-        s.guard = set(st.guard)
+        s.guard = None if st.guard is None else set(st.guard)
         s.depth = st.depth
         s.repeated = st.repeated
 

@@ -6,7 +6,7 @@ namespace vp {
 using namespace ext;
 #define FN [](const Args& a) -> V
 namespace {
-V *cls_dt, *cls_td, *cls_d, *slow[3][5];                                // never freed: other objects may outlive them at exit
+V *cls_dt, *cls_td, *cls_d, *cls_t, *cls_tz, *slow[3][5];                                // never freed: other objects may outlive them at exit
 struct Names {
     int part[7] = {intern("_year"), intern("_month"), intern("_day"), intern("_hour"), intern("_minute"), intern("_second"), intern("_microsecond")}, tz = intern("_tzinfo"), hash = intern("_hashcode"), fold = intern("_fold"),
         days = intern("_days"), secs = intern("_seconds"), us = intern("_microseconds");
@@ -72,6 +72,29 @@ V span(int64_t day, int64_t sec, int64_t us) {
 V moment(int64_t day, int64_t sec, int64_t us, const V& tz, int64_t fold = 0) {
     carry(sec, us, 1000000); carry(day, sec, DAY); if (day < 1 || day > MAXDAY) return V::Nil(); int64_t y, m, d; civil(day, y, m, d); int64_t p[7] = {y, m, d, sec / 3600, sec / 60 % 60, sec % 60, us};
     auto i = new InstObj; V r(i); i->cls = *cls_dt; auto& n = N(); i->attrs.start({n.part[0], n.part[1], n.part[2], n.part[3], n.part[4], n.part[5], n.part[6], n.tz, n.hash, n.fold}, {V::Int(p[0]), V::Int(p[1]), V::Int(p[2]), V::Int(p[3]), V::Int(p[4]), V::Int(p[5]), V::Int(p[6]), tz, V::Int(-1), V::Int(fold)}); return r;
+}
+int64_t month_days(int64_t y, int64_t m);
+// The constructors with whole numbers in range (n of them, from the at-th field); None: the Python code decides.
+bool numbers(const Args& a, int at, int n, int64_t* p) {
+    static const int64_t most[] = {9999, 12, 31, 23, 59, 59, 999999}; for (int i = 0; i < n; ++i) { const V& x = a[(size_t)i + 1]; int k = at + i; if (x.t != INT || x.i < (k < 3) || x.i > most[k]) return false; p[i] = x.i; }
+    return at || p[2] < 29 || p[2] <= month_days(p[0], p[1]);
+}
+bool zone_fold(const V& tz, const V& fold) { return fold.t == INT && (fold.i == 0 || fold.i == 1) && (tz.none() || (tz.is(K_INST) && tz.as<InstObj>()->c()->subof(cls_tz->as<ClassObj>()))); }
+V new_date(const Args& a) {
+    int64_t p[3]; if (!cls_tz || !is_(a[0], *cls_d) || !numbers(a, 0, 3, p)) return V::Nil(); auto i = new InstObj; V r(i); i->cls = *cls_d; auto& n = N();
+    i->attrs.start({n.part[0], n.part[1], n.part[2], n.hash}, {V::Int(p[0]), V::Int(p[1]), V::Int(p[2]), V::Int(-1)}); return r;
+}
+V new_datetime(const Args& a) {
+    int64_t p[7]; if (!cls_tz || !is_(a[0], *cls_dt) || !numbers(a, 0, 7, p) || !zone_fold(a[8], a[9])) return V::Nil(); auto i = new InstObj; V r(i); i->cls = *cls_dt; auto& n = N();
+    i->attrs.start({n.part[0], n.part[1], n.part[2], n.part[3], n.part[4], n.part[5], n.part[6], n.tz, n.hash, n.fold}, {V::Int(p[0]), V::Int(p[1]), V::Int(p[2]), V::Int(p[3]), V::Int(p[4]), V::Int(p[5]), V::Int(p[6]), a[8], V::Int(-1), a[9]}); return r;
+}
+V new_time(const Args& a) {
+    int64_t p[4]; if (!cls_tz || !is_(a[0], *cls_t) || !numbers(a, 3, 4, p) || !zone_fold(a[5], a[6])) return V::Nil(); auto i = new InstObj; V r(i); i->cls = *cls_t; auto& n = N();
+    i->attrs.start({n.part[3], n.part[4], n.part[5], n.part[6], n.tz, n.hash, n.fold}, {V::Int(p[0]), V::Int(p[1]), V::Int(p[2]), V::Int(p[3]), a[5], V::Int(-1), a[6]}); return r;
+}
+V new_timedelta(const Args& a) {                   // days, seconds, microseconds, milliseconds, minutes, hours, weeks
+    if (!cls_tz || !is_(a[0], *cls_td)) return V::Nil(); int64_t p[7]; for (int i = 0; i < 7; ++i) { const V& x = a[(size_t)i + 1]; if (x.t != INT || x.i > 1000000000000 || x.i < -1000000000000) return V::Nil(); p[i] = x.i; }
+    return span(p[0] + p[6] * 7, p[1] + p[4] * 60 + p[5] * 3600, p[2] + p[3] * 1000);
 }
 // Seconds since 0001-01-01 (day 0) on the local clock.
 bool local(int64_t t, int64_t& out) { std::time_t u = (std::time_t)t; std::tm* p = std::localtime(&u); if (!p) return false; int64_t y = p->tm_year + 1900; if (y < 1 || y > 9999) return false; out = ordinal(y, p->tm_mon + 1, p->tm_mday) * DAY + p->tm_hour * 3600 + p->tm_min * 60 + std::min(p->tm_sec, 59); return true; }
@@ -142,7 +165,8 @@ bool parse_time(const std::string& s, const std::string& f, int64_t* o) {      /
 }
 V mod_dt() {
     V m = new_module("_dt", {});
-    def(m, "setup", FN { cls_dt = new V(a[0]); cls_td = new V(a[1]); cls_d = new V(a[2]); put_orders<0>(a[0]); put_orders<1>(a[2]); put_orders<2>(a[1]); put_text<0>(a[0], "isoformat"); put_text<1>(a[2], "isoformat"); put_text<2>(a[0], "__str__"); put_op<0>(a[0], "__add__"); put_op<0>(a[0], "__radd__"); put_op<1>(a[0], "__sub__"); put_op<2>(a[1], "__add__"); put_op<2>(a[1], "__radd__"); put_op<3>(a[1], "__sub__"); ++class_ver; return V::Nil(); });
+    def(m, "setup", FN { cls_dt = new V(a[0]); cls_td = new V(a[1]); cls_d = new V(a[2]); cls_t = new V(a[3]); cls_tz = new V(a[4]); put_orders<0>(a[0]); put_orders<1>(a[2]); put_orders<2>(a[1]); put_text<0>(a[0], "isoformat"); put_text<1>(a[2], "isoformat"); put_text<2>(a[0], "__str__"); put_op<0>(a[0], "__add__"); put_op<0>(a[0], "__radd__"); put_op<1>(a[0], "__sub__"); put_op<2>(a[1], "__add__"); put_op<2>(a[1], "__radd__"); put_op<3>(a[1], "__sub__"); ++class_ver; return V::Nil(); });
+    def(m, "new_date", new_date); def(m, "new_datetime", new_datetime); def(m, "new_time", new_time); def(m, "new_timedelta", new_timedelta);
     def(m, "strptime", FN {                        // (datetime or None, text, format) -> a datetime, or what _strptime._strptime returns
         if (!a[1].is(K_STR) || !a[2].is(K_STR)) return V::Nil(); int64_t o[7] = {1900, 1, 1, 0, 0, 0, 0}; if (!parse_time(a[1].as<StrObj>()->s, a[2].as<StrObj>()->s, o)) return V::Nil(); int64_t day = ordinal(o[0], o[1], o[2]);
         if (!a[0].none()) { if (!is_(a[0], *cls_dt) || o[5] > 59) return V::Nil(); return moment(day, o[3] * 3600 + o[4] * 60 + o[5], o[6], V::Nil()); }

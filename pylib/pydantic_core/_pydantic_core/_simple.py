@@ -96,6 +96,8 @@ class IntValidator(_Strict):
     kind = "int"
 
     def validate(self, v, st):
+        if type(v) is int and st.kind != 2:
+            return v
         return v_int(v, self.strict if st.strict is None else st.strict, st)
 
 

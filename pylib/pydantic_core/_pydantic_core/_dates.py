@@ -2,6 +2,11 @@
 from datetime import date, datetime, time, timedelta, tzinfo
 from math import floor
 
+try:
+    from _accel import iso_quick
+except ImportError:                                # in CPython, for the tests
+    iso_quick = None
+
 SECONDS, MILLISECONDS, INFER = 1, 2, 0
 WATERSHED = 20_000_000_000
 
@@ -221,6 +226,8 @@ def _day_of(seconds):
 
 
 def parse_date(b, unit):
+    if iso_quick is not None and (q := iso_quick(b, 1)) is not None:
+        return date(*q)
     try:
         y, m, d = _ymd(b)
         if len(b) > 10:
@@ -315,6 +322,9 @@ def _zone(b, p):
 
 
 def parse_time(b, cut):
+    if iso_quick is not None and (q := iso_quick(b, 2)) is not None:
+        h, m, s, us, off = q
+        return time(h, m, s, us, None if off is None else tz_of(off))
     h, m, s, us, p = _clock(b, 0, cut)
     off = _zone(b, p)
     return time(h, m, s, us, None if off is None else tz_of(off))
@@ -367,6 +377,9 @@ def datetime_from_float(x, unit):
 
 
 def parse_datetime(b, cut, unit):
+    if iso_quick is not None and (q := iso_quick(b, 0)) is not None:
+        y, mo, d, h, m, s, us, off = q
+        return datetime(y, mo, d, h, m, s, us, None if off is None else tz_of(off))
     try:
         y, mo, d = _ymd(b)
         if len(b) < 11 or b[10] not in b"Tt _":
