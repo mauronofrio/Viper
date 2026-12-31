@@ -14,11 +14,11 @@ struct_time = _structseq.make("struct_time", "time", "tm_year tm_mon tm_mday tm_
 
 
 def localtime(secs=None, /):
-    return struct_time(_time.localtime(time() if secs is None else secs))
+    return _structseq.fast(struct_time, _time.localtime(time() if secs is None else secs), 9)
 
 
 def gmtime(secs=None, /):
-    return struct_time(_time.gmtime(time() if secs is None else secs))
+    return _structseq.fast(struct_time, _time.gmtime(time() if secs is None else secs), 9)
 
 
 def mktime(t, /):

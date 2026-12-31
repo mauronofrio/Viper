@@ -79,6 +79,6 @@ static void sig_start() {
 }
 #ifndef _WIN32
 void forked() {                                    // in the child: this is the only thread left, and it holds the lock
-    new (&gl_m) std::mutex; new (&gl_free) std::condition_variable; new (&gl_taken) std::condition_variable; gl_held = true; gl_waiting = 0; lock_wanted = false; on_main = true; main_thread = pthread_self();
+    new (&gl_m) Mutex; new (&gl_free) CondVar; new (&gl_taken) CondVar; gl_held = true; gl_waiting = gl_giving = 0; lock_wanted = false; on_main = true; main_thread = pthread_self();
 }
 #endif

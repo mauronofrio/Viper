@@ -152,7 +152,18 @@ struct Quick {
 };
 size_t offset(const std::string& s, int64_t idx) { size_t i = 0; while (i < s.size() && idx > 0) { ++i; while (i < s.size() && (s[i] & 0xC0) == 0x80) ++i; --idx; } return idx > 0 ? s.size() + 1 : i; }
 // ---------- json: writing ----------
-void quote(std::string& o, const std::string& s, bool ascii) {
+struct Out {                                       // a string that grows, written through a pointer
+    std::string s; char *p, *e; Out() : s(480, 0), p(s.data()), e(p + s.size()) {}
+    __attribute__((noinline)) void grow(size_t n) { size_t at = p - s.data(); s.resize(std::max(2 * s.size(), at + n + 64)); p = s.data() + at; e = s.data() + s.size(); }
+    void need(size_t n) { if ((size_t)(e - p) < n) grow(n); }
+    void append(const char* x, size_t n) {
+        need(n); if (n > 16) std::memcpy(p, x, n); else if (n >= 8) { std::memcpy(p, x, 8); std::memcpy(p + n - 8, x + n - 8, 8); } else if (n >= 4) { std::memcpy(p, x, 4); std::memcpy(p + n - 4, x + n - 4, 4); } else for (size_t i = 0; i < n; ++i) p[i] = x[i];
+        p += n; }
+    void append(const std::string& x, size_t b, size_t n) { append(x.data() + b, n); }
+    void operator+=(char c) { need(1); *p++ = c; } void operator+=(const char* x) { append(x, std::strlen(x)); } void operator+=(const std::string& x) { append(x.data(), x.size()); }
+    std::string take() { s.resize(p - s.data()); return std::move(s); }
+};
+template <class O> void quote(O& o, const std::string& s, bool ascii) {
     static const char* H = "0123456789abcdef"; auto u = [&](uint32_t c) { o += "\\u"; for (int k = 12; k >= 0; k -= 4) o += H[c >> k & 15]; };
     size_t b = 0, n = s.size(), i = 0;
     const uint64_t one = 0x0101010101010101ull; uint64_t w; auto has = [&](uint64_t x) { return (x - one) & ~x; };      // a byte that is zero has its highest bit in it
@@ -207,28 +218,30 @@ V plain_object(const V& from, const V& table, bool skip_none) {
 }
 const V* model_dict(const V& v, const V& cls) { if (!v.is(K_INST) || !is_(v.as<InstObj>()->cls, cls) || !v.as<InstObj>()->attrs.has_dict()) return nullptr; const V& d = v.as<InstObj>()->attrs.d(); return d.is(K_DICT) ? &d : nullptr; }
 struct Writer {
-    V markers, def, enc; std::string ksep, isep; bool sort, skip, nan; int mode; V indent; std::string o; std::vector<Obj*> open;      // mode: 1 ascii, 2 utf-8, 0 call enc
+    V markers, def, enc; std::string ksep, isep; bool sort, skip, nan; int mode; V indent; Out o; std::vector<Obj*> open;      // mode: 1 ascii, 2 utf-8, 0 call enc
     void line(int n) { if (indent.none()) return; o += '\n'; for (std::string i = data(indent); n-- > 0;) o += i; }
     void text(const V& s) { if (mode) quote(o, s.as<StrObj>()->s, mode == 1); else o += data(callv(enc, s)); }
     static bool names(const V& d, std::vector<std::pair<V, V>>& all) { auto& es = d.as<DictObj>()->es; all.reserve(es.size()); for (auto& x : es) if (x.k.set()) { if (!x.k.is(K_STR)) return false; all.emplace_back(x.k, x.v); } return true; }      // the entries, when all keys are strings
     std::string flt(const V& x) { double d = x.f; if (std::isfinite(d)) return repr(x); if (!nan) raise(E_ValueError, "Out of range float values are not JSON compliant: " + repr(x)); return std::isnan(d) ? "NaN" : d > 0 ? "Infinity" : "-Infinity"; }
     struct Enter { Writer& w; bool on; Enter(Writer& x, const V& v) : w(x), on(!x.markers.none()) { if (on) { for (Obj* p : w.open) if (p == v.o) raise(E_ValueError, "Circular reference detected"); w.open.push_back(v.o); } if (w.open.size() > 5000 || ++w.deep > 5000) raise(E_RecursionError, "maximum recursion depth exceeded while encoding a JSON object"); } ~Enter() { if (on) w.open.pop_back(); --w.deep; } }; int deep = 0, level = 0;
     void value(const V& v0) {
-        const V& v = unwrapped(v0);
-        switch (v.t) { case NONE: o += "null"; return; case BOOL: o += v.b ? "true" : "false"; return; case INT: { char b[24]; o.append(b, std::to_chars(b, b + 24, v.i).ptr - b); return; } case FLOAT: o += flt(v); return; default: break; }
+        if (mode && v0.is(K_STR)) { quote(o, v0.as<StrObj>()->s, mode == 1); return; }
+        const V& v = v0.t == OBJ ? unwrapped(v0) : v0;
+        switch (v.t) { case NONE: o += "null"; return; case BOOL: o += v.b ? "true" : "false"; return; case INT: o.need(24); o.p = std::to_chars(o.p, o.p + 24, v.i).ptr; return; case FLOAT: o.need(32); if (char* q = few_decimals(o.p, v.f)) o.p = q; else o += flt(v); return; default: break; }
         switch (v.kind()) {
             case K_STR: text(v); return; case K_BIG: o += repr(v); return;
             case K_LIST: case K_TUPLE: { Enter e(*this, v0); auto each = [&](auto& items) { if (items.empty()) { o += "[]"; return false; } o += '['; ++level; for (size_t i = 0; i < items.size(); ++i) { if (i) o += isep; line(level); V x = items[i]; value(x); } return true; }; if (!(v.is(K_LIST) ? each(v.as<ListObj>()->v) : each(v.as<TupleObj>()->v))) return; line(--level); o += ']'; return; }
             case K_DICT: {
                 Enter e(*this, v0); if (!len(v0)) { o += "{}"; return; } o += '{'; ++level; bool first = true;
                 auto item = [&](const V& k0, const V& x) {
+                    if (mode && k0.is(K_STR)) { if (!first) o += isep; first = false; line(level); quote(o, k0.as<StrObj>()->s, mode == 1); o += ksep; value(x); return; }
                     const V& k = unwrapped(k0); std::string t; bool isstr = false;
                     if (k.is(K_STR)) isstr = true; else if (k.t == FLOAT) t = flt(k); else if (k.t == BOOL) t = k.b ? "true" : "false"; else if (k.none()) t = "null"; else if (k.t == INT || k.is(K_BIG)) t = repr(k);
                     else if (skip) return; else raise(E_TypeError, "keys must be str, int, float, bool or None, not " + to_str(getattr(type_of(k0), intern("__name__"))));
                     if (!first) o += isep; first = false; line(level); if (isstr) text(k); else text(str(t)); o += ksep; value(x);
                 };
                 if (v0.is(K_DICT) && !sort) { std::vector<V> all; all.reserve(2 * v.as<DictObj>()->es.size()); for (auto& x : v.as<DictObj>()->es) if (x.k.set()) { all.push_back(x.k); all.push_back(x.v); } for (size_t i = 0; i < all.size(); i += 2) item(all[i], all[i + 1]); }
-                else if (std::vector<std::pair<V, V>> all; v0.is(K_DICT) && names(v, all)) { std::sort(all.begin(), all.end(), [](auto& a, auto& b) { return a.first.template as<StrObj>()->s < b.first.template as<StrObj>()->s; }); for (auto& x : all) item(x.first, x.second); }
+                else if (std::vector<std::pair<V, V>> all; v0.is(K_DICT) && names(v, all)) { auto before = [](auto& a, auto& b) { return a.first.template as<StrObj>()->s < b.first.template as<StrObj>()->s; }; if (!std::is_sorted(all.begin(), all.end(), before)) std::sort(all.begin(), all.end(), before); for (auto& x : all) item(x.first, x.second); }
                 else { static int it = intern("items"), st = intern("sort"); V l = list(to_vec(callm(v0, it))); if (sort) callm(l, st); for (auto& p : to_vec(l)) { auto kv = to_vec(p); item(kv[0], kv[1]); } }
                 --level; if (!first) line(level); o += '}'; return;
             }
@@ -419,7 +432,7 @@ V mod_accel() {
         if (what == 2) return tuple({V::Int(v[3]), V::Int(v[4]), V::Int(v[5]), V::Int(v[6]), off}); return tuple({V::Int(v[0]), V::Int(v[1]), V::Int(v[2]), V::Int(v[3]), V::Int(v[4]), V::Int(v[5]), V::Int(v[6]), off}); });
     def(m, "json_string", FN { Reader r{unwrapped(a[0]).as<StrObj>()->s, truth(a[2]), V::Nil(), V::Nil(), V::Nil(), V::Nil(), V::Nil(), a[3]}; size_t i = offset(r.s, integer(a[1])); std::string t = r.text(i); return tuple({str(t), V::Int(r.index(i))}); });
     def(m, "json_quote", FN { const V& s = unwrapped(a[0]); if (!s.is(K_STR)) raise(E_TypeError, "first argument must be a string, not " + to_str(getattr(type_of(a[0]), intern("__name__")))); std::string o; quote(o, s.as<StrObj>()->s, truth(a[1])); return str(o); });
-    def(m, "json_write", FN { Writer w{a[1], a[2], a[3], data(a[4]), data(a[5]), truth(a[6]), truth(a[7]), truth(a[8]), (int)integer(a[9]), a[10]}; w.value(a[0]); return str(w.o); });
+    def(m, "json_write", FN { Writer w{a[1], a[2], a[3], data(a[4]), data(a[5]), truth(a[6]), truth(a[7]), truth(a[8]), (int)integer(a[9]), a[10]}; w.value(a[0]); return str(w.o.take()); });
     def(m, "escape", FN { return escaped(a[0], integer(a[1])); });      // (text, 0 | 1 html.escape with quotes | 2 markupsafe)
     def(m, "url_host", FN { return url_host(a[0]); }); def(m, "url_split", FN { return url_split(a[0], a[1], truth(a[2])); }); def(m, "url_unsplit", FN { return url_unsplit(a[0]); });
     def(m, "url_quote", FN { return url_quote(a[0], a[1]); }); def(m, "url_unquote", FN { return url_unquote(a[0]); });

@@ -311,3 +311,29 @@ for o in Crossed(Asked()), Crossed({}), Both():
         tell(e)
     except (KeyError, TypeError) as e:
         print("key", e)
+
+
+def joined(pairs):
+    out = {}
+    for k, v in pairs:
+        try: out[k] += "," + v
+        except KeyError: out[k] = v
+    return out
+
+
+def added(l, i):
+    try: l[i] += 1
+    except IndexError as e: return str(e), e.__traceback__.tb_lineno > 0
+    except TypeError as e: return "type", str(e)
+    else: return l
+
+
+def order(d, k):
+    seen = []
+    def say(x): seen.append(x); return x
+    try: d[say(k)] += say("value")
+    except KeyError as e: seen.append(e.args)
+    return seen
+
+
+print(joined([("a", "1"), ("b", "2"), ("a", "3")]), added([1, 2], 1), added([1], 5), added((1,), 0), added([None], 0), added((), 0), order({}, "k"), order({"k": "v"}, "k"))

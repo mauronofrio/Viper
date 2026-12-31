@@ -353,16 +353,18 @@ static void check_digits(const std::string& s, int base) {
 }
 V bigint(const char* dec) { V r; parse_int(dec, 10, r); return r; }
 
+char* few_decimals(char* q, double d) {            // as in most programs: a whole number divided by a power of ten, with less than 16 digits, gives back only the double it stands for
+    static const int64_t TEN[] = {1, 10, 100, 1000, 10000}; double a = std::fabs(d); if (!(a >= 1e-3 && a < 1e10)) return nullptr;
+    for (int k = 0; k < 5; ++k) if (double m = a * (double)TEN[k]; m == std::floor(m) && m / (double)TEN[k] == a) {
+        if (d < 0) *q++ = '-'; int64_t n = (int64_t)m; q = std::to_chars(q, q + 24, n / TEN[k]).ptr; *q++ = '.'; if (!k) *q++ = '0'; else { int64_t r = n % TEN[k]; for (int j = k; j--; r /= 10) q[j] = (char)('0' + r % 10); q += k; while (q[-1] == '0' && q[-2] != '.') --q; } return q;      // zeros: the product with the smaller power may have been rounded
+    }
+    return nullptr;
+}
 static std::string float_repr(double d) {
     if (std::isnan(d)) return "nan";
     if (std::isinf(d)) return d < 0 ? "-inf" : "inf";
     if (d == 0) return std::signbit(d) ? "-0.0" : "0.0";
-    if (double a = std::fabs(d); a >= 1e-3 && a < 1e10) {      // few decimals, as in most programs: a whole number divided by a power of ten, with less than 16 digits, gives back only the double it stands for
-        static const int64_t TEN[] = {1, 10, 100, 1000, 10000};
-        for (int k = 0; k < 5; ++k) if (double m = a * (double)TEN[k]; m == std::floor(m) && m / (double)TEN[k] == a) {
-            char c[32]; char* q = c; if (d < 0) *q++ = '-'; int64_t n = (int64_t)m; q = std::to_chars(q, c + 28, n / TEN[k]).ptr; *q++ = '.'; if (!k) *q++ = '0'; else { int64_t r = n % TEN[k]; for (int j = k; j--; r /= 10) q[j] = (char)('0' + r % 10); q += k; while (q[-1] == '0' && q[-2] != '.') --q; } return std::string(c, q);      // zeros: the product with the smaller power may have been rounded
-        }
-    }
+    char c[32]; if (char* q = few_decimals(c, d)) return std::string(c, q);
     char b[48]; char *p = b, *z = std::to_chars(b, b + 48, d, std::chars_format::scientific).ptr, *e = z - 1; while (*e != 'e') --e; std::string o; o.reserve(26); if (*p == '-') { o = '-'; ++p; }
     int ex = std::atoi(std::string(e + 1, z).c_str()), n = (int)(e - p); if (n > 1) { p[1] = p[0]; ++p; --n; }      // now p: the n digits, without the point
     if (ex < -4 || ex >= 16) { o += *p; if (n > 1) { o += '.'; o.append(p + 1, n - 1); } char t[16]; std::snprintf(t, 16, "e%c%02d", ex < 0 ? '-' : '+', std::abs(ex)); o += t; }

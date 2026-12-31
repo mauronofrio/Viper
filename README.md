@@ -28,29 +28,31 @@ Seconds, lower is better. The Python source is the same for the first three colu
 
 | Program | CPython 3.13 | **Viper** | Nuitka 4.4 | Node.js 24 | Go 1.25 | C++ `-O2` |
 |---|---:|---:|---:|---:|---:|---:|
-| `fib`: recursive calls | 0.84 | **0.16** | 0.91 | 0.09 | 0.04 | 0.01 |
-| `loops`: integer arithmetic | 1.54 | **0.09** | 1.41 | 0.47 | 0.07 | 0.07 |
-| `nbody`: objects and floats | 0.57 | **0.19** | 0.89 | 0.04 | 0.02 | 0.01 |
-| `words`: strings and dicts | 0.34 | **0.16** | 0.35 | 0.21 | 0.07 | 0.10 |
+| `fib`: recursive calls | 0.85 | **0.18** | 0.91 | 0.09 | 0.04 | 0.01 |
+| `loops`: integer arithmetic | 1.56 | **0.09** | 1.41 | 0.47 | 0.07 | 0.07 |
+| `nbody`: objects and floats | 0.57 | **0.18** | 0.89 | 0.04 | 0.02 | 0.01 |
+| `words`: strings and dicts | 0.34 | **0.15** | 0.35 | 0.21 | 0.07 | 0.10 |
 
 Ryzen 9 7950X, Windows 11, best of 10 runs, start-up included; the Nuitka column comes from an earlier run on the same machine. Repeat with `python benchmarks/run.py`.
 Numeric code gains the most; code made of objects, strings and dicts runs 1.5 to 3 times as fast as in CPython.
-Some of what CPython has in C is slower here: arithmetic with `Decimal` and `datetime`, `list.pop(0)` and `re.sub` with a function take about twice as long; `json`, `urllib.parse`, sets and `asyncio` tasks 1.2 to 1.7 times. Objects take 1.2 to 1.6 times the memory; those with `__slots__` take as much as the others.
+Some of what CPython has in C is slower here: arithmetic with `Decimal` and `datetime` and `list.pop(0)` take about twice as long, `re.sub` with a function 1.4 times. `json` and `urllib.parse` are 2 to 5 times as fast; sets and `asyncio` tasks a little faster. Objects take 1.2 to 1.6 times the memory; those with `__slots__` take as much as the others.
 
 ### Flask and Django
 
-**They answer more slowly than in CPython, for now**, but start 3 to 4 times as fast. Requests per second, higher is better:
+Requests per second, higher is better. The last column of each is built with `--train`, which runs the program once while building:
 
-| | Flask, CPython | **Flask, Viper** | Django, CPython | **Django, Viper** |
-|---|---:|---:|---:|---:|
-| HTML page with 50 rows, no network | 4451 | **3480** | 1115 | **877** |
-| JSON with 20 rows, no network | 10044 | **6026** | 4877 | **3447** |
-| HTML page, development server | 432 | **426** | 578 | **508** |
-| JSON, development server | 436 | **413** | 813 | **802** |
-| Start, first two answers, exit | 0.20 s | **0.06 s** | 0.34 s | **0.09 s** |
-| Memory after 3000 requests | 27 MB | **34 MB** | 45 MB | **46 MB** |
+| | Flask, CPython | **Viper** | **trained** | Django, CPython | **Viper** | **trained** |
+|---|---:|---:|---:|---:|---:|---:|
+| HTML page with 50 rows, no network | 4422 | **6268** | **7659** | 1103 | **1669** | **1896** |
+| JSON with 20 rows, no network | 9971 | **10821** | **13084** | 4840 | **5165** | **5600** |
+| HTML page, waitress | 3422 | **4284** | **4732** | 829 | **1242** | **1358** |
+| JSON, waitress | 6153 | **6096** | **6511** | 2168 | **2552** | **2700** |
+| Start, first two answers, exit | 0.19 s | **0.06 s** | **0.05 s** | 0.34 s | **0.08 s** | **0.08 s** |
+| Memory after 12000 requests | 28 MB | **33 MB** | **33 MB** | 44 MB | **48 MB** | **48 MB** |
+| Size of the executable | | 48 MB | 58 MB | | 73 MB | 87 MB |
 
-Django reads its rows from SQLite; the server gets 8 requests at a time. After 24000 requests of a kind Django still takes less than 50 MB. Both were built in an environment with only them and what they need: Django also takes in Pillow and other packages it finds.
+Pages made with templates gain 25 to 70 percent; short JSON answers, where nearly all the time goes into the framework, up to 30 percent, or nothing with Flask behind a server.
+Django reads its rows from SQLite; the server, [waitress](https://pypi.org/project/waitress/), has 8 threads and 8 clients. Both were built in an environment with only them and what they need: Django also takes in Pillow and other packages it finds.
 Jinja templates known while building (files in `templates/`, texts in the program) become C++; those made while the program runs are interpreted, several times slower. Repeat with `python benchmarks/web.py`.
 
 | | Viper | Nuitka | PyInstaller | Go, C++ |
@@ -105,8 +107,7 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 - **`pywin32`**: `pywintypes`, `win32job` and the part of `win32api` about processes, handles and names; the constants of `win32con` and the like. A program that asks for more is told so.
 - `msgpack`, `protobuf` and `rapidfuzz` run with their versions in Python, which they bring along: right, but slower than the compiled ones.
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
-  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 76 MB (Flask: 52).
-  See their [speed](#flask-and-django).
+  the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. See their [speed](#flask-and-django).
 - **Standard library**: most of it, often CPython's own Python files translated (`typing`, `enum`, `dataclasses`, `decimal`, `asyncio`, `email`,
   `xml`, `logging`, `argparse`...) on top of native parts written for Viper (`socket`, `ssl`, `zlib`, `bz2`, `lzma`, `hashlib`, `mmap`, `winreg`, `fcntl`, `termios`...).
 - `eval`, `exec`, `compile` and `ast` work: programs that use them get a Python parser and interpreter, also translated to C++ (about 4 MB more).

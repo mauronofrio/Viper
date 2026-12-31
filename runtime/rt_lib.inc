@@ -981,7 +981,13 @@ std::string format_time(const std::string& f, const std::tm& t) {
     }
     return o;
 }
-static V tm_tuple(const std::tm& t, std::time_t s) { char z[64]; std::strftime(z, 64, "%Z", &t); std::vector<V> r; for (int x : {t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, (t.tm_wday + 6) % 7, t.tm_yday + 1, t.tm_isdst}) r.push_back(V::Int(x)); r.push_back(str(z)); r.push_back(V::Int(utc_off(t, s))); return tuple(r); }
+static V tm_tuple(const std::tm& t, std::time_t s, bool local) {
+#ifdef _WIN32
+    char z[64] = "UTC";
+#else
+    char z[64] = "GMT";
+#endif
+    if (local) std::strftime(z, 64, "%Z", &t); std::vector<V> r; for (int x : {t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, (t.tm_wday + 6) % 7, t.tm_yday + 1, t.tm_isdst}) r.push_back(V::Int(x)); r.push_back(str(z)); r.push_back(V::Int(utc_off(t, s))); return tuple(r); }
 static std::vector<V> atexit_fns; static V shutdown_fn;     // shutdown_fn waits for the threads
 static std::unordered_map<std::string, V (*)()>& natives();
 static V find_module(const std::string& n) {                            // by name, at run time
@@ -1317,8 +1323,8 @@ static V mod_time() {
         if (size_t p = f.find("%y"); t.tm_year < 0 && p != std::string::npos) raise(E_ValueError, "format %y requires year >= 1900 on Windows");
 #endif
         return str(format_time(f, t)); });
-    mfn(m, "localtime", FN { std::time_t t = time_arg(a[0]); return tm_tuple(tm_at(t, true), t); });
-    mfn(m, "gmtime", FN { std::time_t t = time_arg(a[0]); return tm_tuple(tm_at(t, false), t); });
+    mfn(m, "localtime", FN { std::time_t t = time_arg(a[0]); return tm_tuple(tm_at(t, true), t, true); });
+    mfn(m, "gmtime", FN { std::time_t t = time_arg(a[0]); return tm_tuple(tm_at(t, false), t, false); });
     mfn(m, "asctime", FN { static const char *D[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}, *M[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}; std::tm t = tm_checked(a[0], "asctime"); char b[64]; std::snprintf(b, 64, "%s %s%3d %.2d:%.2d:%.2d %lld", D[t.tm_wday], M[t.tm_mon], t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, 1900 + (long long)t.tm_year); return str(b); });
     mfn(m, "mktime", FN { std::tm t = tm_of(a[0], "mktime"); t.tm_wday = -1; auto r = std::mktime(&t); if (r == (std::time_t)-1 && t.tm_wday == -1) raise(E_OverflowError, "mktime argument out of range"); return V::Flt((double)r); });
     std::time_t j = 1704067200, u = 1719792000; int64_t oj = utc_off(*std::localtime(&j), j), ou = utc_off(*std::localtime(&u), u); mset(m, "timezone", V::Int(-std::min(oj, ou))); mset(m, "altzone", V::Int(-std::max(oj, ou))); mset(m, "daylight", V::Int(oj != ou));

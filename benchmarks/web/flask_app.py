@@ -18,9 +18,8 @@ def data(n): return jsonify(items=ITEMS[:n], q=request.args.get("q"))
 
 
 if sys.argv[1] == "serve":
-    import logging
-    logging.getLogger("werkzeug").setLevel(logging.ERROR)
-    app.run("127.0.0.1", int(sys.argv[2]), threaded=True)
+    from waitress import serve
+    serve(app, host="127.0.0.1", port=int(sys.argv[2]), threads=8)
 else:
     client, n = app.test_client(), int(sys.argv[2])
     for path in ("/page", "/json/20?q=a"):

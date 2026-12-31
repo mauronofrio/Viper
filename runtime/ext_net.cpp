@@ -170,6 +170,43 @@ V mod_net() {
 #endif
         int r; for (;;) { int t = d.ms(), cut = main_waits() && (t < 0 || t > 100) ? 100 : t; { Unlocked u; r = poll(p.data(), (unsigned long)p.size(), cut); } int e = r < 0 ? sock_err() : 0; run_signals(); if (r > 0 || (r == 0 && cut == t)) break; if (r < 0 && !SOCK_INTR(e)) os_error(e); }
         std::vector<V> o; for (auto& x : p) if (x.revents) { bool bad = x.revents & (POLLERR | POLLHUP | POLLNVAL); o.push_back(tuple({V::Int((int64_t)x.fd), V::Bool((x.events & POLLIN) && (bad || (x.revents & POLLIN))), V::Bool((x.events & POLLOUT) && (bad || (x.revents & POLLOUT)))})); } return list(o); });
+    def(m, "select", FN {
+        if (a.kw && !a.kw->v.empty()) raise(E_TypeError, "select.select() takes no keyword arguments"); if (a.n < 3 || a.n > 4) raise(E_TypeError, std::string("select expected at ") + (a.n < 3 ? "least 3" : "most 4") + " arguments, got " + std::to_string(a.n));
+        static const int fileno = intern("fileno"), fl = intern("__float__"); V limit = a.n > 3 ? a[3] : V::Nil();
+        if (!limit.none()) { V f; const V& u = unwrapped(limit); if (!(u.t == INT || u.t == BOOL || u.t == FLOAT || (!u.is(K_STR) && find_attr(limit, fl, f)))) raise(E_TypeError, "timeout must be a float or None"); double s = number(limit); if (std::isnan(s)) raise(E_ValueError, "Invalid value NaN (not a number)"); if (s < 0) raise(E_ValueError, "timeout must be non-negative"); }
+        std::vector<V> in[3]; std::vector<sock_t> fd[3];
+        for (int k = 0; k < 3; ++k) {
+            try { in[k] = to_vec(a[k]); } catch (PyExc& e) { if (exc_match(e.v, E_TypeError)) raise(E_TypeError, "arguments 1-3 must be sequences"); throw; }
+            for (auto& x : in[k]) {
+                const V* n = &unwrapped(x); V r; if (n->t != INT && n->t != BOOL) { V f; if (!find_attr(x, fileno, f)) raise(E_TypeError, "argument must be an int, or have a fileno() method."); r = callv(f); n = &unwrapped(r); if (n->t != INT && n->t != BOOL) raise(E_TypeError, "fileno() returned a non-integer"); }
+                int64_t i = integer(*n); if (i < 0) raise(E_ValueError, "file descriptor cannot be a negative integer (" + std::to_string(i) + ")"); fd[k].push_back((sock_t)i); } }
+        Deadline d(limit); int r;
+#ifdef _WIN32
+        if (fd[0].empty() && fd[1].empty() && fd[2].empty()) { if (!d.forever) wait_seconds(d.ms() / 1000.0); else for (;;) wait_seconds(3600); return tuple({list({}), list({}), list({})}); }
+        struct Set { std::vector<sock_t> b; fd_set* of(const std::vector<sock_t>& v) { b.assign(v.size() + 1, 0); *(u_int*)b.data() = (u_int)v.size(); std::copy(v.begin(), v.end(), b.begin() + 1); return v.empty() ? nullptr : (fd_set*)b.data(); } } set[3];      // as a fd_set, of any length
+#else
+        std::vector<pollfd> p; auto at = [&](sock_t s) { return std::find_if(p.begin(), p.end(), [&](auto& x) { return x.fd == s; }); };
+        for (int k = 0; k < 3; ++k) for (sock_t s : fd[k]) { auto i = at(s); if (i == p.end()) { pollfd x{}; x.fd = s; i = p.insert(i, x); } i->events |= k == 0 ? POLLIN : k == 1 ? POLLOUT : POLLPRI; }
+#endif
+        for (;;) {
+            int t = d.ms(), cut = main_waits() && (t < 0 || t > 100) ? 100 : t;
+#ifdef _WIN32
+            fd_set* f[3]; for (int k = 0; k < 3; ++k) f[k] = set[k].of(fd[k]); timeval tv{cut / 1000, cut % 1000 * 1000}; { Unlocked u; r = ::select(0, f[0], f[1], f[2], cut < 0 ? nullptr : &tv); }
+#else
+            { Unlocked u; r = poll(p.data(), p.size(), cut); }
+#endif
+            int e = r < 0 ? sock_err() : 0; run_signals(); if (r > 0 || (r == 0 && cut == t)) break; if (r < 0 && !SOCK_INTR(e)) os_error(e); }
+#ifndef _WIN32
+        for (auto& x : p) if (x.revents & POLLNVAL) os_error(EBADF);
+#endif
+        V out[3]; for (int k = 0; k < 3; ++k) { std::vector<V> o; if (r > 0) for (size_t i = 0; i < in[k].size(); ++i) {
+#ifdef _WIN32
+                auto b = set[k].b.data(); bool yes = std::find(b + 1, b + 1 + *(u_int*)b, fd[k][i]) != b + 1 + *(u_int*)b;
+#else
+                bool yes = at(fd[k][i])->revents & (k == 0 ? POLLIN | POLLHUP | POLLERR : k == 1 ? POLLOUT | POLLERR : POLLPRI);
+#endif
+                if (yes) o.push_back(in[k][i]); } out[k] = list(std::move(o)); }
+        return tuple({out[0], out[1], out[2]}); });
     def(m, "ready", FN {                                                // (files to read, to write, file -> SelectorKey, timeout) -> [(key, events)], for selectors.SelectSelector
         std::vector<pollfd> p; for (int k = 0; k < 2; ++k) for (auto& e : to_vec(a[k])) { sock_t s = fd_of(e); auto i = std::find_if(p.begin(), p.end(), [&](auto& x) { return x.fd == s; }); if (i == p.end()) { pollfd x{}; x.fd = s; i = p.insert(i, x); } i->events |= k ? POLLOUT : POLLIN; }
         Deadline d(a[3]); std::vector<V> o;

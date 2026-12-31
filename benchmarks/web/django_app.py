@@ -38,10 +38,9 @@ with connection.schema_editor() as editor:
 Item.objects.bulk_create(Item(name=f"item <{i}>", price=i * 1.5) for i in range(50))
 
 if sys.argv[1] == "serve":
-    from django.core.servers.basehttp import WSGIRequestHandler, run
     from django.core.wsgi import get_wsgi_application
-    WSGIRequestHandler.log_message = lambda *a: None
-    run("127.0.0.1", int(sys.argv[2]), get_wsgi_application(), threading=True)
+    from waitress import serve
+    serve(get_wsgi_application(), host="127.0.0.1", port=int(sys.argv[2]), threads=8)
 else:
     from django.test import Client
     client, n = Client(), int(sys.argv[2])

@@ -17,20 +17,23 @@ namespace vp {
 #define THREADS()
 #endif
 std::atomic<bool> lock_wanted{false};
-static std::mutex gl_m; static std::condition_variable gl_free, gl_taken;
-static bool gl_held = true, gl_used = false; static int gl_waiting = 0; static uint64_t gl_turn = 0; int importing = 0;
+#ifdef _WIN32
+void Mutex::lock() { AcquireSRWLockExclusive((SRWLOCK*)&p); } void Mutex::unlock() { ReleaseSRWLockExclusive((SRWLOCK*)&p); }
+void CondVar::wait(std::unique_lock<Mutex>& l) { SleepConditionVariableSRW((CONDITION_VARIABLE*)&p, (SRWLOCK*)&l.mutex()->p, INFINITE, 0); }
+bool CondVar::wait_ms(std::unique_lock<Mutex>& l, uint32_t ms) { return SleepConditionVariableSRW((CONDITION_VARIABLE*)&p, (SRWLOCK*)&l.mutex()->p, ms, 0); }
+void CondVar::notify_one() { WakeConditionVariable((CONDITION_VARIABLE*)&p); } void CondVar::notify_all() { WakeAllConditionVariable((CONDITION_VARIABLE*)&p); }
+#endif
+static Mutex gl_m; static CondVar gl_free, gl_taken;
+static bool gl_held = true, gl_used = false; static int gl_waiting = 0, gl_giving = 0; static uint64_t gl_turn = 0; int importing = 0;       // gl_giving: those who wait for another to take it
 static void lock_take() {
-    std::unique_lock<std::mutex> l(gl_m); ++gl_waiting;
-    while (gl_held) if (gl_free.wait_for(l, std::chrono::milliseconds(5)) == std::cv_status::timeout && gl_held) lock_wanted = true;
-    --gl_waiting; gl_held = true; ++gl_turn; lock_wanted = signals_pending(); if (lock_wanted) rec_limit = -1; gl_taken.notify_all(); l.unlock(); LOCKED(true);
+    std::unique_lock<Mutex> l(gl_m); ++gl_waiting;
+    while (gl_held) if (!gl_free.wait_ms(l, 5) && gl_held) lock_wanted = true;
+    --gl_waiting; gl_held = true; ++gl_turn; lock_wanted = signals_pending(); if (lock_wanted) rec_limit = -1; if (gl_giving) gl_taken.notify_all(); l.unlock(); LOCKED(true);
 }
-static void lock_drop(bool hand_over) {            // hand_over: wait until somebody else had the lock
-    LOCKED(false);     std::unique_lock<std::mutex> l(gl_m); uint64_t t = gl_turn; gl_held = false; gl_free.notify_one();
-    if (hand_over) while (gl_waiting && gl_turn == t) gl_taken.wait(l);
-}
+static void lock_drop() { LOCKED(false); bool some; { std::unique_lock<Mutex> l(gl_m); gl_held = false; some = gl_waiting; } if (some) gl_free.notify_one(); }
 static void state_out(Unlocked& u) { unfold(); Soft::now = nullptr; u.fold = folds; folds = nullptr; u.line = cur_line; u.frame = Frame::top; u.depth = rec_depth; u.top = exc_base; u.gen = cur_gen; cur_gen = nullptr; u.exc = std::move(cur_exc); cur_exc = V(); }
 static void state_in(Unlocked& u) { folds = static_cast<Fold*>(u.fold); cur_line = u.line; Frame::top = u.frame; rec_depth = u.depth; exc_base = u.top; cur_gen = static_cast<GenObj*>(u.gen); cur_exc = std::move(u.exc); }
-Unlocked::Unlocked() : on(gl_used) { if (on) { state_out(*this); own_away = own; lock_drop(false); } }
+Unlocked::Unlocked() : on(gl_used) { if (on) { state_out(*this); own_away = own; lock_drop(); } }
 Unlocked::Unlocked(Other) : on(false), stack(true) { state_out(*this); shown = ReprGuard::top; ReprGuard::top = nullptr; Frame::top = nullptr; cur_line = 0; exc_base = nullptr; }
 Unlocked::~Unlocked() {
     if (stack) { state_in(*this); ReprGuard::top = static_cast<ReprGuard*>(shown); } if (!on) return; int e = errno;
@@ -41,9 +44,9 @@ Unlocked::~Unlocked() {
 #endif
     own = own_away; state_in(*this); errno = e;
 }
-void lock_yield() { run_signals(); if (gc_due) gc_look(); if (importing) return; Unlocked u; if (u.on) { std::unique_lock<std::mutex> l(gl_m); uint64_t t = gl_turn; while (gl_waiting && gl_turn == t) gl_taken.wait(l); } }
+void lock_yield() { run_signals(); if (gc_due) gc_look(); if (importing) return; Unlocked u; if (u.on) { std::unique_lock<Mutex> l(gl_m); uint64_t t = gl_turn; ++gl_giving; while (gl_waiting && gl_turn == t) gl_taken.wait(l); --gl_giving; } }
 Locked::Locked(int64_t depth) { lock_take(); own = own_away; cur_line = 0; Frame::top = nullptr; rec_depth = depth; exc_base = nullptr; cur_exc = V(); }
-Locked::~Locked() { cur_exc = V(); own_away = own; lock_drop(false); }
+Locked::~Locked() { cur_exc = V(); own_away = own; lock_drop(); }
 void use_threads() { gl_used = true; THREADS(); }
 void (*on_fault)() = nullptr;
 // The modules being imported, by the threads that do it, and the modules other threads wait for
@@ -61,7 +64,7 @@ void import_wait(const V& m) {
 static void thread_main(V* f) {
     lock_take(); own = {}; cur_line = 0; Frame::top = nullptr; rec_depth = 0; exc_base = nullptr; cur_exc = V();
     try { callv(*f); } catch (PyExc&) {}
-    delete f; cur_exc = V(); lock_drop(false);
+    delete f; cur_exc = V(); lock_drop();
 }
 void helper_thread(void (*f)(void*), void* p) {
     THREADS(); struct Job { void (*f)(void*); void* p; }; auto j = (Job*)std::malloc(sizeof(Job)); *j = {f, p}; bool ok;

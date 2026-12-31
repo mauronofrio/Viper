@@ -382,7 +382,9 @@ struct MatchView { const V *text = nullptr, *spans = nullptr; int64_t groups = 0
     V group(const ReText& t, int64_t g, const V& none) const { auto& s = T(*spans); return s[2 * g].i < 0 ? none : t.part(s[2 * g].i, s[2 * g + 1].i); }
 };
 static V match_group(const Args& a) {
-    MatchView m(a); if (m.text && a.n == 1) return m.group(ReText(*m.text), 0, V::Nil()); if (a.n == 2) { V g = m.place(a, a[1]); if (m.has(g)) return m.group(ReText(*m.text), g.i, V::Nil()); } return call(*re_slow[3], a);
+    MatchView m(a); if (m.text && a.n == 1) return m.group(ReText(*m.text), 0, V::Nil()); if (a.n == 2) { V g = m.place(a, a[1]); if (m.has(g)) return m.group(ReText(*m.text), g.i, V::Nil()); }
+    if (m.text && a.n > 2) { std::vector<V> at; for (int i = 1; i < a.n; ++i) { at.push_back(m.place(a, a[i])); if (!m.has(at.back())) return call(*re_slow[3], a); } ReText t(*m.text); for (V& g : at) g = m.group(t, g.i, V::Nil()); return tuple(at); }
+    return call(*re_slow[3], a);
 }
 static V match_item(const Args& a) {
     MatchView m(a); if (a.n == 2) { V g = m.place(a, a[1]); if (m.has(g)) return m.group(ReText(*m.text), g.i, V::Nil()); } return call(*re_slow[8], a);

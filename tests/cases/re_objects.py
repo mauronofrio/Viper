@@ -34,3 +34,9 @@ print(re.match("a", "ab"), re.match("A", "ab", re.I), re.match("A", "ab"), re.ma
 t(re.match, 5, "a"); t(re.match, "(", "a"); t(re.match, "a"); t(re.match, P, "a", re.I); t(re.match, ["a"], "a"); t(re.sub, "a", 5, "a"); t(re.sub, "a", b"b", "a"); t(re.sub, "a", b"b", "b"); t(re.sub, b"a", "b", b"c"); t(re.sub, b"a", "b", b"a"); t(re.sub, "a", None, "b"); t(re.sub, b"a", b"b", b"banana"); t(re.subn, "a", lambda m: m.group().upper(), "banana")
 print([m.group() for m in re.finditer("a*", "baac")], re.split("(-)", "a-b"), re.findall("(a)(b)?", "aba"), [m.span() for m in P.finditer("1-a 2-b")])
 t(P.match, "1-a", "x")
+
+several = re.match(rb"(?P<name>\w+): (?P<value>\d+)?(x)?", b"Host: ")
+print(several.group("name", "value"), several.group(0, 1, "value", 3), several.group(1), several.group("name", 0))
+for groups in ((1, "none"), (1, 9), ("name", None), (True, 1), (-1, 1)):
+    try: print(several.group(*groups))
+    except IndexError as e: print("IndexError", e)

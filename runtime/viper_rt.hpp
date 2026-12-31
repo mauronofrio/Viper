@@ -2,6 +2,8 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <coroutine>
 #include <cstdint>
 #include <cmath>
@@ -9,6 +11,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -437,6 +440,13 @@ template <class F> struct GenLocals : LocalsOf {     // of a generator: the prom
 // ---------- threads ----------
 // One thread at a time runs Python code, the holder of the global lock. It gives the lock away around calls that
 // block (Unlocked) and, when others wait, between iterations of compiled loops (tick).
+#ifdef _WIN32
+struct Mutex { void* p = nullptr; void lock(); void unlock(); };         // those of Windows: the ones of MinGW call the kernel every time
+struct CondVar { void* p = nullptr; void wait(std::unique_lock<Mutex>& l); bool wait_ms(std::unique_lock<Mutex>& l, uint32_t ms); void notify_one(); void notify_all(); };      // wait_ms: false if the time is over
+#else
+using Mutex = std::mutex;
+struct CondVar { std::condition_variable c; void wait(std::unique_lock<Mutex>& l) { c.wait(l); } bool wait_ms(std::unique_lock<Mutex>& l, uint32_t ms) { return c.wait_for(l, std::chrono::milliseconds(ms)) == std::cv_status::no_timeout; } void notify_one() { c.notify_one(); } void notify_all() { c.notify_all(); } };
+#endif
 extern std::atomic<bool> lock_wanted;
 void lock_yield();
 void run_signals(); bool signals_pending(); bool main_waits(); void wait_seconds(double s);
@@ -460,7 +470,7 @@ void helper_thread(void (*f)(void*), void* p);      // native code only, never h
 void start_thread(const V& f);                     // calls f() on a new thread
 
 // ---------- constructors ----------
-V str(std::string s);
+V str(std::string s); char* few_decimals(char* q, double d);      // the repr() of a float with a few decimals, at q (32 bytes); null: it is another kind
 V bytes(std::string s);
 V bigint(const char* dec);
 V list(std::vector<V> v);

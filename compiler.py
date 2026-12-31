@@ -3923,7 +3923,11 @@ class Compiler:
             self.emit(f"setattr({o}, {i}, {tv}, {self.site()});")
         else:
             o, k = self.tmp(self.expr(t.value)), self.tmp(self.expr(t.slice))
-            tv = self.tmp(f"getitem({o}, {k})")
+            if self.f.near:
+                tv = f"t{self.uid()}"
+                self.emit(f"V {tv}; if (!item_near({o}, {k}, {tv}, {self.near_place()};")
+            else:
+                tv = self.tmp(f"getitem({o}, {k})")
             apply(tv, self.expr(n.value))
             self.emit(f"setitem({o}, {k}, {tv});")
 
