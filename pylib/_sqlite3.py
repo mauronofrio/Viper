@@ -175,6 +175,7 @@ _RESULTS = {0: 'SQLITE_OK', 1: 'SQLITE_ERROR', 2: 'SQLITE_INTERNAL', 3: 'SQLITE_
 PARSE_DECLTYPES, PARSE_COLNAMES, LEGACY_TRANSACTION_CONTROL = 1, 2, -1
 sqlite_version, _deprecated_version, threadsafety = _sqlite.version, "2.6.0", 3
 adapters, converters = {}, {}
+_declared = {}              # the declared types met -> their first word
 
 
 class _Ignored:
@@ -341,7 +342,9 @@ class Cursor:
                 if c._detect & PARSE_COLNAMES and "[" in name:
                     f = converters.get(name[name.index("[") + 1:].partition("]")[0].upper())
                 if f is None and c._detect & PARSE_DECLTYPES and decl:
-                    f = converters.get(decl.replace("(", " ").split(" ")[0].upper())
+                    if (kind := _declared.get(decl)) is None:
+                        kind = _declared[decl] = decl.replace("(", " ").split(" ")[0].upper()
+                    f = converters.get(kind)
                 self._conv.append(f)
             if c._detect & PARSE_COLNAMES and "[" in name:
                 name = name[:name.index("[")].rstrip(" ") if name[:name.index("[")].endswith(" ") else name

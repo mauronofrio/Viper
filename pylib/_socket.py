@@ -65,7 +65,9 @@ class socket:
     _timeout = None
 
     def __init__(self, family=-1, type=-1, proto=-1, fileno=None):
-        if fileno is not None:
+        if _WIN and isinstance(fileno, bytes):
+            self._fd, family, type, proto = _net.fromshare(fileno)
+        elif fileno is not None:
             self._fd = fileno
             if family == -1:
                 name = _net.getsockname(fileno)
@@ -99,6 +101,12 @@ class socket:
     def detach(self):
         fd, self._fd = self._fd, -1
         return fd
+
+    if _WIN:
+        def share(self, process_id, /):
+            if not isinstance(process_id, int):
+                raise TypeError(f"'{type(process_id).__name__}' object cannot be interpreted as an integer")
+            return _net.share(self._fd, process_id)
 
     def close(self):
         fd, self._fd = self._fd, -1

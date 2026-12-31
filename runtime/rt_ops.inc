@@ -253,6 +253,7 @@ static V builtin_cmp(Cmp op, const V& a, const V& b) {
         case K_TUPLE: { Nested n(" in comparison"); return seq_cmp(op, T(a), T(b)); } case K_DEQUE: { Nested n(" in comparison"); return deque_cmp(op, a, b); }
         case K_DICT: if (op == EQ || op == NE) { Nested n(" in comparison"); auto x = a.as<DictObj>(), y = b.as<DictObj>(); bool e = x->live == y->live; if (e) for (size_t i = 0; i < x->es.size() && e; ++i) if (DictObj::E p = x->es[i]; p.k.set()) { int64_t j = y->find(p.k, p.h()); if (j < 0) { e = false; break; } V w = y->es[j].v; e = is_same(p.v, w) || eq(p.v, w); } return V::Bool(e == (op == EQ)); } break;
         case K_RANGE: if (op == EQ || op == NE) { auto x = a.as<RangeObj>(), y = b.as<RangeObj>(); bool e = x->n == y->n && (!x->n || (x->a == y->a && (x->n == 1 || x->s == y->s))); if (x->big() || y->big()) e = eq(r_len(x), r_len(y)) && (!x->n || (eq(r_start(x), r_start(y)) && (x->n == 1 || eq(r_step(x), r_step(y))))); return V::Bool(e == (op == EQ)); } break;
+        case K_MEMBER: if (op == EQ || op == NE) return V::Bool((a.as<MemberObj>()->cls.o == b.as<MemberObj>()->cls.o && a.as<MemberObj>()->id == b.as<MemberObj>()->id) == (op == EQ)); break;      // vars(c) makes a new one each time
         case K_BOUND: if (op == EQ || op == NE) return V::Bool((is_same(a.as<BoundObj>()->self, b.as<BoundObj>()->self) && same_fn(a.as<BoundObj>()->fn, b.as<BoundObj>()->fn)) == (op == EQ)); break;
         default: break;
     }

@@ -19,6 +19,9 @@ Developed with g++ 15 (MSYS2) and Python 3.13 on Windows. Every change is also t
 g++ 16 on Windows Server and g++ 14 on Ubuntu 24.04. On Linux install the development files of OpenSSL, zlib, bzip2 and lzma
 (`libssl-dev zlib1g-dev libbz2-dev liblzma-dev`) for the modules that need them. macOS is untested.
 
+The first build takes a few minutes more: Viper's runtime is compiled twice, the second time for what a sample program has shown to run most.
+It happens once for each compiler and version of Viper, and makes programs up to a fifth faster; `VIPER_TRAINED=0` does without. `--train` does the same for the whole program, with your own arguments.
+
 ## Comparison
 
 Seconds, lower is better. The Python source is the same for the first three columns; the others are hand-written.
@@ -70,20 +73,20 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 - Downloads are kept, checked again at every build, and looked up again after a day unless hashes fix them.
 - Only wheels are accepted, so no downloaded code runs on your machine while building. (An installed Jinja does run, to compile the templates of your program.) Still, check the spelling of what you import: a misspelled name may belong to a stranger's package.
 
-- **Packages tried** with small programs, comparing the output with CPython (about 175):
+- **Packages tried** with small programs, comparing the output with CPython (about 225):
   - web and network: `flask`, `django`, `fastapi`, `requests`, `httpx`, `aiohttp`, `urllib3`, `tornado`, `starlette`, `uvicorn`, `bottle`, `websockets`, `h11`, `dnspython`,
     `anyio`, `asgiref`, `graphql-core`, `feedparser`, `oauthlib`, `PyJWT`, `passlib`, `itsdangerous`, `WTForms`, `botocore`, `boto3`, `netaddr`,
-    `djangorestframework`, `Flask-SQLAlchemy`, `Flask-Login`, `Flask-WTF`, `quart`, `falcon`, `pyramid`, `stripe`, `slack_sdk`, `docker`, `python-telegram-bot`, `bleach`, `html5lib`,
-    `paramiko`, `asyncssh`, `Authlib`, `python-jose`, `jwcrypto`, `joserfc`, `josepy`, `msal`, `google-auth`, `service-identity`;
-  - data and storage: `SQLAlchemy` (also its `asyncio` half), `alembic`, `peewee`, `PyMySQL`, `redis`, `kombu`, `pika`, `paho-mqtt`, `sqlparse`, `openpyxl`, `XlsxWriter`, `fpdf2`, `pypdf`,
-    `pydantic` 1 and 2, `marshmallow`, `cerberus`, `voluptuous`, `attrs`, `PyYAML`, `tomlkit`, `simplejson`, `jmespath`, `jsonpatch`, `pyasn1`, `asn1crypto`, `narwhals`,
-    `pymongo`, `tinydb`, `pony`, `aiosqlite`, `aiofiles`, `jsonschema`, `orjson`, `ruamel.yaml`, `xmltodict`, `configobj`, `omegaconf`, `dynaconf`, `environs`, `deepdiff`, `glom`;
-  - text and languages: `jinja2`, `mako`, `chevron`, `pystache`, `beautifulsoup4`, `docutils`, `Pygments`, `Markdown`, `pymdown-extensions`, `markdown-it-py`, `babel`,
+    `djangorestframework`, `drf-spectacular`, `django-ninja`, `django-filter`, `django-cors-headers`, `django-environ`, `whitenoise`, `strawberry-graphql`, `Flask-SQLAlchemy`, `Flask-Login`, `Flask-WTF`, `flask-restx`, `Flask-Caching`, `Flask-Limiter`, `Flask-Babel`, `Flask-JWT-Extended`, `quart`, `falcon`, `sanic`, `pyramid`, `stripe`, `slack_sdk`, `docker`, `sentry-sdk`, `aiogram`, `discord.py`, `waitress`, `twilio`, `sendgrid`, `python-telegram-bot`, `bleach`, `html5lib`,
+    `openai`, `anthropic`, `langchain-core`, `paramiko`, `asyncssh`, `Authlib`, `python-jose`, `jwcrypto`, `joserfc`, `josepy`, `msal`, `google-auth`, `service-identity`;
+  - data and storage: `SQLAlchemy` (also its `asyncio` half), `alembic`, `sqlmodel`, `peewee`, `PyMySQL`, `redis`, `kombu`, `pika`, `paho-mqtt`, `sqlparse`, `openpyxl`, `XlsxWriter`, `fpdf2`, `pypdf`,
+    `pydantic` 1 and 2, `pydantic-settings`, `cattrs`, `dataclasses-json`, `marshmallow-sqlalchemy`, `marshmallow`, `cerberus`, `voluptuous`, `attrs`, `PyYAML`, `tomlkit`, `simplejson`, `jmespath`, `jsonpatch`, `pyasn1`, `asn1crypto`, `narwhals`,
+    `elasticsearch`, `pymongo`, `mongoengine`, `tinydb`, `pony`, `aiosqlite`, `aiofiles`, `jsonschema`, `orjson`, `msgpack`, `protobuf`, `ruamel.yaml`, `xmltodict`, `configobj`, `omegaconf`, `dynaconf`, `environs`, `deepdiff`, `glom`;
+  - text and languages: `jinja2`, `mako`, `chevron`, `pystache`, `beautifulsoup4`, `docutils`, `Pygments`, `Markdown`, `pymdown-extensions`, `markdown-it-py`, `babel`, `polib`,
     `lark`, `ply`, `pyparsing`, `pycparser`, `parso`, `pyflakes`, `pycodestyle`, `isort`, `natsort`, `Unidecode`, `emoji`, `python-slugify`, `inflection`,
-    `mistune`, `tinycss2`, `cssselect`, `ftfy`, `astroid`, `black`, `phonenumbers`, `validators`, `email-validator`;
-  - terminal: `rich`, `textual`, `typer`, `click`, `fire`, `prompt_toolkit`, `tqdm`, `colorama`, `colorlog`, `loguru`, `structlog`, `prettytable`, `tabulate`, `humanize`, `pyfiglet`, `qrcode`, `segno`, `termcolor`, `wcwidth`, `invoke`, `plumbum`;
-  - mathematics and tools: `sympy`, `mpmath`, `networkx`, `simpy`, `more-itertools`, `sortedcontainers`, `toolz`, `boltons`, `transitions`, `blinker`, `anytree`, `pluggy`, `tenacity`,
-    `cachetools`, `schedule`, `python-dateutil`, `isodate`, `arrow`, `pytz`, `croniter`, `python-crontab`, `APScheduler`, `celery`,
+    `tiktoken`, `rapidfuzz`, `jellyfish`, `textdistance`, `pathspec`, `mistune`, `tinycss2`, `cssselect`, `ftfy`, `astroid`, `black`, `phonenumbers`, `validators`, `email-validator`;
+  - terminal: `rich`, `textual`, `typer`, `click`, `fire`, `prompt_toolkit`, `tqdm`, `colorama`, `colorlog`, `loguru`, `structlog`, `prettytable`, `tabulate`, `humanize`, `pyfiglet`, `qrcode`, `segno`, `termcolor`, `wcwidth`, `invoke`, `plumbum`, `cmd2`, `questionary`;
+  - mathematics and tools: `sympy`, `mpmath`, `networkx`, `simpy`, `more-itertools`, `faker` (in English and in the languages that the program names), `polyfactory`, `limits`, `sortedcontainers`, `toolz`, `boltons`, `transitions`, `wrapt`, `zope.interface`, `blinker`, `anytree`, `pluggy`, `tenacity`,
+    `prometheus-client`, `opentelemetry-sdk`, `pendulum`, `cachetools`, `schedule`, `python-dateutil`, `isodate`, `arrow`, `pytz`, `croniter`, `python-crontab`, `APScheduler`, `celery`,
     `icalendar`, `reportlab`, `qrcode`, `python-barcode`, `watchdog`, `pyotp`, `packaging`, `python-dotenv`, `rsa`, `m3u8`, `toml`, `pytest` (`raises`, `approx` and the like, not its runner).
 - **`cryptography`** 51 or later: Viper has its own version of the half written in Rust, over the same OpenSSL. All of the package is there: hashes, ciphers, Fernet, key derivation, every kind of key and format,
   certificates and their verification, OCSP, PKCS #7 and #12, HPKE. Its official tests give the same results as with CPython, except the few that call the C functions of OpenSSL directly or read source code.
@@ -93,10 +96,12 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
   `pacman -S mingw-w64-x86_64-{libjpeg-turbo,libtiff,openjpeg2,libwebp,libavif,lcms2,freetype,harfbuzz}`; on Ubuntu `apt install libjpeg-dev libtiff-dev libopenjp2-7-dev libwebp-dev libavif-dev liblcms2-dev libfreetype-dev libharfbuzz-dev libxcb1-dev`.
   In the 147 modules of its official tests run with both, one result is worse than with CPython: big-endian 16-bit images do not become numpy arrays. Not run: windows, clipboard, Qt, Tk, memory leaks.
 - **`regex`** 2025 or later, and so `nltk`: compiled from its C sources in the same way, also with `--fetch`. All its official tests pass, but the one that starts the Python interpreter.
-- **`psutil`** 7, **`zstandard`**, **`lz4`**, **`brotli`**, **`xxhash`**, **`mmh3`**, **`ujson`**, **`hiredis`**, **`bitarray`** and **`pycryptodome`**: their C sources too, with `--fetch`.
+- **`psutil`** 7, **`zstandard`**, **`lz4`**, **`brotli`**, **`xxhash`**, **`mmh3`**, **`ujson`**, **`hiredis`**, **`httptools`** (`uvicorn` uses it when it is there), **`bitarray`** and **`pycryptodome`**: their C sources too, with `--fetch`.
 - **`pydantic`** 2.14 and so **`FastAPI`**: Viper has its own version of `pydantic_core` 2.50, the half written in Rust. Of its 5813 official tests that apply, 5788 give the same result as the original; most of the others look
   at reference counts or at the `repr()` of its inner objects. Another version of pydantic asks for another `pydantic_core`: the build says so.
 - **`orjson`** 3, **`rpds-py`** (for `jsonschema`) and **`greenlet`** 3 (for `SQLAlchemy` with `asyncio`) have native versions as well. orjson does not write numpy dates, which Viper's numpy does not have; the frames of a suspended greenlet cannot be seen.
+- **`tiktoken`** (tried 0.14) has its own version of the half written in Rust: same tokens as the original with every vocabulary of OpenAI, 3 to 5 times as fast. Its patterns know Unicode groups and `\p{Han}`; a pattern with other scripts is reported.
+- `msgpack`, `protobuf` and `rapidfuzz` run with their versions in Python, which they bring along: right, but slower than the compiled ones.
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
   the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 76 MB (Flask: 52).
   See their [speed](#flask-and-django).
@@ -157,7 +162,7 @@ python test_suite.py                       # old static engine
 ```
 
 `compiler.py` turns the AST into C++, `runtime/` holds the C++ runtime, `pylib/` the rewritten modules, `build.py`
-runs the compiler (`VIPER_JOBS`: parallel jobs, `VIPER_CACHE`: cache folder, `VIPER_CACHE_MB`: its size, 2000 by default, `VIPER_CXXFLAGS`: extra compiler options). `core.py` is the original typed engine,
+runs the compiler (`VIPER_JOBS`: parallel jobs, `VIPER_CACHE`: cache folder, `VIPER_CACHE_MB`: its size, 2000 by default, `VIPER_CXXFLAGS`: extra compiler options, `VIPER_TRAINED=0`: no training of the runtime). `core.py` is the original typed engine,
 still available with `--static` ([reference](docs/static-engine.md)).
 
 ## License

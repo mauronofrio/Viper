@@ -78,4 +78,8 @@ def _numpy(obj):
     return kind, size, shape, obj.tobytes()
 
 
-_orj.setup(_datetime.datetime, _datetime.date, _datetime.time, _uuid.UUID, _enum.EnumMeta, Fragment, JSONEncodeError, _datetime.timezone.utc, _numpy, _fail)
+if hasattr(_orj, "shared"):              # orjson and its copy meteorjson in one program
+    Fragment, JSONDecodeError = _orj.shared
+else:
+    _orj.shared = Fragment, JSONDecodeError
+    _orj.setup(_datetime.datetime, _datetime.date, _datetime.time, _uuid.UUID, _enum.EnumMeta, Fragment, JSONEncodeError, _datetime.timezone.utc, _numpy, _fail)

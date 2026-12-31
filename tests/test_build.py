@@ -1,5 +1,6 @@
 """Tests of the build cache: python tests/test_build.py"""
 import contextlib
+import importlib.machinery
 import importlib.util
 import io
 import os
@@ -569,6 +570,24 @@ class ManyValues(unittest.TestCase):
                 self.assertEqual(made.returncode, 0, made.stderr)
                 got = subprocess.run([d / "a.exe"], capture_output=True, text=True)
                 self.assertEqual(got.stdout, want, got.stderr)
+
+
+
+class MissingHalf(unittest.TestCase):
+    def test_who_tries_a_package_goes_on_without_it(self):
+        """The compiled part that is missing can be deep in the package: importing the package fails all the same, and the program has its other way."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            inner = d / "site-packages" / "fastpkg" / "parser"
+            inner.mkdir(parents=True)
+            (d / "site-packages" / "fastpkg-1.0.dist-info").mkdir()
+            (d / "site-packages" / "fastpkg" / "__init__.py").write_text("from . import parser\nfrom .parser import Parser\n", encoding="utf-8")
+            (inner / "__init__.py").write_text("from .parser import Parser\n", encoding="utf-8")
+            (inner / f"parser{importlib.machinery.EXTENSION_SUFFIXES[0]}").write_bytes(b"")
+            (d / "a.py").write_text("try:\n    import fastpkg\n    print('there', fastpkg.Parser)\nexcept ImportError as e:\n    print('the other way')\n", encoding="utf-8")
+            subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-I", d / "site-packages", "-o", d / "a.exe"], check=True, capture_output=True)
+            got = subprocess.run([d / "a.exe"], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(got.stdout, "the other way\n", got.stderr)
 
 
 if __name__ == "__main__":

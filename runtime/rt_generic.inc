@@ -116,6 +116,9 @@ V module_dict(const V& m) {
 V module_name(const V& m, int id) {                // a global the compiler has never seen assigned
     if (V* p = m.as<ModuleObj>()->attrs.get(id)) return *p; if (V b; builtin_now(id, b)) return b; unbound(name_str(id).c_str(), false);
 }
+V module_name(const V& m, int id, const V& builtin) {      // a submodule with the name of a built-in; never the package's __getattr__, which could import it
+    auto mo = m.as<ModuleObj>(); if (V* p = mo->place(id); p && p->set()) return *p; if (V* p = mo->attrs.get(id)) return *p; return builtin;
+}
 static bool mod_find(const V& d, const V& k, V& out) {
     if (!uw(k).is(K_STR)) return false; auto mo = mod_of(d).as<ModuleObj>(); int id = id_of(k); auto it = mo->ext.find(id); static int nm = intern("__name__");
     if (it != mo->ext.end() && it->second->set()) { out = *it->second; return true; } if (V* p = mo->attrs.get(id)) { out = *p; return true; } if (id == nm) { out = str(mo->name); return true; } return false;

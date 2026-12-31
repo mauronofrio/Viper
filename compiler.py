@@ -16,6 +16,7 @@ import importlib.util
 import inspect
 import json
 import keyword
+import locale
 import math
 import operator
 import re
@@ -35,7 +36,7 @@ NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builti
 C_HALVES = {"_asyncio": "asyncio", "_contextvars": "contextvars", "_datetime": "datetime", "_decimal": "decimal", "_elementtree": "xml.etree.ElementTree", "_io": "io", "_pickle": "pickle", "_queue": "queue",
             "_signal": "signal", "_statistics": "statistics", "_uuid": "uuid", "_warnings": "warnings", "_zoneinfo": "zoneinfo"}      # what a program that imports one of these gets
 OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem", "fcntl", "grp", "pwd", "resource", "syslog", "termios"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
-EXTENSIONS = {"_capi", "_fiber", "_orj", "_rawcall", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_aio", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
+EXTENSIONS = {"_capi", "_tik", "_fiber", "_orj", "_rawcall", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_aio", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 # Packages that do nothing without their compiled half: those who import them "if there are" go on without.
 CRYPTOGRAPHY = 51            # the oldest version whose Rust half pylib/cryptography stands for
@@ -908,6 +909,12 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
             event_list = self._selector.select(timeout)
 """), ("class BaseEventLoop(events.AbstractEventLoop):\n", "class BaseEventLoop(events.AbstractEventLoop):\n    _unasked = 0\n"),
         ("        ntodo = len(self._ready)\n", "        ntodo = _aio.run_ready(self, len(self._ready))\n"), ("import collections\n", "import collections\nimport _aio\n"), (re.compile(r"\Z"), "\n\n_aio.setup_loop(BaseEventLoop)\n")],
+    # Its languages are modules, not folders
+    "faker.factory": [("Invalid configuration for faker locale `{locale}`", "Invalid configuration for faker locale `{locale}` (a program made by Viper has only en_US and those written in its source)")],
+    "sanic.config": [('"TOUCHUP": _default', '"TOUCHUP": False')],         # it rewrites its own source code, to leave out the signals that nobody waits for
+    "pendulum.locales.locale": [("import import_module, resources", "import import_module, util"), ("        locale_path = cast(Path, resources.files(__package__).joinpath(actual_locale))\n", ""),
+                                ("while not locale_path.exists():", 'while util.find_spec(f"pendulum.locales.{actual_locale}") is None:')],
+    "tiktoken.registry": [("import tiktoken_ext\n", "import tiktoken_ext\nimport tiktoken_ext.openai_public\n")],      # it looks for the modules there are
     "urllib.parse": [("import functools\n", "import functools\nimport _accel\n"),
                      ("        netloc = self.netloc\n        _, _, hostinfo = netloc.rpartition('@')\n", "        netloc = self.netloc\n        if type(netloc) is str:\n            return _accel.url_host(netloc)\n        _, _, hostinfo = netloc.rpartition('@')\n"),
                      ("        separator = '%' if isinstance(hostname, str) else b'%'\n", "        if type(hostname) is str and '%' not in hostname:\n            return hostname.lower()\n        separator = '%' if isinstance(hostname, str) else b'%'\n"),
@@ -1723,7 +1730,7 @@ class Compiler:
         self.in_c, self.sourceless = {}, set()      # modules in C of the packages; packages whose C sources are not here
         self.failed, self.full_opt, self.eval_ann, self.char_names = {}, False, False, False
         self.origin = {}
-        self.with_spec, self.importers, self.in_try, self.entry_points = [], set(), False, set()
+        self.with_spec, self.importers, self.in_try, self.tried, self.entry_points = [], set(), False, None, set()
         self.absent, self.lacking, self.evaluating = {}, set(), set()
         self.waiting_for_user, self.user_words = {}, set()      # as `waiting`, but for words of the user's program only
         self.preload, self.resources, self.optional, self.listings = [], {}, set(), {}
@@ -1738,7 +1745,7 @@ class Compiler:
 
     # ---- module loading ----
     def find(self, name):
-        rel = name.replace(".", "/")
+        rel = "orjson/orjson" if name == "meteorjson.meteorjson" else name.replace(".", "/")      # the same under another name
         for base in self.search + [PYLIB] + self.external:
             if base in self.external and name in NATIVE_MODULES or base == PYLIB and name in OTHER_SYSTEM or base in self.search and name in ALWAYS_FIRST:
                 continue
@@ -1854,7 +1861,9 @@ class Compiler:
             src = REPLACED.get(name, src)
             if name in ("Crypto.Util._raw_api", "Cryptodome.Util._raw_api"):
                 src = (PYLIB / "_pycryptodome.py").read_text(encoding="utf-8")
-            if name in ("orjson.orjson", "jiter.jiter"):
+            if name == "meteorjson.meteorjson":
+                src = src.replace("orjson", "meteorjson")
+            if name in ("orjson.orjson", "meteorjson.meteorjson", "jiter.jiter", "uuid_utils._uuid_utils"):
                 src = src.replace('__version__ = "0"', f"__version__ = {self.version_of(name.split('.')[0])!r}")
             if name == "bcrypt._bcrypt":
                 src = src.replace('__version_ex__ = "0"', f"__version_ex__ = {self.bcrypt()!r}")
@@ -2111,6 +2120,21 @@ class Compiler:
         node = ast.Import([ast.alias(name)], lineno=1, col_offset=0, end_lineno=1, end_col_offset=0)
         (self.waiting if table is None else table).setdefault(word, []).append((mod, ast.If(ast.Constant(True), [node], [], lineno=1, col_offset=0)))
 
+    def faker_locales(self, mod):
+        """The providers of faker, each in the language that it has when nothing is said; the others are for programs that name them."""
+        top = self.find("faker.providers")[0].parent
+        for provider in sorted(f for f in top.iterdir() if (f / "__init__.py").is_file()):
+            name = f"faker.providers.{provider.name}"
+            self.wait(mod, "import", name)
+            own = re.search(r'^default_locale = "(\w+)"', (provider / "__init__.py").read_text(encoding="utf-8"), re.M)
+            for f in provider.iterdir():
+                if (f / "__init__.py").is_file():
+                    if f.name in ("en_US", own and own[1]):
+                        self.wait(mod, "import", f"{name}.{f.name}")
+                    for word in {f.name, f.name.replace("_", "-"), f.name.partition("_")[0]}:
+                        if locale.normalize(word.replace("-", "_")).split(".")[0] == f.name:
+                            self.wait(mod, word, f"{name}.{f.name}", self.waiting_for_user)
+
     def tops(self, mod):
         """The packages that a module imports from."""
         if not hasattr(mod, "tops"):
@@ -2176,10 +2200,13 @@ class Compiler:
         """Modules imported by a name made at run time: loaded once the part of the name that varies, or the key of the table, is mentioned."""
         def wait(word, name, table=None):
             self.wait(mod, word, name, table)
+        if mod.name == "faker.config":
+            self.faker_locales(mod)
         self.field_docs |= "use_attribute_docstrings" in src and mod.name.split(".")[0] != "pydantic"
         if "import_module(" in src or "__import__(" in src or "import_string(" in src:
             self.mentioned.update(("import", "import " + mod.name.split(".")[0]))
             self.mentioned.update("import ." + x for x in re.findall(r"""import_module\(\s*f?["'](?:%s|\{\w+\})\.(\w+)["']""", src))
+            tails = {}                               # import_module(f"pkg.{name}.module")
             numbered, listed = set(), set()          # listed: names in lists of the package, imported one after the other
             heads = {c.value for c in walk(mod.tree) if isinstance(c, ast.Constant) and isinstance(c.value, str) and re.fullmatch(r"[\w.]*\w\.", c.value)
                      and c.value.split(".")[0] in ("", mod.name.split(".")[0])}
@@ -2204,6 +2231,8 @@ class Compiler:
                         numbered.add("." * level.value + head.value.split("%")[0])
                     if isinstance(head, ast.Constant) and isinstance(head.value, str) and "." in head.value:
                         heads.add(head.value.split("%")[0])
+                        if isinstance(arg, ast.JoinedStr) and len(arg.values) == 3 and isinstance(arg.values[2], ast.Constant) and re.fullmatch(r"(\.\w+)+", arg.values[2].value):
+                            tails[head.value] = arg.values[2].value
                         if re.fullmatch(r"[^%]*%0?\d*[dxX]", head.value):
                             numbered.add(head.value.split("%")[0])
             for head in sorted(heads):
@@ -2217,13 +2246,15 @@ class Compiler:
                             # a plugin for another package (anyio._backends._trio) is there for programs that name it
                             if "_" in src and "snake" in src:       # import_module(f"._{camel_to_snake(name)}")
                                 wait("".join(x.capitalize() for x in leaf[len(start):].split("_")), f"{pkg}.{leaf}")
-                            wait("import" if head in numbered or leaf in listed else leaf[len(start):], f"{pkg}.{leaf}", self.waiting_for_user if self.wants_others(f if f.suffix == ".py" else f / "__init__.py", leaf) else self.waiting)
+                            more = tails.get(head, "")
+                            wait("import" if head in numbered or leaf in listed else leaf[len(start):], f"{pkg}.{leaf}" + (more if more and self.find(f"{pkg}.{leaf}{more}") else ""), self.waiting_for_user if self.wants_others(f if f.suffix == ".py" else f / "__init__.py", leaf) else self.waiting)
         for c in walk(mod.tree):                    # @preload_module("pkg.module")
             for d in getattr(c, "decorator_list", ()):
                 for x in d.args if isinstance(d, ast.Call) else ():
                     if isinstance(x, ast.Constant) and isinstance(x.value, str) and re.fullmatch(r"\w+(\.\w+)+", x.value) \
                             and x.value.split(".")[0] == mod.name.split(".")[0] and self.find(x.value):
                         wait(x.value.split(".")[0], x.value)
+        lazy = mod.is_pkg and any(isinstance(n, ast.FunctionDef) and n.name == "__getattr__" for n in mod.tree.body)
         for d in [c for c in walk(mod.tree) if isinstance(c, ast.Dict)]:      # {"Name": "pkg.module"}, {"Name": ("pkg.module", label, aliases)}
             for k, v in zip(d.keys, d.values):
                 first = v.elts[0] if isinstance(v, (ast.Tuple, ast.List)) and v.elts else v
@@ -2234,6 +2265,8 @@ class Compiler:
                 if not (isinstance(k, ast.Constant) and isinstance(k.value, str) and isinstance(first, ast.Constant) and isinstance(first.value, str)):
                     continue
                 name = first.value
+                if lazy and first is v and name[:1] != ".":      # {"Name": "module"}, next to the package's own __getattr__
+                    name = "." + (k.value if name == "__module__" else name)
                 if "." not in name or not all(x.isidentifier() for x in name.lstrip(".").split(".")):
                     continue
                 name = f"{mod.package}{name}" if name.startswith(".") else name
@@ -2305,6 +2338,9 @@ class Compiler:
                         self.prefixes.add(n.value)
                     if n.value.startswith("_") and len(n.value) > 3 and n.value[1] != "_":      # getattr(h, protocol + "_open")
                         self.suffixes.add(n.value)
+                elif "{{" in n.value:                   # "{{first_name}} {{last_name}}": looked up in an object
+                    for x in re.findall(r"\{\{\s*(\w+)", n.value):
+                        self.mention(x)
                 elif " " in n.value and not self.is_stdlib(mod) and all(x.isidentifier() for x in n.value.split()):
                     for x in n.value.split():           # "sin cos tan".split()
                         self.mention(x)
@@ -2435,7 +2471,10 @@ class Compiler:
                 if f"{n.module}.".startswith(f"requests.packages.{lib}."):
                     n.module = n.module[len("requests.packages."):]
         for name in [a.name for a in n.names] if isinstance(n, ast.Import) else [self.absname(mod, n)]:
-            outer, self.in_try = self.in_try, self.in_try or guarded and self.external_module(mod)
+            outer, self.in_try, tried = self.in_try, self.in_try or guarded and self.external_module(mod), self.tried
+            same = tried is not None and tried.split(".")[0] == mod.name.split(".")[0] == name.split(".")[0]
+            fallback = same and not guarded             # who imports this package goes on without it, if its compiled part is missing
+            self.tried = name if guarded else tried if same else None
             try:
                 self.require(name)
                 if isinstance(n, ast.ImportFrom):
@@ -2443,10 +2482,16 @@ class Compiler:
                         sub = f"{name}.{a.name}"
                         if a.name != "*" and not self.native(name) and self.modules[name].is_pkg and (self.find(sub) or self.cmodule(sub)):
                             self.require(sub)
+                    if n.names[0].name == "*" and not self.native(name) and self.modules[name].is_pkg:
+                        for x in self.public_names(self.modules[name])[0]:           # __all__ may name modules: they are imported
+                            if isinstance(x, str) and x not in top_names(self.modules[name].tree) and self.find(f"{name}.{x}"):
+                                self.require(f"{name}.{x}")
             except CompileError as e:
                 self.in_try = outer
                 if guarded:
                     self.optional.add(name)
+                elif fallback and self.external_module(mod):
+                    self.lacking.add(name)
                 elif self.in_try and (top := name.split(".")[0]) not in sys.stdlib_module_names and (self.closed(top) or self.find(top) is None or any(self.compiled(b / top) for b in self.external)):
                     self.lacking.add(name.split(".")[0])     # a module that another one can do without
                 elif self.external_module(mod) and (not self.installed(name) or isinstance(n, ast.ImportFrom) and n.names[0].name == "*"):
@@ -2472,7 +2517,7 @@ class Compiler:
                     self.warnings.append(f"{mod.path}:{n.lineno}: optional import '{name}' disabled: {e}")
                 n.viper_missing = name
             finally:
-                self.in_try = outer
+                self.in_try, self.tried = outer, tried
 
     def installed(self, name):
         """Whether Python has the top-level package of `name`, even if Viper cannot translate it."""
@@ -2737,9 +2782,7 @@ class Compiler:
                 return f"ckg({self.gvar(name)}, {cstr(name)})"
             if self.mod.is_pkg and f"{self.mod.name}.{name}" in self.modules and name in BUILTINS and name not in UNSUPPORTED_BUILTINS | set(GROUPS):
                 self.builtins_used.add(name)            # the submodule hides the builtin only once imported
-                t = f"t{self.uid()}"
-                self.emit(f"V {t}; if (!try_getattr({self.imp(self.mod)}(), {self.nid(name)}, {t})) {t} = b_{name};")
-                return t
+                return self.tmp(f"module_name({self.imp(self.mod)}(), {self.nid(name)}, b_{name})")
             if self.mod.is_pkg and f"{self.mod.name}.{name}" in self.modules:
                 return self.tmp(self.modref(f"{self.mod.name}.{name}"))    # submodules become attributes of the package
             if name == "__debug__":
@@ -3662,8 +3705,22 @@ class Compiler:
 
     # ---- statements ----
     def stmts(self, body):
+        if len(body) > 40 and self.scope is self.mod.scope and not self.f.ctx and sum(1 for n in body if not isinstance(n, FUNCS + (ast.ClassDef,)) for _ in walk(n)) > 15000:
+            return self.long_stmts(body)
         for n in body:
             self.stmt(n)
+
+    def long_stmts(self, body):
+        """Thousands of lines of a module, as those written by a program: C++ compilers need far too long for them in one function."""
+        while body:
+            self.emit("[&]() __attribute__((noinline)) {")
+            self.f.ind += 1
+            start = len(self.f.lines)
+            while body and len(self.f.lines) - start < 400:
+                self.stmt(body[0])
+                body = body[1:]
+            self.f.ind -= 1
+            self.emit("}();")
 
     def stmt(self, n):
         if isinstance(n, (ast.Pass, ast.Global, ast.Nonlocal)):
@@ -4383,7 +4440,7 @@ class Compiler:
         out += [f"static V b_{b};" for b in sorted(self.builtins_used)]
         out += self.protos + [body, "static void init() {", *self.const_lines]
         out += [f"    b_{b} = bi(\"{b}\", &b_{b});" for b in sorted(self.builtins_used)]
-        out += ["}", "static const V& imp() {", "    static V m;", "    if (!m.set()) {",
+        out += ["}", "static const V& imp() {", "    static V m;", "    if (__builtin_expect(importing, 0) && m.set()) import_wait(m);", "    if (!m.set()) {",
                 f"        init(); m = new_module({cstr(self.modname(m))}, {{{pairs}}}); add_module(m, file_, {str(m.path.is_relative_to(PYLIB) and self.written_in_c(m.name) is None).lower()});", "        Frame fr(fn_);" + ("" if m is self.main else " Importing im(m);") + (" run();" if m is self.main else " try { run(); } catch (...) { forget_module(m); m = V(); throw; }") + ("" if m is self.main or "." not in m.name else " bind_submodule(m);") + ("" if m is self.main else " runs_again(m, [] { Frame fr(fn_); run(); });"), "    }", "    return m;", "}", "}",
                 f"const vp::V& vpu::{me}() {{ return m_{me[4:]}::imp(); }}", ""]
         return Unit(m.name, "\n".join(out), self.external_module(m) and not self.full_opt)

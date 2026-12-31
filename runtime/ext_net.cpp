@@ -102,6 +102,14 @@ V mod_net() {
         sock_t s = fcntl(fd_of(a[0]), F_DUPFD_CLOEXEC, 0); if (s < 0) os_error(errno);
 #endif
         not_inherited(s); return V::Int((int64_t)s); });
+#ifdef _WIN32
+    def(m, "share", FN {                                                // (fd, process) -> what that process can make the same socket from
+        WSAPROTOCOL_INFOW i; if (WSADuplicateSocketW(fd_of(a[0]), (DWORD)integer(a[1]), &i)) os_error(sock_err()); return bytes(std::string(reinterpret_cast<char*>(&i), sizeof i)); });
+    def(m, "fromshare", FN {                                            // -> (fd, family, type, protocol)
+        const std::string d = data(a[0]); WSAPROTOCOL_INFOW i; if (d.size() != sizeof i) raise(E_ValueError, "socket descriptor string has wrong size, should be " + std::to_string(sizeof i) + " bytes."); memcpy(&i, d.data(), sizeof i);
+        sock_t s = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &i, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT); if (s == INVALID_SOCKET) os_error(sock_err());
+        not_inherited(s); return tuple({V::Int((int64_t)s), V::Int(i.iAddressFamily), V::Int(i.iSocketType), V::Int(i.iProtocol)}); });
+#endif
     def(m, "close", FN { if (closesocket(fd_of(a[0]))) os_error(sock_err()); return V::Nil(); });
     def(m, "setblocking", FN { set_nonblock(fd_of(a[0]), !truth(a[1])); return V::Nil(); });
     def(m, "connect", FN {                                              // (fd, family, address, timeout) -> 0, or a lookup error code

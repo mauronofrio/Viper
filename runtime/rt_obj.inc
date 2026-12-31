@@ -50,7 +50,7 @@ static std::string c_name(ClassObj* c) {
     static const std::unordered_set<std::string> known = {"_thread._local", "datetime.datetime", "datetime.date", "datetime.time", "datetime.timedelta", "datetime.timezone", "decimal.Decimal", "decimal.Context", "collections.OrderedDict", "collections.defaultdict",
         "functools.partial", "functools._lru_cache_wrapper", "functools.KeyWrapper", "re.Pattern", "re.Match", "_io.BytesIO", "_io.StringIO", "_io.TextIOWrapper", "_io.BufferedReader", "_io.BufferedWriter", "_io.FileIO", "array.array", "_struct.Struct", "itertools.count",
         "itertools.chain", "itertools.cycle", "itertools.repeat", "_thread.lock", "_thread.RLock", "operator.itemgetter", "operator.attrgetter", "operator.methodcaller", "types.SimpleNamespace", "_contextvars.ContextVar", "_contextvars.Context", "_hashlib.HASH", "sqlite3.Connection", "sqlite3.Cursor", "sqlite3.Row", "zlib.Decompress", "zlib.Compress"};
-    if (c->tp_name) return c->tp_name; if (!c->module.is(K_STR)) return c->name; std::string m = to_str(c->module); if (m == "numpy" && !c->builtin) return "numpy." + c->name; if (m.rfind("cryptography.hazmat.", 0) == 0 && !c->builtin && (m.compare(20, 14, "bindings._rust") == 0 || c->name.ends_with("Numbers"))) return m + "." + c->name;      // its Rust half
+    if (c->tp_name) return c->tp_name; if (!c->module.is(K_STR)) return c->name; std::string m = to_str(c->module); if (m == "numpy" && !c->builtin) return "numpy." + c->name; if (m == "uuid_utils") return "uuid_utils." + c->name; if (m.rfind("cryptography.hazmat.", 0) == 0 && !c->builtin && (m.compare(20, 14, "bindings._rust") == 0 || c->name.ends_with("Numbers"))) return m + "." + c->name;      // its Rust half
     std::string full = (m == "io" ? "_io" : m) + "." + c->name; return known.count(full) ? full : c->name;
 }
 static std::string tname(const V& v) { if (v.is(K_ITER)) return v.as<IterObj>()->tname; if (v.is(K_DEQUE)) return "collections.deque"; return c_name(class_of(v)); }
@@ -88,8 +88,10 @@ static bool user_dunder_id(const V& v, int id, V& out) { if (!has_class(v)) retu
 SMALL bool binds(const V& f) { return f.is(K_FUNC) ? !f.as<FuncObj>()->nobind : f.is(K_NATIVE) && f.as<NativeObj>()->meth; }
 static std::string class_qual(ClassObj* c);
 static std::string long_name(ClassObj* c) { std::string m = c->module.is(K_STR) ? to_str(c->module) : ""; return (m.empty() || m == "builtins" || m == "__main__" ? "" : m + ".") + class_qual(c); }      // as %T of CPython
+static V proxy(const V& m);
 static V member_get(const V& f, const V& self) {         // the value that an instance has for a name in __slots__
-    auto m = f.as<MemberObj>(); if (!self.is(K_INST) || !self.as<InstObj>()->c()->subof(m->cls.as<ClassObj>())) raise(E_TypeError, "descriptor '" + name_str(m->id) + "' for '" + m->cls.as<ClassObj>()->name + "' objects doesn't apply to a '" + tname(self) + "' object");
+    auto m = f.as<MemberObj>(); static int di = intern("__dict__"); if (self.is(K_CLASS) && m->cls.o == C_type) return proxy(self); if (!self.is(K_INST) || !self.as<InstObj>()->c()->subof(m->cls.as<ClassObj>())) raise(E_TypeError, "descriptor '" + name_str(m->id) + "' for '" + m->cls.as<ClassObj>()->name + "' objects doesn't apply to a '" + tname(self) + "' object");
+    if (auto i = self.as<InstObj>(); m->id == di && !i->c()->slotted) return i->attrs.live(i->c()->slots.empty() ? nullptr : &i->c()->slots);      // even if the class has another __dict__
     if (is_getset(f)) return getattr(self, m->id); if (V* x = self.as<InstObj>()->attrs.get(m->id)) return *x; raise(E_AttributeError, "'" + long_name(self.as<InstObj>()->c()) + "' object has no attribute '" + name_str(m->id) + "'");
 }
 // The class where super(start, self) begins to look: that of self, which may be a proxy, or self when it is a class. Null: self has nothing to do with start.
@@ -242,8 +244,12 @@ __attribute__((noinline)) static V call_args(FuncObj* f, const Args& a) {
 SMALL V call_func(FuncObj* f, const Args& a) {
     const FuncInfo* fi = f->fi; V keep(f);
     if (__builtin_expect(a.n == fi->npos && !fi->nkw && !fi->vararg && !fi->kwarg && (!a.kw || a.kw->v.empty()) && !fi->gen, 1)) return f->run(a.a);
-    if (a.n < fi->npos && fi->npos - a.n <= (int)f->defs.size() && !fi->nkw && !fi->vararg && !fi->kwarg && (!a.kw || a.kw->v.empty()) && !fi->gen) {      // the last arguments are the default ones
-        Room room(fi->npos); int i = 0; for (; i < a.n; ++i) room.v[i] = a.a[i]; for (const V* d = f->defs.data() + f->defs.size() - fi->npos; i < fi->npos; ++i) room.v[i] = d[i]; return f->run(room.v);
+    if (a.n <= fi->npos && fi->npos - a.n <= (int)f->defs.size() && !fi->vararg && !fi->kwarg && (!a.kw || a.kw->v.empty()) && !f->kwlive && fi->nkw == (int)f->kwdefs.size()) {      // the other parameters have their defaults
+        bool all = true; for (const V& d : f->kwdefs) all = all && d.set();
+        if (all) {
+            Room room(fi->npos + fi->nkw); int i = 0; for (; i < a.n; ++i) room.v[i] = a.a[i]; for (const V* d = f->defs.data() + f->defs.size() - fi->npos; i < fi->npos; ++i) room.v[i] = d[i]; for (const V& d : f->kwdefs) room.v[i++] = d;
+            if (__builtin_expect(fi->gen && f->code, 0)) { V r = f->run(room.v); gen_made(r, f); return r; } return f->run(room.v);
+        }
     }
     return call_args(f, a);
 }
@@ -463,6 +469,8 @@ ModulePlace module_places[256];
 V* ModuleObj::place(int id) {
     auto& x = module_places[((uintptr_t)this >> 6 ^ (uintptr_t)id) & 255]; if (x.m == this && x.id == id) return x.p; auto it = ext.find(id); if (it == ext.end()) return nullptr; x = {this, id, it->second}; return x.p;
 }
+// What module o has for a name, without asking its __getattr__; or null
+static const V* module_attr(const V& o, int id) { auto m = o.as<ModuleObj>(); if (V* x = m->place(id); x && x->set()) return x; return m->attrs.get(id); }
 // The method that super() finds for its instance, when a class of the program has it and it only wants the instance first; else null.
 static const V* super_method(const SuperObj* s, int id) {
     if (!s->self.is(K_INST) || !s->cls.is(K_CLASS)) return nullptr; auto start = s->cls.as<ClassObj>(); auto& mro = s->self.as<InstObj>()->c()->mro; size_t i = 0; while (i < mro.size() && mro[i] != start) ++i;
@@ -483,6 +491,7 @@ static NF super_new(const SuperObj* s, int id) {
     if (!s->self.is(K_CLASS) || !s->cls.is(K_CLASS)) return nullptr; auto start = s->cls.as<ClassObj>(); auto& mro = s->self.as<ClassObj>()->mro; size_t i = 0; while (i < mro.size() && mro[i] != start) ++i;
     for (++i; i < mro.size(); ++i) { if (mro[i]->attrs.get(id)) return nullptr; if (mro[i]->builtin) return mro[i] == C_object ? nullptr : new_of(mro[i]); } return nullptr;
 }
+template <ClassObj** OWN> static V new_checked(const Args& a);
 V call_method(const V* a, int n, int id, const KW* kw) {
     const V& o = a[0];
     switch (o.kind()) {
@@ -494,8 +503,9 @@ V call_method(const V* a, int n, int id, const KW* kw) {
         }
         case K_SUPER: if (static const int nw = intern("__new__"); id == nw) { if (NF f = super_new(o.as<SuperObj>(), id)) return f(Args{a + 1, n - 1, kw}); } else if (n <= 8) if (const V* p = super_method(o.as<SuperObj>(), id)) { V f = *p, b[8]; b[0] = o.as<SuperObj>()->self; for (int i = 1; i < n; ++i) b[i] = a[i]; return call(f, Args{b, n, kw}); }
             if (static const int gt = intern("__getattribute__"); id == gt && n == 2 && !kw && a[1].is(K_STR) && plain_super(o.as<SuperObj>(), id)) { V self = o.as<SuperObj>()->self; const int name = id_of(a[1]); plain_get = self.as<InstObj>()->c()->own_get; BareOn b(self.o, name); return getattr(self, name); } break;      // as object.__getattribute__ does
-        case K_MODULE: if (V* x = o.as<ModuleObj>()->place(id); x && x->set()) { V f = *x; return call(f, Args{a + 1, n - 1, kw}); } break;
-        case K_CLASS: case K_FUNC: case K_NATIVE: case K_BOUND: break;
+        case K_MODULE: if (const V* x = module_attr(o, id)) { V f = *x; return call(f, Args{a + 1, n - 1, kw}); } break;
+        case K_CLASS: if (static const int nw = intern("__new__"); id == nw && o.o == C_object) return new_checked<&C_object>(Args{a + 1, n - 1, kw}); break;
+        case K_FUNC: case K_NATIVE: case K_BOUND: break;
         case K_FILE: if (file_attrs(o).get(id)) break; [[fallthrough]];
         default: { NF m = native_method(o, id); if (m) { if (__builtin_expect(kw != nullptr, 0)) no_names(o, id, kw); return m(Args{a, n, kw}); } }
     }
@@ -510,7 +520,8 @@ Meth method_of(const V& o, int id) {
             break;
         }
         case K_SUPER: if (static const int nw = intern("__new__"); id != nw) if (const V* p = super_method(o.as<SuperObj>(), id)) return {*p, nullptr, 3}; break;
-        case K_MODULE: case K_CLASS: case K_FUNC: case K_NATIVE: case K_BOUND: break;
+        case K_MODULE: if (const V* x = module_attr(o, id)) return {*x, nullptr, 0}; break;
+        case K_CLASS: case K_FUNC: case K_NATIVE: case K_BOUND: break;
         case K_FILE: if (file_attrs(o).get(id)) break; [[fallthrough]];
         default: { NF m = native_method(o, id); if (m) return {V(), m, 1}; }
     }
@@ -697,6 +708,7 @@ static V of_vars(ClassObj* c, int id, const V& x) {     // a class method is bou
 static void add_builtin_names(ClassObj* c, V& d) {
     static int dc = intern("__dict__"), nx = intern("__next__"), itr = intern("__iter__"); auto& names = builtin_names(); auto it = names.find(c->name);
     if (it == names.end()) { V x; if (class_attr(c, V(c), nx, x)) for (int id : {itr, nx}) if (class_attr(c, V(c), id, x)) d.as<DictObj>()->put(name_val(id), x); return; }      // an iterator
+    if (c == C_type) d.as<DictObj>()->put(name_val(dc), V(new MemberObj(V(c), dc)));
     for (int id : it->second) { V x; if (id != dc && !d.as<DictObj>()->get(name_val(id)) && class_attr(c, V(c), id, x)) d.as<DictObj>()->put(name_val(id), of_vars(c, id, x)); } }
 static std::string class_qual(ClassObj* c) { return c->qual.empty() ? c->name : c->qual; }
 static const V* asks(ClassObj* c, const V& o, int id) { static int ga = intern("__getattr__"); const V* g = c->lookup(ga); return g && bare.o == o.o && bare.id == id ? nullptr : g; }
@@ -972,7 +984,7 @@ static bool iter_own(const V& o, int id, V& out) {
     if (!o.is(K_ITER) || o.as<IterObj>()->role) return false; const V* p = class_of(o)->attrs.get(id); if (!p || !p->is(K_NATIVE) || !p->as<NativeObj>()->meth || p->as<NativeObj>()->owner) return false; out = V(new BoundObj(o, *p)); return true;
 }
 V getattr_miss(const V& o, int id, Site& s) {
-    if (V* x = site_dict(o, s)) return *x;
+    if (V* x = site_dict(o, s)) return *x; if (o.is(K_MODULE)) if (const V* x = module_attr(o, id)) return *x;
     if (o.is(K_INST) && !o.as<InstObj>()->c()->own_get) {
         auto i = o.as<InstObj>(); const V* p = i->c()->lookup(id); if (p && p->is(K_PROP)) { V f = *p; return described(f, o, id); }
         if (!p || !(sets(*p) || (p->is(K_MEMBER) && i->attrs.has_dict()))) {

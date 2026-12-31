@@ -11,12 +11,24 @@ namespace vp {
 using namespace ext;
 namespace {
 enum { C_OBJECT, VALUE, IS_NONE, IS_TRUE, IS_FALSE, IS_NOTIMPL, IS_ELLIPSIS };
-// A value of the program as C sees it. kept: what C borrowed from it, by place for lists and tuples.
-struct Box { PyObject h; V v; std::vector<PyObject*> kept; std::unordered_map<Obj*, PyObject*> found; std::map<std::pair<int, int64_t>, PyObject*> numbers; std::shared_ptr<std::string> wide; std::shared_ptr<Py_buffer> view; std::unique_ptr<struct Draft> draft; };
+// A value of the program as C sees it. Few need more than that. kept: what C borrowed from it, by place for lists and tuples.
+struct More { std::vector<PyObject*> kept; std::unordered_map<Obj*, PyObject*> found; std::map<std::pair<int, int64_t>, PyObject*> numbers; std::shared_ptr<std::string> wide; std::shared_ptr<Py_buffer> view; };
+struct Box { PyObject h; V v; std::unique_ptr<More> x; std::unique_ptr<struct Draft> draft; More& more() { if (!x) x.reset(new More); return *x; } };
 struct Draft { int kind; Py_ssize_t n; std::string data; };      // a string that C makes empty and then fills in: it becomes a value when something else looks at it
 struct Lock { std::mutex m; std::condition_variable freed; bool held = false; };          // whoever frees it need not be who took it
 std::unordered_map<PyObject*, AttrMap>& left() { static auto* m = new std::unordered_map<PyObject*, AttrMap>; return *m; }     // attributes of objects of classes written in Python, while only C has the object
-struct CInst : InstObj { PyObject* p; ~CInst() override { p->viper = nullptr; if (attrs.size() && p->ob_refcnt > 1) left()[p] = attrs; Py_DECREF(p); } };      // the other way round
+struct CInst final : InstObj {                             // the other way round
+    PyObject* p; ~CInst() override { p->viper = nullptr; if (attrs.size() && p->ob_refcnt > 1) left()[p] = attrs; Py_DECREF(p); }
+    // The collector sees what the object in C holds through its tp_traverse. While C has more references to it, all it leads to stays.
+    static void look(PyObject* o, const Visitor& g) { auto t = o->ob_type; if (t->tp_traverse && t->tp_flags & Py_TPFLAGS_HAVE_GC) t->tp_traverse(o, [](PyObject* q, void* g) { seen(q, *static_cast<const Visitor*>(g)); return 0; }, const_cast<Visitor*>(&g)); }
+    static void seen(PyObject* q, const Visitor& g) {
+        if (q->ob_refcnt != 1 || q->ob_type == &PyType_Type) return;
+        if (q->kind == VALUE) { auto b = reinterpret_cast<Box*>(q); if (!b->draft) g(b->v); } else if (!q->kind && !q->viper) look(q, g);
+    }
+    static CInst* of(Obj* o) { static const void* const mine = [] { auto x = new CInst; const void* t = *(const void**)x; x->p = Py_NewRef(Py_None); V r(x); return t; }(); return *(const void**)o == mine ? static_cast<CInst*>(o) : nullptr; }      // no class comes from this one
+    void gc_visit(const Visitor& g) override { if (p->ob_refcnt == 1) { InstObj::gc_visit(g); look(p, g); } }
+    void gc_clear() override;
+};
 struct Guarded {};
 thread_local V* pending = nullptr;                 // the exception that C has set
 V& error() { if (!pending) pending = new V; return *pending; }
@@ -25,6 +37,10 @@ template <class R, class F> R safe(R bad, F f) {     // no C++ exception may cro
 }
 [[noreturn]] void throw_pending(const char* who) {
     V e; std::swap(e, error()); if (!e.set()) raise(E_SystemError, std::string(who) + " returned NULL without setting an exception"); raise_stmt(e);
+}
+void CInst::gc_clear() {
+    if (p->ob_refcnt != 1) return;
+    InstObj::gc_clear(); auto t = p->ob_type; if (t->tp_clear && t->tp_flags & Py_TPFLAGS_HAVE_GC) { V before; std::swap(before, error()); t->tp_clear(p); std::swap(before, error()); }
 }
 void done(const char* who) { if (error().set()) throw_pending(who); }
 
@@ -48,7 +64,7 @@ namespace capi {
 PyObject* box(const V& v) {
     if (v.t == NONE) return Py_NewRef(Py_None); if (v.t == BOOL) return Py_NewRef(v.b ? Py_True : Py_False);
     if (v.is(K_NOTIMPL)) return Py_NewRef(Py_NotImplemented); if (v.t == OBJ && v.o == EllipsisV.o) return Py_NewRef(Py_Ellipsis);
-    if (v.is(K_INST)) if (auto c = dynamic_cast<CInst*>(v.o)) return Py_NewRef(c->p);
+    if (v.is(K_INST)) if (auto c = CInst::of(v.o)) return Py_NewRef(c->p);
     if (v.is(K_CLASS)) if (auto t = c_class(v.as<ClassObj>())) return Py_NewRef(t); else if (auto i = types().find(v.as<ClassObj>()); i != types().end()) return Py_NewRef(i->second);
     auto b = new Box; b->h = {1, type_for(v), nullptr, VALUE}; b->v = v; return &b->h;
 }
@@ -69,16 +85,16 @@ namespace {
 struct Held { PyObject* p; explicit Held(const V& v) : p(box(v)) {} ~Held() { Py_DECREF(p); } Held(const Held&) = delete; operator PyObject*() const { return p; } };
 const V& boxed(PyObject* p) { static thread_local V other; if (p->kind == VALUE) return settled(reinterpret_cast<Box*>(p)); other = value(p); return other; }
 PyObject* borrowed(PyObject* from, size_t i, const V& v) {      // place i of a list or tuple
-    auto b = reinterpret_cast<Box*>(from); if (b->kept.size() <= i) b->kept.resize(i + 1); PyObject*& q = b->kept[i];
+    auto b = reinterpret_cast<Box*>(from); if (b->more().kept.size() <= i) b->more().kept.resize(i + 1); PyObject*& q = b->more().kept[i];
     if (q) { V old = value(q); if (old.t == v.t && old.i == v.i) return q; Py_DECREF(q); } return q = box(v);
 }
 PyObject* borrowed(PyObject* from, const V& v) {
-    auto b = reinterpret_cast<Box*>(from); auto& q = v.t == OBJ ? b->found[v.o] : b->numbers[{(int)v.t, v.i}]; if (!q) q = box(v); return q;
+    auto b = reinterpret_cast<Box*>(from); auto& q = v.t == OBJ ? b->more().found[v.o] : b->more().numbers[{(int)v.t, v.i}]; if (!q) q = box(v); return q;
 }
 std::vector<V>* list_items(PyObject* o) { const V& v = unwrapped(boxed(o)); return v.is(K_LIST) ? &v.as<ListObj>()->v : nullptr; }
 Items* tuple_items(PyObject* o) { const V& v = unwrapped(boxed(o)); return v.is(K_TUPLE) ? &v.as<TupleObj>()->v : nullptr; }
 void keeps(PyObject* o, size_t i, PyObject* v) {       // o takes this reference: C may go on using what it has just put there
-    auto b = reinterpret_cast<Box*>(o); if (b->kept.size() <= i) b->kept.resize(i + 1); std::swap(b->kept[i], v); Py_XDECREF(v);
+    auto b = reinterpret_cast<Box*>(o); if (b->more().kept.size() <= i) b->more().kept.resize(i + 1); std::swap(b->more().kept[i], v); Py_XDECREF(v);
 }
 int bad_call() { error() = callv(E_SystemError, str("bad argument to internal function")); return -1; }
 
@@ -205,6 +221,7 @@ V make_type(PyTypeObject* t) {
         if (g->get) p->get = method(g->name, [g](const Args& a) { Held me(a[0]); return take(g->get(me, g->closure), g->name); });
         if (g->set) p->set = method(g->name, [g](const Args& a) { Held me(a[0]), v(a[1]); if (g->set(me, v, g->closure) < 0) done(g->name); return V::Nil(); });
         if (g->set) p->del = method(g->name, [g](const Args& a) { Held me(a[0]); if (g->set(me, nullptr, g->closure) < 0) done(g->name); return V::Nil(); });
+        else p->set = p->del = method(g->name, [g, t](const Args&) -> V { raise(E_AttributeError, std::string("attribute '") + g->name + "' of '" + t->tp_name + "' objects is not writable"); });
         put(g->name, pv);
     }
     V c = make_class(name.c_str(), plain || from_c ? std::vector<V>{class_of_type(t->tp_base)} : std::vector<V>{}, ns, nullptr, KW()); auto o = c.as<ClassObj>(); o->in_c = true; o->tp_name = t->tp_name; o->slotted = o->own_slots = true; return c;
@@ -264,7 +281,7 @@ struct Parser {
                 if (k != n) throw Wrong{"must be sequence of length " + std::to_string(n) + ", not " + std::to_string(k), {}};
                 V all = value(p); if (!unwrapped(all).is(K_TUPLE) && !unwrapped(all).is(K_LIST)) { all = vp::tuple(to_vec(all)); } PyObject* from = unwrapped(all).o == unwrapped(value(p)).o && p->kind == VALUE ? p : box(all);
                 for (int i = 0; i < n; ++i) { V x = getitem(unwrapped(all), V::Int(i)); PyObject* q = borrowed(from, (size_t)i, x); try { one(q, f); } catch (Wrong& w) { w.at.insert(w.at.begin(), i + 1); throw; } }
-                if (from != p) borrowed(tuple, 100000, V()), reinterpret_cast<Box*>(tuple)->found[reinterpret_cast<Obj*>(from)] = from;      // lives as long as the arguments
+                if (from != p) borrowed(tuple, 100000, V()), reinterpret_cast<Box*>(tuple)->more().found[reinterpret_cast<Obj*>(from)] = from;      // lives as long as the arguments
                 ++f; return; }
             case 'b': small<unsigned char>(p, 0, UCHAR_MAX, "unsigned byte integer"); return; case 'h': small<short>(p, SHRT_MIN, SHRT_MAX, "signed short integer"); return; case 'i': small<int>(p, INT_MIN, INT_MAX, "signed integer"); return;
             case 'B': *va_arg(out.v, unsigned char*) = (unsigned char)low_bits(index_value(p)); return; case 'H': *va_arg(out.v, unsigned short*) = (unsigned short)low_bits(index_value(p)); return; case 'I': *va_arg(out.v, unsigned*) = (unsigned)low_bits(index_value(p)); return; case 'k': *va_arg(out.v, unsigned long*) = (unsigned long)low_bits(index_value(p)); return; case 'K': *va_arg(out.v, unsigned long long*) = low_bits(index_value(p)); return;
@@ -294,6 +311,10 @@ struct Parser {
     static void check() { if (error().set()) { V e; std::swap(e, error()); throw PyExc(e); } }
 };
 bool parse(PyObject* a, PyObject* k, const char* format, char* const* names, Lists& out, bool single = false) {
+    if (!k && !single && *format == 'O') {              // only objects, by position: nothing can go wrong but their number
+        int most = 0, least = -1; const char* f = format; for (; *f == 'O' || *f == '|' && least < 0; ++f) if (*f == 'O') ++most; else least = most;
+        if (!*f || *f == ':' || *f == ';') if (Py_ssize_t n = PyTuple_Size(a); n >= (least < 0 ? most : least) && n <= most) { for (Py_ssize_t i = 0; i < n; ++i) *va_arg(out.v, PyObject**) = PyTuple_GetItem(a, i); return true; }
+    }
     return safe(false, [&] {
         const char* end = format + std::strcspn(format, ":;"); std::string fname = *end == ':' ? end + 1 : "", message = *end == ';' ? end + 1 : ""; std::string who = fname.empty() ? "function" : fname + "()";
         int least = -1, most = 0, only_kw = -1, posonly = 0, depth = 0; for (const char* f = format; f < end; ++f) { if (*f == '|') least = most; else if (*f == '$') only_kw = most; else if (*f == '(') { if (!depth++) ++most; } else if (*f == ')') --depth; else if (!depth && std::isalpha((unsigned char)*f)) ++most; } if (least < 0) least = most; if (only_kw < 0) only_kw = most;
@@ -350,7 +371,7 @@ std::unordered_map<PyTypeObject*, PyObject*>& modules_of_types() { static auto* 
 struct Capsule { PyObject_HEAD void* p; const char* name; PyCapsule_Destructor del; void* context; };
 void drop_capsule(PyObject* o) { auto c = (Capsule*)o; if (c->del) c->del(o); PyObject_Free(o); }
 PyObject* show_capsule(PyObject* o) { auto c = (Capsule*)o; return c->name ? PyUnicode_FromFormat("<capsule object \"%s\" at %p>", c->name, (void*)o) : PyUnicode_FromFormat("<capsule object NULL at %p>", (void*)o); }
-void drop_box(PyObject* p) { auto b = reinterpret_cast<Box*>(p); for (auto q : b->kept) Py_XDECREF(q); for (auto& e : b->found) Py_XDECREF(e.second); for (auto& e : b->numbers) Py_XDECREF(e.second); delete b; }
+void drop_box(PyObject* p) { auto b = reinterpret_cast<Box*>(p); if (auto x = b->x.get()) { for (auto q : x->kept) Py_XDECREF(q); for (auto& e : x->found) Py_XDECREF(e.second); for (auto& e : x->numbers) Py_XDECREF(e.second); } delete b; }
 PyObject* exception(PyObject* t, const V& v, bool with) {      // sets it
     safe(0, [&] { V c = value(t); if (with && v.is(K_INST) && c.is(K_CLASS) && isinstance(v, c)) error() = v; else if (!with || v.none()) error() = callv(c); else if (v.is(K_TUPLE)) { auto& x = v.as<TupleObj>()->v; error() = call(c, Args{x.data(), (int)x.size(), nullptr}); } else error() = callv(c, v); return 0; }); return nullptr;
 }
@@ -584,7 +605,7 @@ int PyUnicode_KIND_(PyObject* o) { if (auto d = draft(o)) return d->kind; const 
 const void* PyUnicode_DATA_(PyObject* o) {
     if (auto d = draft(o)) return d->data.data();
     const V& v = unwrapped(boxed(o)); auto s = v.as<StrObj>(); if (s->ascii()) return s->s.c_str(); const Wide& w = wide(v);
-    auto b = reinterpret_cast<Box*>(o); if (!b->wide) b->wide = std::make_shared<std::string>(w.data); return b->wide->data();
+    auto b = reinterpret_cast<Box*>(o); if (!b->more().wide) b->more().wide = std::make_shared<std::string>(w.data); return b->more().wide->data();
 }
 PyObject* PyUnicode_New(Py_ssize_t n, Py_UCS4 widest) {
     PyObject* o = PyUnicode_FromString(""); if (!o || n <= 0) return o; int kind = widest < 256 ? 1 : widest < 65536 ? 2 : 4; reinterpret_cast<Box*>(o)->draft.reset(new Draft{kind, n, std::string((size_t)(n + 1) * (size_t)kind, '\0')}); return o;
@@ -643,7 +664,7 @@ int PyList_SetItem(PyObject* o, Py_ssize_t i, PyObject* v) { V x = v ? value(v) 
 int PyList_Append(PyObject* o, PyObject* v) { auto t = list_items(o); if (!t || !v) return bad_call(); t->push_back(value(v)); keeps(o, t->size() - 1, Py_NewRef(v)); return 0; }
 PyObject* PyList_AsTuple(PyObject* o) { return PySequence_Tuple(o); }
 PyObject* PyDict_New(void) { return box(dict()); }
-int PyDict_SetItem(PyObject* d, PyObject* k, PyObject* v) { STATUS(V m = value(d); if (m.is(K_MODULE)) { setattr(m, name_id(value(k)), value(v)); Py_INCREF(v); } else if (!unwrapped(m).is(K_DICT)) return bad_call(); else { setitem(unwrapped(m), value(k), value(v)); if (v->kind == VALUE && boxed(v).t == OBJ) { auto& q = reinterpret_cast<Box*>(d)->found[boxed(v).o]; if (!q) q = Py_NewRef(v); } } return 0;); }
+int PyDict_SetItem(PyObject* d, PyObject* k, PyObject* v) { STATUS(V m = value(d); if (m.is(K_MODULE)) { setattr(m, name_id(value(k)), value(v)); Py_INCREF(v); } else if (!unwrapped(m).is(K_DICT)) return bad_call(); else { setitem(unwrapped(m), value(k), value(v)); if (v->kind == VALUE && boxed(v).t == OBJ) { auto& q = reinterpret_cast<Box*>(d)->more().found[boxed(v).o]; if (!q) q = Py_NewRef(v); } } return 0;); }
 int PyDict_SetItemString(PyObject* d, const char* k, PyObject* v) { Held n(str(k)); return PyDict_SetItem(d, n, v); }
 static int dict_find(PyObject* d, const V& k, V& out) { STATUS(V m = value(d); if (m.is(K_MODULE)) return try_getattr(m, name_id(k), out); if (!unwrapped(m).is(K_DICT)) return bad_call(); auto x = unwrapped(m).as<DictObj>(); int64_t i = x->live ? x->find(k, hash(k)) : -1; if (i < 0) return 0; out = x->es[(size_t)i].v; return 1;); }
 int PyDict_GetItemRef(PyObject* d, PyObject* k, PyObject** v) { V x; int r = dict_find(d, value(k), x); *v = r > 0 ? box(x) : nullptr; return r; }
@@ -748,13 +769,14 @@ int PyBuffer_FillInfo(Py_buffer* b, PyObject* o, void* buf, Py_ssize_t n, int re
 struct Window { V m; std::vector<Py_ssize_t> shape, stride; char format[2]; };      // what a Py_buffer of a value holds
 int PyObject_GetBuffer(PyObject* o, Py_buffer* b, int flags) {
     b->obj = nullptr; if (o->kind == C_OBJECT && o->ob_type->tp_as_buffer && o->ob_type->tp_as_buffer->bf_getbuffer) return o->ob_type->tp_as_buffer->bf_getbuffer(o, b, flags);
+    if (o->kind == VALUE && !(flags & PyBUF_WRITABLE)) if (const V& v = settled(reinterpret_cast<Box*>(o)); v.is(K_BYTES) && !v.as<BytesObj>()->mut) { auto& s = v.as<BytesObj>()->s; return PyBuffer_FillInfo(b, o, (void*)s.data(), (Py_ssize_t)s.size(), 1, flags); }
     STATUS(V v = value(o); if (v.none() || v.t != OBJ || unwrapped(v).is(K_STR)) raise(E_TypeError, "a bytes-like object is required, not '" + type_name(v) + "'");
         V m = v; if (!v.is(K_MEM)) try { m = callv(bi("memoryview"), v); } catch (const PyExc&) { raise(E_TypeError, "a bytes-like object is required, not '" + type_name(v) + "'"); }
         auto x = m.as<MemObj>(); if (!x->open) raise(E_ValueError, "operation forbidden on released memoryview object"); if (flags & PyBUF_WRITABLE && x->ro) raise(E_BufferError, "Object is not writable."); if (x->flat && x->n > 1 && x->step != x->size1) raise(E_BufferError, "memoryview: underlying buffer is not C-contiguous");
         auto w = new Window{m, x->flat ? std::vector<Py_ssize_t>{x->n} : std::vector<Py_ssize_t>(x->dims.begin(), x->dims.end()), {}, {x->fmt, 0}}; w->stride.resize(w->shape.size()); for (size_t i = w->shape.size(), k = x->size1; i--;) { w->stride[i] = k; k *= w->shape[i]; } char* at = x->n ? x->item(0) : x->raw ? x->raw + x->off : x->base.is(K_BYTES) && x->off <= (int64_t)x->base.as<BytesObj>()->s.size() ? &x->base.as<BytesObj>()->s[0] + x->off : (char*)""; *b = {at, Py_NewRef(o), x->n * x->size1, x->size1, x->ro, flags & PyBUF_ND ? (int)w->shape.size() : 1, flags & PyBUF_FORMAT ? w->format : nullptr, flags & PyBUF_ND ? w->shape.data() : nullptr, (flags & PyBUF_STRIDES) == PyBUF_STRIDES ? w->stride.data() : nullptr, nullptr, w}; return 0;);
 }
 Py_buffer* PyMemoryView_GET_BUFFER(PyObject* o) {        // as long as the object lives
-    auto& v = reinterpret_cast<Box*>(o)->view; if (v) return v.get(); v = std::shared_ptr<Py_buffer>(new Py_buffer(), [](Py_buffer* b) { delete static_cast<Window*>(b->internal); delete b; });
+    auto& v = reinterpret_cast<Box*>(o)->more().view; if (v) return v.get(); v = std::shared_ptr<Py_buffer>(new Py_buffer(), [](Py_buffer* b) { delete static_cast<Window*>(b->internal); delete b; });
     if (PyObject_GetBuffer(o, v.get(), PyBUF_STRIDES | PyBUF_FORMAT)) PyErr_Clear(); else Py_DECREF(o); return v.get();
 }
 void PyBuffer_Release(Py_buffer* b) { if (!b->obj) return; PyObject* o = b->obj; if (o->kind == C_OBJECT) { auto p = o->ob_type->tp_as_buffer; if (p && p->bf_releasebuffer) p->bf_releasebuffer(o, b); } else delete static_cast<Window*>(b->internal); b->obj = nullptr; Py_DECREF(o); }

@@ -447,7 +447,8 @@ struct Unlocked {                                  // no V may be created, copie
 struct Locked { explicit Locked(int64_t depth); ~Locked(); };   // native code calling back: takes the lock on any thread
 void use_threads();                                // from now on Unlocked really gives the lock away
 extern void (*on_fault)();                         // called first on a memory fault; may jump away
-struct Importing { V m; Importing(const V& m); ~Importing(); };   // no switch in tick(): others would see half a module
+struct Importing { V m; Importing(const V& m); ~Importing(); };   // no switch in tick(): others would have to wait
+extern int importing; void import_wait(const V& m);      // until the thread that imports m has it whole
 inline char main_name[12] = "__main__";                 // __mp_main__ in a process of multiprocessing
 extern const V& (*main_entry)();                    // runs the program from the top
 bool mp_child();                                    // whether this process belongs to multiprocessing
@@ -746,7 +747,7 @@ extern bool shows_docs;                                // may something in the p
 void python_version(int major, int minor, int micro);   // version whose standard library was translated
 V complex_(double re, double im);
 V module_dict(const V& m);                         // globals()
-V module_name(const V& m, int id);
+V module_name(const V& m, int id); V module_name(const V& m, int id, const V& builtin);
 V ns_dict(const AttrMap& ns);                      // locals() in a class body
 V names_of(const V& d);                            // dir() without arguments
 V new_module(const char* name, std::vector<std::pair<const char*, V*>> vars);

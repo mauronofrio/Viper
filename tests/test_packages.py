@@ -56,7 +56,7 @@ class SameOutput(unittest.TestCase):
                 table = functions(exe)
                 self.assertEqual([(a, b) for a, b in zip(table, table[1:]) if b[0] < a[1]], [], "functions that overlap")
             env = dict(os.environ, PYTHONUTF8="1", **({"PYTHONPATH": SITE} if SITE else {}))
-            want, got = (subprocess.run(c, capture_output=True, text=True, encoding="utf-8", env=env) for c in ([sys.executable, program], [exe]))
+            want, got = (subprocess.run(c, capture_output=True, text=True, encoding="utf-8", env=env, timeout=1200) for c in ([sys.executable, program], [exe]))
         self.assertEqual(want.returncode, 0, want.stderr[-3000:])
         self.maxDiff = 6000
         got.lines, want.lines = got.stdout.splitlines(), want.stdout.splitlines()
@@ -97,6 +97,9 @@ class SameOutput(unittest.TestCase):
     @unittest.skipUnless(version("hiredis") >= 3, "needs hiredis 3 or later")
     def test_hiredis(self): self.check("hiredis_program.py", "--fetch")
 
+    @unittest.skipUnless(installed("httptools"), "needs httptools")
+    def test_httptools(self): self.check("httptools_program.py", "--fetch")
+
     @unittest.skipUnless(version("bitarray") >= 3, "needs bitarray 3 or later")
     def test_bitarray(self): self.check("bitarray_program.py", "--fetch")
 
@@ -129,6 +132,21 @@ class SameOutput(unittest.TestCase):
 
     @unittest.skipUnless(version("flask") >= 3, "needs Flask 3")
     def test_flask(self): self.check("flask_program.py")
+
+    @unittest.skipUnless(installed("tiktoken"), "needs tiktoken")
+    def test_tiktoken(self): self.check("tiktoken_program.py")
+
+    @unittest.skipUnless(all(map(installed, ("msgpack", "rapidfuzz", "protobuf"))), "needs msgpack, rapidfuzz, protobuf")
+    def test_halves(self): self.check("halves_program.py")
+
+    @unittest.skipUnless(installed("uuid_utils") and installed("meteorjson"), "needs uuid_utils, meteorjson")
+    def test_uuid_utils(self): self.check("uuid_utils_program.py")
+
+    @unittest.skipUnless(installed("jellyfish"), "needs jellyfish")
+    def test_jellyfish(self): self.check("jellyfish_program.py")
+
+    @unittest.skipUnless(installed("faker"), "needs faker")
+    def test_faker(self): self.check("faker_program.py")
 
 
 if __name__ == "__main__":

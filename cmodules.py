@@ -190,9 +190,18 @@ def pycryptodome(folder, version):
     return found
 
 
+def httptools(folder, version):
+    """Its two parsers are plain C; what the package writes in Cython around them is in runtime/capi."""
+    if [int(x) for x in version.split(".")[:2]] < [0, 7]:
+        return {}                # their llhttp is another
+    http, url = folder / "vendor" / "llhttp", folder / "vendor" / "http-parser"
+    return {"httptools.parser.parser": CModule("httptools.parser.parser", folder, [build.RUNTIME / "capi" / "httptools_parser.c", *sources(folder, "vendor/llhttp/src/*.c")], ["-I" + str(http / "include"), "-Ddllexport=unused"]),
+            "httptools.parser.url_parser": CModule("httptools.parser.url_parser", folder, [build.RUNTIME / "capi" / "httptools_url.c", *sources(folder, "vendor/http-parser/http_parser.c")], ["-I" + str(url)])}
+
+
 # Package -> its name on PyPI, the oldest version that is known to work and what tells its modules
 PACKAGES = {"PIL": ("pillow", 12, pillow), "regex": ("regex", 2025, regex), "psutil": ("psutil", 7, psutil), "lz4": ("lz4", 4, lz4), "xxhash": ("xxhash", 3, xxhash), "mmh3": ("mmh3", 5, mmh3),
-            "ujson": ("ujson", 5, ujson), "zstandard": ("zstandard", 0, zstandard), "_brotli": ("brotli", 1, brotli), "hiredis": ("hiredis", 3, hiredis), "bitarray": ("bitarray", 3, bitarray),
+            "ujson": ("ujson", 5, ujson), "zstandard": ("zstandard", 0, zstandard), "_brotli": ("brotli", 1, brotli), "hiredis": ("hiredis", 3, hiredis), "bitarray": ("bitarray", 3, bitarray), "httptools": ("httptools", 0, httptools),
             "Crypto": ("pycryptodome", 3, pycryptodome), "Cryptodome": ("pycryptodomex", 3, pycryptodome)}
 
 

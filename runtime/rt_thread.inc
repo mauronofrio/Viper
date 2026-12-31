@@ -18,7 +18,7 @@ namespace vp {
 #endif
 std::atomic<bool> lock_wanted{false};
 static std::mutex gl_m; static std::condition_variable gl_free, gl_taken;
-static bool gl_held = true, gl_used = false; static int gl_waiting = 0; static uint64_t gl_turn = 0; static int importing = 0;
+static bool gl_held = true, gl_used = false; static int gl_waiting = 0; static uint64_t gl_turn = 0; int importing = 0;
 static void lock_take() {
     std::unique_lock<std::mutex> l(gl_m); ++gl_waiting;
     while (gl_held) if (gl_free.wait_for(l, std::chrono::milliseconds(5)) == std::cv_status::timeout && gl_held) lock_wanted = true;
@@ -46,7 +46,18 @@ Locked::Locked(int64_t depth) { lock_take(); own = own_away; cur_line = 0; Frame
 Locked::~Locked() { cur_exc = V(); own_away = own; lock_drop(false); }
 void use_threads() { gl_used = true; THREADS(); }
 void (*on_fault)() = nullptr;
-Importing::Importing(const V& x) : m(x) { ++importing; m.as<ModuleObj>()->loading = true; } Importing::~Importing() { --importing; m.as<ModuleObj>()->loading = false; }
+// The modules being imported, by the threads that do it, and the modules other threads wait for
+static const char* import_thread() { static thread_local char me; return &me; }
+static std::unordered_map<const Obj*, const char*> importers; static std::unordered_map<const char*, const Obj*> import_waits; static std::mutex import_m; static std::condition_variable import_done;
+Importing::Importing(const V& x) : m(x) { ++importing; m.as<ModuleObj>()->loading = true; importers[m.o] = import_thread(); }
+Importing::~Importing() { --importing; m.as<ModuleObj>()->loading = false; importers.erase(m.o); import_done.notify_all(); }
+void import_wait(const V& m) {
+    const char* me = import_thread();
+    while (m.set() && m.is(K_MODULE) && m.as<ModuleObj>()->loading) {
+        const Obj* o = m.o; for (int k = 0; k < 1000; ++k) { auto i = importers.find(o); if (i == importers.end()) break; if (i->second == me) return; auto w = import_waits.find(i->second); if (w == import_waits.end()) break; o = w->second; }      // it waits for this thread: half a module is all there can be
+        import_waits[me] = m.o; { Unlocked u; std::unique_lock<std::mutex> l(import_m); import_done.wait_for(l, std::chrono::milliseconds(20)); } import_waits.erase(me);
+    }
+}
 static void thread_main(V* f) {
     lock_take(); own = {}; cur_line = 0; Frame::top = nullptr; rec_depth = 0; exc_base = nullptr; cur_exc = V();
     try { callv(*f); } catch (PyExc&) {}

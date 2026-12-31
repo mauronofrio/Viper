@@ -329,7 +329,8 @@ V url_unsplit(const V& parts) {
     o += path; if (!query.empty()) { o += '?'; o += query; } if (!fragment.empty()) { o += '#'; o += fragment; } return str(std::move(o));
 }
 V url_quote(const V& text, const V& safe) {         // of a str or of bytes
-    if (!plain(safe) || !(plain(text) || text.is(K_BYTES))) return V::Nil(); const std::string& s = plain(text) ? chars(text) : text.as<BytesObj>()->s; bool ok[256] = {}; for (int c = 0; c < 128; ++c) ok[c] = std::isalnum(c) || c == '_' || c == '.' || c == '-' || c == '~'; for (unsigned char c : chars(safe)) if (c < 128) ok[c] = true;
+    if (!plain(safe) || !(plain(text) || text.is(K_BYTES))) return V::Nil(); const std::string& s = plain(text) ? chars(text) : text.as<BytesObj>()->s; struct Set { uint64_t w[4]; bool operator[](unsigned char c) const { return w[c >> 6] >> (c & 63) & 1; } } ok{{0x03FF600000000000ull, 0x47FFFFFE87FFFFFEull, 0, 0}};      // digits - . and letters _ ~
+    for (unsigned char c : chars(safe)) if (c < 128) ok.w[c >> 6] |= 1ull << (c & 63);
     size_t n = 0; for (size_t i = 0; i < s.size(); ++i) { unsigned char c = s[i]; n += !ok[c]; if (c == 0xED && plain(text) && i + 1 < s.size() && (unsigned char)s[i + 1] >= 0xA0) return V::Nil(); }      // half of a surrogate pair cannot be encoded
     if (!n) return plain(text) ? text : str(s); std::string o; o.reserve(s.size() + 2 * n); for (unsigned char c : s) if (ok[c]) o += (char)c; else { o += '%'; o += "0123456789ABCDEF"[c >> 4]; o += "0123456789ABCDEF"[c & 15]; } return str(std::move(o));
 }
