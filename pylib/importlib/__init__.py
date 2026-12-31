@@ -9,7 +9,9 @@ def import_module(name, package=None):
             raise TypeError(f"the 'package' argument is required to perform a relative import for {name!r}")
         up = len(name) - len(name.lstrip("."))
         parts = package.split(".")
-        name = ".".join(parts[:len(parts) - up + 1] + [name[up:]])
+        if up > len(parts):
+            raise ImportError("attempted relative import beyond top-level package")
+        name = ".".join(parts[:len(parts) - up + 1] + ([name[up:]] if name[up:] else []))
     m = _viper.import_module(name)
     if m is None and name.startswith("encodings."):
         import codecs

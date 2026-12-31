@@ -639,6 +639,8 @@ void iop_at(Op op, V& at, V& old, const V& b);     // at op= b, where old was re
 [[noreturn]] inline V raise_expr(const V& t, const char* msg) { raise(t, msg); }
 struct CallBuf {
     std::vector<V> a; KW k;
+    struct Called { const V* f = nullptr; int id = -1; Called() = default; Called(const V* x) : f(x) {} Called(int x) : id(x) {} } called;      // what it is for: a function, or a method of a[0]
+    std::string who() const;                       // its name, for errors
     void add(const V& v) { a.push_back(v); }
     void star(const V& v);
     void kw(int id, const V& v);
@@ -650,6 +652,7 @@ struct CallBuf {
 
 // ---------- classes / modules ----------
 void prepare_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const KW& kw);
+void keep_field_docs(const AttrMap& ns, const std::vector<V>& docs);      // name, text, name, text...: for pydantic
 V make_class(const char* name, const std::vector<V>& bases, AttrMap& ns, const Cell* cell, const KW& kw);
 V super_(const V& cls, const V& self);
 V super_here(const V& cls, const V& self, bool found);      // super() with no arguments

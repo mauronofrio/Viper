@@ -13,6 +13,7 @@ import builtins as _builtins
 import csv
 import http
 import importlib.util
+import inspect
 import json
 import keyword
 import re
@@ -36,6 +37,9 @@ EXTENSIONS = {"_capi", "_rawcall", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_n
 NATIVE_MODULES |= EXTENSIONS
 # Packages that do nothing without their compiled half: those who import them "if there are" go on without.
 CRYPTOGRAPHY = 51            # the oldest version whose Rust half pylib/cryptography stands for
+MAKE_MODELS = {"TypeAdapter", "create_model", "model_rebuild", "rebuild", "rebuild_dataclass", "validate_call"}      # of pydantic: names_types
+SPARE = {"typing_extensions"}      # pylib has them only for when they are not installed
+PYDANTIC_CORE = "2.50"       # the versions whose Rust half pylib/pydantic_core stands for
 COMPILED = {"cryptography": "Rust", "cffi": "C", "nacl": "C", "OpenSSL": "C, by way of cffi", "bcrypt": "Rust", "pydantic_core": "Rust", "orjson": "Rust", "tokenizers": "Rust"}
 LIBRARIES = {"_bz2": "bzlib.h", "_lzma": "lzma.h"}      # modules that need a C library which may not be there
 BUILTINS = {n for n in dir(_builtins) if not n.startswith("__")} - {"_IncompleteInputError"} | {"__import__"}
@@ -1033,7 +1037,10 @@ def _frozen_get_del_attr(cls, fields, func_builder):
 """)],
     "xml.dom.domreg": [("        mod = __import__(mod, {}, {}, ['getDOMImplementation'])\n", "        import xml.dom.minidom as mod\n")],
     "codeop": [("import __future__\n", "import __future__\nfrom _pyexec import _IncompleteInputError\n")],
-    "_pydecimal": [(re.compile(r"raise ValueError\('Invalid tuple size.*?'\)", re.S), "raise ValueError('argument must be a sequence of length 3')"), (re.compile(r"\"Invalid sign\..*?\"\)", re.S), "'sign must be an integer with the value 0 or 1')"),
+    "_pydecimal": [("digits.append(digit)", "digits.append(digit + 0)"),      # True is 1
+                   ("                    self._exp = value[2]\n                    self._is_special = False\n",
+                    "                    if not -2**63 <= value[2] < 2**63:\n                        raise OverflowError('Python int too large to convert to C ssize_t')\n"
+                    "                    self._exp = value[2]\n                    self._is_special = False\n"), (re.compile(r"raise ValueError\('Invalid tuple size.*?'\)", re.S), "raise ValueError('argument must be a sequence of length 3')"), (re.compile(r"\"Invalid sign\..*?\"\)", re.S), "'sign must be an integer with the value 0 or 1')"),
                    (re.compile(r"\"The second value in the tuple must .*?9\.\"\)", re.S), "'coefficient must be a tuple of digits')"), ("for digit in value[1]:", "for digit in value[1] if isinstance(value[1], (list, tuple)) else ('',):"),
                    (re.compile(r"\"The third value in the tuple must .*?'N'\.\"\)", re.S), "\"string argument in the third position must be 'F', 'n' or 'N'\" if isinstance(value[2], str) else 'exponent must be an integer')"),
                    ('"Cannot convert %r to Decimal" % value', 'f"conversion from {type(value).__name__} to Decimal is not supported"'), ("Cannot convert NaN to integer", "cannot convert NaN to integer"), ("Cannot convert infinity to integer", "cannot convert Infinity to integer"),
@@ -1188,6 +1195,13 @@ def deprecated(\n""")],
                ("_cast = PYFUNCTYPE(py_object, c_void_p, py_object, py_object)(_cast_addr)\n", ""), ("_string_at = PYFUNCTYPE(py_object, c_void_p, c_int)(_string_at_addr)\n", ""),
                ("from _ctypes import _wstring_at_addr", "from _ctypes import _wstring_at"), ("    _wstring_at = PYFUNCTYPE(py_object, c_void_p, c_int)(_wstring_at_addr)\n", "")],
     "threading": [("def main_thread():", "import _viper\n_viper.at_shutdown(_shutdown)\n\n\ndef main_thread():")],
+    # What only serves their own tests, a print for debugging or a command line would bring pytest, hypothesis, rich and pygments: a third of the program.
+    "trio._core._run": [("    from hypothesis import register_random\n", "    raise NotImplementedError(\"trio's plugin for hypothesis is not in programs made by Viper\")\n    register_random = None\n"),
+                        ("        from hypothesis.internal.reflection import get_pretty_function_description\n", "        get_pretty_function_description = None\n")],
+    "trio.testing._raises_group": [("        from pytest import ExceptionInfo  # noqa: PT013\n", "        raise ImportError\n")],
+    "pydantic._internal._core_utils": [("    from rich.pretty import pprint\n", "    raise NotImplementedError('pretty_print_core_schema() needs rich, which is not in programs made by Viper')\n    pprint = None\n")],
+    "httpx": [("    from ._main import main\n", "    raise ImportError\n"), ("because the required \"\n            \"dependencies were not installed.\\nMake sure you've installed \"\n            \"everything with: pip install 'httpx[cli]'\"", "because \"\n            \"it is not in programs made by Viper.\"")],
+    "pydantic._internal._docs_extraction": [("    if use_inspect or sys.version_info >= (3, 13):\n", "    import _viper\n    return _viper.field_docs(cls.__module__, cls.__qualname__)\n    if use_inspect or sys.version_info >= (3, 13):\n")],
     "typing": [("import types\n", "import types\nimport _annoteval\n"), ("compile(arg_to_compile, '<string>', 'eval')", "_annoteval.parse(arg_to_compile)"),
                ("eval(self.__forward_code__, globalns, localns)", "_annoteval.run(self.__forward_code__, globalns, localns)")],
 }
@@ -1265,7 +1279,15 @@ class TypeParams(ast.NodeTransformer):
             names, made = self.declare(n, n.type_params)
             rn = Renamer(names)
             n.bases, n.keywords = [rn.visit(b) for b in n.bases], [rn.visit(k) for k in n.keywords]
-            n.body, inner = [rn.visit(s) for s in n.body], [rn.visit(s) for s in inner]
+            first = {}                                # names of the parameters that the body gives to something else: `type T = int`
+            for i, s in enumerate(n.body):
+                for x in own_scope(s):
+                    if x in names:
+                        first.setdefault(x, i)
+            early = [x for x, i in first.items() if any(isinstance(y, ast.Name) and y.id == x and isinstance(y.ctx, ast.Load) for s in n.body[:i + 1] for y in walk(s))]
+            body = Renamer(names, set(first))
+            n.body, inner = [body.visit(s) for s in n.body], [rn.visit(s) for s in inner]
+            n.body[:0] = [ast.copy_location(ast.Assign([ast.Name(x, ast.Store())], ast.Name(names[x], ast.Load())), n) for x in early]
             self.params_tuple(n, names)
             items = [ast.Starred(ast.Name(names[p.name], ast.Load()), ast.Load()) if type(p).__name__ == "TypeVarTuple"
                      else ast.Name(names[p.name], ast.Load()) for p in n.type_params]
@@ -1293,12 +1315,49 @@ def annotation_text(e):
     return re.sub(r"\b_tp\d+_", "", ast.unparse(e))
 
 
+def field_docs(n):
+    """The texts under the fields of a class, as pydantic finds them in the source."""
+    out = {}
+    for a, b in zip(n.body, n.body[1:]):
+        if isinstance(a, ast.AnnAssign) and isinstance(a.target, ast.Name) and isinstance(b, ast.Expr) and isinstance(b.value, ast.Constant) and isinstance(b.value.value, str):
+            out[a.target.id] = inspect.cleandoc(b.value.value)
+    return out
+
+
+def own_scope(s):
+    """The names that a statement binds in the scope it is in."""
+    if isinstance(s, (ast.FunctionDef, ast.ClassDef)):
+        return [s.name]
+    out, todo = [], [s]
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (ast.FunctionDef, ast.ClassDef)):
+            out.append(n.name)
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            out.append(n.id)
+        elif isinstance(n, ast.alias):
+            out.append((n.asname or n.name).split(".")[0])
+        elif not isinstance(n, FUNCS + COMPS):
+            todo.extend(ast.iter_child_nodes(n))
+    return out
+
+
 class Renamer(ast.NodeTransformer):
-    def __init__(self, names):
-        self.names = names
+    """hidden: names that keep their own meaning in this class body, though not in the functions inside."""
+    def __init__(self, names, hidden=()):
+        self.names, self.hidden = names, hidden
 
     def visit_Name(self, n):
-        n.id = self.names.get(n.id, n.id)
+        if n.id not in self.hidden:
+            n.id = self.names.get(n.id, n.id)
+        return n
+
+    def visit_ClassDef(self, n):
+        if not self.hidden:
+            return self.generic_visit(n)
+        n.bases, n.keywords, n.decorator_list = [self.visit(x) for x in n.bases], [self.visit(x) for x in n.keywords], [self.visit(x) for x in n.decorator_list]
+        inside = Renamer(self.names)
+        n.body = [inside.visit(s) for s in n.body]
         return n
 
     def function(self, n):
@@ -1415,6 +1474,7 @@ class Compiler:
         self.modules, self.order = {}, []
         self.n = 0
         self.attr_stores = set()
+        self.field_docs = False                    # does a program that has pydantic want the texts under the fields of its models?
         self.asks_locals = False                   # do the user's modules mention f_locals?
         self.empty_cells = False                   # does the program say `del cell.cell_contents`?
         self.consts, self.const_lines, self.name_ids = {}, [], {}
@@ -1448,6 +1508,8 @@ class Compiler:
         rel = name.replace(".", "/")
         for base in self.search + [PYLIB] + self.external:
             if base in self.external and name in NATIVE_MODULES or base == PYLIB and name in OTHER_SYSTEM or base in self.search and name in ALWAYS_FIRST:
+                continue
+            if base == PYLIB and name in SPARE and any((b / (name + ".py")).is_file() for b in self.external):
                 continue
             if base in self.external and self.compiled(base / name.split(".")[0]):
                 return None
@@ -1493,6 +1555,8 @@ class Compiler:
             return None if int(v.split(".")[0]) >= CRYPTOGRAPHY else f"Viper has its own version of the compiled half of 'cryptography' {CRYPTOGRAPHY} and later, and {v} is installed"
         if top == "bcrypt" and self.bcrypt():
             return None
+        if top == "pydantic_core" and (v := self.pydantic_core()):
+            return None if v.startswith(PYDANTIC_CORE + ".") else f"Viper has its own version of the compiled half of 'pydantic_core' {PYDANTIC_CORE}, and {v} is installed"
         return f"'{top}' is a compiled library ({COMPILED[top]})"
 
     def bcrypt(self):
@@ -1500,6 +1564,11 @@ class Compiler:
         d = next((d for b in self.external for d in b.glob("bcrypt-*.dist-info") if (b / "bcrypt" / "__init__.py").is_file()), None)
         v = d and d.name[7:-10]
         return v if v and int(v.split(".")[0]) >= 4 else None
+
+    def pydantic_core(self):
+        """The version of pydantic_core that is installed, or None."""
+        d = next((d for b in self.external for d in b.glob("pydantic_core-*.dist-info") if (b / "pydantic_core" / "__init__.py").is_file()), None)
+        return d and d.name[14:-10]
 
     def compiled(self, folder):
         """Whether a package is mostly C (pandas, scipy): its Python part alone is of no use. A few C modules are usually only faster versions."""
@@ -1544,6 +1613,8 @@ class Compiler:
                 src = (PYLIB / "_pycryptodome.py").read_text(encoding="utf-8")
             if name == "bcrypt._bcrypt":
                 src = src.replace('__version_ex__ = "0"', f"__version_ex__ = {self.bcrypt()!r}")
+            if name == "pydantic_core._pydantic_core":
+                src = src.replace('__version__ = "2.50.5"', f"__version__ = {self.pydantic_core()!r}")
             if re.fullmatch(r"phonenumbers\.(geodata|carrierdata|tzdata)\.data\d+", name):
                 src = re.sub(r"\bu\((?=['\"])", "(", src)      # u("text") is the text: a table of constants takes much less to compile
             if name == "re._parser" and not self.char_names:
@@ -1860,6 +1931,7 @@ class Compiler:
         """Modules imported by a name made at run time: loaded once the part of the name that varies, or the key of the table, is mentioned."""
         def wait(word, name, table=None):
             self.wait(mod, word, name, table)
+        self.field_docs |= "use_attribute_docstrings" in src and mod.name.split(".")[0] != "pydantic"
         if "import_module(" in src or "__import__(" in src or "import_string(" in src:
             self.mentioned.update(("import", "import " + mod.name.split(".")[0]))
             self.mentioned.update("import ." + x for x in re.findall(r"""import_module\(\s*f?["'](?:%s|\{\w+\})\.(\w+)["']""", src))
@@ -1910,6 +1982,10 @@ class Compiler:
         for d in [c for c in walk(mod.tree) if isinstance(c, ast.Dict)]:      # {"Name": "pkg.module"}, {"Name": ("pkg.module", label, aliases)}
             for k, v in zip(d.keys, d.values):
                 first = v.elts[0] if isinstance(v, (ast.Tuple, ast.List)) and v.elts else v
+                if first is not v and len(v.elts) == 2 and ast.unparse(first) in ("__spec__.parent", "__package__", "__name__"):      # {"Name": (__spec__.parent, ".module")}
+                    first = v.elts[1]
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str) and isinstance(first, ast.Constant) and first.value == "__module__":
+                        first = ast.Constant("." + k.value)
                 if not (isinstance(k, ast.Constant) and isinstance(k.value, str) and isinstance(first, ast.Constant) and isinstance(first.value, str)):
                     continue
                 name = first.value
@@ -2815,7 +2891,13 @@ class Compiler:
     # calls
     def tells_locals(self, s):
         """Does somebody ask for the local names of this function?"""
-        return s.kind == "function" and (self.asks_locals and not self.external_module(self.mod) or self.hands_eval(s.node))
+        return s.kind == "function" and (self.asks_locals and not self.external_module(self.mod) or self.hands_eval(s.node) or self.names_types(s.node))
+
+    def names_types(self, node):
+        """pydantic looks for the names in annotations among the local ones of the function that makes a model."""
+        if "pydantic._internal._typing_extra" not in self.modules or self.mod.name.split(".")[0] in ("pydantic", "pydantic_core"):
+            return False
+        return any(isinstance(x, ast.ClassDef) or (x.id if isinstance(x, ast.Name) else x.attr if isinstance(x, ast.Attribute) else "") in MAKE_MODELS for x in walk(node))
 
     def hands_eval(self, node):
         """May what this function calls be eval or exec used as a value, as in map(eval, words)? All the functions if the value is kept somewhere."""
@@ -2911,19 +2993,19 @@ class Compiler:
                     if any(isinstance(x, ast.NamedExpr) for a in args for x in walk(a)):
                         o = self.tmp(o)
                     return self.tmp(f"callmm({', '.join([m, o] + self.operands(args))})")
-                b = self.callbuf(args, n.keywords, o)
+                b = self.callbuf(args, n.keywords, o, self.nid(self.mg(fn.attr)))
                 return self.tmp(f"{b}.gom({m})")
             if plain:
                 a = self.operands([fn.value] + args)
                 return self.tmp(f"callm({a[0]}, {self.nid(self.mg(fn.attr))}{''.join(', ' + x for x in a[1:])})")
             o = self.tmp(self.expr(fn.value))
-            b = self.callbuf(args, n.keywords, o)
+            b = self.callbuf(args, n.keywords, o, self.nid(self.mg(fn.attr)))
             return self.tmp(f"{b}.gom({self.nid(self.mg(fn.attr))})")
         if plain:
             a = self.operands([fn] + args)
             return self.tmp(f"callv({', '.join(a)})")
         f = self.tmp(self.expr(fn))
-        return self.tmp(f"{self.callbuf(args, n.keywords)}.go({f})")
+        return self.tmp(f"{self.callbuf(args, n.keywords, called='&' + f)}.go({f})")
 
     def evaluate(self, name, args, keywords):
         """eval() or exec(), which get the namespaces of the place they are called from."""
@@ -2935,9 +3017,12 @@ class Compiler:
     def future_annotations(self):
         return any(isinstance(s, ast.ImportFrom) and s.module == "__future__" and any(a.name == "annotations" for a in s.names) for s in self.mod.tree.body)
 
-    def callbuf(self, args, kws, first=None):
+    def callbuf(self, args, kws, first=None, called=None):
+        """called: the function, or the name of the method, for the text of errors."""
         b = f"cb{self.uid()}"
         self.emit(f"CallBuf {b};")
+        if called and (any(isinstance(a, ast.Starred) for a in args) or any(not k.arg for k in kws) or len(kws) > 1):
+            self.emit(f"{b}.called = {called};")
         if first:
             self.emit(f"{b}.add({first});")
         for a in args:
@@ -3208,6 +3293,8 @@ class Compiler:
         doc = docstring(n)
         if doc is not None and self.uses_doc:
             self.emit(f"{ns}.put({self.nid('__doc__')}, {self.const(doc)});")
+        if self.field_docs and (docs := field_docs(n)):
+            self.emit(f"keep_field_docs({ns}, {{{', '.join(f'{self.const(k)}, {self.const(v)}' for k, v in docs.items())}}});")
         old_scope, old_cls, old_ctx = self.scope, self.cls, self.f.ctx
         self.scope, self.cls, self.f.ctx = s, n.name, []
         self.stmts(n.body)

@@ -1117,7 +1117,7 @@ static V mod_viper() {                                                 // hooks 
     mfn(m, "od_view", FN { auto w = new ViewObj(uw(a[0]), (int)index_of(a[1])); w->od = true; return V(w); });
     mfn(m, "od_popitem", FN {                          // of an OrderedDict that is not of a subclass
         auto d = uw(a[0]).as<DictObj>(); if (!d->live) throw_exc(mkexc(E_KeyError, {str("dictionary is empty")})); auto& e = truth(a[1]) ? d->es.back() : d->es[d->head]; V k = e.k, r = tuple({e.k, e.v}); d->erase(k); return r; });
-    mfn(m, "special", FN { int id = id_of(a[1]); ClassObj* c = class_of(a[0]); V f; if (const V* p = c->lookup(id)) return bind_attr(V(*p), a[0]); return c->builtin || a[0].is(K_CLASS) ? try_getattr(a[0], id, f) ? f : V::Nil() : try_getattr(V(c), id, f) ? bind_attr(f, a[0]) : V::Nil(); });      // the method that the class has, or None
+    mfn(m, "special", FN { int id = id_of(a[1]); ClassObj* c = class_of(a[0]); V f; if (const V* p = c->lookup(id)) return bind_attr(V(*p), a[0]); return c->builtin || a[0].is(K_CLASS) ? try_getattr(a[0], id, f) ? f : V::Nil() : class_attr(c, V(c), id, f) ? bind_attr(f, a[0]) : V::Nil(); });      // the method that the class has, or None
     mfn(m, "function_globals", FN { static int gl = intern("__globals__"); a[0].as<FuncObj>()->own.put(gl, a[1]); return V::Nil(); });
     mfn(m, "new_function", FN {                        // pylib/_pyexec.py: name, qualname, parameters, npos, nposonly, nkw, *args, **kwargs, kind, defaults, keyword defaults, what stands for no default, f(list)
         static std::deque<std::string> text; static std::deque<std::vector<int>> ids; static std::map<std::string, FuncInfo> made; std::string key; for (int i = 0; i < 9; ++i) key += repr(a[i]) + ";";
@@ -1131,6 +1131,7 @@ static V mod_viper() {                                                 // hooks 
     mfn(m, "text_key", FN {                            // as fingerprint in templates.py
         const std::string& s = S(a[0]); unsigned __int128 h = (unsigned __int128)0x6C62272E07BB0142ull << 64 | 0x62B821756295C58Dull, p = (unsigned __int128)0x1000000ull << 64 | 0x13B;
         for (unsigned char c : s) h = (h ^ c) * p; char t[64]; std::snprintf(t, 64, ":%016llx%016llx", (unsigned long long)(h >> 64), (unsigned long long)h); return str(std::to_string(len(a[0])) + t); });
+    mfn(m, "field_docs", FN { V* p = field_docs().as<DictObj>()->get(docs_key(a[0], a[1])); V d = dict(); if (p) merge_dict(d, *p); return d; });      // for pydantic
     mfn(m, "caller_names", FN { return caller_names((int)index_of(a[0])); });
     mfn(m, "shows_docs", FN { return V::Bool(shows_docs); });
     mfn(m, "never_awaited", FN { never_awaited(S(a[1]), ("coroutine method '" + S(a[0]) + "' of").c_str()); return V::Nil(); });
@@ -1165,7 +1166,7 @@ static V mod_viper() {                                                 // hooks 
     mfn(m, "group_class", FN { E_Group = a[0]; return V::Nil(); }); mfn(m, "group_fields", FN { static int ms = intern("message"), es = intern("exceptions"); exc_put(a[0], ms, a[1]); exc_put(a[0], es, a[2]); return V::Nil(); });
     mfn(m, "abc_meta", FN { ++a[0].o->rc; abc_meta = a[0].as<ClassObj>(); return V::Nil(); }); mfn(m, "abc_token", FN { return V::Int((int64_t)abc_registry.size()); });
     mfn(m, "register", FN { a.need(2, 2, "register"); if (!a[1].is(K_CLASS)) raise(E_TypeError, "Can only register classes"); ++a[0].o->rc; ++a[1].o->rc; abc_registry.push_back({a[0].as<ClassObj>(), a[1].as<ClassObj>()}); return a[1]; });
-    mfn(m, "weak_new", FN { if (a[0].t != OBJ) raise(E_TypeError, "cannot create weak reference to '" + class_of(a[0])->name + "' object"); Kind k = a[0].kind(); if (k == K_STR || k == K_BIG || k == K_BYTES || k == K_LIST || k == K_TUPLE || k == K_DICT || k == K_RANGE || k == K_SLICE || k == K_CPLX || (a[0].is(K_INST) && a[0].as<InstObj>()->c()->slotted && a[0].as<InstObj>()->c()->native == K_NONOBJ && !weakable(a[0].as<InstObj>()->c()))) raise(E_TypeError, "cannot create weak reference to '" + tname(a[0]) + "' object");
+    mfn(m, "weak_new", FN { if (a[0].t != OBJ) raise(E_TypeError, "cannot create weak reference to '" + class_of(a[0])->name + "' object"); Kind k = a[0].kind(); if (k == K_STR || k == K_BIG || k == K_BYTES || k == K_LIST || k == K_TUPLE || k == K_DICT || k == K_RANGE || k == K_SLICE || k == K_CPLX || (a[0].is(K_INST) && a[0].as<InstObj>()->c()->native == K_NONOBJ && (a[0].as<InstObj>()->c()->slotted || !a[0].as<InstObj>()->c()->builtin) && !weakable(a[0].as<InstObj>()->c()))) raise(E_TypeError, "cannot create weak reference to '" + tname(a[0]) + "' object");
         auto w = new WeakObj(a[0].o, a[1]); V r(w); if (a.n > 2) w->owner = a[2].o; weaks().insert({a[0].o, w}); a[0].o->state |= 4; ++weak_n; return r; });
     mfn(m, "class_mro", FN { a.need(1, 1, "class_mro"); std::vector<V> r; for (auto k : a[0].as<ClassObj>()->mro) r.push_back(V(k)); return tuple(std::move(r)); });
     mfn(m, "class_dict", FN { a.need(1, 1, "class_dict"); return proxy(a[0]); });

@@ -13,13 +13,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from compiler import CRYPTOGRAPHY  # noqa: E402
+from compiler import CRYPTOGRAPHY, PYDANTIC_CORE  # noqa: E402
 
 SITE = os.environ.get("VIPER_TEST_SITE")
 
 
 def installed(name):
     return any(True for _ in importlib.metadata.distributions(name=name, **({"path": [SITE]} if SITE else {})))
+
+
+def full_version(name):
+    return next((d.version for d in importlib.metadata.distributions(name=name, **({"path": [SITE]} if SITE else {}))), "")
 
 
 def version(name):
@@ -98,6 +102,15 @@ class SameOutput(unittest.TestCase):
 
     @unittest.skipUnless(version("pycryptodome") >= 3, "needs pycryptodome 3 or later")
     def test_pycryptodome(self): self.check("pycryptodome_program.py", "--fetch")
+
+    @unittest.skipUnless(installed("typing_extensions"), "needs typing_extensions")
+    def test_typing_extensions(self): self.check("typing_extensions_program.py")
+
+    @unittest.skipUnless(full_version("pydantic_core").startswith(PYDANTIC_CORE + "."), f"needs the pydantic of pydantic_core {PYDANTIC_CORE}")
+    def test_pydantic(self): self.check("pydantic_program.py")
+
+    @unittest.skipUnless(full_version("pydantic_core").startswith(PYDANTIC_CORE + ".") and all(map(installed, ("fastapi", "httpx", "uvicorn", "python-multipart"))), "needs fastapi, its pydantic, httpx, uvicorn and python-multipart")
+    def test_fastapi(self): self.check("fastapi_program.py")
 
 
 if __name__ == "__main__":
