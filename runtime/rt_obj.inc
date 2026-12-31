@@ -181,7 +181,8 @@ static V kwdefault(FuncObj* f, int i) {                 // of its keyword-only p
     static int kd = intern("__kwdefaults__"); V* d = f->own.get(kd); V* p = d ? uw(*d).as<DictObj>()->get(name_val(f->fi->names[f->fi->npos + i])) : nullptr; return p ? *p : V();
 }
 V mkfunc(const FuncInfo* fi, Body b, std::vector<V> d, std::vector<V> k) { auto f = new FuncObj; f->fi = fi; f->body = std::move(b); f->defs = std::move(d); f->kwdefs = std::move(k); return V(f); }
-V mkfunc(const FuncInfo* fi, FnCode c, std::initializer_list<Cell> cells, std::vector<V> d, std::vector<V> k) { auto f = new FuncObj; f->fi = fi; f->code = c; f->cells = cells; f->defs = std::move(d); f->kwdefs = std::move(k); return V(f); }
+V mkfunc(const FuncInfo* fi, int fn, FnCode c) { auto f = new FuncObj; f->fi = fi; f->fn = fn; f->code = c; return V(f); }
+V mkfunc(const FuncInfo* fi, int fn, FnCode c, std::initializer_list<Cell> cells, std::vector<V> d, std::vector<V> k) { auto f = new FuncObj; f->fi = fi; f->fn = fn; f->code = c; f->cells = cells; f->defs = std::move(d); f->kwdefs = std::move(k); return V(f); }
 static std::string and_list(const std::vector<std::string>& m) { std::string s; for (size_t i = 0; i < m.size(); ++i) { if (i) s += m.size() == 2 ? " and " : i + 1 == m.size() ? ", and " : ", "; s += "'" + m[i] + "'"; } return s; }
 static std::string kwgiven(const FuncInfo* fi, const Args& a) {
     int k = 0; if (a.kw) for (auto& p : a.kw->v) for (int i = 0; i < fi->nkw; ++i) k += fi->names[fi->npos + i] == p.first;
@@ -492,7 +493,8 @@ Meth method_of(const V& o, int id) {
             if (!c && i->payload.set() && !i->c()->is_exc && !i->attrs.get(id) && kind_method(i->payload, id)) return {V(), native_method(i->payload, id), (char)(keeps_self(id, i->payload) ? 1 : 2)};
             break;
         }
-        case K_MODULE: case K_CLASS: case K_SUPER: case K_FUNC: case K_NATIVE: case K_BOUND: break;
+        case K_SUPER: if (static const int nw = intern("__new__"); id != nw) if (const V* p = super_method(o.as<SuperObj>(), id)) return {*p, nullptr, 3}; break;
+        case K_MODULE: case K_CLASS: case K_FUNC: case K_NATIVE: case K_BOUND: break;
         case K_FILE: if (file_attrs(o).get(id)) break; [[fallthrough]];
         default: { NF m = native_method(o, id); if (m) return {V(), m, 1}; }
     }
@@ -505,12 +507,49 @@ Meth exit_of(const V& cm) {
 }
 V call_meth(const Meth& m, const V* a, int n, const KW* kw) {
     if (m.nf) { if (__builtin_expect(kw && !kw->v.empty(), 0)) { auto& t = mtab[method_self(a[0]).kind()]; for (int id = 0; id < (int)t.size(); ++id) if (t[id] == m.nf) { no_names(a[0], id, kw); break; } } if (m.self == 1) return m.nf(Args{a, n, kw}); std::vector<V> b(a, a + n); b[0] = a[0].as<InstObj>()->payload; return m.nf(Args{b.data(), n, kw}); }
+    if (m.self == 3) { Room b(n); b.v[0] = a[0].as<SuperObj>()->self; for (int i = 1; i < n; ++i) b.v[i] = a[i]; return call(m.f, Args{b.v, n, kw}); }
     return m.self ? call(m.f, Args{a, n, kw}) : call(m.f, Args{a + 1, n - 1, kw});
 }
 void iop_at(Op op, V& at, V& old, const V& b) {
     if (at.t == OBJ && old.t == OBJ && at.o == old.o) { old = V(); iop(op, at, b); return; }          // nobody touched it: in place, as with a plain variable
     iop(op, old, b); at = std::move(old);
 }
+static KW named_ones(V* a, int n, const int* k) { KW r; r.v.reserve(*k); for (int i = 0; i < *k; ++i) r.v.emplace_back(k[i + 1], std::move(a[n - *k + i])); return r; }
+// Straight to the parameters of f, the first of which may be `self`. False: nothing was done, and call_args() has to look at it (also for what is wrong).
+static bool call_named(FuncObj* f, const V* self, V* a, int n, const int* k, V& out) {
+    const FuncInfo* fi = f->fi; const int first = self != nullptr, given = first + n - *k, total = fi->npos + fi->nkw, late = fi->npos - (int)f->defs.size();
+    if (given > fi->npos || total > 12 || fi->vararg || fi->kwarg || fi->gen || f->kwlive) return false;
+    signed char from[12]; for (int i = given; i < total; ++i) from[i] = -1;          // which argument each parameter gets
+    const int* names = fi->names; const int low = std::max(given, fi->nposonly);
+    for (int i = 0, at = low; i < *k; ++i) {
+        const int id = k[i + 1]; int j = at; while (j < total && names[j] != id) ++j;                      // mostly in their order
+        if (j == total) { for (j = low; j < at && names[j] != id; ++j) {} if (j == at) return false; }
+        if (from[j] >= 0) return false; from[j] = (signed char)(n - *k + i); at = j + 1;
+    }
+    for (int i = given; i < total; ++i) if (from[i] < 0 && !(i < fi->npos ? i >= late : i - fi->npos < (int)f->kwdefs.size() && f->kwdefs[i - fi->npos].set())) return false;
+    V keep(f); Room room(total); V* s = room.v; if (first) s[0] = *self;
+    for (int i = first; i < given; ++i) s[i] = std::move(a[i - first]);
+    for (int i = given; i < total; ++i) s[i] = from[i] >= 0 ? std::move(a[from[i]]) : i < fi->npos ? f->defs[i - late] : f->kwdefs[i - fi->npos];
+    out = f->run(s); return true;
+}
+V call_keys(const V& f, V* a, int n, const int* k) {
+    V r; if (f.is(K_FUNC)) { if (call_named(f.as<FuncObj>(), nullptr, a, n, k, r)) return r; }
+    else if (f.is(K_BOUND)) { V h(f); auto b = f.as<BoundObj>(); if (b->fn.is(K_FUNC) && call_named(b->fn.as<FuncObj>(), &b->self, a, n, k, r)) return r; }
+    KW kw = named_ones(a, n, k); return call(f, Args{a, n - *k, &kw});
+}
+V method_keys(V* a, int n, int id, const int* k) {
+    if (a[0].is(K_INST)) { auto i = a[0].as<InstObj>(); if (!i->c()->own_get) if (const V* c = i->c()->lookup(id); c && c->is(K_FUNC) && binds(*c) && !i->attrs.get(id)) { V r; if (call_named(c->as<FuncObj>(), nullptr, a, n, k, r)) return r; } }
+    KW kw = named_ones(a, n, k); return call_method(a, n - *k, id, &kw);
+}
+V meth_keys(const Meth& m, V* a, int n, const int* k) {
+    if (!m.nf && m.self < 2 && m.f.is(K_FUNC)) { V r; const int skip = !m.self; if (call_named(m.f.as<FuncObj>(), nullptr, a + skip, n - skip, k, r)) return r; }
+    KW kw = named_ones(a, n, k); return call_meth(m, a, n - *k, &kw);
+}
+void let_go(V& v) noexcept { V old = std::move(v); }
+void let_go(V* v, int n) noexcept { for (int i = 0; i < n; ++i) v[i].~V(); }
+void clear_all(V* v, int n) noexcept { for (int i = 0; i < n; ++i) new (v + i) V; }
+void put(V& to, V& x) noexcept { V old = std::move(to); to.t = x.t; to.i = x.i; }
+bool truth_of(V& x) { V v = std::move(x); return truth(v); }
 std::string CallBuf::who() const {
     static int qn = intern("__qualname__"), md = intern("__module__"); V f, q, m; if (called.f) f = *called.f; else if (called.id < 0 || a.empty() || !find_attr(a[0], called.id, f)) return "";
     if (!find_attr(f, qn, q)) return to_str(f) + " "; return (find_attr(f, md, m) && !m.none() && !(m.is(K_STR) && to_str(m) == "builtins") ? to_str(m) + "." : "") + to_str(q) + "() ";
@@ -655,7 +694,10 @@ static V own_getattr(const V& o, int id) { static int gt = intern("__getattribut
 }
 // The value of a property or descriptor; when it raises AttributeError the class's __getattr__ is asked.
 static V described(const V& f, const V& o, int id) {
-    V g; try { return bind_attr(f, o); } catch (PyExc& e) { auto c = o.as<InstObj>()->c(); const V* p = c->own_get ? nullptr : asks(c, o, id); if (!p || !exc_match(e.v, E_AttributeError)) throw; g = *p; }
+    V g; try {
+        if (f.is(K_PROP)) if (const V& get = f.as<PropObj>()->get; get.is(K_FUNC)) if (auto fn = get.as<FuncObj>(); fn->fi->npos == 1 && !fn->fi->nkw && !fn->fi->vararg && !fn->fi->kwarg && !fn->fi->gen) { V keep(fn), self(o); return fn->run(&self); }
+        return bind_attr(f, o);
+    } catch (PyExc& e) { auto c = o.as<InstObj>()->c(); const V* p = c->own_get ? nullptr : asks(c, o, id); if (!p || !exc_match(e.v, E_AttributeError)) throw; g = *p; }
     return call_unbound(g, o, name_val(id));
 }
 static const V* module_getattr(const V& o, int id) {     // the module's own __getattr__ (PEP 562)
@@ -1229,6 +1271,10 @@ std::vector<V> to_vec(const V& v) {
 }
 std::vector<V> star_vec(const V& v) {
     try { iter(v); } catch (PyExc& e) { if (exc_match(e.v, E_TypeError)) raise(E_TypeError, "Value after * must be an iterable, not " + tname(v)); throw; } return to_vec(v);
+}
+void unpack_to(V x, V* const* to, int n) {
+    if (x.is(K_TUPLE) && (int)x.as<TupleObj>()->v.size() == n) { auto p = x.as<TupleObj>()->v.data(); bool mine = x.o->rc == 1; for (int i = 0; i < n; ++i) { V e = mine ? std::move(p[i]) : p[i]; *to[i] = std::move(e); } return; }
+    auto r = unpack(x, n); for (int i = 0; i < n; ++i) *to[i] = std::move(r[i]);
 }
 std::vector<V> unpack(const V& v, int n) {
     if (v.is(K_TUPLE) && (int)T(v).size() == n) return T(v); if (v.is(K_LIST) && (int)L(v).size() == n) return L(v);

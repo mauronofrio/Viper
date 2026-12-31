@@ -323,7 +323,7 @@ class VisibleLocals(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "prog.py"
             p.write_text(text)
-            code, = [u.code for u in compiler.translate(p)[0] if "_f(V" in u.code and not u.library]
+            code, = [u.code for u in compiler.translate(p)[0] if "_f(const Cell" in u.code and not u.library]
             return "LocalsBy" in code
 
     def test_mode_of_compile(self):
@@ -489,6 +489,57 @@ class Standalone(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr[:1500])
             out = subprocess.run([d / "a.exe", "x"], capture_output=True, text=True).stdout
             self.assertEqual(out.strip(), "c-t b'x' ['x'] LATIN SMALL LETTER A True b'\\xe8'")
+
+
+class Training(unittest.TestCase):
+    def make(self, d, text, *options):
+        src, exe = Path(d) / "p.py", Path(d) / "out" / "p.exe"
+        exe.parent.mkdir(exist_ok=True)
+        src.write_text(text)
+        return exe, subprocess.run([sys.executable, ROOT / "viper.py", src, "-o", exe, *options], capture_output=True, text=True, cwd=d)
+
+    def test_the_program_runs_with_those_arguments_and_is_built_again(self):
+        """Every --train is one run; what is left is only the program, which no longer counts anything."""
+        with tempfile.TemporaryDirectory() as d:
+            exe, r = self.make(d, "import sys, json, os\nopen('runs.txt', 'a').write(json.dumps(sys.argv[1:]) + '\\n')\nprint(sum(i * i for i in range(int(sys.argv[1]))))\n",
+                               "--train", "1000 'two words'", "--train", "7")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((Path(d) / "runs.txt").read_text(), '["1000", "two words"]\n["7"]\n')
+            self.assertEqual([f.name for f in exe.parent.iterdir()], ["p.exe"])
+            self.assertEqual(subprocess.run([exe, "10"], capture_output=True, text=True, cwd=d).stdout, "285\n")
+            self.assertEqual(sorted(f.name for f in Path(d).iterdir()), ["out", "p.py", "runs.txt"])
+
+    def test_a_run_that_fails_is_told(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe, r = self.make(d, "import sys\nsys.exit(3)\n", "--train", "")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--train: the program ended with code 3", r.stderr)
+            self.assertEqual(list(exe.parent.iterdir()), [])
+
+
+class ManyValues(unittest.TestCase):
+    def test_more_than_the_bits_of_a_number(self):
+        """In libraries a call says with a bit for each argument whether it is given away: with 100 of them there is no bit left."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "libs").mkdir()
+            n = 100
+            each = lambda text: ", ".join(text.format(i) for i in range(n))
+            (d / "libs" / "big.py").write_text(
+                "import gc\nalive = []\nclass K:\n    n = 0\n    def __init__(self, i): self.i = i; K.n += 1\n    def __del__(self): K.n -= 1\n    def __str__(self): return str(self.i)\n    def m(self, *a, **k): return [x.i for x in a], [(q, x.i) for q, x in k.items()]\n"
+                "def f(*a, **k): return [x.i for x in a], [(q, x.i) for q, x in k.items()]\n"
+                f"def go():\n    l = [{each('K({})')}]\n    t = ({each('K({})')},)\n    x = K(0)\n"
+                f"    print([v.i for v in l] == list(range({n})), [v.i for v in t] == list(range({n})), K.n)\n"
+                f"    print(f({each('K({})')}), f({each('a{0}=K({0})')}), x.m({each('K({})')}), x.m({each('a{0}=K({0})')}))\n"
+                f"    print(f'{''.join('{K(%d)}-' % i for i in range(n))}', K.n)\n"
+                "go()\ngc.collect()\nprint(K.n)\n")
+            (d / "a.py").write_text("import big\n")
+            want = subprocess.run([sys.executable, d / "a.py"], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(d / "libs")}).stdout
+            for flags in ("", "-O0"):
+                made = subprocess.run([sys.executable, ROOT / "viper.py", d / "a.py", "-I", d / "libs", "-o", d / "a.exe"], capture_output=True, text=True, env={**os.environ, "VIPER_CXXFLAGS": flags})
+                self.assertEqual(made.returncode, 0, made.stderr)
+                got = subprocess.run([d / "a.exe"], capture_output=True, text=True)
+                self.assertEqual(got.stdout, want, got.stderr)
 
 
 if __name__ == "__main__":

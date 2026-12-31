@@ -581,6 +581,8 @@ V format_v(const V& v, const std::string& spec) {
     if (has_class(v)) { static int id = intern("__format__"); if (const V* f = class_lookup(v, id)) { V r = call_unbound(*f, v, str(spec)); if (!uw(r).is(K_STR)) raise(E_TypeError, "__format__ must return a str, not " + tname(r)); return r; } }
     return spec.empty() ? str_v(v) : str(format(v, spec));
 }
+V format_v(const V& v) { return format_v(v, std::string()); }
+V text_from(const V* v, size_t n) { std::string s; for (size_t i = 0; i < n; ++i) if (v[i].is(K_STR)) s += S(v[i]); else s += format(v[i], std::string()); return str(std::move(s)); }
 V fstr(std::initializer_list<V> parts) { std::string s; for (auto& p : parts) s += S(p); return str(std::move(s)); }
 static V pct_format(const std::string& f, const V& args, bool by) {
     if (f == "%s" && !by) { if (!args.is(K_TUPLE)) { if (args.is(K_INST) && !uw(args).is(K_DICT)) return str_v(args); } else if (T(args).size() == 1) return str_v(T(args)[0]); }

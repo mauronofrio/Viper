@@ -154,8 +154,13 @@ size_t offset(const std::string& s, int64_t idx) { size_t i = 0; while (i < s.si
 // ---------- json: writing ----------
 void quote(std::string& o, const std::string& s, bool ascii) {
     static const char* H = "0123456789abcdef"; auto u = [&](uint32_t c) { o += "\\u"; for (int k = 12; k >= 0; k -= 4) o += H[c >> k & 15]; };
-    o += '"'; size_t b = 0, n = s.size();
-    for (size_t i = 0; i < n;) {
+    size_t b = 0, n = s.size(), i = 0;
+    const uint64_t one = 0x0101010101010101ull; uint64_t w; auto has = [&](uint64_t x) { return (x - one) & ~x; };      // a byte that is zero has its highest bit in it
+    while (i + 8 <= n) { std::memcpy(&w, s.data() + i, 8); if ((((w - one * 32) | has(w ^ one * '"') | has(w ^ one * '\\') | (w + one)) | w) & one * 128) break; i += 8; }
+    if (i + 8 > n) while (i < n && (unsigned char)s[i] >= 32 && s[i] != '"' && s[i] != '\\' && (unsigned char)s[i] < 0x7F) ++i;
+    if (i == n) { o += '"'; o += s; o += '"'; return; }
+    o += '"';
+    while (i < n) {
         unsigned char c = s[i]; if (c >= 32 && c != '"' && c != '\\' && (c < 0x7F || !ascii)) { ++i; continue; }
         o.append(s, b, i - b);
         if (c < 0x80) { ++i; switch (c) { case '"': o += "\\\""; break; case '\\': o += "\\\\"; break; case '\n': o += "\\n"; break; case '\r': o += "\\r"; break; case '\t': o += "\\t"; break; case '\f': o += "\\f"; break; case '\b': o += "\\b"; break; default: u(c); } }

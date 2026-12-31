@@ -121,6 +121,9 @@ class SameOutput(unittest.TestCase):
     @unittest.skipUnless(full_version("pydantic_core").startswith(PYDANTIC_CORE + ".") and all(map(installed, ("fastapi", "httpx", "uvicorn", "python-multipart"))), "needs fastapi, its pydantic, httpx, uvicorn and python-multipart")
     def test_fastapi(self): self.check("fastapi_program.py")
 
+    @unittest.skipUnless(full_version("pydantic_core").startswith(PYDANTIC_CORE + ".") and all(map(installed, ("openai", "anthropic", "jiter"))), "needs openai, anthropic, jiter and their pydantic")
+    def test_sdks(self): self.check("sdk_program.py")
+
 
 if __name__ == "__main__":
     unittest.main()

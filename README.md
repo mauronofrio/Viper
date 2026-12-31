@@ -11,6 +11,7 @@ python viper.py app.py -o out.cpp   # writes one self-contained C++ file instead
 python viper.py app.py -I libdir    # extra folder to search for modules
 python viper.py app.py --licenses notices.txt   # also collects the license notices of what the program contains
 python viper.py app.py --fetch      # downloads imported packages that are not installed
+python viper.py app.py --train "a b"   # builds, runs it with arguments "a b", builds it again for what that run did most
 ```
 
 **Requirements**: Python 3.10+ and g++ with C++20; development files of OpenSSL, zlib, bzip2 and xz for programs that use them.

@@ -108,6 +108,7 @@ typedef V (*NF)(const Args&);
 struct StrObj : Obj {
     bool hashed = false; std::string s; int64_t len; int64_t h = 0;
     explicit StrObj(std::string x);
+    struct Ascii {}; StrObj(Ascii, const char* p, size_t n) : Obj(K_STR), s(p, n), len((int64_t)n) {}      // known to be
     ~StrObj() override { if (!ascii()) delete marks; }
     int id() const;                                // intern(s)
     void know_id(int i) { if (ascii()) known = i + 1; }
@@ -265,8 +266,8 @@ struct FuncInfo {
 typedef std::function<V(const V*)> Body;
 typedef V (*FnCode)(const Cell* cells, const V* args);
 struct FuncObj : Obj {
-    const FuncInfo* fi; FnCode code = nullptr; std::vector<Cell> cells; Body body;      // code with its cells: from Python; body: native
-    V run(const V* a) { return code ? code(cells.data(), a) : body(a); }
+    const FuncInfo* fi; FnCode code = nullptr; int fn = 0; std::vector<Cell> cells; Body body;      // code with its cells and its number (add_functions): from Python; body: native
+    inline V run(const V* a);                      // a: every parameter, in an array that stays as it is until the end
     void gc_visit(const Visitor& g) override { for (auto& c : cells) g(c); g(defs); g(kwdefs); g(attrs); g(own); }
     void gc_clear() override { own.drop(); std::vector<Cell> c; c.swap(cells); std::vector<V> d, k; d.swap(defs); k.swap(kwdefs); attrs.drop(); }
     std::vector<V> defs, kwdefs; AttrMap attrs, own; bool nobind = false, kwlive = false;   // kwlive: the keyword defaults are in the dictionary own["__kwdefaults__"]
@@ -402,10 +403,10 @@ int64_t mem_size(char format);                                  // 0: not a form
 struct ExcBase { V exc; ExcBase* up; };
 struct ExcScope { V prev; explicit ExcScope(const V& e); ~ExcScope(); };
 [[noreturn]] void unbound(const char* n, bool local);
-inline const V& ck(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound(n, true); return v; }
+__attribute__((always_inline)) inline const V& ck(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound(n, true); return v; }
 [[noreturn]] void unbound_free(const char* n);
-inline const V& ckf(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound_free(n); return v; }
-inline const V& ckg(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound(n, false); return v; }
+__attribute__((always_inline)) inline const V& ckf(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound_free(n); return v; }
+__attribute__((always_inline)) inline const V& ckg(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound(n, false); return v; }
 
 extern int64_t rec_depth, rec_limit;
 [[noreturn]] void too_deep();
@@ -415,6 +416,8 @@ struct Frame {
     static void deep();
     ~Frame() { --rec_depth; if (__builtin_expect(tb_on, 0)) tb_add(fn); cur_line = saved; top = prev; }
 };
+
+V FuncObj::run(const V* a) { if (!code) return body(a); if (fi->gen) return code(cells.data(), a); Frame fr(fn); return code(cells.data(), a); }
 
 // The local names of a function, in modules that hand eval or exec around or that ask frames for f_locals.
 struct LocalsOf {
@@ -462,7 +465,7 @@ V set_const(std::vector<V> v);                     // literal made only of const
 V slice(const V& a, const V& b, const V& s);
 void set_closure(const V& f, std::initializer_list<V> names, std::initializer_list<Cell> cells);
 V mkfunc(const FuncInfo* fi, Body b, std::vector<V> defs = {}, std::vector<V> kwdefs = {});
-V mkfunc(const FuncInfo* fi, FnCode c, std::initializer_list<Cell> cells, std::vector<V> defs, std::vector<V> kwdefs);
+V mkfunc(const FuncInfo* fi, int fn, FnCode c); V mkfunc(const FuncInfo* fi, int fn, FnCode c, std::initializer_list<Cell> cells, std::vector<V> defs, std::vector<V> kwdefs);
 V bi(const char* name, V* at = nullptr);           // at: a variable that follows the builtin when the program replaces it
                            // builtin by name
 extern V NotImplemented, EllipsisV;
@@ -478,7 +481,7 @@ inline bool truth(const V& v) {
 std::string to_str(const V& v);
 std::string repr(const V& v);
 std::string format(const V& v, const std::string& spec);
-V fstr(std::initializer_list<V> parts); V repr_v(const V& v); V str_v(const V& v); V format_v(const V& v, const std::string& spec);      // the text as the object gives it, which may be of a subclass of str
+V fstr(std::initializer_list<V> parts); V repr_v(const V& v); V str_v(const V& v); V format_v(const V& v, const std::string& spec); V format_v(const V& v);      // the text as the object gives it, which may be of a subclass of str
 int64_t hash_slow(const V& v);
 inline int64_t hash(const V& v) { if (v.is(K_STR) && v.as<StrObj>()->hashed) return v.as<StrObj>()->h; return hash_slow(v); }
 bool eq(const V& a, const V& b);
@@ -628,19 +631,79 @@ std::vector<V> unpack_star(const V& v, int before, int after);
 // ---------- calling ----------
 V call(const V& f, const Args& a);
 V call_method(const V* a, int n, int id, const KW* kw);   // a[0] is self
-template <class... A> V callv(const V& f, A&&... a) {
-    if constexpr (sizeof...(A) == 0) return call(f, Args{nullptr, 0, nullptr});
-    else { const V arr[] = {V(std::forward<A>(a))...}; return call(f, Args{arr, (int)sizeof...(A), nullptr}); }
-}
-template <class O, class... A> V callm(O&& o, int id, A&&... a) {
-    const V arr[] = {V(std::forward<O>(o)), V(std::forward<A>(a))...}; return call_method(arr, 1 + (int)sizeof...(A), id, nullptr);
-}
 // A method looked up before its arguments are evaluated.
-struct Meth { V f; V (*nf)(const Args&) = nullptr; char self = 0; };      // self: 0 f is bound, 1 it wants the object first, 2 the value inside it
+struct Meth { V f; V (*nf)(const Args&) = nullptr; char self = 0; };      // self: 0 f is bound, 1 it wants the object first, 2 the value inside it, 3 the object of a super()
 Meth method_of(const V& o, int id);
 Meth exit_of(const V& cm);                         // __exit__ of a context manager
 V call_meth(const Meth& m, const V* a, int n, const KW* kw);   // a[0] is the object
-template <class O, class... A> V callmm(const Meth& m, O&& o, A&&... a) { const V arr[] = {V(std::forward<O>(o)), V(std::forward<A>(a))...}; return call_meth(m, arr, 1 + (int)sizeof...(A), nullptr); }
+// Calls where the last arguments have names: k is how many, and which.
+V call_keys(const V& f, V* a, int n, const int* k); V method_keys(V* a, int n, int id, const int* k); V meth_keys(const Meth& m, V* a, int n, const int* k);
+V tuple_from(V* v, size_t n); V list_from(V* v, size_t n); V dict_from(V* v, size_t n); V text_from(const V* v, size_t n);      // take the values; dict_from: key, value, key, value...; text_from: f"..."
+void unpack_to(V x, V* const* to, int n);
+
+// The calls of the generated code. One function for every number of arguments, whatever they are: a program goes through a great many of these calls, and the processor finds the way only to the code it has seen lately.
+// g: which of them are given away, a bit for each, from the first V on.
+__attribute__((always_inline)) inline V taken(const V& x, unsigned given) { V r; r.t = x.t; r.i = x.i; if (given & 1) const_cast<V&>(x).t = UNDEF; else if (r.t == OBJ) ++r.o->rc; return r; }
+template <class... A> constexpr unsigned given() { static_assert(sizeof...(A) < 32); unsigned g = 0, b = 1; ((g |= std::is_lvalue_reference_v<A> ? 0 : b, b <<= 1), ...); return g; }
+// What was given away holds nothing now: said to the compiler, that would look otherwise when the variable goes.
+template <class T> __attribute__((always_inline)) inline void gone(const V& x) { if constexpr (!std::is_lvalue_reference_v<T>) if (x.t != UNDEF) __builtin_unreachable(); }
+template <class T> __attribute__((always_inline)) inline void gone(const Meth& x) { gone<T>(x.f); }
+template <int N> struct Few { V v[N]; };
+template <> struct Few<0> { V* v = nullptr; };
+#define VP_CALL template <class... A> __attribute__((noinline)) V
+#define VP_FEW Few<sizeof...(A)> x{{(g >>= 1, taken(a, g))...}}; constexpr int n = (int)sizeof...(A)
+#define VP_FEW1 g <<= 1; VP_FEW                    // when there is nothing before them
+VP_CALL callv_(unsigned g, const V& f0, const A&... a) { V f = taken(f0, g); if constexpr (!sizeof...(A)) return call(f, Args{nullptr, 0, nullptr}); else { VP_FEW; return call(f, Args{x.v, n, nullptr}); } }
+VP_CALL callm_(unsigned g, int id, const A&... a) { VP_FEW1; return call_method(x.v, n, id, nullptr); }
+VP_CALL callmm_(unsigned g, const Meth& m0, const A&... a) { Meth m{taken(m0.f, g), m0.nf, m0.self}; VP_FEW; return call_meth(m, x.v, n, nullptr); }
+VP_CALL callk_(unsigned g, const int* k, const V& f0, const A&... a) { V f = taken(f0, g); VP_FEW; return call_keys(f, x.v, n, k); }
+VP_CALL callkm_(unsigned g, const int* k, int id, const A&... a) { VP_FEW1; return method_keys(x.v, n, id, k); }
+VP_CALL callkmm_(unsigned g, const int* k, const Meth& m0, const A&... a) { Meth m{taken(m0.f, g), m0.nf, m0.self}; VP_FEW; return meth_keys(m, x.v, n, k); }
+VP_CALL tuple_of_(unsigned g, const A&... a) { VP_FEW1; return tuple_from(x.v, n); }
+VP_CALL list_of_(unsigned g, const A&... a) { VP_FEW1; return list_from(x.v, n); }
+VP_CALL dict_of_(unsigned g, const A&... a) { VP_FEW1; return dict_from(x.v, n); }
+VP_CALL fstring_of_(unsigned g, const A&... a) { VP_FEW1; return text_from(x.v, n); }
+template <class... A> __attribute__((noinline)) void unpack_into_(unsigned g, const V& x, A&... to) { V* const p[] = {&to...}; unpack_to(taken(x, g), p, (int)sizeof...(A)); }
+#define VP_PASS static_cast<const V&>(a)...
+#define VP_GONE (gone<A>(a), ...); return r
+// With many arguments g has no bit for each: they are put together here.
+#define VP_MANY(...) if constexpr (sizeof...(A) > 24) { V x[] = {V(std::forward<A>(a))...}; constexpr int n = (int)sizeof...(A); __VA_ARGS__; } else
+#define VP_INLINE template <class... A> __attribute__((always_inline)) inline
+#define VP_INLINE1 template <class F, class... A> __attribute__((always_inline)) inline
+VP_INLINE1 V callv(F&& f, A&&... a) { VP_MANY(V h(std::forward<F>(f)); return call(h, Args{x, n, nullptr})) { V r = callv_(given<F, A...>(), static_cast<const V&>(f), VP_PASS); gone<F>(f); VP_GONE; } }
+VP_INLINE1 V callm(F&& o, int id, A&&... a) { if constexpr (sizeof...(A) > 24) { V x[] = {V(std::forward<F>(o)), V(std::forward<A>(a))...}; return call_method(x, 1 + (int)sizeof...(A), id, nullptr); } else { V r = callm_(given<F, A...>(), id, static_cast<const V&>(o), VP_PASS); gone<F>(o); VP_GONE; } }
+VP_INLINE1 V callmm(F&& m, A&&... a) { VP_MANY(Meth h(std::forward<F>(m)); return call_meth(h, x, n, nullptr)) { V r = callmm_(given<F, A...>(), static_cast<const Meth&>(m), VP_PASS); gone<F>(m); VP_GONE; } }
+VP_INLINE1 V callk(F&& f, const int* k, A&&... a) { VP_MANY(V h(std::forward<F>(f)); return call_keys(h, x, n, k)) { V r = callk_(given<F, A...>(), k, static_cast<const V&>(f), VP_PASS); gone<F>(f); VP_GONE; } }
+VP_INLINE V callkm(int id, const int* k, A&&... a) { VP_MANY(return method_keys(x, n, id, k)) { V r = callkm_(given<A...>(), k, id, VP_PASS); VP_GONE; } }
+VP_INLINE1 V callkmm(F&& m, const int* k, A&&... a) { VP_MANY(Meth h(std::forward<F>(m)); return meth_keys(h, x, n, k)) { V r = callkmm_(given<F, A...>(), k, static_cast<const Meth&>(m), VP_PASS); gone<F>(m); VP_GONE; } }
+VP_INLINE V tuple_of(A&&... a) { VP_MANY(return tuple_from(x, n)) { V r = tuple_of_(given<A...>(), VP_PASS); VP_GONE; } }
+VP_INLINE V list_of(A&&... a) { VP_MANY(return list_from(x, n)) { V r = list_of_(given<A...>(), VP_PASS); VP_GONE; } }
+VP_INLINE V dict_of(A&&... a) { VP_MANY(return dict_from(x, n)) { V r = dict_of_(given<A...>(), VP_PASS); VP_GONE; } }
+VP_INLINE V fstring_of(A&&... a) { VP_MANY(return text_from(x, n)) { V r = fstring_of_(given<A...>(), VP_PASS); VP_GONE; } }
+VP_INLINE1 void unpack_into(F&& x, A&... to) { unpack_into_(given<F>(), static_cast<const V&>(x), to...); gone<F>(x); }      // a, b = x
+#undef VP_CALL
+#undef VP_FEW
+#undef VP_FEW1
+#undef VP_PASS
+#undef VP_GONE
+#undef VP_MANY
+#undef VP_INLINE
+#undef VP_INLINE1
+// A function of the same module, known to be f, with the number fn.
+template <class... A> inline V direct(FnCode f, int fn, A&&... a) {
+    if constexpr (sizeof...(A) == 0) { Frame fr(fn); return f(nullptr, nullptr); }
+    else { const V arr[] = {V(std::forward<A>(a))...}; Frame fr(fn); return f(nullptr, arr); }
+}
+// In the code of libraries: see dense() in compiler.py.
+void let_go(V& v) noexcept; void let_go(V* v, int n) noexcept;      // the n variables of a function, in Python's order
+void put(V& to, V& x) noexcept;                    // to = std::move(x), where x is a Raw
+bool truth_of(V& x);                               // the same for truth(x)
+struct Raw { union { V v; }; ~Raw() {} };
+struct HeldV { union { V v; }; __attribute__((always_inline)) ~HeldV() { if (__builtin_expect(v.t == OBJ, 0)) let_go(v); } };
+struct HeldMeth { union { Meth v; }; __attribute__((always_inline)) ~HeldMeth() { if (__builtin_expect(v.f.t == OBJ, 0)) let_go(v.f); } };
+void clear_all(V* v, int n) noexcept;
+template <int N> struct Locals { union { V v[N]; }; __attribute__((always_inline)) Locals() { if constexpr (N > 3) clear_all(v, N); else for (int i = 0; i < N; ++i) new (v + i) V; } __attribute__((always_inline)) ~Locals() { let_go(v, N); } };
+
 struct Forget { V& v; ~Forget() { V old; std::swap(old, v); } };
 struct ForgetAttr { AttrMap& m; int id; ~ForgetAttr() { m.erase(id); } };
 void iop_at(Op op, V& at, V& old, const V& b);     // at op= b, where old was read before b was evaluated

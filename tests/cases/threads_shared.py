@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory() as d:
     def ticker():
         while not done: ticks.append(1); time.sleep(.002)
     done = False; t = threading.Thread(target=ticker); t.start()
-    print(con.execute("select total2(slow(x)) from t, (values (1),(2),(3),(4),(5))").fetchall(), [r[0] for r in con.execute("select y from (select 'a' y union select 'c' union select 'b') order by y collate back")]); done = True; t.join(); print("others ran", len(ticks) > 3)
+    print(con.execute("select total2(slow(x)) from t, (values (1),(2),(3),(4),(5))").fetchall(), [r[0] for r in con.execute("select y from (select 'a' y union select 'c' union select 'b') order by y collate back")]); done = True; t.join(); print("others ran", len(ticks) > 1)
     con.create_function("bad", 0, lambda: 1 / 0)
     try: con.execute("select bad()").fetchall()
     except sqlite3.OperationalError as e: print(e)

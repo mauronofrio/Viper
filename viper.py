@@ -5,8 +5,10 @@ viper - turns Python programs into native executables through C++.
   python viper.py app.py                 build app(.exe)
   python viper.py app.py --run a b       build and run with arguments a b
   python viper.py app.py -o app.cpp      write one self-contained C++20 file
+  python viper.py app.py --train "a b"   build, run with arguments a b, build again for what that run did most
 """
 import argparse
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -73,6 +75,7 @@ def main():
     p.add_argument("-I", "--path", action="append", default=[], help="extra folder to search for modules")
     p.add_argument("--fetch", action="store_true", help="download the imported packages that are not installed (with pip)")
     p.add_argument("--licenses", metavar="FILE", help="write the license notices of what the program contains, to distribute with it")
+    p.add_argument("--train", action="append", metavar="ARGS", default=[], help="run the program with these arguments (one string) while building, to make it faster at what it does then; can be repeated")
     p.add_argument("--static", action="store_true", help="use the old typed C++17 translator")
     p.add_argument("--run", nargs=argparse.REMAINDER, metavar="ARG", help="run the program after building")
     args = p.parse_args()
@@ -92,6 +95,8 @@ def main():
         if args.licenses:
             Path(args.licenses).write_text(licenses.notices(units), encoding="utf-8")
         if args.output and args.output.endswith((".cpp", ".cc")):
+            if args.train:
+                p.error("--train builds a program, not a .cpp file")
             Path(args.output).write_text(build.standalone(units), encoding="utf-8")
             print(f"Written to {args.output}")
             return 0
@@ -102,7 +107,7 @@ def main():
                 exe = (Path(tmp) if args.run is not None else src.parent) / src.stem
                 if sys.platform == "win32":
                     exe = exe.with_name(exe.name + ".exe")
-            build.build(units, exe)
+            build.build(units, exe, [shlex.split(x) for x in args.train])
             if args.run is not None:
                 return subprocess.run([str(exe.resolve()), *args.run]).returncode
             print(f"Built {exe}")

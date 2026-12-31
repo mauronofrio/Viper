@@ -16,7 +16,7 @@ from pathlib import Path
 import tables
 
 RUNTIME = Path(__file__).resolve().parent / "runtime"
-FLAGS = ["-std=c++20", "-O2", "-w", "-fno-threadsafe-statics", *os.environ.get("VIPER_CXXFLAGS", "").split()]
+FLAGS = ["-std=c++20", "-O2", "-w", "-fno-threadsafe-statics", *(["-Wa,-mbig-obj"] if sys.platform == "win32" else []), *os.environ.get("VIPER_CXXFLAGS", "").split()]
 
 
 class BuildError(Exception):
@@ -192,12 +192,27 @@ def library_headers(cxx, names):
     return b"".join(p.read_bytes() for p in paths if any(p.parts[-len(w.parts):] == w.parts for w in wanted) and p.exists())
 
 
-def cached_object(cxx, source, deps):
+class Profile:
+    """A program built twice: the first counts how often each part of it runs, the second is made for what the first has counted."""
+    def __init__(self, folder):
+        self.folder, self.counting = Path(folder), True
+
+    def object(self, name, content, command, library):
+        obj = self.folder / f"{name}-{hashlib.sha256(content).hexdigest()[:12]}.o"         # the counts are in a file with the same name
+        c = [str(x) for x in command(obj)]
+        # Of libraries, what did not run stays small, as without a profile.
+        c[1:1] = ["-fprofile-generate", "-fprofile-update=prefer-atomic", "-DVIPER_COUNTING"] if self.counting else ["-fprofile-use", "-fprofile-correction", "-Wno-missing-profile", *([] if library else ["-fprofile-partial-training"])]
+        run(c)
+        return obj
+
+
+def cached_object(cxx, source, deps, profile=None):
     text = source.read_text(encoding="utf-8")
     libraries = tuple(n for n in ("zlib.h", "bzlib.h", "lzma.h") if f"#include <{n}>" in text) + (("openssl/opensslv.h",) if "#include <openssl/" in text else ())
     content = library_headers(cxx, libraries) + " ".join([*FLAGS, table_dir().name]).encode() + b"".join(f.read_bytes() for f in sorted([source, *deps]))
     # __FILE__, which some macros of OpenSSL mention, must not tell where Viper is on this machine.
-    return cached(cxx, source.stem, b"no paths" + content, lambda out: [cxx, *FLAGS, f"-fmacro-prefix-map={plain(RUNTIME)}{os.sep}=", "-I", table_dir(), "-c", source, "-o", out])
+    command = lambda out: [cxx, *FLAGS, f"-fmacro-prefix-map={plain(RUNTIME)}{os.sep}=", "-I", table_dir(), "-c", source, "-o", out]
+    return profile.object(source.stem, content, command, False) if profile else cached(cxx, source.stem, b"no paths" + content, command)
 
 
 def in_use(folder):
@@ -232,8 +247,8 @@ def flags_for(cxx, unit):
     return [f if f != "-O2" else "-Os" for f in FLAGS] + ([] if b"clang" in compiler_id(cxx) else ["-fno-declone-ctor-dtor"])
 
 
-def unit_object(cxx, unit, tmp):
-    flags = flags_for(cxx, unit)
+def unit_object(cxx, unit, tmp, profile=None):
+    flags = FLAGS if profile else flags_for(cxx, unit)
     code = '#include "viper_rt.hpp"\n' + unit.code
     name = re.sub(r"\W", "_", unit.name, flags=re.A)
 
@@ -241,6 +256,8 @@ def unit_object(cxx, unit, tmp):
         src = Path(tmp) / f"{name}_{hashlib.sha256((unit.name + unit.code).encode()).hexdigest()[:12]}{'' if unit.library else '_main'}.cpp"
         src.write_text(code, encoding="utf-8")
         return [cxx, *flags, "-I", header_dir(cxx, tuple(flags)), "-c", src, "-o", out]
+    if profile:
+        return profile.object(name, (unit.name + unit.code).encode(), command, unit.library)
     if unit.library:
         return cached(cxx, "lib-" + name, " ".join(flags).encode() + (RUNTIME / "viper_rt.hpp").read_bytes() + code.encode(), command)
     obj = Path(tmp) / f"{name}_{abs(hash(unit.code))}.o"
@@ -278,8 +295,8 @@ def clean_cache(megabytes=2000):
                 pass
 
 
-def runtime_object(cxx):
-    return cached_object(cxx, RUNTIME / "viper_rt.cpp", [RUNTIME / "viper_rt.hpp", *RUNTIME.glob("rt_*.inc")])
+def runtime_object(cxx, profile=None):
+    return cached_object(cxx, RUNTIME / "viper_rt.cpp", [RUNTIME / "viper_rt.hpp", *RUNTIME.glob("rt_*.inc")], profile)
 
 
 def digest(path):
@@ -301,13 +318,34 @@ def drop_damaged(objs):
     return bool(bad)
 
 
-def build(units, exe_path):
-    """Compile translation units to an executable. Library modules are compiled once and kept in the cache."""
+def build(units, exe_path, training=()):
+    """Compile translation units to an executable. Library modules are compiled once and kept in the cache.
+
+    training: lists of arguments. The program runs once with each, and is then built again for what it did."""
+    if training:
+        return build_trained(units, Path(exe_path), training)
     try:
         link(units, exe_path)
     except DamagedCache:
         link(units, exe_path)
     clean_cache()
+
+
+def build_trained(units, exe, training):
+    if b"clang" in compiler_id(find_compiler()):
+        raise BuildError("--train needs g++")
+    first = exe.with_name(f"{exe.stem}-train{'.exe' if sys.platform == 'win32' else exe.suffix}")            # beside the program, whose files it may look for
+    with tempfile.TemporaryDirectory() as tmp:
+        profile = Profile(tmp)
+        try:
+            link(units, first, profile)
+            for args in training:
+                if code := subprocess.run([str(first.resolve()), *args]).returncode:
+                    raise BuildError(f"--train: the program ended with code {code}")
+        finally:
+            first.unlink(missing_ok=True)
+        profile.counting = False
+        link(units, exe, profile)
 
 
 def drop_empty_functions(exe):
@@ -331,21 +369,21 @@ def drop_empty_functions(exe):
         exe.write_bytes(data)
 
 
-def link(units, exe_path):
+def link(units, exe_path, profile=None):
     cxx = find_compiler()
     import cmodules
     names = [n for n in used_extensions(units[-1].code) if n in EXTENSIONS]         # the others are modules in C of packages
     c_libs = [x for m in units[-1].in_c for x in m.libs]
-    for flags in {tuple(flags_for(cxx, u)) for u in units}:
+    for flags in {tuple(FLAGS if profile else flags_for(cxx, u)) for u in units}:
         header_dir(cxx, flags)
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(jobs()) as pool:
-        tasks = [pool.submit(runtime_object, cxx)]
-        tasks += [pool.submit(cached_object, cxx, RUNTIME / EXTENSIONS[n][0], [*RUNTIME.glob("*.hpp"), *(RUNTIME.glob("capi/*.h") if n == "_capi" else ()), *RUNTIME.glob(EXTENSIONS[n][0][4:-4] + "_*.inc")]) for n in names]
+        tasks = [pool.submit(runtime_object, cxx, profile)]
+        tasks += [pool.submit(cached_object, cxx, RUNTIME / EXTENSIONS[n][0], [*RUNTIME.glob("*.hpp"), *(RUNTIME.glob("capi/*.h") if n == "_capi" else ()), *RUNTIME.glob(EXTENSIONS[n][0][4:-4] + "_*.inc")], profile) for n in names]
         in_c = concurrent.futures.ThreadPoolExecutor(len(units[-1].in_c) or 1)       # they wait for compilations of the other pool
         in_c_tasks = [in_c.submit(cmodules.module_objects, cxx, m, pool.map) for m in units[-1].in_c]
         in_c.shutdown(wait=False)
         big_first = sorted(units, key=lambda u: -len(u.code))
-        tasks += [pool.submit(unit_object, cxx, u, tmp) for u in big_first]
+        tasks += [pool.submit(unit_object, cxx, u, tmp, profile) for u in big_first]
         try:
             objs = [t.result() for t in tasks] + [o for t in in_c_tasks for o in t.result()]
         except BuildError:
@@ -355,7 +393,7 @@ def link(units, exe_path):
         listing.write_text("\n".join('"' + plain(o).as_posix() + '"' for o in objs), encoding="utf-8")
         exe, made = Path(exe_path), Path(tmp) / "program.exe"          # its name may have letters the linker does not know
         try:
-            run([cxx, f"@{plain(listing)}", "-s", "-o", made, *c_libs, *ext_libs(names), *LINK])
+            run([cxx, f"@{plain(listing)}", "-s", *(["-fprofile-generate"] if profile and profile.counting else []), "-o", made, *c_libs, *ext_libs(names), *LINK])
         except BuildError:
             if drop_damaged(objs):
                 raise DamagedCache from None

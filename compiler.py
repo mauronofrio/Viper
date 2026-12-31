@@ -308,7 +308,7 @@ class Analyzer(ast.NodeVisitor):
     """Builds the scope tree of a module and finds captured variables."""
 
     def __init__(self, mod, comp):
-        self.m, self.c, self.cls, self.augmented = mod, comp, None, None
+        self.m, self.c, self.cls, self.augmented, self.outside = mod, comp, None, None, []
         self.s = mod.scope = Scope("module", mod.tree, None, comp.uid())
         for n in ("__name__", "__file__", "__doc__", "__package__", "__path__"):
             self.s.bind(n)
@@ -324,6 +324,9 @@ class Analyzer(ast.NodeVisitor):
             comp.attr_stores.update(mod.spelled)
         for scope, name in mod.uses:
             self.capture(scope, name)
+        for scope, name in self.outside:                # nonlocal
+            if (d := resolve(scope, name)) and name in d.bound:
+                d.bind(name)
 
     def mangle(self, n):
         return mangle(n, self.cls)
@@ -337,6 +340,8 @@ class Analyzer(ast.NodeVisitor):
             self.m.scope.bind(name)
         elif name not in s.nonlocals:
             s.bind(name)
+        else:
+            self.outside.append((s, name))
         self.use(name)
 
     def capture(self, scope, name):
@@ -691,6 +696,7 @@ class Fn:
         self.ctx, self.sure, self.line = [], set(), None
         self.near = None                                # what a raise meets first: the number of a try with handlers, False for a finally or a with, None for nothing
         self.near_used = set()
+        self.copied = []                                # (variable, place) of the parameters that get other values, until declare()
 
 
 REPLACED = {    # modules whose source only works with the interpreter's own import machinery
@@ -1507,8 +1513,8 @@ ALWAYS_FIRST = {*sys.builtin_module_names, "abc", "codecs", "io", "os", "site", 
 
 _temp = re.compile(r"\bt\d+\b")
 _repeats = re.compile(r"\b(?:for|while|do)\b|\[[&=]?\]")
-_operator = re.compile(r"\s*V t\d+ = (?:add|sub|mul|div_|fdiv|mod|binop)\((?:[A-Z]+, )?(\w+), (\w+)\);")
-_takes = re.compile(r"(?:callv|callm|callmm|f\d+_\w+)$")
+_operator = re.compile(r"\s*V t\d+ = (?:add|sub|mul|div_|fdiv|mod|binop|format_v|repr_v|str_v)\((?:[A-Z]+, )?(\w+)(?:, (\w+))?\);")
+_takes = re.compile(r"(?:callv|callm|callmm|callk|callkm|callkmm|direct|tuple_of|list_of|dict_of|fstring_of|unpack_into)$")
 
 
 def used_up(lines):
@@ -1522,9 +1528,13 @@ def used_up(lines):
         first, col = at[0]
         i = at[-1][0]
         s = lines[i]
+        if len(at) > 3 or len(at) == 3 and at[1][0] != i:       # other uses come before, not in a loop: only the last one takes it
+            if any(lines[k][c - 1] == "&" for k, c in at) or at[-2][0] == i:
+                continue
+            at = [at[0], at[-1]]
         if len(at) not in (2, 3) or not lines[first].startswith(f"V {t} = ", col - 2) or i == first or "[&" in s or "[=" in s or _repeats.search(s):
             continue
-        if len(at) == 3 and not (at[1][0] == i and at[1][1] < s.find(" : callv(") < at[2][1] and " ? f" in s and s.count(" ? ") == 1):      # one of two ways of calling
+        if len(at) == 3 and not (at[1][0] == i and at[1][1] < s.find(" : callv(") < at[2][1] and " ? direct(" in s and s.count(" ? ") == 1):      # one of two ways of calling
             continue
         op = len(at) == 2 and _operator.fullmatch(s)
         if op and (t == op[1] or t == op[2]):
@@ -1574,6 +1584,96 @@ def _given_away(s, c, t):
     return False
 
 
+_made = re.compile(r"(\s*)(V|Meth) (t\d+) = ([^;]*);")
+_moved = re.compile(r"\s*(\w+|\(\*\w+\)) = std::move\((t\d+)\);")
+_asked = re.compile(r"\s*(?:if \(!?|bool t\d+ = !?|if \(!\()truth\((t\d+)\)(?:\) \{|;|\)\) break;)")
+_plain = re.compile(r"std::move\(\w+(?:\.v)?\)|V::(?:Int|Flt|Bool|Nil)\([^()]*\)|\(\*\w+\)")
+_eats = re.compile(r"\s*(?:V t\d+ = |Raw t\d+\{|return |HeldV t\d+\{)?(callv|callm|callmm|callk|callkm|callkmm|getattr|getitem|tuple_of|list_of|dict_of|fstring_of|unpack_into)\([^()\"]*\)\}?;")
+
+
+_bound = re.compile(r'ck([gf]?)\((\(\*\w+\)|\w+), ("(?:[^"\\]|\\.)*")\)')
+_steady = re.compile(r"\s*(?:\(void\)|V t|Raw t|HeldV t|HeldMeth t|\{ Raw t|setattr\(|setitem\(|unpack_into\(|return |if \()")
+
+
+def bound_first(lines):
+    """Outside of try, the names without a value have their errors at the end of the function: the way of all the other times goes straight on."""
+    out, ends, trying = [], {}, []
+    for s in lines:
+        ind = len(s) - len(s.lstrip())
+        if trying and ind == trying[-1] and s.lstrip().startswith("}"):
+            trying.pop()
+        if s.rstrip().endswith("try {"):
+            trying.append(ind)
+        if not trying and "ck" in s and _steady.match(s) and " ? " not in s and "&&" not in s and "||" not in s:
+            def there(m):
+                k = ends.setdefault((m[1], m[3]), f"u_{len(ends)}")
+                out.append(f"{' ' * ind}if (!{m[2]}.set()) goto {k};")
+                return m[2]
+            s = _bound.sub(there, s)
+            if re.fullmatch(r"\s*\(void\)(?:\w+|\(\*\w+\));", s):
+                continue
+        out.append(s)
+    if ends:                                            # a jump may not pass over a variable that starts later
+        k = next((i for i, s in enumerate(out) if not s.startswith(("    const V& ", "    const Cell& ", "    Cell v_", "    Locals<", "    new (&", "    V v_"))), len(out))
+        out[k:] = ["    {", *out[k:], "    }"]
+    for (kind, name), k in ends.items():
+        out.append(f"    {k}: " + (f"unbound_free({name});" if kind == "f" else f"unbound({name}, {'false' if kind == 'g' else 'true'});"))
+    return out
+
+
+def dense(lines):
+    """The same lines with less code around each temporary value, for libraries. There every place where the processor has to jump counts more than what it does:
+    a program runs through a great many of their functions, a few times each.
+
+    A value taken by the very next line, before anything can fail, needs nothing that destroys it (Raw); one that is taken later needs it only when there is an exception (HeldV)."""
+    lines = list(lines)
+    uses, out = {}, []
+    mine = {v for s in lines if "Locals<" in s for v in re.findall(r"&(v_\w+) = ", s)}
+    for s in lines:                                     # V t2 = std::move(t1); just after t1
+        m = _moved.fullmatch(s.replace(" V t", " t", 1)) if " V t" in s else None
+        if m and out and (d := _made.fullmatch(out[-1])) and d[3] == m[2] and d[2] == "V":
+            out[-1] = f"{d[1]}V {m[1]} = {d[4]};"
+        elif out and s.lstrip().startswith("return t") and (d := _made.fullmatch(out[-1])) and s.strip() == f"return {d[3]};":
+            out[-1] = f"{d[1]}return {d[4]};"
+        elif (m := re.fullmatch(r"(\s*)return (v_\w+);", s)) and m[2] in mine and not any("lo_([&]" in x for x in lines):
+            out.append(f"{m[1]}return std::move({m[2]});")
+        else:
+            out.append(s)
+    lines = out
+    for i, s in enumerate(lines):
+        for m in _temp.finditer(s):
+            uses.setdefault(m[0], []).append(i)
+    gone = set()
+    for i, s in enumerate(lines):
+        if not (d := _made.fullmatch(s)):
+            continue
+        if len(uses[d[3]]) == 1 and d[2] == "V":        # nearly always None
+            lines[i] = f"{d[1]}HeldV {d[3]}{{{d[4]}}};"
+        if len(uses[d[3]]) != 2:
+            t = d[3]
+            if d[2] == "V" and f"std::move({t})" in lines[uses[t][-1]] and not any("[&" in lines[j] or f"&{t}" in lines[j] for j in uses[t]):
+                lines[i] = f"{d[1]}HeldV {t}{{{d[4]}}};"
+                for j in {*uses[t][1:]}:
+                    lines[j] = re.sub(rf"\b{t}\b", f"{t}.v", lines[j])
+            continue
+        t, x, j = d[3], d[4], uses[d[3]][1]
+        s = lines[j]
+        if j == i or "[&" in s or "[&" in x or '"' in x and "{" in x:
+            continue
+        if d[2] == "V" and j == i + 1 and (m := _moved.fullmatch(s)):
+            lines[i] = f"{d[1]}{{ Raw {t}{{{x}}}; put({m[1]}, {t}.v); }}"
+            gone.add(j)
+        elif d[2] == "V" and j == i + 1 and _asked.fullmatch(s):
+            lines[i] = f"{d[1]}Raw {t}{{{x}}};"
+            lines[j] = s.replace(f"truth({t})", f"truth_of({t}.v)")
+        elif f"std::move({t})" in s:
+            lines[j] = s.replace(f"std::move({t})", f"std::move({t}.v)")
+            raw = d[2] == "V" and j == i + 1 and _eats.fullmatch(_plain.sub("", s))
+            lines[i] = f"{d[1]}{'Raw' if raw else 'HeldV' if d[2] == 'V' else 'HeldMeth'} {t}{{{x}}};"
+    lines = [s for i, s in enumerate(lines) if i not in gone]
+    return bound_first(lines)
+
+
 class Compiler:
     def __init__(self, main_path, search=None, packages=None):
         self.main_path = Path(main_path).resolve()
@@ -1589,7 +1689,7 @@ class Compiler:
         self.field_docs = False                    # does a program that has pydantic want the texts under the fields of its models?
         self.asks_locals = False                   # do the user's modules mention f_locals?
         self.empty_cells = False                   # does the program say `del cell.cell_contents`?
-        self.consts, self.const_lines, self.name_ids = {}, [], {}
+        self.consts, self.const_lines, self.name_ids, self.key_lists = {}, [], {}, {}
         self.protos, self.bodies, self.infos = [], [], []
         self.warnings = []
         self.loading = []
@@ -2514,7 +2614,7 @@ class Compiler:
             code = "bytes(std::string(\"" + "".join(f"\\{b:03o}" for b in v) + f"\", {len(v)}))"
         else:
             raise CompileError(f"{self.mod.path}: {type(v).__name__} constants are not supported")
-        if isinstance(v, (int, float)) and "bigint" not in code:
+        if isinstance(v, (int, float)) and "bigint" not in code and not (self.small() and self.scope.kind != "module"):
             return code
         name = f"k_{len(self.consts)}"
         self.consts[key] = name
@@ -2696,11 +2796,17 @@ class Compiler:
                 if local:
                     risky = any(isinstance(x, ast.NamedExpr) for r in rest for x in walk(r))
                 else:
-                    risky = any(not isinstance(r, (ast.Name, ast.Constant)) for r in rest)
+                    risky = any(not isinstance(r, (ast.Name, ast.Constant)) for r in rest) and not (self.small() and self.set_once(d, self.mg(n.id)))
                 if risky:
                     a = self.tmp(a)
             out.append(a)
         return out
+
+    def set_once(self, d, name):
+        """Whether the module gives this variable a value in one place only: then it is the same before and after the other operands."""
+        if d is None:
+            return self.mod.scope.bound.get(name, 1) == 1
+        return d.kind != "class" and d.bound.get(name) == 1 and (name in d.params or name == "__class__")
 
     @staticmethod
     def simple(n):
@@ -2763,6 +2869,8 @@ class Compiler:
         if t in CMP:
             return f"{CMP[t][1]}({a}, {b})"
         if t in (ast.Is, ast.IsNot):
+            if b == "Nil_":
+                return f"{'!' if t is ast.IsNot else ''}({a}).none()"
             return f"{'!' if t is ast.IsNot else ''}is_({a}, {b})"
         return f"{'!' if t is ast.NotIn else ''}contains({b}, {a})"
 
@@ -2832,7 +2940,11 @@ class Compiler:
             return r
         if isinstance(n, ast.Constant):
             return "true" if n.value else "false"
-        return f"truth({self.expr(n)})"
+        v = self.expr(n)
+        if self.f.lines and (m := re.fullmatch(rf"\s*V {re.escape(v)} = V::Bool\((.*)\);", self.f.lines[-1])):
+            self.f.lines.pop()
+            return f"({m[1]})"
+        return f"truth({v})"
 
     def x_IfExp(self, n):
         t = f"t{self.uid()}"
@@ -2871,11 +2983,13 @@ class Compiler:
         return "std::vector<V>{" + ", ".join(self.operands(elts)) + "}"
 
     def x_List(self, n):
+        if not any(isinstance(e, ast.Starred) for e in n.elts):
+            return self.tmp(f"list_of({', '.join(self.operands(n.elts))})")
         return self.tmp(f"list({self.seq(n.elts)})")
 
     def x_Tuple(self, n):
-        if n.elts and not any(isinstance(e, ast.Starred) for e in n.elts):
-            return self.tmp("tuple({" + ", ".join(self.operands(n.elts)) + "})")
+        if not any(isinstance(e, ast.Starred) for e in n.elts):
+            return self.tmp(f"tuple_of({', '.join(self.operands(n.elts))})")
         return self.tmp(f"tuple({self.seq(n.elts)})")
 
     def x_Set(self, n):
@@ -2887,6 +3001,8 @@ class Compiler:
         return t
 
     def x_Dict(self, n):
+        if 0 < len(n.keys) <= 15 and all(n.keys):       # with more CPython makes it bit by bit
+            return self.tmp(f"dict_of({', '.join(self.operands([x for kv in zip(n.keys, n.values) for x in kv]))})")
         t = self.tmp("dict()")
         for k, v in zip(n.keys, n.values):
             if k is None:
@@ -2899,14 +3015,15 @@ class Compiler:
     def x_JoinedStr(self, n):
         if len(n.values) == 1 and not isinstance(n.values[0], ast.Constant):
             return self.tmp(self.fmt(n.values[0]).replace("format(", "format_v(", 1))
-        s = f"s{self.uid()}"
-        self.emit(f"std::string {s};")
-        for p in n.values:
+        parts = []
+        for i, p in enumerate(n.values):
             if isinstance(p, ast.Constant):
-                self.emit(f"{s} += std::string({cstr(p.value)}, {len(p.value.encode('utf-8', 'surrogatepass'))});")
+                parts.append(self.const(p.value))
+            elif p.conversion == -1 and p.format_spec is None and all(isinstance(q, ast.Constant) or self.simple(q.value) and not q.format_spec for q in n.values[i + 1:]):
+                parts.append(self.operands([p.value])[0])          # nothing else runs before all the texts are made
             else:
-                self.emit(f"{s} += {self.fmt(p)};")
-        return self.tmp(f"str(std::move({s}))")
+                parts.append(self.tmp(self.fmt(p).replace("format(", "format_v(", 1)))
+        return self.tmp(f"fstring_of({', '.join(parts)})")
 
     def fmt(self, p):
         v = self.expr(p.value)
@@ -2918,12 +3035,12 @@ class Compiler:
             self.builtins_used.add("ascii")
             v = self.tmp(f"callv(b_ascii, {v})")
         if p.format_spec is None:
-            return f"format({v}, std::string())"
+            return f"format({v})"
         v = self.tmp(v)
         return f"format({v}, to_str({self.expr(p.format_spec)}))"
 
     def x_FormattedValue(self, n):
-        return self.tmp(f"str({self.fmt(n)})")
+        return self.tmp(self.fmt(n).replace("format(", "format_v(", 1))
 
     def x_Attribute(self, n):
         return self.tmp(f"getattr({self.expr(n.value)}, {self.nid(self.mg(n.attr))}, {self.site()})")
@@ -3111,7 +3228,7 @@ class Compiler:
                 if not all(map(self.simple, args)):
                     self.emit(f"(void)ckg({g}, {cstr(name)});")
                 a = self.operands(args)
-                call = f"f{self.mod.scopes[t].uid}_{cname(name)}({', '.join(a)})"
+                call = f"direct({', '.join([f'f{self.mod.scopes[t].uid}_{cname(name)}', f'nf_{cname(name)}'] + a)})"
                 return self.tmp(f"__builtin_expect({g}.t == OBJ && {g}.o == d_{cname(name)}, 1) ? {call} : callv({', '.join([f'ckg({g}, {cstr(name)})'] + a)})")
         if isinstance(fn, ast.Attribute):
             if fn.attr in ("eval", "exec") and isinstance(fn.value, ast.Name) and fn.value.id == "builtins":
@@ -3124,20 +3241,41 @@ class Compiler:
                 if plain:
                     if any(isinstance(x, ast.NamedExpr) for a in args for x in walk(a)):
                         o = self.tmp(o)
-                    return self.tmp(f"callmm({', '.join([m, o] + self.operands(args))})")
+                    return self.tmp(f"callmm({', '.join([f'std::move({m})', o] + self.operands(args))})")
+                if self.only_names(args, n.keywords):
+                    return self.tmp(f"callkmm({', '.join([f'std::move({m})', self.keys(n.keywords), o] + self.operands(args + [k.value for k in n.keywords]))})")
                 b = self.callbuf(args, n.keywords, o, self.nid(self.mg(fn.attr)))
                 return self.tmp(f"{b}.gom({m})")
             if plain:
                 a = self.operands([fn.value] + args)
                 return self.tmp(f"callm({a[0]}, {self.nid(self.mg(fn.attr))}{''.join(', ' + x for x in a[1:])})")
+            if self.only_names(args, n.keywords):
+                a = self.operands([fn.value] + args + [k.value for k in n.keywords])
+                return self.tmp(f"callkm({self.nid(self.mg(fn.attr))}, {self.keys(n.keywords)}, {', '.join(a)})")
             o = self.tmp(self.expr(fn.value))
             b = self.callbuf(args, n.keywords, o, self.nid(self.mg(fn.attr)))
             return self.tmp(f"{b}.gom({self.nid(self.mg(fn.attr))})")
         if plain:
             a = self.operands([fn] + args)
             return self.tmp(f"callv({', '.join(a)})")
+        if self.only_names(args, n.keywords):
+            a = self.operands([fn] + args + [k.value for k in n.keywords])
+            return self.tmp(f"callk({a[0]}, {self.keys(n.keywords)}, {', '.join(a[1:])})")
         f = self.tmp(self.expr(fn))
         return self.tmp(f"{self.callbuf(args, n.keywords, called='&' + f)}.go({f})")
+
+    @staticmethod
+    def only_names(args, keywords):
+        """Whether the call has only plain arguments and names."""
+        return all(k.arg for k in keywords) and not any(isinstance(a, ast.Starred) for a in args)
+
+    def keys(self, keywords):
+        """The names of the last arguments of a call, in C++."""
+        ids = ", ".join(self.nid(k.arg) for k in keywords)
+        if ids not in self.key_lists:
+            self.key_lists[ids] = f"ks_{len(self.key_lists)}"
+            self.infos.append(f"static const int {self.key_lists[ids]}[] = {{{len(keywords)}, {ids}}};")
+        return self.key_lists[ids]
 
     def evaluate(self, name, args, keywords):
         """eval() or exec(), which get the namespaces of the place they are called from."""
@@ -3246,8 +3384,20 @@ class Compiler:
     def ret_kw(self):
         return "co_return" if self.f.scope.is_gen else "return"
 
+    def small(self):
+        """Is this module compiled for size?"""
+        return self.external_module(self.mod) and not self.full_opt
+
     def declare(self, s):
         """Declare the C++ variables of a function or comprehension scope."""
+        plain = [self.var(s, x) for x in s.bound if x not in s.nonlocals and x not in s.globals and x not in s.cells and not (x in s.params and s.kind == "function")]
+        copied, self.f.copied = self.f.copied, []
+        plain = [p for p, _ in copied] + plain
+        if together := (len(plain) > 1 or bool(copied)) and self.small() and not self.f.scope.is_gen:
+            k = f"l{self.uid()}_"
+            self.emit(f"Locals<{len(plain)}> {k}; V {', '.join(f'&{v} = {k}.v[{i}]' for i, v in enumerate(plain))};")
+            for p, i in copied:
+                self.emit(f"new (&{p}) V(a_[{i}]);")
         for name in s.bound:
             if name in s.nonlocals or name in s.globals:
                 continue
@@ -3259,7 +3409,7 @@ class Compiler:
                     self.f.sure.add((s, name))
             elif name in s.cells:
                 self.emit(f"Cell {v[2:-1]};")
-            else:
+            elif not together:
                 self.emit(f"V {v};")
 
     def annotation(self, e):
@@ -3301,8 +3451,16 @@ class Compiler:
                 d, given = "V d = dict(); ", list(zip(s.params, params)) + [(x, self.var(d_, x)) for d_, x in s.free]
                 self.emit("GenLocals l0_(pr_.locals, [&]() -> V { " + d + " ".join(f"if ({v}.set()) d.as<DictObj>()->put({self.const(n)}, {v});" for n, v in given) + " return d; });")
             self.emit("co_await std::suspend_always{};")
-        else:
-            self.emit(f"Frame fr({self.f.fn});")
+        else:                       # called with the arguments in an array that nobody changes meanwhile, by code that has made the Frame
+            for i, c in enumerate(cells):
+                self.emit(f"const Cell& {c} = c_[{i}];")
+            for i, p in enumerate(params):
+                x = s.params[i]
+                changes = s.bound[x] > 1 and x not in s.cells
+                if changes and self.small():
+                    self.f.copied.append((p, i))
+                else:
+                    self.emit(f"{'V' if changes else 'const V&'} {p} = a_[{i}];")
         self.declare(s)
         if s.is_gen:
             mine = [x for x in s.bound if x not in s.nonlocals and x not in s.globals and x not in s.params]
@@ -3315,13 +3473,9 @@ class Compiler:
             self.emit(f"cur_line = file_ | {s.node.lineno};")
         body()
         self.emit(f"{self.ret_kw()} V::Nil();")
-        if s.is_gen:
-            head = f"static GenCo f{s.uid}_{cname(name)}(const Cell* c_, const V* a_)"
-        else:
-            ps = ", ".join([f"Cell {c}" for c in cells] + [f"V {p}" for p in params])
-            head = f"static V f{s.uid}_{cname(name)}({ps})"
+        head = f"static {'GenCo' if s.is_gen else 'V'} f{s.uid}_{cname(name)}(const Cell* c_, const V* a_)"
         self.protos.append(head + ";")
-        self.bodies.append(head + " {\n" + "\n".join(used_up(self.f.lines)) + "\n}\n")
+        self.bodies.append(head + " {\n" + "\n".join(used_up(self.f.lines) if s.is_gen or not self.small() else dense(used_up(self.f.lines))) + "\n}\n")
         self.last_fn = int(self.f.fn.split()[-1])
         self.f, self.scope = old, old_scope
 
@@ -3353,17 +3507,14 @@ class Compiler:
         self.infos.append(f"static const FuncInfo {info}{{{cstr(name)}, fn_{s.uid}, {len(pos)}, "
                           f"{len(a.posonlyargs)}, {len(a.kwonlyargs)}, {b(a.vararg)}, {b(a.kwarg)}, {s.kind_of_gen if s.is_gen else 0}, "
                           f"{cstr(s.qual)}, {'main_name' if self.mod is self.main else cstr(self.shown_name(self.mod))}, file_ | {min([n.lineno] + [d.lineno for d in getattr(n, 'decorator_list', [])])}}};")
-        cells, inside = [self.cell_ref(d, x) for d, x in s.free], [f"c[{i}]" for i in range(len(s.free))]
         # s.params order: positional, keyword-only, *args, **kwargs = runtime slot order
-        call = f"f{s.uid}_{cname(cpp)}({', '.join(inside + [f'a[{i}]' for i in range(len(params))])})"
-        code = f"return {call};"
+        cells, code = [self.cell_ref(d, x) for d, x in s.free], f"f{s.uid}_{cname(cpp)}"
         if s.is_gen:
             kind = s.kind_of_gen | (8 if s.kind_of_gen == 1 and plain_generator(n) else 0)
-            code = f"return mkgen(f{s.uid}_{cname(cpp)}(c, a), {cstr(name)}, {kind}, {fn}, file_ | {s.node.lineno});"
+            code = f"[](const Cell* c, const V* a) -> V {{ return mkgen(f{s.uid}_{cname(cpp)}(c, a), {cstr(name)}, {kind}, {fn}, file_ | {s.node.lineno}); }}"
         if self.tells_locals(s):
             self.emit(f"code_info({fn}, &{info});")
-        f = self.tmp(f"mkfunc(&{info}, [](const Cell* c, const V* a) -> V {{ {code} }}, {{{', '.join(cells)}}}, "
-                        f"{{{', '.join(defs)}}}, {{{', '.join(kwd)}}})")
+        f = self.tmp(f"mkfunc(&{info}, {fn}, {code}" + (f", {{{', '.join(cells)}}}, {{{', '.join(defs)}}}, {{{', '.join(kwd)}}})" if cells or defs or kwd else ")"))
         if s.free and not self.mentioned.isdisjoint(("__closure__", "co_freevars")):
             by_name = sorted(zip([x for _, x in s.free], cells))
             self.emit(f"set_closure({f}, {{{', '.join(self.const(x) for x, _ in by_name)}}}, {{{', '.join(c for _, c in by_name)}}});")
@@ -3393,7 +3544,7 @@ class Compiler:
         for d in reversed(decs):
             f = self.tmp(f"callv({d}, {f})")
         if self.scope.kind == "module" and self.mod.direct.get(n.name) is n:
-            self.emit(f"d_{cname(n.name)} = {f}.o;")
+            self.emit(f"d_{cname(n.name)} = {f}.o; nf_{cname(n.name)} = {f}.as<FuncObj>()->fn;")
         self.store_name(self.mg(n.name), f)
 
     def s_ClassDef(self, n):
@@ -3494,6 +3645,13 @@ class Compiler:
             self.emit(f"setitem({a}, {b}, {v});")
         elif isinstance(t, (ast.Tuple, ast.List)):
             star = [i for i, e in enumerate(t.elts) if isinstance(e, ast.Starred)]
+            if t.elts and all(isinstance(e, ast.Name) and self.lvalue(self.mg(e.id)) for e in t.elts):
+                self.emit(f"unpack_into({v}, {', '.join(self.lvalue(self.mg(e.id)) for e in t.elts)});")
+                for e in t.elts:
+                    d = resolve(self.scope, self.mg(e.id))
+                    if d is not None and not self.can_go(d, self.mg(e.id)):
+                        self.f.sure.add((d, self.mg(e.id)))
+                return
             if star:
                 u = self.tmp(f"unpack_star({v}, {star[0]}, {len(t.elts) - star[0] - 1})", "auto")
             else:
@@ -4105,7 +4263,7 @@ class Compiler:
     def compile_module(self, m):
         """Generate the C++ translation unit of one module. It depends on nothing outside it, so builds can cache it."""
         self.mod, self.cls, self.n = m, None, m.uids
-        self.consts, self.const_lines, self.name_ids = {}, [], {}
+        self.consts, self.const_lines, self.name_ids, self.key_lists = {}, [], {}, {}
         self.protos, self.bodies, self.infos, self.builtins_used = [], [], [], set()
         m.direct = {st.name: st for st in m.tree.body
                     if isinstance(st, ast.FunctionDef) and not st.decorator_list and m.scope.bound.get(st.name) == 1
@@ -4136,7 +4294,7 @@ class Compiler:
                 if isinstance(st, ast.FunctionDef) and st.name in m.scope.bound and not st.decorator_list and (c is None or st.name in c):
                     self.emit(f"c_function({self.gvar(st.name)});")
         for name in m.scope.bound:
-            self.protos.append(f"static V {self.gvar(name)};" + (f" static const void* d_{cname(name)};" if name in m.direct else ""))
+            self.protos.append(f"static V {self.gvar(name)};" + (f" static const void* d_{cname(name)}; static int nf_{cname(name)};" if name in m.direct else ""))
         pairs = ", ".join(f"{{{cstr(x)}, &{self.gvar(x)}}}" for x in m.scope.bound)
         body = "\n".join(self.infos + [""] + self.bodies + ["static void run() {", *used_up(self.f.lines), "}"])
         me = self.imp(m)

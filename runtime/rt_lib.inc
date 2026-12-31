@@ -511,6 +511,13 @@ static void init_bytes_case() {
 }
 template <class F> static V all_cp(const V& s, F f) { auto u = cps(S(s)); if (u.empty()) return V::Bool(false); for (auto c : u) if (!f(c)) return V::Bool(false); return V::Bool(true); }
 static V part(const Args& a, bool right) {
+    if (a.n == 2 && !a.kw && a[0].is(K_STR) && a[1].is(K_STR) && a[0].as<StrObj>()->ascii()) {
+        const std::string &s = a[0].as<StrObj>()->s, &d = a[1].as<StrObj>()->s; size_t n = d.size(), p = n == 1 ? right ? s.rfind(d[0]) : s.find(d[0]) : right ? s.rfind(d) : find_in(s, d);
+        if (n) {
+            static const V none = str(""); auto cut = [&](size_t b, size_t e) { return b == e ? none : V(new StrObj(StrObj::Ascii{}, s.data() + b, e - b)); };
+            auto o = TupleObj::make(3); V r(o); if (p == std::string::npos) { o->v[0] = right ? none : a[0]; o->v[1] = none; o->v[2] = right ? a[0] : none; } else { o->v[0] = cut(0, p); o->v[1] = a[1]; o->v[2] = cut(p + n, s.size()); } return r;
+        }
+    }
     args_one(a, right ? "rpartition" : "partition"); bool mut = a[0].is(K_BYTES) && a[0].as<BytesObj>()->mut; const std::string &s = raw(a[0]), &d = raw_as(a[0], a[1]); if (d.empty()) raise(E_ValueError, "empty separator"); size_t p = right ? s.rfind(d) : find_in(s, d); auto e = [&] { return same(a[0], ""); };
     if (p == std::string::npos) { V whole = mut ? same(a[0], s) : a[0]; return right ? tuple({e(), e(), whole}) : tuple({whole, e(), e()}); } return tuple({same(a[0], s.substr(0, p)), mut ? same(a[0], d) : a[1], same(a[0], s.substr(p + d.size()))});
 }
@@ -523,6 +530,13 @@ static size_t line_break(const std::string& s, size_t p, bool text) {
     return q;
 }
 static std::string titled(const std::string& s) { std::string o; bool in = false; auto u = cps(s); for (size_t i = 0; i < u.size(); ++i) { put_case(o, u, i, in ? TO_LOWER : TO_TITLE); in = uis(u[i], U_CASED); } return o; }
+// Encodings where ASCII is itself, and arguments that need no look at their errors: there are none.
+static bool same_in_ascii(const Args& a) {
+    auto fine = [](const V& x, bool name) { if (!x.is(K_STR)) return false; const std::string& s = x.as<StrObj>()->s; return name ? s == "utf-8" || s == "latin1" || s == "ascii" || s == "utf8" || s == "UTF-8" || s == "latin-1" : x.as<StrObj>()->ascii() && s.find('\0') == std::string::npos; };
+    if (a.n > 3 || (a.n > 1 && !fine(a[1], true)) || (a.n > 2 && !fine(a[2], false))) return false;
+    if (a.kw) { static const int en = intern("encoding"), er = intern("errors"); for (auto& p : a.kw->v) if (!(p.first == en && a.n < 2 ? fine(p.second, true) : p.first == er && a.n < 3 && fine(p.second, false))) return false; }
+    return true;
+}
 static void init_str() {
     init_mem();
     reg(K_STR, "upper", FN { args_none(a, "upper"); return str(casemap(S(a[0]), TO_UPPER)); }); reg(K_STR, "lower", FN { args_none(a, "lower"); return str(casemap(S(a[0]), TO_LOWER)); }); reg(K_STR, "casefold", FN { args_none(a, "casefold"); return str(casemap(S(a[0]), TO_FOLD)); });
@@ -546,10 +560,10 @@ static void init_str() {
     reg(K_STR, "istitle", FN { args_none(a, "istitle"); bool any = false, in = false; for (auto c : cps(S(a[0]))) { if (uis(c, U_UPPER | U_TITLE)) { if (in) return V::Bool(false); in = any = true; } else if (clower(c)) { if (!in) return V::Bool(false); } else in = false; } return V::Bool(any); });
     reg(K_STR, "isidentifier", FN { args_none(a, "isidentifier"); auto u = cps(S(a[0])); if (u.empty() || !uis(u[0], U_START)) return V::Bool(false); return all_cp(a[0], [](uint32_t c) { return uis(c, U_CONTINUE); }); }); reg(K_STR, "isascii", FN { args_none(a, "isascii"); return V::Bool(a[0].as<StrObj>()->ascii()); }); reg(K_STR, "isprintable", FN { args_none(a, "isprintable"); auto& s = S(a[0]); for (size_t p = 0; p < s.size();) if (!printable(get_u8(s, p))) return V::Bool(false); return V::Bool(true); });
     reg(K_STR, "format", FN { AutoNumber i; if (a.n == 2 && S(uw(a[0])) == "{}") return format_v(a[1], ""); return str(str_format(S(a[0]), a, i)); }); reg(K_STR, "format_map", FN { args_one(a, "format_map"); if (a.n != 2) raise(E_TypeError, "str.format_map() takes exactly one argument (" + std::to_string(a.n - 1) + " given)"); AutoNumber i; return str(str_format(S(a[0]), Args{a.a, 1, nullptr}, i, &a[1])); });
-    reg(K_STR, "encode", FN { if (a.n == 1 && !a.kw && a[0].is(K_STR) && a[0].as<StrObj>()->ascii()) return bytes(a[0].as<StrObj>()->s); args_kw(a, 0, 2, "encode", {"encoding", "errors"}); text_args(a, "encode"); return codec_encode(a[0], enc_arg(a, 1), err_arg(a, 2)); });
+    reg(K_STR, "encode", FN { if (a.n && a[0].is(K_STR) && a[0].as<StrObj>()->ascii() && ((a.n == 1 && !a.kw) || same_in_ascii(a))) return bytes(a[0].as<StrObj>()->s); args_kw(a, 0, 2, "encode", {"encoding", "errors"}); text_args(a, "encode"); return codec_encode(a[0], enc_arg(a, 1), err_arg(a, 2)); });
     reg(K_STR, "maketrans", FN { args_pos(a, 1, 3, "maketrans"); V d = dict(); const V* p = a.a + 1; int n = a.n - 1; if (n == 1 && !uw(p[0]).is(K_DICT)) raise(E_TypeError, "if you give only one argument to maketrans it must be a dict"); if (n == 1) { for (auto& e : uw(p[0]).as<DictObj>()->es) if (e.k.set()) { size_t q = 0; if (e.k.is(K_STR) ? len(e.k) != 1 : !is_int(e.k)) raise(e.k.is(K_STR) ? E_ValueError : E_TypeError, e.k.is(K_STR) ? "string keys in translate table must be of length 1" : "keys in translate table must be strings or integers"); d.as<DictObj>()->put(e.k.is(K_STR) ? V::Int(get_u8(S(e.k), q)) : e.k, e.v); } return d; } str_arg(p[1], "maketrans", 2); if (!uw(p[0]).is(K_STR)) raise(E_TypeError, "first maketrans argument must be a string if there is a second argument"); if (n > 2) str_arg(p[2], "maketrans", 3); auto x = cps(SA(p[0])), y = cps(SA(p[1])); if (x.size() != y.size()) raise(E_ValueError, "the first two maketrans arguments must have equal length"); for (size_t i = 0; i < x.size(); ++i) d.as<DictObj>()->put(V::Int(x[i]), V::Int(y[i])); if (n > 2) for (auto c : cps(SA(p[2]))) d.as<DictObj>()->put(V::Int(c), V::Nil()); return d; });
     reg(K_STR, "translate", FN { args_one(a, "translate"); std::string o; for (auto c : cps(S(a[0]))) { V v = V::Int(c); const V& t = uw(a[1]); if (t.is(K_DICT) && !a[1].is(K_INST)) { V* p = t.as<DictObj>()->get(v); if (p) v = *p; } else try { v = getitem(a[1], v); } catch (PyExc& e) { if (!exc_match(e.v, E_LookupError)) throw; } if (v.is(K_STR)) o += S(v); else if (!v.none()) { if (!is_int(v)) raise(E_TypeError, "character mapping must return integer, None or str"); int64_t n = index_of(v); if (n < 0 || n > 0x10FFFF) raise(E_ValueError, "character mapping must be in range(0x110000)"); put_u8(o, (uint32_t)n); } } return str(o); });
-    reg(K_BYTES, "decode", FN { if (a.n == 1 && !a.kw && a[0].is(K_BYTES) && !a[0].as<BytesObj>()->s.empty() && all_ascii(a[0].as<BytesObj>()->s)) return str(a[0].as<BytesObj>()->s); args_kw(a, 0, 2, "decode", {"encoding", "errors"}); text_args(a, "decode"); if (raw(a[0]).empty()) return str(""); return codec_decode(a[0], enc_arg(a, 1), err_arg(a, 2)); });
+    reg(K_BYTES, "decode", FN { if (a.n && a[0].is(K_BYTES)) if (auto& s = a[0].as<BytesObj>()->s; !s.empty() && ((a.n == 1 && !a.kw) || same_in_ascii(a)) && all_ascii(s)) return V(new StrObj(StrObj::Ascii{}, s.data(), s.size())); args_kw(a, 0, 2, "decode", {"encoding", "errors"}); text_args(a, "decode"); if (raw(a[0]).empty()) return str(""); return codec_decode(a[0], enc_arg(a, 1), err_arg(a, 2)); });
     reg(K_BYTES, "hex", FN { args_kw(a, 0, 2, "hex", {"sep", "bytes_per_sep"});
         auto& s = a[0].as<BytesObj>()->s; V sp = a.opt(1, "sep"), pv = a.opt(2, "bytes_per_sep"); if (pv.set() && as_int(pv).is(K_BIG)) raise(E_OverflowError, "Python int too large to convert to C int"); int64_t per = pv.set() ? c_int(pv) : 1;
         if (sp.set()) {
@@ -1961,6 +1975,12 @@ static void on_crash(int sig) {
     if (sig == SIGSEGV && on_fault) { std::signal(SIGSEGV, on_crash); on_fault(); }
     int f = cur_line >> LINE_BITS; std::fflush(stdout); std::fprintf(stderr, "Viper: the program crashed (signal %d) near file \"%s\", line %d. This is a Viper bug, please report it.\n", sig, f < (int)file_names().size() ? file_names()[f] : "?", cur_line & 0xfffff); std::fflush(stderr); std::_Exit(139);
 }
+#ifdef VIPER_COUNTING          // --train: see Profile in build.py
+extern "C" void __gcov_dump();
+static void write_counts() { __gcov_dump(); }
+#else
+static void write_counts() {}
+#endif
 int run_main(int argc, char** argv, void (*body)()) {
     std::signal(SIGSEGV, on_crash); std::signal(SIGILL, on_crash); std::signal(SIGFPE, on_crash);
     static int rc; static void (*start)(); static int n_args; static char** args; rc = 0; start = body; n_args = argc; args = argv;        // static: a child of os.fork() may not have the stack of the first thread
@@ -1968,8 +1988,8 @@ int run_main(int argc, char** argv, void (*body)()) {
 #ifdef _WIN32
     go();                                                              // stack size is set by the linker
 #else
-    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 512u << 20); pthread_t th; static std::function<void()> f = [] { go(); flush_files(); std::fflush(stdout); std::_Exit(rc); };       // here, for the children of os.fork() have only this thread
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 512u << 20); pthread_t th; static std::function<void()> f = [] { go(); flush_files(); std::fflush(stdout); write_counts(); std::_Exit(rc); };       // here, for the children of os.fork() have only this thread
     pthread_create(&th, &at, [](void* p) -> void* { (*static_cast<std::function<void()>*>(p))(); return nullptr; }, &f); pthread_join(th, nullptr);
 #endif
-    flush_files(); std::fflush(stdout); std::_Exit(rc);
+    flush_files(); std::fflush(stdout); write_counts(); std::_Exit(rc);
 }
