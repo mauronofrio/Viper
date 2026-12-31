@@ -70,13 +70,13 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 - Only wheels are accepted, so no downloaded code runs on your machine while building. (An installed Jinja does run, to compile the templates of your program.) Still, check the spelling of what you import: a misspelled name may belong to a stranger's package.
 
 - **Packages tried** with small programs, comparing the output with CPython (about 175):
-  - web and network: `flask`, `django`, `requests`, `httpx`, `aiohttp`, `urllib3`, `tornado`, `starlette`, `uvicorn`, `bottle`, `websockets`, `h11`, `dnspython`,
+  - web and network: `flask`, `django`, `fastapi`, `requests`, `httpx`, `aiohttp`, `urllib3`, `tornado`, `starlette`, `uvicorn`, `bottle`, `websockets`, `h11`, `dnspython`,
     `anyio`, `asgiref`, `graphql-core`, `feedparser`, `oauthlib`, `PyJWT`, `passlib`, `itsdangerous`, `WTForms`, `botocore`, `boto3`, `netaddr`,
     `djangorestframework`, `Flask-SQLAlchemy`, `Flask-Login`, `Flask-WTF`, `quart`, `falcon`, `pyramid`, `stripe`, `slack_sdk`, `docker`, `python-telegram-bot`, `bleach`, `html5lib`,
     `paramiko`, `asyncssh`, `Authlib`, `python-jose`, `jwcrypto`, `joserfc`, `josepy`, `msal`, `google-auth`, `service-identity`;
-  - data and storage: `SQLAlchemy`, `alembic`, `peewee`, `PyMySQL`, `redis`, `kombu`, `pika`, `paho-mqtt`, `sqlparse`, `openpyxl`, `XlsxWriter`, `fpdf2`, `pypdf`,
-    `pydantic` 1, `marshmallow`, `cerberus`, `voluptuous`, `attrs`, `PyYAML`, `tomlkit`, `simplejson`, `jmespath`, `jsonpatch`, `pyasn1`, `asn1crypto`, `narwhals`,
-    `pymongo`, `tinydb`, `pony`, `aiosqlite`, `aiofiles`, `jsonschema` 4.17, `ruamel.yaml`, `xmltodict`, `configobj`, `omegaconf`, `dynaconf`, `environs`, `deepdiff`, `glom`;
+  - data and storage: `SQLAlchemy` (also its `asyncio` half), `alembic`, `peewee`, `PyMySQL`, `redis`, `kombu`, `pika`, `paho-mqtt`, `sqlparse`, `openpyxl`, `XlsxWriter`, `fpdf2`, `pypdf`,
+    `pydantic` 1 and 2, `marshmallow`, `cerberus`, `voluptuous`, `attrs`, `PyYAML`, `tomlkit`, `simplejson`, `jmespath`, `jsonpatch`, `pyasn1`, `asn1crypto`, `narwhals`,
+    `pymongo`, `tinydb`, `pony`, `aiosqlite`, `aiofiles`, `jsonschema`, `orjson`, `ruamel.yaml`, `xmltodict`, `configobj`, `omegaconf`, `dynaconf`, `environs`, `deepdiff`, `glom`;
   - text and languages: `jinja2`, `mako`, `chevron`, `pystache`, `beautifulsoup4`, `docutils`, `Pygments`, `Markdown`, `pymdown-extensions`, `markdown-it-py`, `babel`,
     `lark`, `ply`, `pyparsing`, `pycparser`, `parso`, `pyflakes`, `pycodestyle`, `isort`, `natsort`, `Unidecode`, `emoji`, `python-slugify`, `inflection`,
     `mistune`, `tinycss2`, `cssselect`, `ftfy`, `astroid`, `black`, `phonenumbers`, `validators`, `email-validator`;
@@ -93,6 +93,9 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
   In the 147 modules of its official tests run with both, one result is worse than with CPython: big-endian 16-bit images do not become numpy arrays. Not run: windows, clipboard, Qt, Tk, memory leaks.
 - **`regex`** 2025 or later, and so `nltk`: compiled from its C sources in the same way, also with `--fetch`. All its official tests pass, but the one that starts the Python interpreter.
 - **`psutil`** 7, **`zstandard`**, **`lz4`**, **`brotli`**, **`xxhash`**, **`mmh3`**, **`ujson`**, **`hiredis`**, **`bitarray`** and **`pycryptodome`**: their C sources too, with `--fetch`.
+- **`pydantic`** 2.14 and so **`FastAPI`**: Viper has its own version of `pydantic_core` 2.50, the half written in Rust. Of its 5813 official tests that apply, 5788 give the same result as the original; most of the others look
+  at reference counts or at the `repr()` of its inner objects. Another version of pydantic asks for another `pydantic_core`: the build says so.
+- **`orjson`** 3, **`rpds-py`** (for `jsonschema`) and **`greenlet`** 3 (for `SQLAlchemy` with `asyncio`) have native versions as well. orjson does not write numpy dates, which Viper's numpy does not have; the frames of a suspended greenlet cannot be seen.
 - **Flask and Django**: templates, static files and translations are put inside the executable, so one file is enough. Tried with a Django project that uses
   the ORM on SQLite, migrations, forms, sessions, the admin and `runserver`: same output as CPython. The executables of the benchmark take 76 MB (Flask: 52).
   See their [speed](#flask-and-django).
@@ -107,7 +110,7 @@ With `--fetch`, packages that are missing come from PyPI through pip, with what 
 - `asyncio`: tasks, streams, servers, UDP, child processes. On Windows every loop uses `select()`; named pipes are missing.
 - `subprocess` and `os.popen` work on Windows and Linux.
 - `ctypes`: types, structures, calls and callbacks on Windows x64; on Linux callbacks and structures passed by value are missing.
-- **Do not work**: `tkinter`, and packages made mostly of C such as `pandas`, `scipy`, `PyNaCl`, `pyOpenSSL` and `pydantic` 2. If a library imports an
+- **Do not work**: `tkinter`, and packages made mostly of C such as `pandas`, `scipy`, `PyNaCl` and `pyOpenSSL`. If a library imports an
   unsupported module, the program is built with a warning and gets an `ImportError` only if it uses it.
 
 The first build of a big package is slow (`requests`: about 3 minutes), then its modules come from a cache (6 seconds).

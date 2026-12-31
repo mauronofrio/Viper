@@ -55,6 +55,8 @@ EXTENSIONS = {
     "_dt": ("ext_dt.cpp", [], []),
     "_aio": ("ext_aio.cpp", [], []),
     "_dec": ("ext_dec.cpp", [], []),
+    "_fiber": ("ext_fiber.cpp", [], []),
+    "_orj": ("ext_orjson.cpp", [], []),
     "_lock": ("ext_thread.cpp", [], ["-pthread"]),
     "_unix": ("ext_unix.cpp", [], ["-lutil"]),
     "_mp": ("ext_mp.cpp", [], ["-pthread", "-lrt"]),

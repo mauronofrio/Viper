@@ -106,6 +106,12 @@ class SameOutput(unittest.TestCase):
     @unittest.skipUnless(installed("typing_extensions"), "needs typing_extensions")
     def test_typing_extensions(self): self.check("typing_extensions_program.py")
 
+    @unittest.skipUnless(version("greenlet") >= 3 and version("sqlalchemy") >= 2 and installed("aiosqlite"), "needs greenlet 3, sqlalchemy 2 and aiosqlite")
+    def test_greenlet(self): self.check("greenlet_program.py")
+
+    @unittest.skipUnless(version("orjson") >= 3, "needs orjson 3")
+    def test_orjson(self): self.check("orjson_program.py")
+
     @unittest.skipUnless(version("jsonschema") >= 4 and installed("rpds-py"), "needs jsonschema and rpds-py")
     def test_jsonschema(self): self.check("jsonschema_program.py")
 

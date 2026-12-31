@@ -37,7 +37,8 @@ static int64_t u8len(const std::string& s) {
     const char* p = s.data(); size_t n = s.size(), i = 0; uint64_t w;
     for (; i + 8 <= n; i += 8) { std::memcpy(&w, p + i, 8); if (w & 0x8080808080808080ull) break; }
     if (i + 8 > n && n - i >= 4) { uint32_t x, y; std::memcpy(&x, p + i, 4); std::memcpy(&y, p + n - 4, 4); if (!((x | y) & 0x80808080u)) return (int64_t)n; }
-    int64_t r = (int64_t)i; for (; i < n; ++i) r += (p[i] & 0xC0) != 0x80;
+    int64_t r = (int64_t)n; const uint64_t one = 0x0101010101010101ull; while (i + 8 <= n) { uint64_t sum = 0; for (int k = 0; k < 255 && i + 8 <= n; ++k, i += 8) { std::memcpy(&w, p + i, 8); sum += (w >> 7) & ~(w >> 6) & one; } for (; sum; sum >>= 8) r -= sum & 255; }      // without the bytes that go on with a character
+    for (; i < n; ++i) r -= (p[i] & 0xC0) == 0x80;
     return r;
 }
 StrObj::StrObj(std::string x) : Obj(K_STR), s(std::move(x)), len(u8len(s)) {}
@@ -48,7 +49,7 @@ V bytes(std::string s) { return V(new BytesObj(std::move(s))); }
 static V bytes_like(const V& v, std::string s) { return V(new BytesObj(std::move(s), v.as<BytesObj>()->mut)); }   // bytearray in, bytearray out
 V list(std::vector<V> v) { auto l = new ListObj; l->v = std::move(v); return V(l); }
 V tuple(std::vector<V> v) { auto t = TupleObj::make(v.size()); std::swap_ranges(v.begin(), v.end(), t->v.begin()); return V(t); }
-V tuple(std::initializer_list<V> v) { auto t = TupleObj::make(v.size()); std::copy(v.begin(), v.end(), t->v.begin()); return V(t); }
+V tuple(std::initializer_list<V> v) { auto t = TupleObj::make(v.size()); V* q = t->v.begin(); for (auto& x : v) *q++ = std::move(const_cast<V&>(x)); return V(t); }      // the list is always one made for this call
 V dict() { return V(new DictObj); }
 V set_(bool frozen) { auto s = new SetObj; s->frozen = frozen; return V(s); }
 V set_const(std::vector<V> v) {
@@ -353,15 +354,19 @@ static std::string float_repr(double d) {
     if (std::isnan(d)) return "nan";
     if (std::isinf(d)) return d < 0 ? "-inf" : "inf";
     if (d == 0) return std::signbit(d) ? "-0.0" : "0.0";
-    char buf[64]; auto r = std::to_chars(buf, buf + 64, d, std::chars_format::scientific); std::string s(buf, r.ptr);
-    bool neg = s[0] == '-'; if (neg) s.erase(0, 1);
-    size_t e = s.find('e'); int ex = std::atoi(s.c_str() + e + 1); std::string dg = s.substr(0, e); if (dg.size() > 1) dg.erase(1, 1);
-    std::string o;
-    if (ex < -4 || ex >= 16) { o = dg.substr(0, 1); if (dg.size() > 1) o += "." + dg.substr(1); char t[16]; std::snprintf(t, 16, "e%c%02d", ex < 0 ? '-' : '+', std::abs(ex)); o += t; }
-    else if (ex < 0) o = "0." + std::string(-ex - 1, '0') + dg;
-    else if ((int)dg.size() <= ex + 1) o = dg + std::string(ex + 1 - dg.size(), '0') + ".0";
-    else o = dg.substr(0, ex + 1) + "." + dg.substr(ex + 1);
-    return (neg ? "-" : "") + o;
+    if (double a = std::fabs(d); a >= 1e-3 && a < 1e10) {      // few decimals, as in most programs: a whole number divided by a power of ten, with less than 16 digits, gives back only the double it stands for
+        static const int64_t TEN[] = {1, 10, 100, 1000, 10000};
+        for (int k = 0; k < 5; ++k) if (double m = a * (double)TEN[k]; m == std::floor(m) && m / (double)TEN[k] == a) {
+            char c[32]; char* q = c; if (d < 0) *q++ = '-'; int64_t n = (int64_t)m; q = std::to_chars(q, c + 28, n / TEN[k]).ptr; *q++ = '.'; if (!k) *q++ = '0'; else { int64_t r = n % TEN[k]; for (int j = k; j--; r /= 10) q[j] = (char)('0' + r % 10); q += k; while (q[-1] == '0' && q[-2] != '.') --q; } return std::string(c, q);      // zeros: the product with the smaller power may have been rounded
+        }
+    }
+    char b[48]; char *p = b, *z = std::to_chars(b, b + 48, d, std::chars_format::scientific).ptr, *e = z - 1; while (*e != 'e') --e; std::string o; o.reserve(26); if (*p == '-') { o = '-'; ++p; }
+    int ex = std::atoi(std::string(e + 1, z).c_str()), n = (int)(e - p); if (n > 1) { p[1] = p[0]; ++p; --n; }      // now p: the n digits, without the point
+    if (ex < -4 || ex >= 16) { o += *p; if (n > 1) { o += '.'; o.append(p + 1, n - 1); } char t[16]; std::snprintf(t, 16, "e%c%02d", ex < 0 ? '-' : '+', std::abs(ex)); o += t; }
+    else if (ex < 0) { o += "0."; o.append(-ex - 1, '0'); o.append(p, n); }
+    else if (n <= ex + 1) { o.append(p, n); o.append(ex + 1 - n, '0'); o += ".0"; }
+    else { o.append(p, ex + 1); o += '.'; o.append(p + ex + 1, n - ex - 1); }
+    return o;
 }
 static std::string int_str(const V& v, int base = 10, bool free = false) {
     if (v.is(K_BIG)) {
@@ -486,7 +491,13 @@ bool eq(const V& a, const V& b) {
 
 // ---------- dict / set ----------
 // eq() of numbers and bytes, that cannot run code of the program; -1 for the others
-static int eq_safe(const V& a, const V& b) { auto plain = [](const V& v) { return v.t != OBJ || v.o->kind == K_BIG || v.o->kind == K_STR || v.o->kind == K_BYTES; }; return plain(a) && plain(b) ? eq(a, b) : -1; }
+static int eq_safe(const V& a, const V& b) {
+    if (a.t == OBJ && b.t == OBJ && a.o->kind == b.o->kind) {
+        if (a.o->kind == K_STR) return a.as<StrObj>()->s == b.as<StrObj>()->s;
+        if (a.o->kind == K_TUPLE) { auto &x = a.as<TupleObj>()->v, &y = b.as<TupleObj>()->v; if (x.size() != y.size()) return 0; for (size_t i = 0; i < x.size(); ++i) if (!is_same(x[i], y[i])) if (int r = eq_safe(x[i], y[i]); r <= 0) return r; return 1; }
+        if (a.o->kind == K_CLASS && !a.as<ClassObj>()->meta.set() && !b.as<ClassObj>()->meta.set()) return a.o == b.o;
+    }
+    auto plain = [](const V& v) { return v.t != OBJ || v.o->kind == K_BIG || v.o->kind == K_STR || v.o->kind == K_BYTES; }; return plain(a) && plain(b) ? eq(a, b) : -1; }
 static inline size_t slot(int64_t h, size_t m) { return (size_t)h * 0x9E3779B97F4A7C15ull >> __builtin_clzll(m); }
 void DictObj::Index::make(size_t size) {
     if (size != n) { auto q = (int32_t*)std::malloc(size * 4); if (!q) throw std::bad_alloc(); std::free(p); p = q; n = (uint32_t)size; }
@@ -494,7 +505,7 @@ void DictObj::Index::make(size_t size) {
 }
 // Entry j has the hash of k. 1: it is the one; 0: it is not; -1: comparing changed the dict, look again.
 static int same_key(const DictObj* d, size_t j, const V& k) {
-    const V& e = d->es[j].k; if (is_same(e, k)) return 1; if (e.is(K_STR) && k.is(K_STR)) return S(e) == S(k); if (int r = eq_safe(e, k); r >= 0) return r;
+    const V& e = d->es[j].k; if (is_same(e, k)) return 1; if (int r = eq_safe(e, k); r >= 0) return r;
     V mine = e, key = k; auto p = d->es.data(); auto q = d->idx.p; size_t n = d->es.size(); bool same = eq(mine, key);
     return d->es.data() != p || d->idx.p != q || d->es.size() != n || !is_same(d->es[j].k, mine) ? -1 : same;
 }

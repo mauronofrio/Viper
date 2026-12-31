@@ -35,7 +35,7 @@ NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builti
 C_HALVES = {"_asyncio": "asyncio", "_contextvars": "contextvars", "_datetime": "datetime", "_decimal": "decimal", "_elementtree": "xml.etree.ElementTree", "_io": "io", "_pickle": "pickle", "_queue": "queue",
             "_signal": "signal", "_statistics": "statistics", "_uuid": "uuid", "_warnings": "warnings", "_zoneinfo": "zoneinfo"}      # what a program that imports one of these gets
 OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem", "fcntl", "grp", "pwd", "resource", "syslog", "termios"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
-EXTENSIONS = {"_capi", "_rawcall", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_aio", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
+EXTENSIONS = {"_capi", "_fiber", "_orj", "_rawcall", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_aio", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 # Packages that do nothing without their compiled half: those who import them "if there are" go on without.
 CRYPTOGRAPHY = 51            # the oldest version whose Rust half pylib/cryptography stands for
@@ -1505,6 +1505,75 @@ class MissingPackage(CompileError):
 ALWAYS_FIRST = {*sys.builtin_module_names, "abc", "codecs", "io", "os", "site", "stat", "genericpath", "ntpath", "posixpath", "_collections_abc", "_sitebuiltins", "zipimport", "encodings"} - {"__main__"}
 
 
+_temp = re.compile(r"\bt\d+\b")
+_repeats = re.compile(r"\b(?:for|while|do)\b|\[[&=]?\]")
+_operator = re.compile(r"\s*V t\d+ = (?:add|sub|mul|div_|fdiv|mod|binop)\((?:[A-Z]+, )?(\w+), (\w+)\);")
+_takes = re.compile(r"(?:callv|callm|callmm|f\d+_\w+)$")
+
+
+def used_up(lines):
+    """The lines of a function, where a temporary value used only once gives itself away: the objects that an expression only passes through go when Python lets them go, and fewer references are counted."""
+    uses = {}
+    for i, s in enumerate(lines):
+        for m in _temp.finditer(s):
+            uses.setdefault(m[0], []).append((i, m.start()))
+    lines, todo, dropped = list(lines), {}, {}
+    for t, at in uses.items():
+        first, col = at[0]
+        i = at[-1][0]
+        s = lines[i]
+        if len(at) not in (2, 3) or not lines[first].startswith(f"V {t} = ", col - 2) or i == first or "[&" in s or "[=" in s or _repeats.search(s):
+            continue
+        if len(at) == 3 and not (at[1][0] == i and at[1][1] < s.find(" : callv(") < at[2][1] and " ? f" in s and s.count(" ? ") == 1):      # one of two ways of calling
+            continue
+        op = len(at) == 2 and _operator.fullmatch(s)
+        if op and (t == op[1] or t == op[2]):
+            pass
+        elif any(not _given_away(s, c, t) for _, c in at[1:]):
+            continue
+        depth, heads = len(lines[first]) - len(lines[first].lstrip()), []
+        for x in lines[first + 1:i + 1]:
+            ind = len(x) - len(x.lstrip())
+            while heads and heads[-1][0] >= ind:
+                heads.pop()
+            if x.endswith("{"):
+                heads.append((ind, x))
+        if any(ind < depth or _repeats.search(x) for ind, x in heads):
+            continue
+        if op:
+            dropped.setdefault(i, []).append((at[1][1], t))
+        else:
+            todo.setdefault(i, []).extend((c, t) for _, c in at[1:])
+    for i, l in todo.items():
+        s = lines[i]
+        for c, t in sorted(l, reverse=True):
+            s = f"{s[:c]}std::move({t}){s[c + len(t):]}"
+        lines[i] = s
+    for i, l in dropped.items():
+        lines[i] += f" drop({', '.join(t for _, t in sorted(l))});"
+    return lines
+
+
+def _given_away(s, c, t):
+    """Whether what stands around the temporary t, at the column c of a line, can take its value."""
+    e = c + len(t)
+    if s.endswith(f" = {t};") and e == len(s) - 1:
+        return re.fullmatch(r"\s*(?:V )?\w+", s[:c - 3]) is not None
+    if s[c - 1] not in "( " or s[e] not in ",)":
+        return False
+    if s.startswith(("getattr(", "getitem("), c - 8):
+        return s[c - 9:c - 8] in " (" and s[e] == ","
+    depth = 0
+    for k in range(c - 1, -1, -1):
+        if s[k] in ")}]":
+            depth += 1
+        elif s[k] in "({[":
+            if not depth:
+                return s[k] == "(" and s[c - 2:c] in (", ", s[k - 1:k + 1]) and _takes.search(s[:k]) is not None
+            depth -= 1
+    return False
+
+
 class Compiler:
     def __init__(self, main_path, search=None, packages=None):
         self.main_path = Path(main_path).resolve()
@@ -1600,18 +1669,28 @@ class Compiler:
             return None
         if top == "pydantic_core" and (v := self.pydantic_core()):
             return None if v.startswith(PYDANTIC_CORE + ".") else f"Viper has its own version of the compiled half of 'pydantic_core' {PYDANTIC_CORE}, and {v} is installed"
+        if top == "orjson" and self.orjson():
+            return None
         return f"'{top}' is a compiled library ({COMPILED[top]})"
+
+    def orjson(self):
+        """The version of orjson, when it is one whose compiled half pylib/orjson stands for."""
+        v = self.version_of("orjson")
+        return v if v and v.startswith("3.") else None
+
+    def version_of(self, name):
+        """The version of a package that is installed, or None."""
+        d = next((d for b in self.external for d in b.glob(f"{name}-*.dist-info") if (b / name / "__init__.py").is_file()), None)
+        return d and d.name[len(name) + 1:-10]
 
     def bcrypt(self):
         """The version of bcrypt, when it is one whose compiled half pylib/bcrypt stands for."""
-        d = next((d for b in self.external for d in b.glob("bcrypt-*.dist-info") if (b / "bcrypt" / "__init__.py").is_file()), None)
-        v = d and d.name[7:-10]
+        v = self.version_of("bcrypt")
         return v if v and int(v.split(".")[0]) >= 4 else None
 
     def pydantic_core(self):
         """The version of pydantic_core that is installed, or None."""
-        d = next((d for b in self.external for d in b.glob("pydantic_core-*.dist-info") if (b / "pydantic_core" / "__init__.py").is_file()), None)
-        return d and d.name[14:-10]
+        return self.version_of("pydantic_core")
 
     def compiled(self, folder):
         """Whether a package is mostly C (pandas, scipy): its Python part alone is of no use. A few C modules are usually only faster versions."""
@@ -1654,6 +1733,8 @@ class Compiler:
             src = REPLACED.get(name, src)
             if name in ("Crypto.Util._raw_api", "Cryptodome.Util._raw_api"):
                 src = (PYLIB / "_pycryptodome.py").read_text(encoding="utf-8")
+            if name in ("orjson.orjson", "jiter.jiter"):
+                src = src.replace('__version__ = "0"', f"__version__ = {self.version_of(name.split('.')[0])!r}")
             if name == "bcrypt._bcrypt":
                 src = src.replace('__version_ex__ = "0"', f"__version_ex__ = {self.bcrypt()!r}")
             if name == "pydantic_core._pydantic_core":
@@ -2095,6 +2176,8 @@ class Compiler:
                     self.preload.append(GROUPS[n.value])
                 if not self.external_module(mod):
                     self.user_words.add(n.value)
+                    for x in re.findall(r"\b([a-z]\w*)(?:\+([a-z]\w*))?://", n.value):      # "sqlite+aiosqlite:///file.db"
+                        self.mentioned.update(filter(None, x))
                 if n.value.isidentifier():
                     self.mention(n.value)
                     if n.value.endswith("_") and len(n.value) > 2:      # getattr(self, "visit_" + name)
@@ -2249,7 +2332,7 @@ class Compiler:
                     pass          # ImportError when the module runs
                 elif (top := name.split(".")[0]) in OTHER_SYSTEM or top in ("_dbm", "_gdbm") or self.external_module(mod) and self.find(top) is None and importlib.util.find_spec(top) is None:
                     pass          # as in Python: the import fails when the program gets there
-                elif self.external_module(mod) and name in ("_bz2", "_lzma", "greenlet._greenlet"):     # those who ask can do without
+                elif self.external_module(mod) and name in ("_bz2", "_lzma"):     # those who ask can do without
                     self.lacking.add(name)
                 elif self.external_module(mod):     # fails only if it is used
                     n.viper_absent = getattr(n, "viper_absent", set()) | {name}
@@ -3238,7 +3321,7 @@ class Compiler:
             ps = ", ".join([f"Cell {c}" for c in cells] + [f"V {p}" for p in params])
             head = f"static V f{s.uid}_{cname(name)}({ps})"
         self.protos.append(head + ";")
-        self.bodies.append(head + " {\n" + "\n".join(self.f.lines) + "\n}\n")
+        self.bodies.append(head + " {\n" + "\n".join(used_up(self.f.lines)) + "\n}\n")
         self.last_fn = int(self.f.fn.split()[-1])
         self.f, self.scope = old, old_scope
 
@@ -4055,7 +4138,7 @@ class Compiler:
         for name in m.scope.bound:
             self.protos.append(f"static V {self.gvar(name)};" + (f" static const void* d_{cname(name)};" if name in m.direct else ""))
         pairs = ", ".join(f"{{{cstr(x)}, &{self.gvar(x)}}}" for x in m.scope.bound)
-        body = "\n".join(self.infos + [""] + self.bodies + ["static void run() {", *self.f.lines, "}"])
+        body = "\n".join(self.infos + [""] + self.bodies + ["static void run() {", *used_up(self.f.lines), "}"])
         me = self.imp(m)
         others = sorted(set(re.findall(r"\bimp_\w+(?=\(\))", body)) | {me})
         out = ["namespace vpu { " + " ".join(f"const vp::V& {x}();" for x in others) + " }", f"namespace m_{me[4:]} {{",

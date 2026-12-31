@@ -106,6 +106,6 @@ def _check(var):
 def copy_context(*args): return _lock.copy_context(*args)
 
 
-_lock.setup_context(Context, ContextVar, Token, Token.MISSING)
+_lock.setup_context(Context, ContextVar, Token, Token.MISSING, _none)
 for _c in (Context, ContextVar, Token):
     _c.__module__ = "_contextvars"

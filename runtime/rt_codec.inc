@@ -137,14 +137,16 @@ struct Dec {                                       // collects output and applie
     }
 };
 static void dec_utf8(Dec& d, const std::string& s) {
-    int64_t n = s.size();
+    int64_t n = s.size(), run = d.at; bool half = d.er == "surrogatepass"; auto upto = [&](int64_t p) { d.out.append(s, run, p - run); };      // run: where what is right and not yet in d.out begins
     for (int64_t p = d.at; p < n;) {
-        unsigned char c = s[p]; if (c < 0x80) { int64_t q = p; while (q < n && !(s[q] & 0x80)) ++q; d.out.append(s, p, q - p); p = q; continue; }
-        int k = c >= 0xF0 && c < 0xF5 ? 3 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xC2 && c < 0xE0 ? 1 : 0; if (!k) { d.fail(p, p + 1, "invalid start byte"); ++p; continue; }
-        unsigned lo = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80, hi = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF; if (c == 0xED && d.er == "surrogatepass") hi = 0xBF;
+        for (uint64_t w; p + 8 <= n; p += 8) { std::memcpy(&w, s.data() + p, 8); if (w &= 0x8080808080808080ull) { p += __builtin_ctzll(w) / 8; break; } } if (p >= n) break;
+        unsigned char c = s[p]; if (c < 0x80) { ++p; continue; }
+        int k = c >= 0xF0 && c < 0xF5 ? 3 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xC2 && c < 0xE0 ? 1 : 0; if (!k) { upto(p); run = p + 1; d.fail(p, p + 1, "invalid start byte"); ++p; continue; }
+        unsigned lo = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80, hi = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF; if (c == 0xED && half) hi = 0xBF;
         int i = 1; for (; i <= k && p + i < n; ++i) { unsigned char x = s[p + i]; if (x < lo || x > hi) break; lo = 0x80; hi = 0xBF; }
-        if (i > k) { d.out.append(s, p, k + 1); p += k + 1; } else { d.fail(p, p + i, p + i >= n ? "unexpected end of data" : "invalid continuation byte"); p += i; }
+        if (i > k) p += k + 1; else { upto(p); run = p + i; d.fail(p, p + i, p + i >= n ? "unexpected end of data" : "invalid continuation byte"); p += i; }
     }
+    upto(n);
 }
 static void dec_wide(Dec& d, const std::string& s, int w, bool big, int64_t p) {
     int64_t n = s.size(); auto u = [&](int64_t q) { uint32_t r = 0; for (int i = 0; i < w; ++i) r |= (uint32_t)(unsigned char)s[q + i] << 8 * (big ? w - 1 - i : i); return r; };

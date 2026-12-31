@@ -14,7 +14,7 @@ void put_utf8(std::string& o, uint32_t c) {
 }
 struct Stop { size_t at; };                        // "Expecting value": becomes StopIteration(index)
 struct Reader {
-    const std::string& s; bool strict; V obj_hook, pairs_hook, pfloat, pint, pconst, fail; std::unordered_map<std::string, V> keys; int depth = 0;
+    const std::string& s; bool strict; V obj_hook, pairs_hook, pfloat, pint, pconst, fail; std::vector<V> keys; int depth = 0;
     int64_t index(size_t b) const { int64_t n = 0; for (size_t i = 0; i < b && i < s.size(); ++i) n += (s[i] & 0xC0) != 0x80; return n; }
     [[noreturn]] void error(const char* msg, size_t at) { callv(fail, str(msg), str(s), V::Int(index(at))); raise(E_ValueError, msg); }
     void ws(size_t& i) const { while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i; }
@@ -23,7 +23,7 @@ struct Reader {
     std::string text(size_t& i) {                  // i: after the opening quote
         size_t begin = i - 1, b = i; std::string o; bool plain = true;
         for (;;) {
-            while (i < s.size() && s[i] != '"' && s[i] != '\\' && (unsigned char)s[i] >= 32) ++i;
+            i = plain_run(s.data(), i, s.size());
             if (i >= s.size()) error("Unterminated string starting at", begin);
             if (s[i] == '"') { if (plain) o = s.substr(b, i - b); else o.append(s, b, i - b); ++i; return o; }
             if (s[i] != '\\') { if (strict) error("Invalid control character at", i); ++i; continue; }
@@ -49,9 +49,13 @@ struct Reader {
         if (i < n && s[i] == '.' && digit(i + 1)) { fl = true; ++i; while (digit(i)) ++i; }
         if (i < n && (s[i] | 32) == 'e') { size_t j = i + 1; if (j < n && (s[j] == '+' || s[j] == '-')) ++j; if (digit(j)) { fl = true; while (digit(j)) ++j; i = j; } }
         if (!fl && pint.none() && digits < 19) { int64_t x = 0; for (size_t k = b + neg; k < i; ++k) x = x * 10 + (s[k] - '0'); return V::Int(neg ? -x : x); }
-        std::string t = s.substr(b, i - b); if (fl) return pfloat.none() ? V::Flt(std::strtod(t.c_str(), nullptr)) : callv(pfloat, str(t)); if (pint.none() && digits > 4300) return callv(bi("int"), str(t)); return pint.none() ? bigint(t.c_str()) : callv(pint, str(t));
+        if (fl && pfloat.none()) return V::Flt(read_double(s.data() + b, s.data() + i)); std::string t = s.substr(b, i - b); if (fl) return pfloat.none() ? V::Flt(read_double(t.data(), t.data() + t.size())) : callv(pfloat, str(t)); if (pint.none() && digits > 4300) return callv(bi("int"), str(t)); return pint.none() ? bigint(t.c_str()) : callv(pint, str(t));
     }
-    V key(size_t& i) { std::string k = text(i); auto f = keys.find(k); if (f != keys.end()) return f->second; V v = str(k); keys.emplace(std::move(k), v); return v; }
+    V key(size_t& i) {                              // the same few keys come again and again: they are kept
+        size_t z = plain_run(s.data(), i, s.size()), n = z - i; if (z >= s.size() || s[z] != '"' || n > 64) return str(text(i)); const char* q = s.data() + i; i = z + 1; if (keys.empty()) keys.resize(256);
+        uint64_t h = n; for (size_t k = 0; k < n; k += 8) { uint64_t w = 0; std::memcpy(&w, q + k, std::min<size_t>(8, n - k)); h = (h ^ w) * 0x9FB21C651E98DF25ull; h ^= h >> 32; }
+        V& k = keys[h & 255]; if (k.set()) { auto& t = k.as<StrObj>()->s; if (t.size() == n && !std::memcmp(t.data(), q, n)) return k; } k = str(std::string(q, n)); return k;
+    }
     V value(size_t& i) {
         if (i >= s.size()) throw Stop{i};
         switch (s[i]) {
@@ -75,7 +79,7 @@ struct Reader {
         else for (;;) {
             if (at(i) != '"') error("Expecting property name enclosed in double quotes", i);
             V k = key(++i); ws(i); if (at(i) != ':') error("Expecting ':' delimiter", i); ++i; ws(i); V v = inner(i);
-            if (d.set()) d.as<DictObj>()->put(k, v); else pairs.push_back(tuple({k, v}));
+            if (d.set()) d.as<DictObj>()->put(k, v, hash(k)); else pairs.push_back(tuple({k, v}));
             ws(i); if (at(i) == '}') { ++i; break; } if (at(i) != ',') error("Expecting ',' delimiter", i); size_t comma = i++; ws(i); if (at(i) == '}') error("Illegal trailing comma before end of object", comma);
         }
         if (!d.set()) return callv(pairs_hook, list(std::move(pairs))); return obj_hook.none() ? d : callv(obj_hook, d);
@@ -99,12 +103,12 @@ struct Quick {
         }
     }
     std::string_view plain() {                     // the text up to the closing quote; empty data(): there are escapes
-        const char* b = p; while (p < end && *p != '"' && *p != '\\' && (unsigned char)*p >= 32) ++p; if (p == end || (unsigned char)*p < 32) no(); if (*p == '\\') { p = b; return {}; } check(b, p); return {b, (size_t)(p++ - b)};
+        const char* b = p; p += plain_run(p, 0, (size_t)(end - p)); if (p == end || (unsigned char)*p < 32) no(); if (*p == '\\') { p = b; return {}; } check(b, p); return {b, (size_t)(p++ - b)};
     }
     uint32_t hex4() { if (end - p < 4) no(); uint32_t n = 0; for (int k = 0; k < 4; ++k) { char c = *p++; int d = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; if (d < 0) no(); n = n << 4 | d; } return n; }
     std::string escaped() {
         std::string o; for (;;) {
-            const char* b = p; while (p < end && *p != '"' && *p != '\\' && (unsigned char)*p >= 32) ++p; if (p == end || (unsigned char)*p < 32) no(); check(b, p); o.append(b, p); if (*p++ == '"') return o; if (p == end) no();
+            const char* b = p; p += plain_run(p, 0, (size_t)(end - p)); if (p == end || (unsigned char)*p < 32) no(); check(b, p); o.append(b, p); if (*p++ == '"') return o; if (p == end) no();
             switch (char c = *p++) {
                 case '"': case '\\': case '/': o += c; break; case 'b': o += '\b'; break; case 'f': o += '\f'; break; case 'n': o += '\n'; break; case 'r': o += '\r'; break; case 't': o += '\t'; break;
                 case 'u': { uint32_t n = hex4(); if (n >= 0xD800 && n < 0xE000) { if (n >= 0xDC00 || end - p < 6 || p[0] != '\\' || p[1] != 'u') no(); p += 2; uint32_t lo = hex4(); if (lo < 0xDC00 || lo > 0xDFFF) no(); n = 0x10000 + ((n - 0xD800) << 10 | (lo - 0xDC00)); } put_utf8(o, n); break; }
@@ -120,7 +124,7 @@ struct Quick {
         if (p < end && *p == '.') { fl = true; ++p; if (!digit()) no(); while (digit()) ++p; }
         if (p < end && (*p | 32) == 'e') { fl = true; ++p; if (p < end && (*p == '+' || *p == '-')) ++p; if (!digit()) no(); while (digit()) ++p; }
         if (!fl) { if (digits > 18) { if (digits > 4000) no(); return bigint(std::string(b, p).c_str()); } int64_t x = 0; for (const char* k = b + neg; k < p; ++k) x = x * 10 + (*k - '0'); return V::Int(neg ? -x : x); }
-        if (digits > 4000) no(); return V::Flt(std::strtod(std::string(b, p).c_str(), nullptr));
+        if (digits > 4000) no(); return V::Flt(read_double(b, p));
     }
     bool word(const char* w, size_t n) { if ((size_t)(end - p) < n || std::memcmp(p, w, n)) no(); p += n; return true; }
     V value(char c) {
@@ -129,7 +133,7 @@ struct Quick {
             case '{': {
                 if (++depth > 190) no(); V d = dict(); auto o = d.as<DictObj>(); ++p; c = ws(); if (c == '}') { ++p; --depth; return d; }
                 for (int64_t n = 1;; ++n) {
-                    if (c != '"') no(); ++p; V k = key(); if (ws() != ':') no(); ++p; o->put(k, value(ws())); if (o->live < n) { if (keep) no(); --n; }
+                    if (c != '"') no(); ++p; V k = key(); if (ws() != ':') no(); ++p; { V v = value(ws()); o->put(k, v, hash(k)); } if (o->live < n) { if (keep) no(); --n; }
                     c = ws(); ++p; if (c == '}') break; if (c != ',') no(); c = ws();
                 }
                 --depth; return d;
@@ -200,15 +204,16 @@ const V* model_dict(const V& v, const V& cls) { if (!v.is(K_INST) || !is_(v.as<I
 struct Writer {
     V markers, def, enc; std::string ksep, isep; bool sort, skip, nan; int mode; V indent; std::string o; std::vector<Obj*> open;      // mode: 1 ascii, 2 utf-8, 0 call enc
     void line(int n) { if (indent.none()) return; o += '\n'; for (std::string i = data(indent); n-- > 0;) o += i; }
-    void text(const V& s) { if (mode) quote(o, data(s), mode == 1); else o += data(callv(enc, s)); }
+    void text(const V& s) { if (mode) quote(o, s.as<StrObj>()->s, mode == 1); else o += data(callv(enc, s)); }
+    static bool names(const V& d, std::vector<std::pair<V, V>>& all) { auto& es = d.as<DictObj>()->es; all.reserve(es.size()); for (auto& x : es) if (x.k.set()) { if (!x.k.is(K_STR)) return false; all.emplace_back(x.k, x.v); } return true; }      // the entries, when all keys are strings
     std::string flt(const V& x) { double d = x.f; if (std::isfinite(d)) return repr(x); if (!nan) raise(E_ValueError, "Out of range float values are not JSON compliant: " + repr(x)); return std::isnan(d) ? "NaN" : d > 0 ? "Infinity" : "-Infinity"; }
     struct Enter { Writer& w; bool on; Enter(Writer& x, const V& v) : w(x), on(!x.markers.none()) { if (on) { for (Obj* p : w.open) if (p == v.o) raise(E_ValueError, "Circular reference detected"); w.open.push_back(v.o); } if (w.open.size() > 5000 || ++w.deep > 5000) raise(E_RecursionError, "maximum recursion depth exceeded while encoding a JSON object"); } ~Enter() { if (on) w.open.pop_back(); --w.deep; } }; int deep = 0, level = 0;
     void value(const V& v0) {
         const V& v = unwrapped(v0);
-        switch (v.t) { case NONE: o += "null"; return; case BOOL: o += v.b ? "true" : "false"; return; case INT: o += std::to_string(v.i); return; case FLOAT: o += flt(v); return; default: break; }
+        switch (v.t) { case NONE: o += "null"; return; case BOOL: o += v.b ? "true" : "false"; return; case INT: { char b[24]; o.append(b, std::to_chars(b, b + 24, v.i).ptr - b); return; } case FLOAT: o += flt(v); return; default: break; }
         switch (v.kind()) {
             case K_STR: text(v); return; case K_BIG: o += repr(v); return;
-            case K_LIST: case K_TUPLE: { Enter e(*this, v0); auto items = to_vec(v); if (items.empty()) { o += "[]"; return; } o += '['; ++level; bool first = true; for (auto& x : items) { if (!first) o += isep; first = false; line(level); value(x); } line(--level); o += ']'; return; }
+            case K_LIST: case K_TUPLE: { Enter e(*this, v0); auto each = [&](auto& items) { if (items.empty()) { o += "[]"; return false; } o += '['; ++level; for (size_t i = 0; i < items.size(); ++i) { if (i) o += isep; line(level); V x = items[i]; value(x); } return true; }; if (!(v.is(K_LIST) ? each(v.as<ListObj>()->v) : each(v.as<TupleObj>()->v))) return; line(--level); o += ']'; return; }
             case K_DICT: {
                 Enter e(*this, v0); if (!len(v0)) { o += "{}"; return; } o += '{'; ++level; bool first = true;
                 auto item = [&](const V& k0, const V& x) {
@@ -217,8 +222,9 @@ struct Writer {
                     else if (skip) return; else raise(E_TypeError, "keys must be str, int, float, bool or None, not " + to_str(getattr(type_of(k0), intern("__name__"))));
                     if (!first) o += isep; first = false; line(level); if (isstr) text(k); else text(str(t)); o += ksep; value(x);
                 };
-                if (sort || v0.is(K_INST)) { static int it = intern("items"); V l = list(to_vec(callm(v0, it))); if (sort) callm(l, intern("sort")); for (auto& p : to_vec(l)) { auto kv = to_vec(p); item(kv[0], kv[1]); } }
-                else { std::vector<std::pair<V, V>> all; for (auto& x : v.as<DictObj>()->es) if (x.k.set()) all.emplace_back(x.k, x.v); for (auto& x : all) item(x.first, x.second); }
+                if (v0.is(K_DICT) && !sort) { std::vector<V> all; all.reserve(2 * v.as<DictObj>()->es.size()); for (auto& x : v.as<DictObj>()->es) if (x.k.set()) { all.push_back(x.k); all.push_back(x.v); } for (size_t i = 0; i < all.size(); i += 2) item(all[i], all[i + 1]); }
+                else if (std::vector<std::pair<V, V>> all; v0.is(K_DICT) && names(v, all)) { std::sort(all.begin(), all.end(), [](auto& a, auto& b) { return a.first.template as<StrObj>()->s < b.first.template as<StrObj>()->s; }); for (auto& x : all) item(x.first, x.second); }
+                else { static int it = intern("items"), st = intern("sort"); V l = list(to_vec(callm(v0, it))); if (sort) callm(l, st); for (auto& p : to_vec(l)) { auto kv = to_vec(p); item(kv[0], kv[1]); } }
                 --level; if (!first) line(level); o += '}'; return;
             }
             default: { Enter e(*this, v0); value(callv(def, v0)); }

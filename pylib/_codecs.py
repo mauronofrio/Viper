@@ -10,7 +10,19 @@ _BOM8, _BOM16, _BOM16B, _BOM32, _BOM32B = b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\x
 
 
 # ---------- search ----------
+_keys = {}                                         # the last names asked for
+
+
 def _key(encoding):
+    key = _keys.get(encoding)
+    if key is None:
+        if len(_keys) > 200:
+            _keys.clear()
+        key = _keys[encoding] = _normal(encoding)
+    return key
+
+
+def _normal(encoding):
     out, gap = [], False
     for c in encoding:
         if c.isascii() and (c.isalnum() or c == "."):

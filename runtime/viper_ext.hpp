@@ -1,6 +1,7 @@
 // Helpers for extension modules (ext_*.cpp), compiled and linked only when a program needs them.
 #pragma once
 #include "viper_rt.hpp"
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -11,11 +12,19 @@ std::string data(const V& v);                      // contents of a str or bytes
 V writable(const V& v, const std::string& who);        // the bytes of a writable buffer, as a memoryview; who: for the error
 const V& unwrapped(const V& v);                        // the built-in value inside an instance of a subclass of int, str, dict...
 std::string type_name(const V& v);
+V*& this_context();                               // the current context of this thread, nullptr before it is needed (rt_lib.inc)
 int64_t integer(const V& v);
 double number(const V& v);
 void def(const V& mod, const char* name, NF f);
 void def(const V& mod, const char* name, const V& v);
 void gc_weight(uint32_t n);                       // a new object holds as much memory as n common ones: the collector comes sooner
+// JSON: from i, the first place of s (n bytes) with a quote, a backslash or a control character; n if there is none. The number written in [b, e), which has the form of one.
+inline size_t plain_run(const char* s, size_t i, size_t n) {
+    for (uint64_t w; i + 8 <= n; i += 8) {
+        std::memcpy(&w, s + i, 8); const uint64_t one = 0x0101010101010101ull; uint64_t q = w ^ one * '"', b = w ^ one * '\\'; if (((w - one * 32) | (q - one) | (b - one)) & ~w & one << 7) break; }
+    while (i < n && (unsigned char)s[i] >= 32 && s[i] != '"' && s[i] != '\\') ++i; return i;
+}
+inline double read_double(const char* b, const char* e) { double d; if (std::from_chars(b, e, d).ec != std::errc()) d = std::strtod(std::string(b, e).c_str(), nullptr); return d; }
 V iter_type(const char* full, NF make);           // the class of the iterators that have this tname, "module.name"
 [[noreturn]] void win_error(int code);            // OSError for GetLastError() values
 std::wstring wide_text(const std::string& s); std::string from_wide(const wchar_t* w, size_t n);     // single surrogates stay as they are

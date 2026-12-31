@@ -266,7 +266,7 @@ class ImportsByName(unittest.TestCase):
         "lazy/case.py": "import re\ndef snake(n): return re.sub('(?<!^)([A-Z])', r'_\\1', n).lower()\n",
         "lazy/_tool_tip.py": "class ToolTip: pass\n",
         "crypt/__init__.py": "try: from crypt._fast import NAME\nexcept ImportError: from crypt._plain import NAME\n",
-        "crypt/_fast.py": "from orjson import __version__\nNAME = 'fast'\n", "crypt/_plain.py": "NAME = 'plain'\n",
+        "crypt/_fast.py": "from tokenizers import __version__\nNAME = 'fast'\n", "crypt/_plain.py": "NAME = 'plain'\n",
         "events/__init__.py": "class Base:\n    def send(self, name):\n        method = f'on_{name}'\n        return type(self).__dict__.get(f'_{method}')(self)\nclass Box(Base):\n    def _on_mount(self): return 'mounted'\n",
         "formats/__init__.py": "_plugins = ['Bmp', 'Gif']\nfrom formats import core\n",
         "formats/core.py": "from . import _plugins\nOPEN = []\ndef init():\n    parent = __name__.rpartition('.')[0]\n    for p in _plugins: __import__(f'{parent}.{p}', globals(), locals(), [])\n    return OPEN\n",

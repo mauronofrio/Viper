@@ -217,10 +217,10 @@ class Gaps(Base):
     def test_names_with_a_colon_and_compiled_packages(self):
         """"package.module:Class" names a module too; a package that is only its compiled half is as one that is not there."""
         self.package(__init__="import importlib\nTABLE = {'fast': 'vipertest_gap.fast:Loop'}\ndef load(k):\n    m, _, n = TABLE[k].partition(':')\n    return getattr(importlib.import_module(m), n)\n"
-                              "try:\n    from orjson import dumps\n    has = True\nexcept ModuleNotFoundError as e:\n    has = e.name\n",
+                              "try:\n    from tokenizers import dumps\n    has = True\nexcept ModuleNotFoundError as e:\n    has = e.name\n",
                      fast="class Loop:\n    kind = 'fast loop'\n")
         r = self.viper("import vipertest_gap as g\nprint(g.load('fast').kind, g.has)\n", "--fetch")
-        self.assertEqual(r.stdout, "fast loop orjson\n", r.stderr)
+        self.assertEqual(r.stdout, "fast loop tokenizers\n", r.stderr)
 
     def test_folder_of_installed_packages(self):
         """-I with a folder made by pip install --target: its modules are a library's, so the odd import in them does not stop the build."""

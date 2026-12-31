@@ -433,7 +433,7 @@ static const std::string& raw(const V& v); static const std::string& raw_as(cons
     if (self.is(K_BYTES) ? uw(x).is(K_STR) : !uw(x).is(K_STR)) raise(E_TypeError, self.is(K_BYTES) ? "a bytes-like object is required, not 'str'" : "must be str, not " + tname(x)); if (self.is(K_BYTES) && !uw(x).is(K_BYTES)) { static thread_local std::string keep[4]; static int k = 0; return keep[k++ & 3] = buffer_of(x); } return raw(uw(x)); }
 static const std::string& str_arg(const V& x, const char* fn, int i) { if (!uw(x).is(K_STR)) raise(E_TypeError, std::string(fn) + "() argument " + (i ? std::to_string(i) + " " : "") + "must be str, not " + (x.none() ? "None" : tname(x))); return S(uw(x)); }
 static const std::string& raw(const V& v) { if (v.is(K_MEM)) return uw(v).as<BytesObj>()->s; return v.is(K_BYTES) ? v.as<BytesObj>()->s : SA(v); }
-static V same(const V& like, std::string s) { return like.is(K_BYTES) ? bytes_like(like, std::move(s)) : str(std::move(s)); }
+static V same(const V& like, std::string s) { if (s.empty() && !like.is(K_BYTES)) { static V* none = new V(str("")); return *none; } return like.is(K_BYTES) ? bytes_like(like, std::move(s)) : str(std::move(s)); }
 static V split(const Args& a, bool right) {
     args_kw(a, 0, 2, right ? "rsplit" : "split", {"sep", "maxsplit"}); V sep = a.opt(1, "sep"), mx = a.opt(2, "maxsplit"); int64_t m = mx.set() ? index_of(mx) : -1; if (m < 0) m = INT64_MAX; const std::string& s = raw(a[0]);
     bool by = a[0].is(K_BYTES); std::vector<V> r; r.reserve(4); auto piece = [&](size_t p, size_t q) { if (by) r.push_back(bytes_like(a[0], s.substr(p, q - p))); else if (q - p == 1 && !(s[p] & 0x80)) r.push_back(chr_v((unsigned char)s[p])); else r.push_back(str(s.substr(p, q - p))); };
@@ -1028,9 +1028,10 @@ static V chain_class() {
 static V lru_call(const Args& a) {                                    // _lru_cache_wrapper.__call__ of pylib/_functools.py
     static const int F = intern("_f"), MAX = intern("_max"), TYPED = intern("_typed"), CACHE = intern("_cache"), HITS = intern("_hits"), MISSES = intern("_misses"), SLOW = intern("_call"); auto& at = a[0].as<InstObj>()->attrs;
     V *max = at.get(MAX, 1), *typed = at.get(TYPED, 2), *cache = at.get(CACHE, 3); const bool kw = a.kw && !a.kw->v.empty();
-    if (!typed || truth(*typed) || !max || !(max->none() || (max->t == INT && max->i > 0)) || !cache || !cache->is(K_DICT)) { V f = getattr(a[0], SLOW); return call(f, Args{a.a + 1, a.n - 1, a.kw}); }
+    if (!typed || !max || !(max->none() || (max->t == INT && max->i > 0)) || !cache || !cache->is(K_DICT)) { V f = getattr(a[0], SLOW); return call(f, Args{a.a + 1, a.n - 1, a.kw}); }
     V self = a[0], keep = *cache, key, limit = *max;
-    if (kw) { static V* mark = new V(callv(V(C_object))); std::vector<V> k; k.reserve((size_t)a.n + 1 + 2 * a.kw->v.size()); k.assign(a.a + 1, a.a + a.n); k.push_back(*mark); for (auto& p : a.kw->v) { k.push_back(name_val(p.first)); k.push_back(p.second); } key = tuple(std::move(k)); }      // the mark is equal to no argument
+    const bool ty = truth(*typed);                 // then the types of the values come after them all
+    if (kw || ty) { static V* mark = new V(callv(V(C_object))); std::vector<V> k; size_t m = kw ? a.kw->v.size() : 0; k.reserve(2 * (size_t)a.n + 3 * m); for (int i = 1; i < a.n; ++i) k.push_back(a.a[i]); if (kw) { k.push_back(*mark); for (auto& p : a.kw->v) { k.push_back(name_val(p.first)); k.push_back(p.second); } } if (ty) { for (int i = 1; i < a.n; ++i) k.push_back(type_of(a.a[i])); if (kw) for (auto& p : a.kw->v) k.push_back(type_of(p.second)); } key = tuple(std::move(k)); }      // the mark is equal to no argument
     else key = a.n == 2 && (a[1].t == INT || a[1].is(K_STR)) ? a[1] : tuple(std::vector<V>(a.a + 1, a.a + a.n));
     auto d = keep.as<DictObj>(); auto add = [&](int id, size_t place) { V* x = at.get(id, place); if (x && x->t == INT) ++x->i; };
     const int64_t h = hash(key); if (int64_t j = d->find(key, h); j >= 0) { V r = d->es[j].v; add(HITS, 4); if (!limit.none() && d->live > 1 && j + 1 < (int64_t)d->es.size()) d->to_back(j); return r; }       // the most recent one goes last
@@ -1669,6 +1670,7 @@ void add_native(const char* n, V (*make)()) { natives()[n] = make; }
 void runs_again(const V& m, void (*run)()) { runs()[m.o] = run; }
 void add_compiled(const char* n, const V& (*get)(), int package) { compiled()[n] = {get, package}; }
 namespace ext {
+V*& this_context() { static thread_local V* now = nullptr; return now; }
 const V& unwrapped(const V& v) { return uw(v); }
 std::string text(const V& v, const char* error) { std::string s = data(v); if (s.find((char)0) != std::string::npos) raise(E_ValueError, error); return s; }
 std::string data(const V& v) { if (v.is(K_MEM)) if (auto m = v.as<MemObj>(); m->open && m->flat && m->n > 1 && m->step != m->size1) raise(E_BufferError, "memoryview: underlying buffer is not C-contiguous"); static int bu = intern("__buffer__"); if (v.is(K_INST)) if (const V* f = class_lookup(v, bu)) return data(call_unbound(*f, v, V::Int(0))); const V& x = uw(v); return x.is(K_STR) ? S(x) : x.is(K_BYTES) ? x.as<BytesObj>()->s : (raise(E_TypeError, "a bytes-like object is required, not '" + tname(v) + "'"), ""); }

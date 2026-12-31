@@ -436,6 +436,7 @@ inline void tick() { if (__builtin_expect(lock_wanted.load(std::memory_order_rel
 struct Unlocked {                                  // no V may be created, copied or destroyed while one is alive
     bool on; int line; int64_t depth; ExcBase* top; Frame* frame; V exc; void *gen, *fold;
     Unlocked(); ~Unlocked();                       // keeps errno and GetLastError()
+    enum Other { STACK }; explicit Unlocked(Other); bool stack = false; void* shown = nullptr;      // the same for another stack of this thread, that begins with nothing: the lock stays
 };
 struct Locked { explicit Locked(int64_t depth); ~Locked(); };   // native code calling back: takes the lock on any thread
 void use_threads();                                // from now on Unlocked really gives the lock away
@@ -496,6 +497,8 @@ V compare(Cmp op, const V& a, const V& b);
 V neg(const V& a); V pos(const V& a); V invert(const V& a);
 bool contains(const V& c, const V& x);
 
+__attribute__((always_inline)) inline void drop(V& a) { V h = std::move(a); }      // the operands of an operator go away as soon as there is the result
+__attribute__((always_inline)) inline void drop(V& a, V& b) { drop(a); drop(b); }
 inline V add(const V& a, const V& b) {
     if (a.t == INT && b.t == INT) { int64_t r; if (!__builtin_add_overflow(a.i, b.i, &r)) return V::Int(r); }
     else if (a.t == FLOAT && b.t == FLOAT) return V::Flt(a.f + b.f);
@@ -556,6 +559,7 @@ inline V getitem(const V& c, const V& k) {
     }
     return getitem_slow(c, k);
 }
+inline V getitem(V&& c, const V& k) { V h = std::move(c); return getitem((const V&)h, k); }      // an object that was only on its way: it goes away here, not at the end of the statement
 inline void setitem(const V& c, const V& k, const V& x) {
     if (k.t == INT && c.is(K_LIST)) {
         auto& v = c.as<ListObj>()->v; int64_t n = (int64_t)v.size(), i = k.i < 0 ? k.i + n : k.i;
@@ -576,6 +580,7 @@ inline V* site_hit(const V& o, int id, const Site& s) {
     auto& e = i->attrs.p->at()[s.slot]; return e.id() == id ? &e.v : nullptr;
 }
 inline V getattr(const V& o, int id, Site& s) { if (V* p = site_hit(o, id, s)) return *p; return getattr_miss(o, id, s); }
+inline V getattr(V&& o, int id, Site& s) { V h = std::move(o); return getattr((const V&)h, id, s); }
 inline void setattr(const V& o, int id, const V& v, Site& s) { if (V* p = site_hit(o, id, s)) { V old = v; std::swap(*p, old); return; } setattr_miss(o, id, v, s); }
 bool try_getattr(const V& o, int id, V& out);
 int name_id(const V& s);                          // of the name of an attribute; TypeError if it is not a str
@@ -623,19 +628,19 @@ std::vector<V> unpack_star(const V& v, int before, int after);
 // ---------- calling ----------
 V call(const V& f, const Args& a);
 V call_method(const V* a, int n, int id, const KW* kw);   // a[0] is self
-template <class... A> V callv(const V& f, const A&... a) {
+template <class... A> V callv(const V& f, A&&... a) {
     if constexpr (sizeof...(A) == 0) return call(f, Args{nullptr, 0, nullptr});
-    else { const V arr[] = {a...}; return call(f, Args{arr, (int)sizeof...(A), nullptr}); }
+    else { const V arr[] = {V(std::forward<A>(a))...}; return call(f, Args{arr, (int)sizeof...(A), nullptr}); }
 }
-template <class... A> V callm(const V& o, int id, const A&... a) {
-    const V arr[] = {o, a...}; return call_method(arr, 1 + (int)sizeof...(A), id, nullptr);
+template <class O, class... A> V callm(O&& o, int id, A&&... a) {
+    const V arr[] = {V(std::forward<O>(o)), V(std::forward<A>(a))...}; return call_method(arr, 1 + (int)sizeof...(A), id, nullptr);
 }
 // A method looked up before its arguments are evaluated.
 struct Meth { V f; V (*nf)(const Args&) = nullptr; char self = 0; };      // self: 0 f is bound, 1 it wants the object first, 2 the value inside it
 Meth method_of(const V& o, int id);
 Meth exit_of(const V& cm);                         // __exit__ of a context manager
 V call_meth(const Meth& m, const V* a, int n, const KW* kw);   // a[0] is the object
-template <class... A> V callmm(const Meth& m, const V& o, const A&... a) { const V arr[] = {o, a...}; return call_meth(m, arr, 1 + (int)sizeof...(A), nullptr); }
+template <class O, class... A> V callmm(const Meth& m, O&& o, A&&... a) { const V arr[] = {V(std::forward<O>(o)), V(std::forward<A>(a))...}; return call_meth(m, arr, 1 + (int)sizeof...(A), nullptr); }
 struct Forget { V& v; ~Forget() { V old; std::swap(old, v); } };
 struct ForgetAttr { AttrMap& m; int id; ~ForgetAttr() { m.erase(id); } };
 void iop_at(Op op, V& at, V& old, const V& b);     // at op= b, where old was read before b was evaluated

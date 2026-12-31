@@ -41,12 +41,14 @@ void hook(const V& cls, const char* name, NF f, int slot = -1) {
     auto& at = cls.as<ClassObj>()->attrs; int id = intern(name); if (slot >= 0) slow[slot] = new V(*at.get(id)); auto n = new NativeObj(name, f); n->meth = true; at.put(id, V(n)); ++class_ver;
 }
 // Context variables: every thread has a current context, an instance of the class in pylib/contextvars.py with its dict `_data` as first attribute.
-V *cls_context, *cls_var, *slow_get; thread_local V* current = nullptr;
-V& context() { if (!current) current = new V(callv(*cls_context)); return *current; }
+V *cls_context, *cls_var, *slow_get, *unset;
+V& context() { if (!ext::this_context()) ext::this_context() = new V(callv(*cls_context)); return *ext::this_context(); }
 V var_get(const Args& a) {
     static const int name = intern("name"), def = intern("_default"), data = intern("_data");
     if (a.n >= 1 && a.n <= 2 && (!a.kw || a.kw->v.empty()) && a[0].is(K_INST) && a[0].as<InstObj>()->cls.o == cls_var->o) {
-        auto& at = a[0].as<InstObj>()->attrs; V& c = context(); auto& d = c.as<InstObj>()->attrs;
+        auto& at = a[0].as<InstObj>()->attrs;
+        if (!ext::this_context()) { if (a.n == 2) return a[1]; if (at.size() == 2 && at.begin()[1].id() == def && at.begin()[1].v.o != unset->o) return at.begin()[1].v; }      // reading does not make a context
+        V& c = context(); auto& d = c.as<InstObj>()->attrs;
         if (at.size() == 2 && at.begin()[0].id() == name && at.begin()[1].id() == def && d.size() && d.begin()->id() == data && d.begin()->v.is(K_DICT)) {
             if (V* x = d.begin()->v.as<DictObj>()->get(a[0])) return *x; if (a.n == 2) return a[1];
         }
@@ -70,7 +72,7 @@ V var_set(const Args& a) {
 }
 V run_in(const Args& a) {
     static const int entered = intern("_entered"); if (a.n == 1) raise(E_TypeError, "run() missing 1 required positional argument"); if (a.n < 2 || !plain(a[0], cls_context) || !fields(a[0]) || truth(fields(a[0])[1].v)) { V s = *slow_run; return call(s, a); }
-    struct In { V self, old; ~In() { *current = old; self.as<InstObj>()->attrs.put(entered, V::Bool(false)); } } in{a[0], context()}; *current = a[0]; a[0].as<InstObj>()->attrs.put(entered, V::Bool(true));
+    struct In { V self, old; ~In() { V* c = ext::this_context(); if (old.set()) *c = old; else { ext::this_context() = nullptr; delete c; } self.as<InstObj>()->attrs.put(entered, V::Bool(false)); } } in{a[0], ext::this_context() ? *ext::this_context() : V()}; context() = a[0]; a[0].as<InstObj>()->attrs.put(entered, V::Bool(true));
     V f = a[1]; return call(f, Args{a.a + 2, a.n - 2, a.kw});
 }
 }
@@ -97,12 +99,12 @@ V mod_lock() {
         hook(a[1], "acquire", take<RACQUIRE, true>, RACQUIRE); hook(a[1], "__enter__", take<RENTER, true>, RENTER); hook(a[1], "release", drop<true>); hook(a[1], "__exit__", drop<true>); return V::Nil(); });
     def(m, "own", FN { Lock* l = get<Lock*>(a[0]); l->owner = integer(a[1]); l->count = integer(a[2]); return V::Nil(); });      // (lock, thread, times)
     def(m, "owner", FN { return V::Int(get<Lock*>(a[0])->owner); }); def(m, "count", FN { Lock* l = get<Lock*>(a[0]); return V::Int(l->held ? l->count : 0); });
-    def(m, "setup_context", FN { cls_context = new V(a[0]); cls_var = new V(a[1]); auto& at = a[1].as<ClassObj>()->attrs; slow_get = new V(*at.get(intern("get"))); hook(a[1], "get", var_get);      // (Context, ContextVar, Token, Token.MISSING)
+    def(m, "setup_context", FN { unset = new V(a[4]); cls_context = new V(a[0]); cls_var = new V(a[1]); auto& at = a[1].as<ClassObj>()->attrs; slow_get = new V(*at.get(intern("get"))); hook(a[1], "get", var_get);      // (Context, ContextVar, Token, Token.MISSING)
         cls_token = new V(a[2]); missing = new V(a[3]); slow_set = new V(*at.get(intern("set"))); slow_run = new V(*a[0].as<ClassObj>()->attrs.get(intern("run"))); hook(a[1], "set", var_set); hook(a[0], "run", run_in); hook(a[0], "copy", FN { if (a.n != 1) raise(E_TypeError, "Context.copy() takes no arguments (" + std::to_string(a.n - 1) + " given)"); return copy_of(a[0]); }); return V::Nil(); });
     def(m, "copy_context", FN { if (a.n) raise(E_TypeError, "_contextvars.copy_context() takes no arguments (" + std::to_string(a.n) + " given)"); return copy_of(context()); });
     def(m, "context", FN { return context(); });
-    def(m, "swap_context", FN { V old = context(); *current = a[0]; return old; });
-    def(m, "drop_context", FN { V* c = current; current = nullptr; delete c; return V::Nil(); });
+    def(m, "swap_context", FN { V old = context(); *ext::this_context() = a[0]; return old; });
+    def(m, "drop_context", FN { V* c = ext::this_context(); ext::this_context() = nullptr; delete c; return V::Nil(); });
     def(m, "native_id", FN {
 #ifdef _WIN32
         return V::Int((int64_t)GetCurrentThreadId()); });

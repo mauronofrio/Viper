@@ -241,6 +241,9 @@ __attribute__((noinline)) static V call_args(FuncObj* f, const Args& a) {
 SMALL V call_func(FuncObj* f, const Args& a) {
     const FuncInfo* fi = f->fi; V keep(f);
     if (__builtin_expect(a.n == fi->npos && !fi->nkw && !fi->vararg && !fi->kwarg && (!a.kw || a.kw->v.empty()) && !fi->gen, 1)) return f->run(a.a);
+    if (a.n < fi->npos && fi->npos - a.n <= (int)f->defs.size() && !fi->nkw && !fi->vararg && !fi->kwarg && (!a.kw || a.kw->v.empty()) && !fi->gen) {      // the last arguments are the default ones
+        Room room(fi->npos); int i = 0; for (; i < a.n; ++i) room.v[i] = a.a[i]; for (const V* d = f->defs.data() + f->defs.size() - fi->npos; i < fi->npos; ++i) room.v[i] = d[i]; return f->run(room.v);
+    }
     return call_args(f, a);
 }
 static std::vector<std::string> abstract_names(ClassObj* c) {
