@@ -15,6 +15,7 @@ from ._simple import LIMITS, AnyValidator, Validator, _limit, _Strict, limit_err
 class StrValidator(Validator):
     __slots__ = ("strict", "coerce")
     kind = "str"
+    plain = 16
 
     def __init__(self, strict, coerce):
         self.strict = strict
@@ -43,6 +44,7 @@ def _pattern(p, engine):
 class ConstrainedStr(StrValidator):
     __slots__ = ("pattern", "regex", "low", "high", "strip", "lower", "upper", "ascii")
     kind = "constrained-str"
+    plain = 0
 
     def validate(self, v, st):
         s = v_str(v, self.strict if st.strict is None else st.strict, st, self.coerce)

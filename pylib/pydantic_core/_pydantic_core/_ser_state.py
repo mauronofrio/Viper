@@ -1,7 +1,7 @@
 """What the serializers share: the state of a run, the writer of JSON, include/exclude, the modes of the config."""
 import warnings as _warnings
 from base64 import urlsafe_b64encode
-from datetime import timedelta as _timedelta
+from datetime import date as _date, datetime as _datetime, timedelta as _timedelta
 from json.encoder import encode_basestring as _quote, encode_basestring_ascii as _quote_ascii
 
 from ._build import RECURSION_LIMIT
@@ -147,7 +147,7 @@ BAD_WARNINGS = "Invalid warnings parameter, should be `'none'`, `'warn'`, `'erro
 
 class Writer:
     """Pieces of JSON. nl is what goes before an item: nothing, or a new line and its indentation."""
-    __slots__ = ("out", "put", "ind", "nl", "colon", "ascii")
+    __slots__ = ("out", "put", "ind", "nl", "colon", "ascii", "compact")
 
     def __init__(self, indent, ensure_ascii):
         self.out = []
@@ -156,6 +156,7 @@ class Writer:
         self.nl = "" if indent is None else "\n"
         self.colon = ":" if indent is None else ": "
         self.ascii = ensure_ascii
+        self.compact = indent is None and not ensure_ascii
 
     def string(self, s):
         if s.isascii():
@@ -290,14 +291,14 @@ def _clock_seconds(t):
 def datetime_out(v, mode):
     off = offset_of(v, v)
     if mode == "iso8601":
-        return f"{date_text(v)}T{time_text(v, off)}"
+        return v.isoformat() if off is None and type(v) is _datetime else f"{date_text(v)}T{time_text(v, off)}"
     s = (v.toordinal() - 719163) * 86400 + _clock_seconds(v) - (off or 0)
     return float(s) + v.microsecond / 1000000.0 if mode == "seconds" else s * 1000.0 + v.microsecond / 1000.0
 
 
 def date_out(v, mode):
     if mode == "iso8601":
-        return date_text(v)
+        return v.isoformat() if type(v) is _date else date_text(v)
     s = (v.toordinal() - 719163) * 86400
     return float(s if mode == "seconds" else s * 1000)
 

@@ -8,8 +8,13 @@ from ._lookup import DICT, NOTHING, _attributes, alias_paths, get
 from ._input import State as _Input
 from ._models import a_class
 from ._ser_state import (EVERYTHING, LAX, NONE, STRICT, SerErr, State, Writer, modes_from, modes_of, unexpected, warn_mode, write_json)
-from ._ser_types import ANY, Ser, TABLE as SIMPLE, When, build_field, json_of, key_of, missing, python_of
+from ._ser_types import ANY, DictSerializer, ListSerializer, Ser, TimeSerializer, TABLE as SIMPLE, When, build_field, json_of, key_of, missing, python_of
 from ._validators import prebuilt
+
+try:
+    from _accel import flat_items, json_fields, json_model, json_object, plain_fields, plain_object
+except ImportError:                                # in CPython, for the tests
+    flat_items = None
 
 
 # --- the fields of models, dataclasses and typed dicts ---
@@ -57,7 +62,7 @@ class Computed:
 
 
 class FieldsSerializer(Ser):
-    __slots__ = ("fields", "extra", "with_extra", "computed", "required")
+    __slots__ = ("fields", "extra", "with_extra", "computed", "required", "tables", "simple")
     name = "general-fields"
 
     def __init__(self, fields, extra, with_extra, computed):
@@ -66,6 +71,26 @@ class FieldsSerializer(Ser):
         self.with_extra = with_extra
         self.computed = computed.fields
         self.required = len([f for f in fields.values() if f.required])
+        self.tables = {}
+        self.simple = flat_items is not None and extra != "dict" and not self.computed and all([f.ser is None or f.ser.plain and f.exclude_if is None for f in fields.values()])
+
+    def table(self, st):
+        """The plain fields and those left out, for json_fields and plain_fields."""
+        t = self.tables.get(st.by_alias)
+        if t is None:
+            t = self.tables[st.by_alias] = {}
+            for k, f in self.fields.items():
+                if f.ser is None:
+                    t[k] = -1, "", ""
+                elif f.ser.plain and f.exclude_if is None:
+                    name = _named(f, st)
+                    w = Writer(None, False)
+                    try:
+                        w.string(name)
+                    except UnicodeError:
+                        continue
+                    t[k] = f.ser.plain, w.text() + ":", name
+        return t
 
     def run(self, v, w, st):
         more = None
@@ -80,7 +105,15 @@ class FieldsSerializer(Ser):
             return self.other(v, st) if w is None else self.other_json(v, w, st)
         if st.model is None:
             raise unexpected("No model found for fields serialization")
-        return self.each(st.model, list(raw_items(d)), () if more is None else raw_items(more), w, st)
+        if (self.simple and more is None and type(d) is dict and not st.check and st.include is None and st.exclude is None and not st.exclude_defaults and not st.as_any
+                and (w is None or w.compact)):
+            r = plain_object(d, self.table(st), st.exclude_none) if w is None else json_object(d, self.table(st), st.exclude_none)
+            if r is not None:
+                if w is None:
+                    return r
+                w.put(r)
+                return
+        return self.each(st.model, flat_items(d) if flat_items is not None and type(d) is dict else [x for p in raw_items(d) for x in p], () if more is None else raw_items(more), w, st)
 
     to_python = lambda self, v, st: self.run(v, None, st)
 
@@ -90,7 +123,7 @@ class FieldsSerializer(Ser):
     def key(self, v, st):
         return self.not_a_key(v, st, "fields")
 
-    def each(self, model, pairs, extras, w, st):
+    def each(self, model, flat, extras, w, st):
         absent = missing()
         out = Out(w)
         used = 0
@@ -99,8 +132,25 @@ class FieldsSerializer(Ser):
         free = include is None and exclude is None
         with_extra = ANY if self.with_extra is None or any_all else self.with_extra
         fields = self.fields
-        for item, v in pairs:
-            key = item
+        table = None
+        if flat_items is not None and free and not any_all and not st.check and not st.exclude_defaults and (w is None or w.compact):
+            table = self.table(st)
+        i = 0
+        n = len(flat)
+        while i < n:
+            if table is not None:
+                if w is None:
+                    i = plain_fields(out.d, flat, i, table, st.exclude_none)
+                else:
+                    size = len(w.out)
+                    i = json_fields(w.out, flat, i, table, out.first, st.exclude_none)
+                    if len(w.out) > size:
+                        out.first = False
+                if i == n:
+                    break
+            item = key = flat[i]
+            v = flat[i + 1]
+            i += 2
             if type(key) is not str:
                 if not isinstance(key, str):
                     raise not_a(key, "str")
@@ -289,6 +339,12 @@ class ModelSerializer(Ser):
     def fits(self, v, st):
         return type(v) is self.cls if st.check == STRICT else isinstance(v, self.cls)
 
+    def model_table(self, st):
+        f = self.inner
+        if (type(f) is FieldsSerializer and f.simple and not self.root and not self.extra and not st.check and st.include is None and st.exclude is None
+                and not st.exclude_defaults and not st.exclude_unset and not st.as_any):
+            return self.cls, f.table(st)
+
     def run(self, v, w, st):
         if self.root:
             if not self.fits(v, st):
@@ -362,7 +418,7 @@ class DataclassSerializer(Ser):
         old, st.model = st.model, v
         ser = self.inner
         if type(ser) is FieldsSerializer:
-            r = ser.each(v, ((f, getattr(v, f)) for f in self.fields), (), w, st)
+            r = ser.each(v, [x for f in self.fields for x in (f, getattr(v, f))], (), w, st)
         else:
             d = {f: getattr(v, f) for f in self.fields}
             r = ser.to_python(d, st) if w is None else ser.json(d, w, st)
@@ -402,7 +458,16 @@ class Polymorphic(Ser):
         s = self.its_own(v, st)
         return self.inner.to_python(v, st) if s is None else call_serializer(s, v, st, None)
 
+    def model_table(self, st):
+        return self.inner.model_table(st)
+
     def json(self, v, w, st):
+        t = self.inner.model_table(st) if w.compact else None
+        if t is not None:
+            r = json_model(v, *t, st.exclude_none)
+            if r is not None:
+                w.put(r)
+                return
         s = self.its_own(v, st)
         if s is None:
             self.inner.json(v, w, st)
@@ -416,13 +481,17 @@ class Polymorphic(Ser):
 # --- unions ---
 
 class UnionSerializer(Ser):
-    __slots__ = ("choices", "name", "again")
+    __slots__ = ("choices", "name", "again", "plain")
     word = "Union"
 
     def __init__(self, choices):
         self.choices = choices
         self.name = f"{self.word}[{', '.join([c.get_name() for c in choices])}]"
         self.again = None
+        self.plain = 0
+        if type(self) is UnionSerializer and all([c.plain or isinstance(c, (ListSerializer, DictSerializer, TimeSerializer, ModelSerializer)) for c in choices]):
+            for c in choices:
+                self.plain |= c.plain
 
     def retry(self):
         if self.again is None:

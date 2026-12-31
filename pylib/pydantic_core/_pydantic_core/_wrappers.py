@@ -10,11 +10,12 @@ from ._simple import AnyValidator, Validator
 
 
 class NullableValidator(Validator):
-    __slots__ = ("inner", "name")
+    __slots__ = ("inner", "name", "plain")
 
     def __init__(self, schema, config, defs, build):
         self.inner = build(need(schema, "schema"), config, defs)
         self.name = f"nullable[{self.inner.get_name()}]"
+        self.plain = self.inner.plain | 1
 
     def get_name(self):
         return self.name
@@ -204,7 +205,7 @@ class JsonValidator(Validator):
 
 
 class WithDefault(Validator):
-    __slots__ = ("default", "factory", "takes_data", "on_error", "inner", "check", "copy", "name")
+    __slots__ = ("default", "factory", "takes_data", "on_error", "inner", "check", "copy", "name", "plain")
 
     def __init__(self, schema, config, defs, build):
         f = self.factory = schema.get("default_factory")
@@ -224,6 +225,11 @@ class WithDefault(Validator):
                 self.copy = True
         self.check = bool(option(schema, config, "validate_default"))
         self.name = f"default[{self.inner.get_name()}]"
+        self.plain = self.inner.plain
+
+    def fixed(self):
+        """Whether the default is always this object."""
+        return self.default is not _nothing and not self.copy and not self.check
 
     def has_default(self):
         return self.factory is not None or self.default is not _nothing
@@ -261,7 +267,9 @@ class WithDefault(Validator):
         elif self.default is _nothing:
             return None
         else:
-            r = deepcopy(self.default) if self.copy else self.default
+            r = self.default
+            if self.copy:
+                r = type(r)() if type(r) in (list, dict, set) and not r else deepcopy(r)
         if self.check:
             try:
                 r = as_python(self.inner, r, st)

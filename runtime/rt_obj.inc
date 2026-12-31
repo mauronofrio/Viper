@@ -879,6 +879,9 @@ V getattr_miss(const V& o, int id, Site& s) {
     return getattr(o, id);
 }
 void setattr_miss(const V& o, int id, const V& v, Site& s) {
+    if (o.is(K_INST) && o.as<InstObj>()->cls.o == s.cls && s.ver == class_ver) {      // the commonest: one more attribute, as in __init__
+        auto& a = o.as<InstObj>()->attrs; if (a.p && a.p->n == s.slot && a.p->n < a.p->cap && !a.get(id)) { a.add(id, v); return; }
+    }
     if (V* x = site_dict(o, id, s)) { V old = v; std::swap(*x, old); return; }
     if (o.is(K_INST) && o.as<InstObj>()->cls.o == s.cls && s.ver == class_ver) {      // attribute being created, as in __init__
         auto& a = o.as<InstObj>()->attrs;

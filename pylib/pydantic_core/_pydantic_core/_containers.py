@@ -3,9 +3,14 @@ from collections import Counter, OrderedDict, deque
 
 from ._build import is_strict
 from ._errors import Omit, SchemaError, ValError, bad, loc_item
-from ._input import (as_key, err_text, length_of, pairs, v_counter, v_deque, v_dict, v_frozenset, v_list, v_ordered_dict, v_set)
+from ._input import (STRICT, as_key, err_text, length_of, pairs, v_counter, v_deque, v_dict, v_frozenset, v_list, v_ordered_dict, v_set)
 from ._json import plain
 from ._simple import AnyValidator, Validator
+
+try:
+    from _accel import all_plain, plain_dict
+except ImportError:                                # in CPython, for the tests
+    all_plain = None
 
 ANY = AnyValidator()
 
@@ -40,6 +45,8 @@ def check_min(v, field, low, n):
 
 def items_to_list(item, seq, v, st, field, most, fail_fast):
     """The items validated one by one."""
+    if item.plain and all_plain is not None and type(seq) is list and not st.partial and (st.kind == 0 or st.kind == 1 and st.exact <= STRICT) and (most is None or len(seq) <= most) and all_plain(seq, item.plain):
+        return seq[:]
     actual = length_of(seq) if most is not None else None
     out = []
     errors = None
@@ -245,10 +252,13 @@ class DictValidator(_Sized):
 
     def validate(self, v, st):
         d = self.read(v, self.strict if st.strict is None else st.strict, st)
-        out = {}
-        errors = []
         key, value, most, fail_fast = self.key, self.value, self.high, self.fail_fast
         partial = st.partial
+        if (key.plain == 16 and value.plain and all_plain is not None and type(d) is dict and not partial and self.low is None and most is None and self.kind == "dict"
+                and (st.kind == 0 or st.kind == 1 and st.exact <= STRICT) and plain_dict(d, value.plain)):
+            return d.copy()
+        out = {}
+        errors = []
         items = pairs(d, st)
         last = -1
         if partial:

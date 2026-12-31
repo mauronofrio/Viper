@@ -82,3 +82,56 @@ class Item(BaseModel):
 print(PageItem, PageItem.__pydantic_generic_metadata__, PageItem.model_fields)
 PageItem.model_rebuild()
 print(PageItem.model_fields)
+
+
+# ---- the values taken and written as they are, next to those that look like them
+import json, warnings
+from collections import deque
+from datetime import datetime, time
+from typing import Annotated, Optional, Union
+
+
+def show(f):
+    try: print(repr(f()))
+    except Exception as e: print(type(e).__name__, ascii(str(e)))
+
+class Small(BaseModel):
+    i: int = 1
+    s: str = "x"
+    f: float = 1.5
+    b: bool = False
+    o: Optional[int] = None
+
+
+class Limits(BaseModel):
+    cf: Annotated[float, Field(gt=1)] = 2.0
+    ci: Annotated[int, Field(lt=5)] = 1
+    cs: Annotated[str, Field(max_length=3)] = "c"
+    nf: Annotated[float, Field(allow_inf_nan=False)] = 1.0
+    q: deque[int] = deque([1])
+    u: Union[date, str, int] = 1
+    l: list[int] = []
+    small: list[Small] = []
+
+
+class Num(int):
+    pass
+
+
+for data in ({"cf": 0.5}, {"ci": 7}, {"cs": "long"}, {"nf": float("inf")}, {"l": [1, True, "2", 3.0, Num(4)]}, {"l": [1, 2.5]}, {"u": "2024-01-02"}, {"u": True},
+             {"small": [{}, {"i": 2, "s": "é\n", "o": 3}, {"f": 1, "b": 1}]}, {"small": [{"s": 1}]}):
+    show(lambda: Limits.model_validate(data))
+    show(lambda: Limits.model_validate_json(json.dumps(data)))
+for m in (Small(), Small(s='"\x01é😀', f=1e-5, o=2**70), Small(f=1e22), Small.model_construct(s="\ud800"), Small.model_construct(i="no", s=Num(3)), Limits(small=[Small(), Small(o=1)]),
+          Limits.model_construct(q=[1, 2], l=(1, 2))):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        for f in (m.model_dump, m.model_dump_json):
+            show(lambda: f())
+            show(lambda: f(exclude_none=True))
+        show(lambda: m.model_dump_json(indent=1, ensure_ascii=True))
+        print([str(x.message) for x in w])
+for text in ("2024-02-29T23:59:59.5+05:30", "2024-02-30", "2024-01-01 10:20", "1700000000", "2024-01-01T10:20:30.1234567Z", "0000-01-01"):
+    show(lambda: TypeAdapter(datetime).validate_python(text))
+    show(lambda: TypeAdapter(date).validate_python(text))
+    show(lambda: TypeAdapter(time).validate_python(text[11:]))

@@ -237,6 +237,9 @@ struct AttrMap {
     template <size_t N> void start(const int (&ids)[N], V (&&x)[N]) {      // the first attributes, all at once
         reserve(N); uint64_t s = 0; Attr* e = p->at(); for (size_t i = 0; i < N; ++i) { new (e + i) Attr{std::move(x[i])}; e[i].v.aux = (uint32_t)ids[i]; s |= uint64_t(1) << (ids[i] & 63); } p->n = N; p->seen = s;
     }
+    template <size_t N> void start_dict(const int (&ids)[N], V (&&x)[N], const V& dict) {      // values of __slots__ and the __dict__ of a new object
+        p = (Block*)operator new(sizeof(Block) + (N + 1) * sizeof(Attr)); p->n = N; p->cap = 0; p->seen = ~uint64_t(0); Attr* e = p->at(); for (size_t i = 0; i < N; ++i) { new (e + i) Attr{std::move(x[i])}; e[i].v.aux = (uint32_t)ids[i]; } new (e + N) Attr{dict};
+    }
     V* get(int id, size_t place) const { if (p && place < p->n && p->at()[place].id() == id) return &p->at()[place].v; return get(id); }      // place: where it nearly always is
     template <size_t N> const Attr* fixed(const int (&ids)[N]) const {      // the first attributes, if they are these in this order
         if (!p || p->n < N) return nullptr; const Attr* e = p->at(); for (size_t i = 0; i < N; ++i) if (e[i].id() != ids[i]) return nullptr; return e;

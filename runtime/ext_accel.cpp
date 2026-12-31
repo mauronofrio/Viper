@@ -160,6 +160,43 @@ void quote(std::string& o, const std::string& s, bool ascii) {
     }
     o.append(s, b, n - b); o += '"';
 }
+// The plain values, for pydantic: a mask has 1 None, 2 bool, 4 int, 8 float, 16 str, of exactly those types. In JSON those with one obvious text.
+int plain_bit(const V& v) { switch (v.t) { case NONE: return 1; case BOOL: return 2; case INT: return 4; case FLOAT: return 8; default: return v.is(K_STR) ? 16 : v.is(K_BIG) ? 4 : 0; } }
+bool put_plain(std::string& o, const V& v, int64_t mask) {
+    if (!(plain_bit(v) & mask)) return false;
+    switch (v.t) {
+        case NONE: o += "null"; return true; case BOOL: o += v.b ? "true" : "false"; return true; case INT: o += std::to_string(v.i); return true;
+        case FLOAT: { if (!std::isfinite(v.f)) return false; std::string s = repr(v); if (s.find('e') != std::string::npos) return false; o += s; return true; }
+        default: break;
+    }
+    if (!v.is(K_STR)) return false; auto& s = v.as<StrObj>()->s; for (size_t i = 0; (i = s.find('\xED', i)) != std::string::npos; ++i) if (i + 1 < s.size() && (unsigned char)s[i + 1] > 0x9F) return false;      // half a surrogate pair
+    quote(o, s, false); return true;
+}
+// The run of plain fields from the i-th place of `flat` (key, value, key, value...); table: key -> (mask, or -1 for a field left out, text before it in JSON, name). It ends at the first field that isn't one.
+template <class F> V fields_run(const V& flat, size_t i, const V& table, bool skip_none, F put) {
+    auto& v = flat.as<ListObj>()->v; auto t = table.as<DictObj>();
+    for (; i + 1 < v.size(); i += 2) {
+        if (!v[i].is(K_STR)) break; V* e = t->get(v[i]); if (!e) break; auto& row = e->as<TupleObj>()->v; if (row[0].i < 0 || (skip_none && v[i + 1].none() && row[0].i)) continue; if (!put(row, v[i + 1])) break;
+    }
+    return V::Int((int64_t)i);
+}
+bool json_object(std::string& o, const V& dict, const V& table, bool skip_none) {
+    o += '{'; auto t = table.as<DictObj>(); bool first = true;
+    for (auto& e : dict.as<DictObj>()->es) if (e.k.set()) {
+        V* r = e.k.is(K_STR) ? t->get(e.k) : nullptr; if (!r) return false; auto& row = r->as<TupleObj>()->v; if (row[0].i < 0 || (skip_none && e.v.none())) continue;
+        if (!first) o += ','; first = false; o += data(row[1]); if (!put_plain(o, e.v, row[0].i)) return false;
+    }
+    o += '}'; return true;
+}
+V plain_object(const V& from, const V& table, bool skip_none) {
+    V d = dict(); auto o = d.as<DictObj>(), t = table.as<DictObj>();
+    for (auto& e : from.as<DictObj>()->es) if (e.k.set()) {
+        V* r = e.k.is(K_STR) ? t->get(e.k) : nullptr; if (!r) return V::Nil(); auto& row = r->as<TupleObj>()->v; if (row[0].i < 0 || (skip_none && e.v.none())) continue;
+        if (!(plain_bit(e.v) & row[0].i)) return V::Nil(); o->put(row[2], e.v);
+    }
+    return d;
+}
+const V* model_dict(const V& v, const V& cls) { if (!v.is(K_INST) || !is_(v.as<InstObj>()->cls, cls) || !v.as<InstObj>()->attrs.has_dict()) return nullptr; const V& d = v.as<InstObj>()->attrs.d(); return d.is(K_DICT) ? &d : nullptr; }
 struct Writer {
     V markers, def, enc; std::string ksep, isep; bool sort, skip, nan; int mode; V indent; std::string o; std::vector<Obj*> open;      // mode: 1 ascii, 2 utf-8, 0 call enc
     void line(int n) { if (indent.none()) return; o += '\n'; for (std::string i = data(indent); n-- > 0;) o += i; }
@@ -260,6 +297,42 @@ V mod_accel() {
         Reader r{unwrapped(a[0]).as<StrObj>()->s, truth(a[2]), a[3], a[4], a[5], a[6], a[7], a[8]}; bool ascii = (int64_t)r.s.size() == len(a[0]); int64_t idx = integer(a[1]);
         if (idx < 0) raise(E_ValueError, "idx cannot be negative"); size_t i = ascii ? (size_t)idx : offset(r.s, idx);
         try { V v = r.value(i); return tuple({v, V::Int(ascii ? (int64_t)i : r.index(i))}); } catch (Stop& e) { return V::Int(ascii ? (int64_t)e.at : r.index(e.at)); } });
+    def(m, "flat_items", FN { auto r = new ListObj; V l(r); auto& es = a[0].as<DictObj>()->es; r->v.reserve(es.size() * 2); for (auto& e : es) if (e.k.set()) { r->v.push_back(e.k); r->v.push_back(e.v); } return l; });      // of a dict: [key, value, key, value...]
+    def(m, "json_fields", FN {                     // (list of texts, flat, i, table, first, skip_none) -> where the run ends
+        std::string o; bool first = truth(a[4]); V r = fields_run(a[1], (size_t)integer(a[2]), a[3], truth(a[5]), [&](auto& row, const V& v) {
+            size_t n = o.size(); if (!first || n) o += ','; o += data(row[1]); if (put_plain(o, v, row[0].i)) return true; o.resize(n); return false; });
+        if (!o.empty()) a[0].as<ListObj>()->v.push_back(str(std::move(o))); return r; });
+    // The same for a whole dict: its text, or a dict; None if a value or a key isn't in the table.
+    def(m, "json_object", FN { std::string o; return json_object(o, a[0], a[1], truth(a[2])) ? str(std::move(o)) : V::Nil(); });      // (dict, table, skip_none)
+    def(m, "plain_object", FN { return plain_object(a[0], a[1], truth(a[2])); });      // (dict, table, skip_none)
+    // Models of exactly this class: one, or a list. (value, class, table, skip_none)
+    def(m, "json_model", FN { std::string o; const V* d = model_dict(a[0], a[1]); return d && json_object(o, *d, a[2], truth(a[3])) ? str(std::move(o)) : V::Nil(); });
+    def(m, "json_models", FN {
+        std::string o = "["; bool skip = truth(a[3]); for (auto& x : a[0].as<ListObj>()->v) { const V* d = model_dict(x, a[1]); if (o.size() > 1) o += ','; if (!d || !json_object(o, *d, a[2], skip)) return V::Nil(); } o += ']'; return str(std::move(o)); });
+    def(m, "plain_model", FN {                     // (class, dict, rows as in take_plain) -> (new instance of a pydantic model, how many fields were there), None if a field needs more than that
+        V out = dict(), there = set_(); auto d = a[1].as<DictObj>(), o = out.as<DictObj>(); auto s = there.as<SetObj>();
+        for (auto& row : a[2].as<ListObj>()->v) {
+            auto& r = row.as<TupleObj>()->v; if (r[0].none()) return V::Nil(); V* e = d->get(r[0]); if (!e) { if (r.size() < 4) return V::Nil(); o->put(r[2], r[3]); continue; }
+            if (!(plain_bit(*e) & r[1].i)) return V::Nil(); o->put(r[2], *e); s->add(r[2]);
+        }
+        static const int ids[] = {intern("__pydantic_extra__"), intern("__pydantic_private__"), intern("__pydantic_fields_set__")};
+        auto i = new InstObj; V r(i); i->cls = a[0]; i->attrs.start_dict(ids, {V::Nil(), V::Nil(), there}, out); return tuple({r, V::Int(s->used)}); });
+    def(m, "plain_fields", FN {                    // (dict, flat, i, table, skip_none) -> where the run ends
+        auto d = a[0].as<DictObj>(); return fields_run(a[1], (size_t)integer(a[2]), a[3], truth(a[4]), [&](auto& row, const V& v) { if (!(plain_bit(v) & row[0].i)) return false; d->put(row[2], v); return true; }); });
+    def(m, "take_plain", FN {                      // (dict, rows, i, out, there, used or None): the values that need no validation, up to the first that does; a row: (key or None, mask, name[, default])
+        auto d = a[0].as<DictObj>(), out = a[3].as<DictObj>(); auto there = a[4].as<SetObj>(); auto used = a[5].none() ? nullptr : a[5].as<SetObj>(); auto& rows = a[1].as<ListObj>()->v; size_t i = (size_t)integer(a[2]);
+        for (; i < rows.size(); ++i) {
+            auto& r = rows[i].as<TupleObj>()->v; if (r[0].none()) break; V* e = d->get(r[0]); if (!e) { if (r.size() < 4) break; out->put(r[2], r[3]); continue; }
+            if (!(plain_bit(*e) & r[1].i)) break; out->put(r[2], *e); there->add(r[2]); if (used) used->add(r[0]);
+        }
+        return V::Int((int64_t)i); });
+    def(m, "is_plain", FN { return V::Bool(plain_bit(a[0]) & a[1].i); });      // (value, mask)
+    def(m, "plain_dict", FN { int64_t mask = a[1].i; for (auto& e : a[0].as<DictObj>()->es) if (e.k.set() && !(e.k.is(K_STR) && plain_bit(e.v) & mask)) return V::Bool(false); return V::Bool(true); });      // (dict, mask of the values): text keys and plain values?
+    def(m, "all_plain", FN { int64_t mask = a[1].i; for (auto& x : a[0].as<ListObj>()->v) if (!(plain_bit(x) & mask)) return V::Bool(false); return V::Bool(true); });      // (list, mask)
+    def(m, "json_list", FN {                       // (list, mask) -> its text, None if not all are plain
+        std::string o = "["; int64_t mask = a[1].i; for (auto& x : a[0].as<ListObj>()->v) { if (o.size() > 1) o += ','; if (!put_plain(o, x, mask)) return V::Nil(); } o += ']'; return str(std::move(o)); });
+    def(m, "json_dict", FN {                       // (dict with text keys, mask of the values) -> its text, None if it isn't one
+        std::string o = "{"; int64_t mask = a[1].i; for (auto& e : a[0].as<DictObj>()->es) if (e.k.set()) { if (o.size() > 1) o += ','; if (!put_plain(o, e.k, 16)) return V::Nil(); o += ':'; if (!put_plain(o, e.v, mask)) return V::Nil(); } o += '}'; return str(std::move(o)); });
     def(m, "json_quick", FN {                      // (bytes, keep) -> (value,), or None when the slow parser is needed; keep: also for a key twice in an object
         if (!a[0].is(K_BYTES)) return V::Nil(); V hold = a[0]; std::string t = data(a[0]); Quick q{t.data(), t.data() + t.size(), truth(a[1])}; try { return tuple({q.whole()}); } catch (Quick::GiveUp&) { return V::Nil(); } });
     def(m, "iso_quick", FN {                       // (bytes, 0 datetime, 1 date, 2 time) -> its parts and the offset in seconds or None; None: not in the usual form, or out of range

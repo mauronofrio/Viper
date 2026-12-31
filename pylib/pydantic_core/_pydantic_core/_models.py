@@ -5,12 +5,19 @@ from ._errors import SchemaError, Omit, ValError, bad, loc_item, not_a
 from ._fields import ModelFieldsValidator, find
 from ._functions import converted, raised
 from ._input import State
-from ._lookup import alias_paths, model_source, path_text, whole
-from ._simple import Validator
+from ._lookup import alias_paths, model_source, path_text, way_of, whole
+from ._containers import DictValidator, ListValidator
+from ._simple import DateTimeValidator, DateValidator, TimeDeltaValidator, TimeValidator, Validator
 from ._strings import Lookup
 from ._wrappers import custom_error
 
+try:
+    from _accel import is_plain, plain_model
+except ImportError:                                # in CPython, for the tests
+    is_plain = plain_model = None
+
 _set = object.__setattr__
+NEVER_EXACT = ListValidator, DictValidator, DateValidator, TimeValidator, DateTimeValidator, TimeDeltaValidator      # with a plain value
 
 
 def a_class(schema):
@@ -35,10 +42,11 @@ class Revalidate:
 
 
 class ModelValidator(Validator):
-    __slots__ = ("revalidate", "inner", "cls", "origin", "post_init", "frozen", "custom_init", "root", "name")
+    __slots__ = ("revalidate", "inner", "cls", "origin", "post_init", "frozen", "custom_init", "root", "name", "quick")
 
     def __init__(self, schema, config, defs, build):
         config = schema.get("config")
+        self.quick = None
         self.cls = a_class(schema)
         self.origin = schema.get("generic_origin")
         self.inner = build(need(schema, "schema"), config, defs)
@@ -50,8 +58,23 @@ class ModelValidator(Validator):
     def get_name(self):
         return self.name
 
+    def is_quick(self):
+        """Whether plain_model can make the instances: only fields with plain values, and nothing of the user's to call."""
+        f = self.inner
+        self.quick = (plain_model is not None and type(f) is ModelFieldsValidator and f.extra == "ignore" and not self.root and not self.custom_init and self.post_init is None
+                      and self.cls.__new__ is object.__new__ and not getattr(self.cls, "__abstractmethods__", None) and all([x.validator.plain for x in f.fields]))
+        return self.quick
+
     def validate(self, v, st):
         me = st.self_instance
+        if type(v) is dict and me is None and (self.is_quick() if self.quick is None else self.quick) and st.extra is None and (st.kind == 0 or st.kind == 1 and st.exact <= 1):
+            f = self.inner
+            r = plain_model(self.cls, v, f.rows(way_of(st, f.by_alias, f.by_name)))
+            if r is not None:
+                st.partial = 0
+                st.floor(1)
+                st.fields_set_count = (st.fields_set_count or 0) + r[1]
+                return r[0]
         if me is not None:
             st.self_instance = None
             try:
@@ -153,13 +176,18 @@ class ModelValidator(Validator):
 # --- unions ---
 
 class UnionValidator(Validator):
-    __slots__ = ("smart", "choices", "error", "name")
+    __slots__ = ("smart", "choices", "error", "name", "direct")
 
     def __init__(self, choices, smart, error):
         self.choices = choices
         self.smart = smart
         self.error = error
         self.name = f"union[{','.join(self.label(c) for c in choices)}]"
+        self.direct = 0                     # the exact types that a choice takes as they are, after others that can't
+        for c, _ in choices if smart and is_plain is not None else ():
+            if not c.plain and not isinstance(c, NEVER_EXACT) and not (type(c) is ModelValidator and not c.root and type(c.inner) is ModelFieldsValidator and not c.inner.attributes):
+                break
+            self.direct |= c.plain
 
     def label(self, choice):
         return choice[0].get_name() if choice[1] is None else choice[1]
@@ -176,6 +204,8 @@ class UnionValidator(Validator):
         return ValError(lines)
 
     def validate(self, v, st):
+        if self.direct and st.kind < 2 and not st.from_attributes and is_plain(v, self.direct if st.kind == 0 else self.direct & 15):
+            return v
         errors = []
         if not self.smart:
             for c in self.choices:

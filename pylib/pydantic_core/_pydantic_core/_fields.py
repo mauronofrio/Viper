@@ -2,11 +2,16 @@
 from ._build import extra_behavior, is_strict, need, option
 from ._errors import ErrorType, Line, Omit, SchemaError, UseDefault, ValError, bad, loc_item, not_a
 from ._functions import converted
-from ._input import as_key, as_python, err_text, length_of, pairs, v_args, v_dict, v_str, v_tuple
+from ._input import STRICT, as_key, as_python, err_text, length_of, pairs, v_args, v_dict, v_str, v_tuple
 from ._lookup import ATTRIBUTES, NOTHING, Paths, at_path, get, how_dict, model_source, way_of, whole
 from ._simple import Validator
 from ._containers import check_min, too_long, walk
 from ._wrappers import WithDefault
+
+try:
+    from _accel import take_plain
+except ImportError:                                # in CPython, for the tests
+    take_plain = None
 
 
 def shown(e):
@@ -208,7 +213,7 @@ class TypedDictValidator(Validator):
 # --- the fields of a model ---
 
 class ModelFieldsValidator(Validator):
-    __slots__ = ("fields", "index", "model", "extra", "extras", "extras_keys", "strict", "attributes", "loc_by_alias", "by_alias", "by_name")
+    __slots__ = ("fields", "index", "model", "extra", "extras", "extras_keys", "strict", "attributes", "loc_by_alias", "by_alias", "by_name", "tables")
     kind = "model-fields"
 
     def __init__(self, schema, config, defs, build):
@@ -224,7 +229,19 @@ class ModelFieldsValidator(Validator):
             f.frozen = bool(info.get("frozen"))
             self.fields.append(f)
             self.index[f.name] = f
+        self.tables = [None] * 4
         common(self, config)
+
+    def rows(self, way):
+        """What take_plain needs of each field, for a way of looking."""
+        r = self.tables[way]
+        if r is None:
+            r = self.tables[way] = []
+            for f in self.fields:
+                x = f.validator
+                row = f.paths.keys[way], x.plain, f.name
+                r.append(row + (x.default,) if type(x) is WithDefault and x.fixed() else row)
+        return r
 
     def validate(self, v, st):
         return self.read(v, st)
@@ -254,11 +271,20 @@ class ModelFieldsValidator(Validator):
         old = st.data, st.has_field_error, st.field_name
         st.data = out
         st.has_field_error = False
-        count = 0
         by_alias = self.loc_by_alias
         simple = how == 0 and st.kind != 2
+        rows = self.rows(way) if simple and take_plain is not None and type(d) is dict and (st.kind == 0 or st.exact <= STRICT) else None
+        fields = self.fields
+        i = 0
+        n = len(fields)
         try:
-            for f in self.fields:
+            while i < n:
+                if rows is not None:
+                    i = take_plain(d, rows, i, out, there, used)
+                    if i == n:
+                        break
+                f = fields[i]
+                i += 1
                 name = f.name
                 path = key = f.paths.keys[way] if simple else None
                 if key is not None:
@@ -281,7 +307,6 @@ class ModelFieldsValidator(Validator):
                     try:
                         out[name] = f.validator.validate(x, st)
                         there.add(name)
-                        count += 1
                         continue
                     except UseDefault:
                         pass
@@ -305,6 +330,7 @@ class ModelFieldsValidator(Validator):
                     st.has_field_error = True
                     errors.extend(e.lines)
             st.field_name = old[2]
+            count = len(there)
             if used is not None:
                 for k, x in d.items() if st.kind == 1 else pairs(d, st):
                     key = text_key(k, errors)

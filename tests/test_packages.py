@@ -106,6 +106,9 @@ class SameOutput(unittest.TestCase):
     @unittest.skipUnless(installed("typing_extensions"), "needs typing_extensions")
     def test_typing_extensions(self): self.check("typing_extensions_program.py")
 
+    @unittest.skipUnless(version("jsonschema") >= 4 and installed("rpds-py"), "needs jsonschema and rpds-py")
+    def test_jsonschema(self): self.check("jsonschema_program.py")
+
     @unittest.skipUnless(full_version("pydantic_core").startswith(PYDANTIC_CORE + "."), f"needs the pydantic of pydantic_core {PYDANTIC_CORE}")
     def test_pydantic(self): self.check("pydantic_program.py")
 

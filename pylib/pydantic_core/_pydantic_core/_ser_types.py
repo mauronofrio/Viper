@@ -14,15 +14,22 @@ from ._infer import (SerializationIterator, bool_key, infer_json, infer_key, inf
                      put_float, put_seq, python_known, raw, raw_items)
 from ._input import err_text, is_i64
 from ._models import a_class
-from ._ser_state import (ALL, STRICT, TEXT, SerErr, bytes_json, bytes_of, bytes_out, complex_text, date_out, datetime_out, digits, filter_of, inf_nan_of,
+from ._ser_state import (ALL, EVERYTHING, STRICT, TEXT, SerErr, bytes_json, bytes_of, bytes_out, complex_text, date_out, datetime_out, digits, filter_of, inf_nan_of,
                          key_text, lossy, put_value, temporal_of, time_out, timedelta_of, timedelta_out, unexpected, uuid_text, write_json)
 from ._url import MultiHostUrl, Url
+
+
+try:
+    from _accel import all_plain, json_dict, json_list, json_models
+except ImportError:                                # in CPython, for the tests
+    all_plain = json_dict = json_list = None
 
 
 class Ser:
     """to_python, json and key do what the schema says; the *_any ones obey serialize_as_any first."""
     __slots__ = ()
     name = ""
+    plain = 0                           # the values that go out as they are, by their exact type: 1 None, 2 bool, 4 int, 8 float, 16 str
 
     def get_name(self):
         return self.name
@@ -33,6 +40,10 @@ class Ser:
 
     def default(self):
         """(value,) or None."""
+        return None
+
+    def model_table(self, st):
+        """(class, table for json_model) if this is of a model with plain fields and nothing asks for more."""
         return None
 
     def key(self, v, st):
@@ -91,6 +102,7 @@ ANY = AnySerializer()
 class NoneSerializer(Ser):
     __slots__ = ()
     name = "none"
+    plain = 1
 
     def to_python(self, v, st):
         return None if v is None else self.other(v, st)
@@ -121,6 +133,7 @@ def _index(v):
 class IntSerializer(Ser):
     __slots__ = ()
     name = "int"
+    plain = 4
 
     def retry(self):
         return True
@@ -148,6 +161,7 @@ class IntSerializer(Ser):
 class BoolSerializer(Ser):
     __slots__ = ()
     name = "bool"
+    plain = 2
 
     def to_python(self, v, st):
         return v if type(v) is bool else self.other(v, st)
@@ -179,6 +193,7 @@ def _double(v):
 class FloatSerializer(Ser):
     __slots__ = ("inf_nan",)
     name = "float"
+    plain = 8
 
     def __init__(self, inf_nan):
         self.inf_nan = inf_nan
@@ -227,6 +242,7 @@ class NumberSerializer(Ser):
 class StrSerializer(Ser):
     __slots__ = ()
     name = "str"
+    plain = 16
 
     def to_python(self, v, st):
         if type(v) is str:
@@ -381,11 +397,12 @@ class MissingSerializer(Ser):
 
 
 class NullableSerializer(Ser):
-    __slots__ = ("inner",)
+    __slots__ = ("inner", "plain")
     name = "nullable"
 
     def __init__(self, schema, config, defs, build):
         self.inner = build(need(schema, "schema"), config, defs)
+        self.plain = self.inner.plain | 1
 
     def retry(self):
         return self.inner.retry()
@@ -411,7 +428,7 @@ _nothing = object()
 
 
 class DefaultSerializer(Ser):
-    __slots__ = ("inner", "value", "factory", "copy")
+    __slots__ = ("inner", "value", "factory", "copy", "plain")
     name = "default"
 
     def __init__(self, schema, config, defs, build):
@@ -427,6 +444,7 @@ class DefaultSerializer(Ser):
         except Exception:
             self.copy = True
         self.inner = build(need(schema, "schema"), config, defs)
+        self.plain = self.inner.plain
 
     def retry(self):
         return self.inner.retry()
@@ -691,13 +709,31 @@ class ListSerializer(Ser):
     def to_python(self, v, st):
         if not self.fits(v):
             return self.other(v, st)
+        if self.whole(v, st) and all_plain(v, self.item.plain):
+            return v[:]
         f = infer_python if st.as_any else self.item.to_python
         return self.done([f(x, st) for x in self.filter.items(self.seq(v), st, len(v))], v, st)
+
+    def whole(self, v, st):
+        """If the quick ways can be tried: a list with nothing to leave out."""
+        return type(v) is list and all_plain is not None and self.item.plain and self.filter is EVERYTHING and st.include is None and st.exclude is None and not st.as_any
 
     def done(self, r, v, st):
         return r
 
     def json(self, v, w, st):
+        if w.compact and self.fits(v) and self.whole(v, st):
+            r = json_list(v, self.item.plain)
+            if r is not None:
+                w.put(r)
+                return
+        if w.compact and type(v) is list and self.filter is EVERYTHING and self.fits(v):
+            t = self.item.model_table(st)
+            if t is not None:
+                r = json_models(v, *t, st.exclude_none)
+                if r is not None:
+                    w.put(r)
+                    return
         if self.fits(v):
             put_seq(json_of(self.item, st), self.filter.items(self.seq(v), st, len(v)), w, st)
         else:
@@ -810,6 +846,11 @@ class DictSerializer(Ser):
         if not isinstance(v, self.cls):
             self.other_json(v, w, st)
             return
+        if w.compact and type(v) is dict and json_dict is not None and self.keys.plain == 16 and self.values.plain and self.filter is EVERYTHING and st.include is None and st.exclude is None and not st.as_any:
+            r = json_dict(v, self.values.plain)
+            if r is not None:
+                w.put(r)
+                return
         fk, fx = key_of(self.keys, st), json_of(self.values, st)
         include, exclude = st.include, st.exclude
         w.open("{")
@@ -980,6 +1021,9 @@ class DefinitionRef(Ser):
             finally:
                 self.busy = False
         return self.again
+
+    def model_table(self, st):
+        return self.slot.value.model_table(st)
 
     def to_python(self, v, st):
         key = st.enter(v, id(self.slot))

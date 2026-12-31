@@ -15,6 +15,7 @@ from ._json import plain
 class Validator:
     __slots__ = ()
     kind = ""
+    plain = 0                           # the values taken as they are, by their exact type: 1 None, 2 bool, 4 int, 8 float, 16 str
 
     def get_name(self):
         return self.kind
@@ -30,6 +31,7 @@ class Validator:
 class NoneValidator(Validator):
     __slots__ = ()
     kind = "none"
+    plain = 1
 
     def validate(self, v, st):
         if v is None:
@@ -78,6 +80,7 @@ class _Strict(Validator):
 class BoolValidator(_Strict):
     __slots__ = ()
     kind = "bool"
+    plain = 2
 
     def validate(self, v, st):
         return v_bool(v, self.strict if st.strict is None else st.strict, st)
@@ -94,6 +97,7 @@ class ComplexValidator(_Strict):
 class IntValidator(_Strict):
     __slots__ = ()
     kind = "int"
+    plain = 4
 
     def validate(self, v, st):
         if type(v) is int and st.kind != 2:
@@ -160,12 +164,13 @@ class ConstrainedInt(_Strict):
 
 
 class FloatValidator(_Strict):
-    __slots__ = ("allow",)
+    __slots__ = ("allow", "plain")
     kind = "float"
 
     def __init__(self, schema, config):
         _Strict.__init__(self, schema, config)
         self.allow = option(schema, config, "allow_inf_nan") is not False
+        self.plain = 8 if self.allow and type(self) is FloatValidator else 0
 
     def validate(self, v, st):
         r = v_float(v, self.strict if st.strict is None else st.strict, st)
@@ -409,7 +414,7 @@ def _renamed(e, old, new):
     found = False
     for x in e.lines:
         if x.type.name == old:
-            x.type = ErrorType(new, x.type.values)
+            x.type = ErrorType(new if x.type.values != YEAR_0 else "date_parsing" if old == "datetime_parsing" else "datetime_parsing", x.type.values)
             found = True
     return found
 

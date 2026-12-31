@@ -116,6 +116,7 @@ static V repeat(const V& s, int64_t n) {
 }
 static bool is_seqk(const V& v) { Kind k = v.kind(); return k == K_STR || k == K_BYTES || k == K_LIST || k == K_TUPLE; }
 static V pct_bytes(const V& f, const V& args);
+static bool set_like(Op op, const V& v) { return (op == OR || op == AND || op == SUB || op == XOR) && v.is(K_VIEW) && v.as<ViewObj>()->what != 1; }      // keys() or items(), with an operator of sets
 static V builtin_op(Op op, const V& a, const V& b) {
     if (is_num(a) && is_num(b)) return num_op(op, a, b);
     if (a.is(K_CPLX) || b.is(K_CPLX)) { V r = cplx_op(op, a, b); if (r.set()) return r; }
@@ -137,7 +138,8 @@ static V builtin_op(Op op, const V& a, const V& b) {
         if (op == AND && a.is(K_VIEW) && a.as<ViewObj>()->what != 1 && !(b.is(K_SET) && len(b) > len(a)) && (b.is(K_SET) || (b.is(K_VIEW) && b.as<ViewObj>()->what != 1))) {
             const V *p = &a, *q = &b; if (b.is(K_VIEW) && len(b) > len(a)) std::swap(p, q); V r = set_(false); ForIter it(*q); V e; while (it.next(e)) if (contains(*p, e)) r.as<SetObj>()->add(e); return r;
         }
-        V x = a, y = b; auto keys = [](const V& v) { return v.is(K_VIEW) && v.as<ViewObj>()->what != 1; };
+        V x = a, y = b; auto keys = [&](const V& v) { return set_like(op, v); };
+        if (op == AND) if (bool l = keys(a); l != keys(b) && !(l ? b : a).is(K_SET)) { V r = set_(false); ForIter it(l ? b : a); V e; while (it.next(e)) if (contains(l ? a : b, e)) r.as<SetObj>()->add(e); return r; }
         if (keys(a) && !b.is(K_SET) && !keys(b)) y = mkset(iter(b), false); else if (keys(b) && !a.is(K_SET) && !keys(a)) x = mkset(iter(a), false);     // the other side: anything iterable
         if (keys(x)) x = mkset(x, false); if (keys(y)) { y = mkset(y, false); if (x.is(K_SET) && x.as<SetObj>()->frozen) x = mkset(x, false); }
         if (x.is(K_SET) && y.is(K_SET)) return set_op(op, x, y);
@@ -165,6 +167,7 @@ static V try_binop(Op op, const V& a, const V& b) {
     if (!init) { for (int i = 0; i < 13; ++i) { ids[i] = intern(std::string("__") + OPN[i] + "__"); rids[i] = intern(std::string("__r") + OPN[i] + "__"); } init = true; }
     bool ia = has_class(a), ib = has_class(b); V r;
     if (ia || ib) {
+        if (set_like(op, a)) return builtin_op(op, a, b);
         bool rfirst = ia && ib && a.is(K_INST) && b.is(K_INST) && a.as<InstObj>()->c() != b.as<InstObj>()->c() && b.as<InstObj>()->c()->subof(a.as<InstObj>()->c());
         if (rfirst) { const V *p = class_lookup(b, rids[op]), *q = class_lookup(a, rids[op]); rfirst = p && (!q || p == q ? !q : !is_same(*p, *q)); }      // only when the subclass has its own version
         if (rfirst && dunder2(b, rids[op], a, r)) return r;
@@ -172,6 +175,7 @@ static V try_binop(Op op, const V& a, const V& b) {
         if (!rfirst && ib && dunder2(b, rids[op], a, r)) return r;
         if (op == MOD && uw(a).is(K_BYTES)) return pct_bytes(uw(a), uw(b).is(K_TUPLE) ? uw(b) : b);
         if (op == MOD && uw(a).is(K_STR)) return pct_format(S(a), uw(b).is(K_TUPLE) ? uw(b) : b);
+        if (set_like(op, b)) return builtin_op(op, uw(a), b);
         const V &x = uw(a), &y = uw(b); if (&x != &a || &y != &b) { r = builtin_op(op, x, y); return ia && x.is(K_DEQUE) && r.set() ? deque_copy(a, r.as<DequeObj>()->all()) : r; }
         return op == MUL ? builtin_op(op, a, b) : V();
     }

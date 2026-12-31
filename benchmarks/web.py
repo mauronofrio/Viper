@@ -1,6 +1,6 @@
-"""Flask and Django, compiled by Viper and in CPython: python benchmarks/web.py [folder with the packages]
+"""Flask, Django and FastAPI, compiled by Viper and in CPython: python benchmarks/web.py [folder with the packages] [names]
 
-Requests per second without network (the test client of each framework) and through the development server, 8 clients at a time,
+Requests per second without network (the test client of each framework; FastAPI is called as a server does) and through the development server (FastAPI: uvicorn), 8 clients at a time,
 one connection per request; time of a whole run that answers one request of each kind; memory after 3000 requests to the server. Best of 3 runs. Both must send the same pages.
 """
 import concurrent.futures
@@ -84,10 +84,11 @@ def serve(command, env):
 
 def main():
     folder = sys.argv[1] if len(sys.argv) > 1 else None
+    names = sys.argv[2:] or ("flask", "django", "fastapi")
     env = dict(os.environ, PYTHONPATH=os.path.abspath(folder)) if folder else None
     print("| | page, calls/s | JSON, calls/s | page, HTTP/s | JSON, HTTP/s | start | memory | size |\n|---|" + "---:|" * 7)
     with tempfile.TemporaryDirectory() as tmp:
-        for name in ("flask", "django"):
+        for name in names:
             src, exe, pages = HERE / "web" / f"{name}_app.py", Path(tmp) / f"{name}{EXE}", []
             subprocess.run([sys.executable, HERE.parent / "viper.py", src, "-o", exe, *(["-I", folder] if folder else [])], check=True, capture_output=True)
             for tool, command in (("CPython", [sys._base_executable, src]), ("Viper", [exe])):
