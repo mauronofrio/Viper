@@ -1,5 +1,7 @@
 """Tests of the build cache: python tests/test_build.py"""
+import contextlib
 import importlib.util
+import io
 import os
 import subprocess
 import sys
@@ -52,7 +54,7 @@ class CacheContent(unittest.TestCase):
 
     def test_damaged_objects_are_made_again(self):
         """A power cut can leave a file with its length and no content, or only a part of it."""
-        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, VIPER_CACHE=d):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, VIPER_CACHE=d, VIPER_TRAINED="0"):
             src, exe = Path(d) / "p.py", Path(d) / "p.exe"
             src.write_text("print('fine')\n")
             make = lambda: subprocess.run([sys.executable, ROOT / "viper.py", src, "-o", exe], capture_output=True, text=True)
@@ -165,9 +167,10 @@ class Accents(unittest.TestCase):
                 (top / "tmp").mkdir(parents=True)
                 (top / f"mod_è.py").write_text("x = 'ok'\n", encoding="utf-8")
                 (top / f"{name}.py").write_text("import mod_è\nprint(mod_è.x)\n", encoding="utf-8")
-                env = dict(os.environ, TEMP=str(top / "tmp"), TMP=str(top / "tmp"), TMPDIR=str(top / "tmp"), PYTHONUTF8="1", VIPER_CACHE=str(top / "cache"))
+                env = dict(os.environ, TEMP=str(top / "tmp"), TMP=str(top / "tmp"), TMPDIR=str(top / "tmp"), PYTHONUTF8="1", VIPER_CACHE=str(top / "cache"), VIPER_TRAINED=str(int(name == "Caffè")))
                 r = subprocess.run([sys.executable, ROOT / "viper.py", top / f"{name}.py", "--run"], capture_output=True, text=True, encoding="utf-8", env=env)
                 self.assertEqual((r.returncode, r.stdout), (0, "ok\n"), r.stderr)
+                self.assertNotIn("did not work", r.stderr)
                 r = subprocess.run([sys.executable, ROOT / "viper.py", top / f"{name}.py", "-o", top / f"{name}.exe"], capture_output=True, text=True, encoding="utf-8", env=env)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(subprocess.run([top / f"{name}.exe"], capture_output=True, text=True).stdout, "ok\n")
@@ -515,6 +518,32 @@ class Training(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("--train: the program ended with code 3", r.stderr)
             self.assertEqual(list(exe.parent.iterdir()), [])
+
+
+class TrainedRuntime(unittest.TestCase):
+    def test_what_it_learns_from_gives_the_same_as_cpython(self):
+        with tempfile.TemporaryDirectory() as d:
+            program, exe = ROOT / "runtime" / "train.py", Path(d) / "train.exe"
+            r = subprocess.run([sys.executable, ROOT / "viper.py", program, "-o", exe], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(*(subprocess.run(c, capture_output=True, text=True, check=True).stdout for c in ([exe], [sys.executable, program])))
+
+    def test_without_training_it_is_the_plain_one(self):
+        """Where new programs cannot run, for example."""
+        made = []
+
+        def plain(cxx, source, deps, profile=None):
+            made.append(profile)
+            f = Path(d) / "plain.o"
+            f.write_text("plain")
+            return f
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, VIPER_CACHE=d, VIPER_TRAINED="1", VIPER_CXXFLAGS=""), \
+                unittest.mock.patch.object(build, "link", side_effect=build.BuildError("refused")) as link, unittest.mock.patch.object(build, "cached_object", plain), contextlib.redirect_stderr(io.StringIO()) as said:
+            for _ in range(2):
+                self.assertEqual(build.runtime_object(build.find_compiler()).read_text(), "plain")
+        if b"clang" not in build.compiler_id(build.find_compiler()):
+            self.assertEqual((link.call_count, made), (1, [None]))
+            self.assertIn("refused", said.getvalue())
 
 
 class ManyValues(unittest.TestCase):

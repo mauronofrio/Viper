@@ -405,6 +405,7 @@ struct ExcScope { V prev; explicit ExcScope(const V& e); ~ExcScope(); };
 [[noreturn]] void unbound(const char* n, bool local);
 __attribute__((always_inline)) inline const V& ck(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound(n, true); return v; }
 [[noreturn]] void unbound_free(const char* n);
+[[noreturn]] void genexpr_out(PyExc& e);              // what leaves a generator expression
 __attribute__((always_inline)) inline const V& ckf(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound_free(n); return v; }
 __attribute__((always_inline)) inline const V& ckg(const V& v, const char* n) { if (__builtin_expect(v.t == UNDEF, 0)) unbound(n, false); return v; }
 

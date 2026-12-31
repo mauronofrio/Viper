@@ -1688,7 +1688,8 @@ void add_native(const char* n, V (*make)()) { natives()[n] = make; }
 void runs_again(const V& m, void (*run)()) { runs()[m.o] = run; }
 void add_compiled(const char* n, const V& (*get)(), int package) { compiled()[n] = {get, package}; }
 namespace ext {
-V*& this_context() { static thread_local V* now = nullptr; return now; }
+V*& this_context() { return own.context; }
+V*& this_loop() { return own.loop; }
 const V& unwrapped(const V& v) { return uw(v); }
 std::string text(const V& v, const char* error) { std::string s = data(v); if (s.find((char)0) != std::string::npos) raise(E_ValueError, error); return s; }
 std::string data(const V& v) { if (v.is(K_MEM)) if (auto m = v.as<MemObj>(); m->open && m->flat && m->n > 1 && m->step != m->size1) raise(E_BufferError, "memoryview: underlying buffer is not C-contiguous"); static int bu = intern("__buffer__"); if (v.is(K_INST)) if (const V* f = class_lookup(v, bu)) return data(call_unbound(*f, v, V::Int(0))); const V& x = uw(v); return x.is(K_STR) ? S(x) : x.is(K_BYTES) ? x.as<BytesObj>()->s : (raise(E_TypeError, "a bytes-like object is required, not '" + tname(v) + "'"), ""); }

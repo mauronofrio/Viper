@@ -166,7 +166,8 @@ def cached(cxx, name, content, command):
         os.utime(obj)
     else:
         tmp = obj.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp.o")
-        run(command(tmp))
+        if c := command(tmp):
+            run(c)
         if obj.exists():        # another process was faster, and may be linking its file right now
             tmp.unlink()
         else:
@@ -192,16 +193,20 @@ def library_headers(cxx, names):
     return b"".join(p.read_bytes() for p in paths if any(p.parts[-len(w.parts):] == w.parts for w in wanted) and p.exists())
 
 
+# What a profile turns on makes copies of loops and functions. A program of many modules waits for its own code most of the time: less of it is faster.
+NO_COPIES = ["-fno-unroll-loops", "-fno-peel-loops", "-fno-tracer", "-fno-ipa-cp-clone", "-fno-split-loops", "-fno-unswitch-loops", "-fno-gcse-after-reload", "-fno-tree-loop-vectorize", "-fno-tree-slp-vectorize"]
+
+
 class Profile:
     """A program built twice: the first counts how often each part of it runs, the second is made for what the first has counted."""
-    def __init__(self, folder):
-        self.folder, self.counting = Path(folder), True
+    def __init__(self, folder, modules=True):
+        self.folder, self.counting, self.modules = Path(folder), True, modules          # modules: or only the runtime
 
     def object(self, name, content, command, library):
         obj = self.folder / f"{name}-{hashlib.sha256(content).hexdigest()[:12]}.o"         # the counts are in a file with the same name
         c = [str(x) for x in command(obj)]
         # Of libraries, what did not run stays small, as without a profile.
-        c[1:1] = ["-fprofile-generate", "-fprofile-update=prefer-atomic", "-DVIPER_COUNTING"] if self.counting else ["-fprofile-use", "-fprofile-correction", "-Wno-missing-profile", *([] if library else ["-fprofile-partial-training"])]
+        c[1:1] = ["-fprofile-generate", "-fprofile-update=prefer-atomic", "-DVIPER_COUNTING"] if self.counting else ["-fprofile-use", *NO_COPIES, "-fprofile-correction", "-Wno-missing-profile", *([] if library else ["-fprofile-partial-training"])]
         run(c)
         return obj
 
@@ -296,7 +301,32 @@ def clean_cache(megabytes=2000):
 
 
 def runtime_object(cxx, profile=None):
-    return cached_object(cxx, RUNTIME / "viper_rt.cpp", [RUNTIME / "viper_rt.hpp", *RUNTIME.glob("rt_*.inc")], profile)
+    source, deps = RUNTIME / "viper_rt.cpp", [RUNTIME / "viper_rt.hpp", *RUNTIME.glob("rt_*.inc")]
+    if profile or b"clang" in compiler_id(cxx) or os.environ.get("VIPER_CXXFLAGS") or os.environ.get("VIPER_TRAINED") == "0":
+        return cached_object(cxx, source, deps, profile)
+    return trained_runtime(cxx, source, deps)
+
+
+def trained_runtime(cxx, source, deps):
+    """The runtime made for what programs do most, which train.py shows: they are a fifth faster. Once for every compiler and version of Viper."""
+    program = RUNTIME / "train.py"
+    content = b"".join([" ".join([*FLAGS, *NO_COPIES, table_dir().name]).encode(), *(f.read_bytes() for f in sorted([source, *deps])), program.read_bytes()])
+
+    def command(out):
+        print("Preparing the runtime for this C++ compiler, only this time: it takes some minutes...", file=sys.stderr, flush=True)
+        import compiler
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                profile, exe = Profile(tmp, modules=False), Path(tmp) / "train.exe"
+                link(compiler.translate(program)[0], exe, profile)
+                if code := subprocess.run([str(exe)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+                    raise BuildError(f"it ended with code {code}")
+                profile.counting = False
+                shutil.move(cached_object(cxx, source, deps, profile), out)
+        except (BuildError, OSError) as e:             # a machine that does not run new programs, for example
+            print(f"This did not work ({str(e)[:300]}): programs will be a little slower.", file=sys.stderr, flush=True)
+            shutil.copy(cached_object(cxx, source, deps), out)
+    return cached(cxx, "trained", content, command)
 
 
 def digest(path):
@@ -372,18 +402,19 @@ def drop_empty_functions(exe):
 def link(units, exe_path, profile=None):
     cxx = find_compiler()
     import cmodules
+    own = profile if profile and profile.modules else None
     names = [n for n in used_extensions(units[-1].code) if n in EXTENSIONS]         # the others are modules in C of packages
     c_libs = [x for m in units[-1].in_c for x in m.libs]
-    for flags in {tuple(FLAGS if profile else flags_for(cxx, u)) for u in units}:
+    for flags in {tuple(FLAGS if own else flags_for(cxx, u)) for u in units}:
         header_dir(cxx, flags)
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(jobs()) as pool:
         tasks = [pool.submit(runtime_object, cxx, profile)]
-        tasks += [pool.submit(cached_object, cxx, RUNTIME / EXTENSIONS[n][0], [*RUNTIME.glob("*.hpp"), *(RUNTIME.glob("capi/*.h") if n == "_capi" else ()), *RUNTIME.glob(EXTENSIONS[n][0][4:-4] + "_*.inc")], profile) for n in names]
+        tasks += [pool.submit(cached_object, cxx, RUNTIME / EXTENSIONS[n][0], [*RUNTIME.glob("*.hpp"), *(RUNTIME.glob("capi/*.h") if n == "_capi" else ()), *RUNTIME.glob(EXTENSIONS[n][0][4:-4] + "_*.inc")], own) for n in names]
         in_c = concurrent.futures.ThreadPoolExecutor(len(units[-1].in_c) or 1)       # they wait for compilations of the other pool
         in_c_tasks = [in_c.submit(cmodules.module_objects, cxx, m, pool.map) for m in units[-1].in_c]
         in_c.shutdown(wait=False)
         big_first = sorted(units, key=lambda u: -len(u.code))
-        tasks += [pool.submit(unit_object, cxx, u, tmp, profile) for u in big_first]
+        tasks += [pool.submit(unit_object, cxx, u, tmp, own) for u in big_first]
         try:
             objs = [t.result() for t in tasks] + [o for t in in_c_tasks for o in t.result()]
         except BuildError:

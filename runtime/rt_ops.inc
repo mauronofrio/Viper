@@ -432,7 +432,10 @@ bool contains(const V& c, const V& x) {
 }
 
 // ---------- str / repr / format ----------
-struct ReprGuard { Obj* o; ReprGuard* up; bool again = false; static thread_local ReprGuard* top; explicit ReprGuard(Obj* x) : o(x), up(top) { for (auto g = up; g && !again; g = g->up) again = g->o == x; top = this; } ~ReprGuard() { top = up; } }; thread_local ReprGuard* ReprGuard::top = nullptr;      // what this thread is showing
+// What belongs to a thread. `own` is that of the thread that has the global lock: on Windows a thread_local variable costs a hundred instructions each time.
+struct Bare { Obj* o; int id; };
+struct Own { V *context, *loop; Bare bare; struct ReprGuard* shown; }; static Own own{}; static thread_local Own own_away{};      // own_away: while it does not have the lock
+struct ReprGuard { Obj* o; ReprGuard* up; bool again = false; static inline ReprGuard*& top = own.shown; explicit ReprGuard(Obj* x) : o(x), up(top) { for (auto g = up; g && !again; g = g->up) again = g->o == x; top = this; } ~ReprGuard() { top = up; } };      // what this thread is showing
 template <class C> static std::string join_repr(const C& v) { std::string s; for (size_t i = 0; i < v.size(); ++i) { if (i) s += ", "; V k = v[i]; s += repr(k); } return s; }
 static std::string addr(const V& v) {
     char b[18] = {'0', 'x'}; uint64_t p = (uintptr_t)v.o; const bool win = sizeof(long) == 4; int n = 16; if (!win) for (n = 1; n < 16 && p >> 4 * n; ++n) {}

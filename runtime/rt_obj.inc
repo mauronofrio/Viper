@@ -431,7 +431,7 @@ static NF native_method_slow(const V& v, int id) {
     if (f && k == K_BYTES && !v.as<BytesObj>()->mut) { static std::vector<bool> mu; if (mu.empty()) for (auto n : {"append", "extend", "insert", "pop", "remove", "reverse", "clear", "copy", "__setitem__", "__delitem__", "__iadd__", "__imul__"}) { size_t i = (size_t)intern(n); if (i >= mu.size()) mu.resize(i + 1); mu[i] = true; } if ((size_t)id < mu.size() && mu[(size_t)id]) return nullptr; }
     if (f && k == K_SET && v.as<SetObj>()->frozen && !defines("frozenset", id) && !defines("object", id)) return nullptr;
     if (f && k == K_ITER) { static int gm[] = {intern("send"), intern("throw"), intern("close")}; for (int g : gm) if (id == g && class_of(v) != C_gen && !is_coro(v) && std::strcmp(v.as<IterObj>()->tname, "coroutine_wrapper")) return nullptr; static int lh = intern("__length_hint__"), ss = intern("__setstate__"); if ((id == lh || id == ss) && !iter_has(v.as<IterObj>()->tname, id == lh)) return nullptr; }
-    if (f && (k == K_BIG || k == K_NONOBJ) && (v.t == NONE ? name_str(id).compare(0, 2, "__") != 0 : !num_has(v.t == FLOAT, id))) return nullptr;
+    if (f && (k == K_BIG || k == K_NONOBJ) && (v.t == NONE ? !defines("NoneType", id) && !defines("object", id) : !num_has(v.t == FLOAT, id))) return nullptr;
     return f;
 }
 static V class_native(ClassObj* c, int id, NF f) {                   // one object per method, so that `dict.__repr__ is dict.__repr__`
@@ -469,7 +469,7 @@ static const V* super_method(const SuperObj* s, int id) {
     for (++i; i < mro.size(); ++i) { if (mro[i]->builtin) return nullptr; if (const V* p = mro[i]->attrs.get(id)) return binds(*p) ? p : nullptr; } return nullptr;
 }
 static bool plain_get = false;                     // the next lookup is object.__getattribute__ itself
-struct Bare { Obj* o; int id; }; static thread_local Bare bare{};      // object.__getattribute__() is looking for this one: the class's __getattr__ is not asked
+static Bare& bare = own.bare;      // object.__getattribute__() is looking for this one: the class's __getattr__ is not asked
 struct BareOn { Bare old = bare; BareOn(Obj* o, int id) { bare = {o, id}; } ~BareOn() { bare = old; } };
 // After the class of this super() there is only object: no class of the program has the name.
 static bool plain_super(const SuperObj* s, int id) {
@@ -744,6 +744,10 @@ bool getattr_near(const V& o, int id, V& out, V& ex, int& line, int fn) {
     if (soft_getattr(o, id, out)) return true; if (!soft_exc.set()) { out = getattr(o, id); return true; }
     V e = std::move(soft_exc); soft_exc = V(); attr_context(e, o, id); ex = caught(e, fn); line = soft_line; return false;
 }
+// The last names that numbers, None, strings, lists, dicts and tuples were found not to have: hasattr(x, "__html__") is asked of every value of a page.
+static int* never_had(const V& o, int id) {
+    static int ids[8][16]; int k = o.t == UNDEF ? -1 : o.t != OBJ ? (int)o.t & 3 : o.o->kind == K_STR ? 4 : o.o->kind == K_LIST ? 5 : o.o->kind == K_DICT ? 6 : o.o->kind == K_TUPLE ? 7 : -1; return k < 0 ? nullptr : &ids[k][id & 15];
+}
 bool try_getattr(const V& o, int id, V& out) {
     const auto& [cl, dc, nm, qn, doc, ga, ar, sf, fu, wr, mod, tb, val] = common_ids();
     switch (o.kind()) {
@@ -815,7 +819,7 @@ bool try_getattr(const V& o, int id, V& out) {
             if (id == dc) { out = wrap_dict(o); return true; } break; }
         case K_RANGE: case K_SLICE: { static int a = intern("start"), b = intern("stop"), s = intern("step"); if (id == a || id == b || id == s) { if (o.is(K_RANGE)) { auto r = o.as<RangeObj>(); out = id == a ? r_start(r) : id == b ? r_stop(r) : r_step(r); } else { auto r = o.as<SliceObj>(); out = id == a ? r->a : id == b ? r->b : r->s; } return true; } break; }
         case K_ITER: if (gen_attr(o, id, out) || iter_own(o, id, out)) return true; if (is_coro(o)) { static int it = intern("__iter__"), nx = intern("__next__"); if (id == it || id == nx) return false; } break;
-        default: if (is_num(o)) { static int re = intern("real"), im = intern("imag"), nu = intern("numerator"), de = intern("denominator"); if (id == re || (id == nu && o.t != FLOAT)) { out = pos(o); return true; } if (id == im) { out = V::Int(0); return true; } if (id == de && o.t != FLOAT) { out = V::Int(1); return true; } } break;
+        default: if (int* no = never_had(o, id); no && *no == id && id) return false; if (is_num(o)) { static int re = intern("real"), im = intern("imag"), nu = intern("numerator"), de = intern("denominator"); if (id == re || (id == nu && o.t != FLOAT)) { out = pos(o); return true; } if (id == im) { out = V::Int(0); return true; } if (id == de && o.t != FLOAT) { out = V::Int(1); return true; } } break;
     }
     if (o.is(K_MODULE)) if (const V* f = module_getattr(o, id)) try { out = callv(*f, str(name_str(id))); return true; } catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; return false; }
     if (id == cl) { out = type_of(o); return true; }
@@ -826,7 +830,7 @@ bool try_getattr(const V& o, int id, V& out) {
         if (std::find(only.begin(), only.end(), id) == only.end()) if (NF f = object_method(id)) { static int in = intern("__init__"); if (id == in && restarts(o)) f = builtin_init; out = V(new BoundObj(o, V(new NativeObj(name_str(id).c_str(), f)))); return true; }
         if (has_builtin_name(class_of(o), id)) { static int an = intern("__annotations__"), mo = intern("__module__"); if (id == an && o.is(K_MODULE)) { out = dict(); setattr(o, an, out); return true; } if (id == mo) return class_attr(class_of(o), V(class_of(o)), id, out); static int cg = intern("__class_getitem__"); if (id == cg) return class_attr(class_of(o), V(class_of(o)), id, out); out = V(new BoundObj(o, not_done(id))); return true; }
     }
-    return false;
+    if (int* no = never_had(o, id)) *no = id; return false;
 }
 [[noreturn]] static void not_translated(const V& m, const std::string& what) { raise(E_ModuleNotFoundError, "'" + m.as<ModuleObj>()->name + what + "' is needed here, but Viper cannot translate that module"); }
 [[noreturn]] static void raise_attr(const V& o, int id, const std::string& msg) {
@@ -1323,6 +1327,10 @@ struct GenObj; static GenObj* cur_gen = nullptr;      // the one that is running
 // They only seem to be running when somebody looks: unfold() makes the state they would have.
 struct Fold { GenObj *root, *now; int between; Fold* up; Frame* made = nullptr; };      // now: the last one; between: how many are left out
 static Fold* folds = nullptr; static void unfold_(); static inline void unfold() { if (__builtin_expect(folds != nullptr, 0)) unfold_(); }
+void genexpr_out(PyExc& e) {
+    if (!e.v.as<InstObj>()->c()->subof(E_StopIteration.as<ClassObj>())) throw;
+    caught(e, 0); V x = mkexc(E_RuntimeError, {str("generator raised StopIteration")}); vp::ex(x)->cause = vp::ex(x)->ctx = e.v; vp::ex(x)->hide = true; throw PyExc(x);
+}
 struct GenObj : IterObj {
     GenCo g; int kind, fn, first = 0, line = 0; bool started = false, done = false, running = false, awaitable; V result = V::Nil(), exc; const char* name; V names[2]; Obj* inner = nullptr; V func, code, origin;      // func: the function that made it; names: __name__ and __qualname__ given by the program; inner: what `yield from` or `await` is stopped in
     GenObj(GenCo c, const char* n, int k, int f) : g(c), kind(k), fn(f), awaitable(k == 2), name(n) { tname = k == 2 ? "coroutine" : "generator"; role = k == 2 ? 3 : 1; pr().sent = V::Nil(); gc_track(this); }
@@ -1384,7 +1392,7 @@ struct GenObj : IterObj {
             if (p.ex) {
                 auto ex = p.ex; p.ex = nullptr;
                 try { std::rethrow_exception(ex); }
-                catch (PyExc& e) { for (const V* t : {&E_StopIteration, kind == 3 ? &E_StopAsyncIteration : &E_StopIteration}) if (exc_match(e.v, *t)) { V x = mkexc(E_RuntimeError, {str(std::string(what()) + " raised " + t->as<ClassObj>()->name)}); vp::ex(x)->cause = vp::ex(x)->ctx = e.v; vp::ex(x)->hide = true; throw PyExc(x); } throw; }
+                catch (PyExc& e) { for (const V* t : {&E_StopIteration, kind == 3 ? &E_StopAsyncIteration : &E_StopIteration}) if (e.v.as<InstObj>()->c()->subof(t->as<ClassObj>())) { caught(e, 0); V x = mkexc(E_RuntimeError, {str(std::string(what()) + " raised " + t->as<ClassObj>()->name)}); vp::ex(x)->cause = vp::ex(x)->ctx = e.v; vp::ex(x)->hide = true; throw PyExc(x); } throw; }
             }
             result = p.ret; return false;
         }

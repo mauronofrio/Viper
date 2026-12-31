@@ -203,6 +203,7 @@ class Scope:
         self.is_gen = kind == "genexp"
         self.kind_of_gen = 1        # as FuncInfo::gen: 1 generator, 2 coroutine, 3 async generator
         self.class_cell = False
+        self.eaten = False          # a generator expression that the call around it uses up at once: a loop in its place
         self.static = {}            # of a class: what its methods assign to self, for __static_attributes__
         self.qual = ""
 
@@ -907,7 +908,9 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
             event_list = self._selector.select(timeout)
 """), ("class BaseEventLoop(events.AbstractEventLoop):\n", "class BaseEventLoop(events.AbstractEventLoop):\n    _unasked = 0\n"),
         ("        ntodo = len(self._ready)\n", "        ntodo = _aio.run_ready(self, len(self._ready))\n"), ("import collections\n", "import collections\nimport _aio\n"), (re.compile(r"\Z"), "\n\n_aio.setup_loop(BaseEventLoop)\n")],
-    "asyncio.events": [("        try:\n            self._context.run(self._callback, *self._args)\n        except (SystemExit, KeyboardInterrupt):\n            raise\n        except BaseException as exc:\n", "        try:\n            self._context.run(self._callback, *self._args)\n        except (SystemExit, KeyboardInterrupt):\n            raise\n        except BaseException as exc:\n            self._failed(exc)\n\n    def _failed(self, exc):\n        if True:\n"),
+    "asyncio.events": [("    running_loop, pid = _running_loop.loop_pid\n    if running_loop is not None and pid == os.getpid():\n        return running_loop\n", "    return _own.running_loop()\n"),
+                       ("    _running_loop.loop_pid = (loop, os.getpid())\n", "    _own.set_running_loop(loop)\n"), ("class _RunningLoop(threading.local):\n    loop_pid = (None, None)\n\n\n_running_loop = _RunningLoop()\n", "import _lock as _own\n"),
+                       ("        try:\n            self._context.run(self._callback, *self._args)\n        except (SystemExit, KeyboardInterrupt):\n            raise\n        except BaseException as exc:\n", "        try:\n            self._context.run(self._callback, *self._args)\n        except (SystemExit, KeyboardInterrupt):\n            raise\n        except BaseException as exc:\n            self._failed(exc)\n\n    def _failed(self, exc):\n        if True:\n"),
                        ("class AbstractServer:\n", "import _aio\n_aio.setup_handles(Handle, TimerHandle, contextvars.copy_context)\nHandle._failed      # called from C++\n\n\nclass AbstractServer:\n")],
     "asyncio.futures": [("'Result is not ready.'", "'Result is not set.'"), (re.compile(r"f'\{self\._state\}: \{self!r\}'"), "'invalid state'"),
                         ("_PyFuture = Future\n", "import _aio\n_aio.setup_future(Future, _FINISHED, exceptions.InvalidStateError, exceptions.CancelledError)\n_PyFuture = Future\n")],
@@ -1099,7 +1102,7 @@ def _frozen_get_del_attr(cls, fields, func_builder):
                    (re.compile(r"( +)if context is None:\n +context = getcontext\(\)\n"), lambda m: f"{m[0]}{m[1]}elif not isinstance(context, Context):\n{m[1]}    raise TypeError('optional argument must be a context')\n"),
                    (re.compile(r"( +)if rounding is None:\n +rounding = context\.rounding\n"), lambda m: f"{m[0]}{m[1]}elif rounding not in Decimal._pick_rounding_function:\n{m[1]}    raise TypeError(_ROUNDINGS)\n"),
                    ("##### crud for parsing strings", "_ROUNDINGS = 'valid values for rounding are:\\n  [ROUND_CEILING, ROUND_FLOOR, ROUND_UP, ROUND_DOWN,\\n   ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_HALF_EVEN,\\n   ROUND_05UP]'\n##### crud for parsing strings"),
-                   ("##### crud for parsing strings", "_dec.setup(Decimal, Context, DefaultContext, _current_context_var, getcontext, Inexact, Rounded, FloatOperation, _signals)\n##### crud for parsing strings"),
+                   ("##### crud for parsing strings", "_dec.setup(Decimal, Context, DefaultContext, _current_context_var, getcontext, Inexact, Rounded, FloatOperation, _signals, DecimalTuple)\n##### crud for parsing strings"),
                    ("        self.flags[error] = 1\n", "        self.flags[error] = True\n        if error is Overflow:                # both come with it\n            self.flags[Inexact] = self.flags[Rounded] = True\n"),
                    ("                return (context._raise_error(DivisionByZero, 'x // 0', sign),\n                        context._raise_error(InvalidOperation, 'x % 0'))",
                     "                r = context._raise_error(InvalidOperation, 'x % 0')\n                return (context._raise_error(DivisionByZero, 'x // 0', sign), r)"),
@@ -2754,7 +2757,10 @@ class Compiler:
         v = self.var(d, name)
         if (d, name) in self.f.sure or d.kind == "comp":
             return v
-        return f"ck({v}, {cstr(name)})" if d.owner is self.f.scope else f"ckf({v}, {cstr(name)})"
+        s, own = scope, d.owner is self.f.scope
+        while own and s is not d and s.kind == "comp":
+            own, s = not s.eaten, s.parent
+        return f"{'ck' if own else 'ckf'}({v}, {cstr(name)})"
 
     def can_go(self, d, name):
         """Can a variable that has a value lose it?"""
@@ -3196,6 +3202,10 @@ class Compiler:
 
     def x_Call(self, n):
         fn, args = n.func, n.args
+        if args and isinstance(args[0], ast.GeneratorExp) and self.mod.scopes[args[0]].eaten:
+            if isinstance(fn, ast.Name) and fn.id != "sorted":
+                return self.eat(args[0], fn.id)
+            args = [Ready(self.eat(args[0], "list"))]
         plain = not n.keywords and not any(isinstance(a, ast.Starred) for a in args)
         if isinstance(fn, ast.Name):
             name = self.mg(fn.id)
@@ -3310,21 +3320,49 @@ class Compiler:
         g = n.generators[0]
         return f"async_iter({self.expr(g.iter)})" if g.is_async else self.expr(g.iter)
 
-    def comp(self, n, init, add):
+    def eat(self, n, what):
+        """any, all, tuple or list of a generator expression, which has its own place in tracebacks."""
+        k = self.uid()
+        if what in ("any", "all"):
+            self.emit(f"bool b{k} = {str(what == 'all').lower()};")
+
+            def add(t):
+                c = self.cond(n.elt)
+                self.emit(f"if ({'!(' + c + ')' if what == 'all' else c}) {{ b{k} = {str(what == 'any').lower()}; goto e{k}; }}")
+        else:
+            self.emit(f"std::vector<V> vs{k};")
+
+            def add(t):
+                self.emit(f"vs{k}.push_back({self.expr(n.elt)});")
+        fn, line = self.fn_id(self.qualname("<genexpr>"), n.lineno), self.f.line
+
+        def around(loop):
+            with self.block("try"):
+                self.emit(f"Frame fr{k}({fn}); cur_line = file_ | {n.lineno};")
+                loop()
+            self.emit("catch (PyExc& e) { genexpr_out(e); }")
+        self.comp(n, None, add, around)
+        self.f.line = line
+        if what in ("any", "all"):
+            self.emit(f"e{k}:;")
+            return self.tmp(f"V::Bool(b{k})")
+        return self.tmp(f"{what}(std::move(vs{k}))")
+
+    def comp(self, n, init, add, around=None):
         s = self.mod.scopes[n]
-        t = self.tmp(init)
+        t = init and self.tmp(init)
         first = self.tmp(self.first_iter(n))
         old = self.scope
         with self.block():
             self.declare(s)
             self.scope = s
             sure = set(self.f.sure)
-            self.comp_loops(n.generators, 0, first, lambda: add(t))
+            self.comp_loops(n.generators, 0, first, lambda: add(t), around)
             self.f.sure = sure
             self.scope = old
         return t
 
-    def comp_loops(self, gens, i, it, body):
+    def comp_loops(self, gens, i, it, body, around=None):
         if i == len(gens):
             body()
             return
@@ -3341,9 +3379,12 @@ class Compiler:
         f = f"it{self.uid()}"
         self.for_iter(f, lambda: it or self.expr(g.iter))
         x = f"x{self.uid()}"
-        self.emit(f"V {x};")
-        with self.block(f"while ({f}.next({x}))"):
-            one(x)
+
+        def loop():
+            self.emit(f"V {x};")
+            with self.block(f"while ({f}.next({x}))"):
+                one(x)
+        around(loop) if around else loop()
 
     def x_ListComp(self, n):
         return self.comp(n, "list({})", lambda t: self.emit(f"{t}.as<ListObj>()->v.push_back({self.expr(n.elt)});"))
@@ -4332,6 +4373,34 @@ class Compiler:
     def imp(self, m):
         return "imp_" + cname(self.modname(m))
 
+    EATS = {"any", "all", "tuple", "list", "sorted"}
+
+    def eat_generators(self, m):
+        """any(x > 1 for x in xs) and the like become loops, without a generator: its variables are then those of the function around it."""
+        found = False
+        for n in walk(m.tree) if not self.asks_locals or self.external_module(m) else ():
+            if not isinstance(n, ast.Call) or not n.args or not isinstance(g := n.args[0], ast.GeneratorExp) or g not in m.scopes or len(n.args) > 1:
+                continue
+            f, s = n.func, m.scopes[g]
+            if isinstance(f, ast.Name):
+                if f.id not in self.EATS or n.keywords and (f.id != "sorted" or not all(k.arg for k in n.keywords)) or f.id in self.attr_stores or f.id in m.spelled or f.id in m.scope.bound or resolve(s.parent, f.id):
+                    continue
+            elif not isinstance(f, ast.Attribute) or f.attr != "join" or not isinstance(f.value, ast.Constant) or not isinstance(f.value.value, (str, bytes)) or n.keywords:
+                continue
+            around = s.parent
+            while around.kind in ("comp", "genexp"):
+                around = around.parent
+            if around.kind != "function" or s.kind_of_gen != 1 or any(isinstance(x, (ast.Await, ast.Yield, ast.YieldFrom)) or isinstance(x, ast.comprehension) and x.is_async
+                                                                      or isinstance(x, ast.Name) and x.id in ("locals", "vars", "dir", "eval", "exec", "super", "__class__") for x in walk(g)):
+                continue
+            s.kind, s.is_gen, s.eaten, found = "comp", False, True, True
+        if found:                                      # who captures what is no longer the same
+            for s in m.scopes.values():
+                s.free, s.cells = {}, set()
+            m.scope.free, m.scope.cells = {}, set()
+            for scope, name in m.uses:
+                Analyzer.capture(None, scope, name)
+
     def compile(self):
         """Return the translation units of the program; the last one holds main()."""
         self.main = self.load(self.main_path.stem, self.main_path)
@@ -4355,6 +4424,7 @@ class Compiler:
         replaced = dict.fromkeys(sorted({x for m in self.order if not self.external_module(m) for x in replaced_builtins(m.tree, self.modules)}))
         for m in self.order:
             m.spelled.update(replaced)
+            self.eat_generators(m)
         units = [self.compile_module(m) for m in self.order]
         exts = [x for x in sorted(EXTENSIONS) if any(f'native_module("{x}")' in u.code for u in units)]
         in_c = [m for d in self.in_c.values() for m in d.values() if m.name in self.c_named or any(f'native_module("{m.name}")' in u.code for u in units)]

@@ -30,7 +30,7 @@ static void lock_drop(bool hand_over) {            // hand_over: wait until some
 }
 static void state_out(Unlocked& u) { unfold(); soft_ask = {}; soft_from = nullptr; u.fold = folds; folds = nullptr; u.line = cur_line; u.frame = Frame::top; u.depth = rec_depth; u.top = exc_base; u.gen = cur_gen; cur_gen = nullptr; u.exc = std::move(cur_exc); cur_exc = V(); }
 static void state_in(Unlocked& u) { folds = static_cast<Fold*>(u.fold); cur_line = u.line; Frame::top = u.frame; rec_depth = u.depth; exc_base = u.top; cur_gen = static_cast<GenObj*>(u.gen); cur_exc = std::move(u.exc); }
-Unlocked::Unlocked() : on(gl_used) { if (on) { state_out(*this); lock_drop(false); } }
+Unlocked::Unlocked() : on(gl_used) { if (on) { state_out(*this); own_away = own; lock_drop(false); } }
 Unlocked::Unlocked(Other) : on(false), stack(true) { state_out(*this); shown = ReprGuard::top; ReprGuard::top = nullptr; Frame::top = nullptr; cur_line = 0; exc_base = nullptr; }
 Unlocked::~Unlocked() {
     if (stack) { state_in(*this); ReprGuard::top = static_cast<ReprGuard*>(shown); } if (!on) return; int e = errno;
@@ -39,16 +39,16 @@ Unlocked::~Unlocked() {
 #else
     lock_take();
 #endif
-    state_in(*this); errno = e;
+    own = own_away; state_in(*this); errno = e;
 }
 void lock_yield() { run_signals(); if (gc_due) gc_look(); if (importing) return; Unlocked u; if (u.on) { std::unique_lock<std::mutex> l(gl_m); uint64_t t = gl_turn; while (gl_waiting && gl_turn == t) gl_taken.wait(l); } }
-Locked::Locked(int64_t depth) { lock_take(); cur_line = 0; Frame::top = nullptr; rec_depth = depth; exc_base = nullptr; cur_exc = V(); }
-Locked::~Locked() { cur_exc = V(); lock_drop(false); }
+Locked::Locked(int64_t depth) { lock_take(); own = own_away; cur_line = 0; Frame::top = nullptr; rec_depth = depth; exc_base = nullptr; cur_exc = V(); }
+Locked::~Locked() { cur_exc = V(); own_away = own; lock_drop(false); }
 void use_threads() { gl_used = true; THREADS(); }
 void (*on_fault)() = nullptr;
 Importing::Importing(const V& x) : m(x) { ++importing; m.as<ModuleObj>()->loading = true; } Importing::~Importing() { --importing; m.as<ModuleObj>()->loading = false; }
 static void thread_main(V* f) {
-    lock_take(); cur_line = 0; Frame::top = nullptr; rec_depth = 0; exc_base = nullptr; cur_exc = V();
+    lock_take(); own = {}; cur_line = 0; Frame::top = nullptr; rec_depth = 0; exc_base = nullptr; cur_exc = V();
     try { callv(*f); } catch (PyExc&) {}
     delete f; cur_exc = V(); lock_drop(false);
 }

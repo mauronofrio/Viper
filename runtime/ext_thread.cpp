@@ -104,6 +104,8 @@ V mod_lock() {
     def(m, "copy_context", FN { if (a.n) raise(E_TypeError, "_contextvars.copy_context() takes no arguments (" + std::to_string(a.n) + " given)"); return copy_of(context()); });
     def(m, "context", FN { return context(); });
     def(m, "swap_context", FN { V old = context(); *ext::this_context() = a[0]; return old; });
+    def(m, "running_loop", FN { V* l = ext::this_loop(); return l ? *l : V::Nil(); });
+    def(m, "set_running_loop", FN { V* old = ext::this_loop(); ext::this_loop() = a[0].none() ? nullptr : new V(a[0]); delete old; return V::Nil(); });
     def(m, "drop_context", FN { V* c = ext::this_context(); ext::this_context() = nullptr; delete c; return V::Nil(); });
     def(m, "native_id", FN {
 #ifdef _WIN32

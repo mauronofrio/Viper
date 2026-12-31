@@ -12,7 +12,7 @@ const int64_t FAR_EXP = 1000000000000000000;           // exponents beyond this 
 struct Num { bool neg; U c; int64_t e; int digits; };
 struct Names { int sign = intern("_sign"), coef = intern("_int"), exp = intern("_exp"), special = intern("_is_special"), prec = intern("prec"), emin = intern("Emin"), emax = intern("Emax"), clamp = intern("clamp"), rounding = intern("rounding"), flags = intern("flags"), traps = intern("traps"), ignored = intern("_ignored_flags"), capitals = intern("capitals"), get = intern("get"); };
 const Names& N() { static Names n; return n; }
-V *cls_decimal, *sig_inexact, *sig_rounded, *sig_float, *cls_context, *default_context, *context_var, *get_context, *no_flags;        // never freed: other objects may outlive them at exit
+V *cls_decimal, *sig_inexact, *sig_rounded, *sig_float, *cls_context, *default_context, *context_var, *get_context, *no_flags, *cls_tuple;        // never freed: other objects may outlive them at exit
 U ten(int n) { static const auto t = [] { std::array<U, 39> t; t[0] = 1; for (int i = 1; i < 39; ++i) t[i] = t[i - 1] * 10; return t; }(); return t[n]; }
 int count(U c) { if (!c) return 1; uint64_t hi = (uint64_t)(c >> 64); int bits = hi ? 128 - __builtin_clzll(hi) : 64 - __builtin_clzll((uint64_t)c), n = bits * 1233 >> 12; return n >= 38 ? 38 : n + (c >= ten(n)); }      // 0 has one digit
 std::string text(U c) {                            // 128 bit divisions are slow: 19 digits at a time
@@ -194,7 +194,7 @@ bool context_init(const Args& a) {
     if (!v[8].set() || v[8].none()) v[8] = list({}); auto& at = self->attrs; at.reserve(9); for (int i : {0, 1, 2, 3, 4, 5, 8, 7, 6}) at.add(ids[i], v[i]); return true;
 }
 // Methods in the place of those of a class. `old` keeps the Python versions.
-enum Slot { M_NEW, M_INIT, M_STR, M_REPR, M_FORMAT, M_BOOL_, M_INT_, M_TRUNC, M_FLOAT_, M_HASH, M_ROUND, M_QUANTIZE, M_SCALEB, M_INTEGRAL, M_INTEGRAL2, M_NEG, M_POS, M_ABS, M_EQ, M_LT, M_LE, M_GT, M_GE, M_OPS, M_SLOTS = M_OPS + 24 };
+enum Slot { M_NEW, M_INIT, M_STR, M_REPR, M_FORMAT, M_BOOL_, M_INT_, M_TRUNC, M_FLOAT_, M_HASH, M_ROUND, M_QUANTIZE, M_SCALEB, M_INTEGRAL, M_INTEGRAL2, M_NEG, M_POS, M_ABS, M_EQ, M_LT, M_LE, M_GT, M_GE, M_TUPLE, M_OPS, M_SLOTS = M_OPS + 24 };
 V* old[M_SLOTS];
 V rest(int slot, const Args& a) { V f = *old[slot]; return call(f, a); }
 void hook(const V& cls, int slot, const char* name, NF f) {
@@ -220,9 +220,9 @@ template <int S, int OP> void pair(const V& d, const char* plain, const char* sw
 }
 V mod_dec() {
     V m = new_module("_dec", {});
-    def(m, "setup", FN {                           // (Decimal, Context, DefaultContext, context variable, getcontext, signals..., Inexact, Rounded, FloatOperation)
+    def(m, "setup", FN {                           // (Decimal, Context, DefaultContext, context variable, getcontext, signals..., Inexact, Rounded, FloatOperation, signals, DecimalTuple)
         int k = 0; for (V** p : {&cls_decimal, &cls_context, &default_context, &context_var, &get_context, &sig_inexact, &sig_rounded, &sig_float}) *p = new V(a[k++]);
-        no_flags = new V(dict()); for (auto& s : to_vec(a[k])) no_flags->as<DictObj>()->put(s, V::Int(0)); const V &d = *cls_decimal, &c = *cls_context;
+        no_flags = new V(dict()); for (auto& s : to_vec(a[k])) no_flags->as<DictObj>()->put(s, V::Int(0)); cls_tuple = new V(a[k + 1]); const V &d = *cls_decimal, &c = *cls_context;
         hook(d, M_NEW, "__new__", FN {
             if (a.n && a.n <= 3 && a[0].is(K_CLASS)) { V v = a.opt(1, "value"); if (a[0].as<ClassObj>()->native == K_NONOBJ && v.set()) { V r = create(a[0], v, a.opt(2, "context")); if (r.set()) return r; } } return rest(M_NEW, a); });
         hook(c, M_INIT, "__init__", FN { return context_init(a) ? V::Nil() : rest(M_INIT, a); });
@@ -244,6 +244,10 @@ V mod_dec() {
             if (a.n < 1 || a.n > 3 || !decimal(a[0])) return rest(M_SCALEB, a); V b = a.opt(1, "other"), c = context_of(a.opt(2, "context")); Num p, q; Context x(c); if (!b.set() || !x.ok || x.emax > FAR_EXP / 4 || x.prec > FAR_EXP / 4 || !read(a[0], p) || !read(b, q) || q.e || q.c > (U)(2 * (x.emax + x.prec))) return rest(M_SCALEB, a);
             V o = finish(x, p.neg, p.c, p.e + (q.neg ? -(int64_t)q.c : (int64_t)q.c)); return o.none() ? rest(M_SCALEB, a) : o; });
         hook(d, M_INTEGRAL, "to_integral_value", integral<M_INTEGRAL>); hook(d, M_INTEGRAL2, "to_integral", integral<M_INTEGRAL2>);
+        hook(d, M_TUPLE, "as_tuple", FN {
+            const V *s, *c, *e; if (a.n != 1 || (a.kw && !a.kw->v.empty()) || !decimal(a[0]) || !parts(a[0], s, c, e)) return rest(M_TUPLE, a); auto& t = c->as<StrObj>()->s; auto digits = TupleObj::make(t.size()); V keep(digits);
+            for (size_t i = 0; i < t.size(); ++i) { unsigned x = (unsigned char)t[i] - '0'; if (x > 9) return rest(M_TUPLE, a); digits->v[i] = V::Int(x); }
+            auto o = new InstObj; V r(o); o->cls = *cls_tuple; o->payload = tuple({*s, keep, *e}); return r; });
         hook(d, M_NEG, "__neg__", sign<M_NEG, 1>); hook(d, M_POS, "__pos__", sign<M_POS, 0>); hook(d, M_ABS, "__abs__", sign<M_ABS, 2>);
         hook(d, M_EQ, "__eq__", relation<M_EQ>); hook(d, M_LT, "__lt__", relation<M_LT>); hook(d, M_LE, "__le__", relation<M_LE>); hook(d, M_GT, "__gt__", relation<M_GT>); hook(d, M_GE, "__ge__", relation<M_GE>);
         pair<M_OPS, 0>(d, "__add__", "__radd__"); pair<M_OPS + 2, 1>(d, "__sub__", "__rsub__"); pair<M_OPS + 4, 2>(d, "__mul__", "__rmul__"); pair<M_OPS + 6, 3>(d, "__truediv__", "__rtruediv__"); pair<M_OPS + 8, 4>(d, "__floordiv__", "__rfloordiv__"); pair<M_OPS + 10, 5>(d, "__mod__", "__rmod__");

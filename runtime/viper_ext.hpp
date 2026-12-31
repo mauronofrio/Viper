@@ -12,6 +12,7 @@ std::string data(const V& v);                      // contents of a str or bytes
 V writable(const V& v, const std::string& who);        // the bytes of a writable buffer, as a memoryview; who: for the error
 const V& unwrapped(const V& v);                        // the built-in value inside an instance of a subclass of int, str, dict...
 std::string type_name(const V& v);
+V*& this_loop();                                  // the asyncio loop that runs in this thread, or nullptr
 V*& this_context();                               // the current context of this thread, nullptr before it is needed (rt_lib.inc)
 int64_t integer(const V& v);
 double number(const V& v);
