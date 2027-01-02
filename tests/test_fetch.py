@@ -46,8 +46,8 @@ class Base(unittest.TestCase):
             (app.parent / "requirements.txt").write_text(requirements, encoding="utf-8")
         env = dict(os.environ, PIP_NO_INDEX="1", PIP_FIND_LINKS=str(self.dir / "wheels"), PIP_CONFIG_FILE=os.devnull,
                    VIPER_FETCH_DIR=str(self.dir / "fetched"))
-        start = [ROOT / "viper.py"] if not before else ["-c", f"import sys; sys.path.insert(0, {str(ROOT)!r}); sys.argv[0] = 'viper.py'; {before}; import viper; sys.exit(viper.main())"]
-        return subprocess.run([sys.executable, *(["-S"] if alone else []), *start, app, *options, "--run"], capture_output=True, text=True, env=env)
+        start = ["-S", ROOT / "tests" / "alone.py"] if alone else [ROOT / "viper.py"] if not before else ["-c", f"import sys; sys.path.insert(0, {str(ROOT)!r}); sys.argv[0] = 'viper.py'; {before}; import viper; sys.exit(viper.main())"]
+        return subprocess.run([sys.executable, *start, app, *options, "--run"], capture_output=True, text=True, env=env)
 
 
 class Fetch(Base):

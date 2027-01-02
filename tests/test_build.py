@@ -293,7 +293,7 @@ class ImportsByName(unittest.TestCase):
             src, exe = Path(d) / "p.py", Path(d) / "p.exe"
             src.write_text("import kit, pkgutil, front.views   # django\nINSTALLED_APPS = ['bare']\nprint(kit.load(INSTALLED_APPS), pkgutil.get_data('bare', 'templates/bare/a.html'))\n"
                            "print(front.views.make(lambda *a, **k: a), pkgutil.get_data('front', 'templates/front/b.html'), pkgutil.get_data('front', 'static/c.css'))\n")
-            made = subprocess.run([sys.executable, "-S", ROOT / "viper.py", src, "-I", Path(d) / "site", "-o", exe], capture_output=True, text=True)
+            made = subprocess.run([sys.executable, "-S", ROOT / "tests" / "alone.py", src, "-I", Path(d) / "site", "-o", exe], capture_output=True, text=True)
             self.assertEqual(made.returncode, 0, made.stderr)
             ran = subprocess.run([exe], capture_output=True, text=True, cwd=d)
             self.assertEqual(ran.stdout, "['bare'] b'A'\n('front', 'front.views') b'B' b'C'\n", ran.stderr)
@@ -306,7 +306,7 @@ class ImportsByName(unittest.TestCase):
             src, exe = Path(d) / "p.py", Path(d) / "p.exe"
             src.write_text("import plug, tables, crypt, events, where, config, formats\nfrom lazy import ToolTip\n"
                            "print(plug.run(), tables.get(0), tables.get(31), ToolTip.__name__, crypt.NAME, events.Box().send('mount'), where.NAME, config.get(), formats.core.init())\n")
-            made = subprocess.run([sys.executable, "-S", ROOT / "viper.py", src, "-I", Path(d) / "site", "-o", exe], capture_output=True, text=True)      # -S: without the packages installed here, of which tokenizers may be one
+            made = subprocess.run([sys.executable, "-S", ROOT / "tests" / "alone.py", src, "-I", Path(d) / "site", "-o", exe], capture_output=True, text=True)      # without the packages installed here, of which tokenizers may be one
             self.assertEqual(made.returncode, 0, made.stderr)
             ran = subprocess.run([exe], capture_output=True, text=True)
             self.assertEqual(ran.stdout.strip(), "['first', 'second'] zero thirty-one ToolTip plain mounted ('where.x', 'where') 12 ['bmp', 'gif']", ran.stderr)
