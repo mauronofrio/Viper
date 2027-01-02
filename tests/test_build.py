@@ -280,6 +280,24 @@ class ImportsByName(unittest.TestCase):
         "where/__init__.py": "NAME = f'{__spec__.parent}.x', __spec__.name\n",
     }
 
+    def test_sites(self):
+        """An application of Django that holds only templates, and the folders that a library gives to a Blueprint of Flask."""
+        files = {"kit/__init__.py": self.FILES["kit/__init__.py"], "bare/__init__.py": "NAME = 'bare'\n", "bare/templates/bare/a.html": "A",
+                 "front/__init__.py": "", "front/views.py": "def make(blueprint): return blueprint('front', __name__, template_folder='templates', static_folder='static')\n",
+                 "front/templates/front/b.html": "B", "front/static/c.css": "C",
+                 "kit-1.dist-info/METADATA": "Metadata-Version: 2.1\nName: kit\nVersion: 1\n"}
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in files.items():
+                (Path(d) / "site" / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(d) / "site" / name).write_text(text)
+            src, exe = Path(d) / "p.py", Path(d) / "p.exe"
+            src.write_text("import kit, pkgutil, front.views   # django\nINSTALLED_APPS = ['bare']\nprint(kit.load(INSTALLED_APPS), pkgutil.get_data('bare', 'templates/bare/a.html'))\n"
+                           "print(front.views.make(lambda *a, **k: a), pkgutil.get_data('front', 'templates/front/b.html'), pkgutil.get_data('front', 'static/c.css'))\n")
+            made = subprocess.run([sys.executable, "-S", ROOT / "viper.py", src, "-I", Path(d) / "site", "-o", exe], capture_output=True, text=True)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            ran = subprocess.run([exe], capture_output=True, text=True, cwd=d)
+            self.assertEqual(ran.stdout, "['bare'] b'A'\n('front', 'front.views') b'B' b'C'\n", ran.stderr)
+
     def test_every_way(self):
         with tempfile.TemporaryDirectory() as d:
             for name, text in self.FILES.items():

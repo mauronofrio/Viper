@@ -2108,7 +2108,7 @@ class Compiler:
                     attempt(m[1])
         if not stdlib:
             self.wait_dynamic(mod, src)
-        if ("importlib.resources" in src or "importlib_resources" in src or re.search(r"\bfrom importlib import .*\bresources\b", src) or "get_data(" in src or "__file__" in src or "getsourcefile(" in src) and mod.package and not stdlib and self.external_module(mod):
+        if ("importlib.resources" in src or "importlib_resources" in src or re.search(r"\bfrom importlib import .*\bresources\b", src) or "get_data(" in src or "__file__" in src or "getsourcefile(" in src or re.search(r"\b(?:template|static)_folder=", src)) and mod.package and not stdlib and self.external_module(mod):
             top = mod.path.parent
             if "resources" in src and self.reads_for_others(mod):
                 top = top.parents[mod.package.count(".") - 1] if "." in mod.package else top
@@ -2315,6 +2315,7 @@ class Compiler:
         if not name or ("app", name) in self.named:
             return
         self.named.add(("app", name))
+        self.wait(mod, "import", name)                  # it may hold only templates
         top = self.find(name)[0].parent
         for f in sorted(top.rglob("*")):
             if any(top.is_relative_to(b) for b in self.external) and f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".po") and not any(x[0] == "." or x == "__pycache__" or x[-1] == "~" for x in f.relative_to(top).parts):
