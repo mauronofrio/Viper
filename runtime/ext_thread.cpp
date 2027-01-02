@@ -13,8 +13,8 @@ namespace vp {
 using namespace ext;
 #define FN [](const Args& a) -> V
 namespace {
-// `held` belongs to the global lock; park, made when somebody waits the first time, only puts waiting threads to sleep.
-struct Lock { bool held = false; int64_t owner = 0, count = 0; int waiting = 0; Park* park = nullptr; ~Lock() { if (park) park->leave(); } };
+// `held` belongs to the global lock; m and cv only put waiting threads to sleep.
+struct Lock { bool held = false; int64_t owner = 0, count = 0; int waiting = 0; uint64_t released = 0; Mutex m; CondVar cv; };
 int64_t next_id = 1; thread_local int64_t my_id = 0;
 int64_t ident() { if (!my_id) my_id = next_id++; return my_id; }
 // The methods of lock and RLock that never wait, in the place of those of pylib/_thread.py, which `slow` keeps for the other cases.
@@ -29,7 +29,7 @@ template <int S, bool AGAIN> V take(const Args& a) {
     if (l) { int64_t me = AGAIN ? ident() : 0; if (!l->held) { l->held = true; l->owner = me; l->count = 1; return V::Bool(true); } if (AGAIN && l->owner == me) { ++l->count; return V::Bool(true); } }
     V f = *slow[S]; return call(f, a);
 }
-void give(Lock* l) { l->held = false; l->owner = 0; if (l->waiting) { { std::lock_guard<Mutex> k(l->park->m); ++l->park->released; } wake_later(l->park); } }
+void give(Lock* l) { l->held = false; l->owner = 0; if (l->waiting) { { std::lock_guard<Mutex> k(l->m); ++l->released; } l->cv.notify_one(); } }
 template <bool AGAIN> V drop(const Args& a) {
     Lock* l = a.n ? of(a[0]) : nullptr; if (!l) raise(E_TypeError, "a lock was expected");
     if (AGAIN) { if (!l->held || l->owner != ident()) raise(E_RuntimeError, "cannot release un-acquired lock"); if (--l->count) return V::Nil(); } else if (!l->held) raise(E_RuntimeError, "release unlocked lock");
@@ -80,13 +80,13 @@ V mod_lock() {
     def(m, "acquire", FN {                         // (lock, seconds; negative: for ever)
         Lock* l = get<Lock*>(a[0]); if (!l->held) return V::Bool(l->held = true);
         double s = number(a[1]); if (s == 0) return V::Bool(false);
-        auto end = Clock::now() + std::chrono::microseconds((int64_t)(std::min(s, 1e9) * 1e6)); bool late = false, main = main_waits(); if (s < 0) end = Clock::now() + std::chrono::hours(1 << 20); ++l->waiting; if (!l->park) l->park = new (std::malloc(sizeof(Park))) Park; Park* const p = l->park;
+        auto end = Clock::now() + std::chrono::microseconds((int64_t)(std::min(s, 1e9) * 1e6)); bool late = false, main = main_waits(); if (s < 0) end = Clock::now() + std::chrono::hours(1 << 20); ++l->waiting;
         while (l->held && !late) {                 // m is taken before the global lock is given away, so no release is missed
             uint64_t seen; Unlocked* u; alignas(Unlocked) char room[sizeof(Unlocked)];
-            { std::unique_lock<Mutex> k(p->m); seen = p->released; u = new (room) Unlocked;
-              if (s < 0 && !main) while (p->released == seen) p->cv.wait(k); else {
-                  auto stop = main ? std::min(end, Clock::now() + std::chrono::milliseconds(50)) : end; while (p->released == seen) {
-                      double ms = std::chrono::duration<double, std::milli>(stop - Clock::now()).count(); if (ms <= 0) { late = stop == end; break; } p->cv.wait_ms(k, (uint32_t)std::min(std::ceil(ms), 1e9)); } } }     // the main thread looks for signals
+            { std::unique_lock<Mutex> k(l->m); seen = l->released; u = new (room) Unlocked;
+              if (s < 0 && !main) while (l->released == seen) l->cv.wait(k); else {
+                  auto stop = main ? std::min(end, Clock::now() + std::chrono::milliseconds(50)) : end; while (l->released == seen) {
+                      double ms = std::chrono::duration<double, std::milli>(stop - Clock::now()).count(); if (ms <= 0) { late = stop == end; break; } l->cv.wait_ms(k, (uint32_t)std::min(std::ceil(ms), 1e9)); } } }     // the main thread looks for signals
             u->~Unlocked(); if (main) try { run_signals(); } catch (...) { --l->waiting; throw; }                        // after m is free again: a releasing thread may want it
         }
         --l->waiting; if (l->held) return V::Bool(false); return V::Bool(l->held = true); });

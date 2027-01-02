@@ -22,12 +22,9 @@ static sock_t fd_of(const V& v) { int64_t n = integer(v); if (n < 0) os_error(
     ); return (sock_t)n; }
 #ifdef _WIN32
 // What ioctlsocket() said last of each socket: BLOCKS or not known, NO_WAIT, or INHERITED, when accept() took it from a listener that does not wait and nobody has asked yet.
-// recv() on a socket that does not wait takes 2 us, less than a change of thread, so it keeps the global lock; send(), accept() and close() take 15 to 30 and give it away. Not once a socket has two numbers: the mode is that of the socket, and could change under the other one.
+// So a mode that is set again costs no call. Not once a socket has two numbers: the mode is that of the socket, and could change under the other one. recv() gives the lock away like the others: keeping it for so short a call made servers up to 14% slower.
 enum : char { BLOCKS, NO_WAIT, INHERITED }; static std::vector<char> modes; static bool two_numbers = false;
 static char& mode_of(sock_t s) { static char none; const size_t i = (size_t)s >> 2; if (i >= 1 << 16) return none = BLOCKS; if (i >= modes.size()) modes.resize(i + 64); return modes[i]; }
-static bool no_wait(sock_t s) { return !two_numbers && mode_of(s) != BLOCKS; }
-#else
-static bool no_wait(sock_t) { return false; }
 #endif
 static void set_nonblock(sock_t s, bool on) {
 #ifdef _WIN32
@@ -82,9 +79,9 @@ static bool addr_in(int fam, const V& v, Addr& a, int& err) {
     return true;
 }
 // Run op, waiting as long as the timeout allows. With a timeout the descriptor is non-blocking.
-template <bool BRIEF = false, class F> static auto retry(sock_t s, bool write, const V& timeout, F op) {
-    const bool keep = BRIEF && timeout.t == FLOAT && timeout.f == 0 && no_wait(s); Deadline d(timeout); bool wait = !timeout.none() && number(timeout) > 0;
-    for (;;) { if (wait) net_wait(s, write, d); decltype(op()) r; if (keep) r = op(); else { Unlocked u; r = op(); } if (r != (decltype(r))-1) return r; int e = sock_err(); if (SOCK_INTR(e) || (wait && SOCK_AGAIN(e))) continue; os_error(e); }
+template <class F> static auto retry(sock_t s, bool write, const V& timeout, F op) {
+    Deadline d(timeout); bool wait = !timeout.none() && number(timeout) > 0;
+    for (;;) { if (wait) net_wait(s, write, d); decltype(op()) r; { Unlocked u; r = op(); } if (r != (decltype(r))-1) return r; int e = sock_err(); if (SOCK_INTR(e) || (wait && SOCK_AGAIN(e))) continue; os_error(e); }
 }
 #define FN [](const Args& a) -> V
 #ifdef _WIN32
@@ -149,7 +146,7 @@ V mod_net() {
 #endif
         return tuple({V::Int((int64_t)c), addr_out(x)}); });
     // The room for what arrives is not cleared: servers ask for 64 KB and get a line.
-    def(m, "recv", FN { sock_t s = fd_of(a[0]); int64_t n = integer(a[1]); if (n < 0) raise(E_ValueError, "negative buffersize in recv"); n = std::min<int64_t>(n, 1 << 24); std::unique_ptr<char[]> b(new char[(size_t)n + 1]); int f = (int)integer(a[2]); auto r = retry<true>(s, false, a[3], [&] { return ::recv(s, b.get(), (int)n, f); }); return bytes(std::string(b.get(), (size_t)r)); });
+    def(m, "recv", FN { sock_t s = fd_of(a[0]); int64_t n = integer(a[1]); if (n < 0) raise(E_ValueError, "negative buffersize in recv"); n = std::min<int64_t>(n, 1 << 24); std::unique_ptr<char[]> b(new char[(size_t)n + 1]); int f = (int)integer(a[2]); auto r = retry(s, false, a[3], [&] { return ::recv(s, b.get(), (int)n, f); }); return bytes(std::string(b.get(), (size_t)r)); });
     def(m, "recvfrom", FN { sock_t s = fd_of(a[0]); const int n = (int)std::min<int64_t>(std::max<int64_t>(integer(a[1]), 0), 1 << 24); std::unique_ptr<char[]> b(new char[(size_t)n + 1]); int f = (int)integer(a[2]); Addr x; auto r = retry(s, false, a[3], [&] { x.n = sizeof x.s; return ::recvfrom(s, b.get(), n, f, x.p(), &x.n); }); return tuple({bytes(std::string(b.get(), (size_t)r)), addr_out(x)}); });
     def(m, "send", FN { sock_t s = fd_of(a[0]); std::string b = data(a[1]); int f = (int)integer(a[2]) | MSG_NOSIGNAL; return V::Int((int64_t)retry(s, true, a[3], [&] { return ::send(s, b.data(), (int)std::min<size_t>(b.size(), 1 << 30), f); })); });
     def(m, "sendall", FN { sock_t s = fd_of(a[0]); std::string b = data(a[1]); int f = (int)integer(a[2]) | MSG_NOSIGNAL; Deadline d(a[3]); size_t at = 0;

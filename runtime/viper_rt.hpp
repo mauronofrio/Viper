@@ -460,10 +460,6 @@ struct Unlocked {                                  // no V may be created, copie
     enum Other { STACK }; explicit Unlocked(Other); bool stack = false; void* shown = nullptr;      // the same for another stack of this thread, that begins with nothing: the lock stays
 };
 struct Locked { explicit Locked(int64_t depth); ~Locked(); };   // native code calling back: takes the lock on any thread
-// Where the threads that wait for a lock of the program sleep. Waking one while holding the global lock costs a call of the system and the sleeper finds the global lock taken: wake_later() leaves it to
-// whoever gives the global lock away, or to a tick() not much later. uses: of the lock and of the wakes to come; the memory is that of malloc, for it may be freed without the global lock.
-struct Park { Mutex m; CondVar cv; uint64_t released = 0; std::atomic<int> uses{1}; void leave() { if (--uses == 0) { this->~Park(); std::free(this); } } };
-void wake_later(Park* p);
 void use_threads();                                // from now on Unlocked really gives the lock away
 extern void (*on_fault)();                         // called first on a memory fault; may jump away
 struct Importing { V m; Importing(const V& m); ~Importing(); };   // no switch in tick(): others would have to wait

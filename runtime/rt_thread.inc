@@ -25,18 +25,12 @@ void CondVar::notify_one() { WakeConditionVariable((CONDITION_VARIABLE*)&p); } v
 #endif
 static Mutex gl_m; static CondVar gl_free, gl_taken;
 static bool gl_held = true, gl_used = false; static int gl_waiting = 0, gl_giving = 0; static uint64_t gl_turn = 0; int importing = 0;       // gl_giving: those who wait for another to take it
-static Park* to_wake[4]; static int wakes = 0, grace = 0; static std::atomic<bool> lock_asked{false};      // lock_asked: by one that has waited for 5 ms; grace: how many more tick() before those in to_wake are woken anyway
-static bool wake_all() { Park* w[4]; const int n = std::exchange(wakes, 0); std::copy(to_wake, to_wake + n, w); for (int i = 0; i < n; ++i) { w[i]->cv.notify_one(); w[i]->leave(); } return n; }
-void wake_later(Park* p) { if (wakes == 4) wake_all(); ++p->uses; to_wake[wakes++] = p; grace = 64; lock_wanted = true; }
 static void lock_take() {
     std::unique_lock<Mutex> l(gl_m); ++gl_waiting;
-    while (gl_held) if (!gl_free.wait_ms(l, 5) && gl_held) { lock_asked = true; lock_wanted = true; }
-    --gl_waiting; gl_held = true; ++gl_turn; lock_asked = false; lock_wanted = signals_pending(); if (lock_wanted) rec_limit = -1; if (gl_giving) gl_taken.notify_all(); l.unlock(); LOCKED(true);
+    while (gl_held) if (!gl_free.wait_ms(l, 5) && gl_held) lock_wanted = true;
+    --gl_waiting; gl_held = true; ++gl_turn; lock_wanted = signals_pending(); if (lock_wanted) rec_limit = -1; if (gl_giving) gl_taken.notify_all(); l.unlock(); LOCKED(true);
 }
-static void lock_drop() {
-    LOCKED(false); bool some; Park* w[4]; const int n = std::exchange(wakes, 0); for (int i = 0; i < n; ++i) w[i] = to_wake[i];
-    { std::unique_lock<Mutex> l(gl_m); gl_held = false; some = gl_waiting; } if (some) gl_free.notify_one(); for (int i = 0; i < n; ++i) { w[i]->cv.notify_one(); w[i]->leave(); }
-}
+static void lock_drop() { LOCKED(false); bool some; { std::unique_lock<Mutex> l(gl_m); gl_held = false; some = gl_waiting; } if (some) gl_free.notify_one(); }
 static void state_out(Unlocked& u) { unfold(); Soft::now = nullptr; u.fold = folds; folds = nullptr; u.line = cur_line; u.frame = Frame::top; u.depth = rec_depth; u.top = exc_base; u.gen = cur_gen; cur_gen = nullptr; u.exc = std::move(cur_exc); cur_exc = V(); }
 static void state_in(Unlocked& u) { folds = static_cast<Fold*>(u.fold); cur_line = u.line; Frame::top = u.frame; rec_depth = u.depth; exc_base = u.top; cur_gen = static_cast<GenObj*>(u.gen); cur_exc = std::move(u.exc); }
 Unlocked::Unlocked() : on(gl_used) { if (on) { state_out(*this); own_away = own; lock_drop(); } }
@@ -50,9 +44,7 @@ Unlocked::~Unlocked() {
 #endif
     own = own_away; state_in(*this); errno = e;
 }
-void lock_yield() {
-    if (wakes) { const bool more = lock_asked || signals_pending() || gc_due; if (!more && --grace > 0) return; wake_all(); if (!more) { lock_wanted = false; if (lock_asked || signals_pending()) lock_wanted = true; return; } }
-    run_signals(); if (gc_due) gc_look(); if (importing) return; Unlocked u; if (u.on) { std::unique_lock<Mutex> l(gl_m); uint64_t t = gl_turn; ++gl_giving; while (gl_waiting && gl_turn == t) gl_taken.wait(l); --gl_giving; } }
+void lock_yield() { run_signals(); if (gc_due) gc_look(); if (importing) return; Unlocked u; if (u.on) { std::unique_lock<Mutex> l(gl_m); uint64_t t = gl_turn; ++gl_giving; while (gl_waiting && gl_turn == t) gl_taken.wait(l); --gl_giving; } }
 Locked::Locked(int64_t depth) { lock_take(); own = own_away; cur_line = 0; Frame::top = nullptr; rec_depth = depth; exc_base = nullptr; cur_exc = V(); }
 Locked::~Locked() { cur_exc = V(); own_away = own; lock_drop(); }
 void use_threads() { gl_used = true; THREADS(); }
