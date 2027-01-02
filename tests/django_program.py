@@ -273,3 +273,42 @@ except AttributeError as e:
     print(str(e).split(" at ")[0], str(e).split("> ")[-1])
 local.x = 6
 print(local.x, getattr(local, "x", 5))
+
+# --- LazyObject: its __getattribute__ is Viper's own
+from django.utils.functional import LazyObject, SimpleLazyObject, cached_property, empty
+class Inner:
+    kind = "inner"; text = "t"
+    def __init__(self): self.n = 1; self.made = 0
+    def who(self): return "inner who"
+    def __len__(self): return 7
+    def __eq__(self, o): return "eq"
+    @cached_property
+    def once(self): self.made += 1; return [self.made]
+class Lazy(LazyObject):
+    own = 5
+    def _setup(self): self._wrapped = Inner()
+    @property
+    def prop(self): return ("prop", self._wrapped is empty)
+    @property
+    def bad(self): raise AttributeError("inside")
+    @property
+    def worse(self): raise ValueError("inside")
+    def meth(self): return "outer", self.own
+class Proxy(Lazy):
+    def __getattribute__(self, n): return "mine" if n == "special" else super().__getattribute__(n)
+for make in Lazy, Proxy, lambda: SimpleLazyObject(Inner):
+    o = make()
+    for name in "own", "prop", "kind", "text", "n", "who", "meth", "bad", "worse", "none", "special", "once", "__class__", "__len__", "_wrapped", "__dict__", "own":
+        r = shown(getattr, o, name); print(name, r[0], "" if name in ("__len__", "_wrapped", "__dict__") or callable(r[1]) else r[1], hasattr(o, name) if name != "worse" else "")
+    print(len(o), o == 3, bool(o), o.who(), sorted(o.__dict__), o.once is o.once, o._wrapped.made); o.n = 9; print(o._wrapped.n, o.__dict__.get("n")); del o.n; print(shown(getattr, o, "n")); o.extra = 1; print("extra" in o._wrapped.__dict__)
+    print(type(o.__dict__).__name__, shown(lambda: o.meth()), dir(o)[-3:])
+print(settings.DEBUG, settings.configured, shown(getattr, settings, "NOPE"), settings.ALLOWED_HOSTS); settings.DEBUG = True; print(settings.DEBUG, settings.is_overridden("DEBUG")); settings.DEBUG = False
+from django.test import override_settings
+with override_settings(DEBUG=True, NEW=[1]): print(settings.DEBUG, settings.NEW)
+print(settings.DEBUG, hasattr(settings, "NEW"))
+from django.core.handlers.wsgi import WSGIRequest
+import io
+for n in (None, "", "5", "x", "-1"):
+    e = {"REQUEST_METHOD": "POST", "wsgi.input": io.BytesIO(b"abcdefgh"), "SERVER_NAME": "h", "SERVER_PORT": "80"}
+    if n is not None: e["CONTENT_LENGTH"] = n
+    print(n, WSGIRequest(e).body)

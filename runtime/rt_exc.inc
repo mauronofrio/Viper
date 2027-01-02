@@ -166,4 +166,5 @@ static const V& link_exc(const V& e) {               // what was being handled b
     }
     return e;
 }
+void add_context(const V& e) { if (is_exc_inst(e)) link_exc(e); }
 [[noreturn]] static void throw_exc(const V& e) { throw PyExc(link_exc(e)); }

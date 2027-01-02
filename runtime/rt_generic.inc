@@ -61,7 +61,7 @@ static V substitute(const V& self, const V& item0) {       // list[T][int]
 }
 static bool subscriptable(ClassObj* c) {            // of the classes without __class_getitem__
     if (c->builtin) return c == C_list || c == C_dict || c == C_tuple || c == C_set || c == C_frozenset || c == C_type || c == C_deque || c == C_proxy || c == C_gen || c == C_coro || c->name == "enumerate" || c->name == "chain" || c->name == "ContextVar" || c->name == "Pattern" || c->name == "Match";
-    for (auto k : c->mro) if (k != C_object && k != C_type && (k->builtin ? subscriptable(k) : k->module.is(K_STR) && S(k->module) != main_name && S(k->module) != "collections.abc")) return true; return false;   // the library's own classes accept them
+    for (auto k : c->mro) if (k != C_object && k != C_type && !k->tp_name && (k->builtin ? subscriptable(k) : k->module.is(K_STR) && S(k->module) != main_name && S(k->module) != "collections.abc")) return true; return false;   // the library's own classes accept them
 }
 struct AliasIter : IterObj {                        // iter(tuple[int]): only *tuple[int]
     V a; explicit AliasIter(const V& x) : a(x) { tname = "generic_alias_iterator"; gc_track(this); } void gc_visit(const Visitor& g) override { g(a); }

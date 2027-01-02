@@ -332,12 +332,14 @@ static V range_cut(const RangeObj* r, const SliceObj* s) {              // r[s] 
     V a = fix(s->a, up ? lo : hi), b = fix(s->b, up ? hi : lo); return range_v(r_at(r, a), r_at(r, b), mul(r->C, st));
 }
 V getitem_slow(const V& c, const V& k0) {
+    if (k0.t == INT && c.is(K_TUPLE)) { auto& v = c.as<TupleObj>()->v; const int64_t n = (int64_t)v.size(), i = k0.i < 0 ? k0.i + n : k0.i; if (i >= 0 && i < n) return v[i]; }
+    if (k0.is(K_STR) && c.is(K_DICT)) if (V* x = c.as<DictObj>()->get(k0)) return *x;
     if (c.is(K_INST)) {
         static int gid = intern("__getitem__"), mid = intern("__missing__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0);
         const V& p = uw(c); if (&p != &c) { if (p.is(K_DICT)) { V* x = p.as<DictObj>()->get(k0); if (x) return *x; f = class_lookup(c, mid); if (f) return call_unbound(*f, c, k0); raise_key(k0); } return getitem_slow(p, k0); }
         raise(E_TypeError, "'" + tname(c) + "' object is not subscriptable");
     }
-    if (c.is(K_CLASS)) { static int gid = intern("__getitem__"), cid = intern("__class_getitem__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0); V m; if (const V* g = c.as<ClassObj>()->lookup(cid); g && g->none()) raise(E_TypeError, "type '" + c.as<ClassObj>()->name + "' is not subscriptable"); if (c.as<ClassObj>()->lookup(cid) || (c.as<ClassObj>()->meta.set() && class_lookup(c, cid))) return try_getattr(c, cid, m) ? callv(m, k0) : V(); if (subscriptable(c.as<ClassObj>())) return generic_alias(c, k0); raise(E_TypeError, "type '" + c.as<ClassObj>()->name + "' is not subscriptable"); }  // list[int]
+    if (c.is(K_CLASS)) { static int gid = intern("__getitem__"), cid = intern("__class_getitem__"); const V* f = class_lookup(c, gid); if (f) return call_unbound(*f, c, k0); V m; if (const V* g = c.as<ClassObj>()->lookup(cid); g && g->none()) raise(E_TypeError, "type '" + c.as<ClassObj>()->name + "' is not subscriptable"); if (c.as<ClassObj>()->lookup(cid) || (c.as<ClassObj>()->meta.set() && class_lookup(c, cid))) return try_getattr(c, cid, m) ? callv(m, k0) : V(); if (subscriptable(c.as<ClassObj>())) return generic_alias(c, k0); raise(E_TypeError, "type '" + (c.as<ClassObj>()->tp_name ? c.as<ClassObj>()->tp_name : c.as<ClassObj>()->name) + "' is not subscriptable"); }  // list[int]
     if (c.is(K_DICT)) { V* x = c.as<DictObj>()->get(k0); if (!x) raise_key(k0); return *x; }
     if (c.is(K_MEM)) return mem_get(c, k0); if (c.is(K_DEQUE)) return deque_get(c, k0);
     const V& k = uw(k0);

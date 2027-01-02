@@ -13,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import cmodules  # noqa: E402
 from compiler import CRYPTOGRAPHY, PYDANTIC_CORE  # noqa: E402
 
 SITE = os.environ.get("VIPER_TEST_SITE")
@@ -99,6 +100,9 @@ class SameOutput(unittest.TestCase):
 
     @unittest.skipUnless(installed("httptools"), "needs httptools")
     def test_httptools(self): self.check("httptools_program.py", "--fetch")
+
+    @unittest.skipUnless(version("lxml") >= 6 and cmodules.include_dir("libexslt/exslt.h"), "needs lxml 6 or later and libxslt")
+    def test_lxml(self): self.check("lxml_program.py", "--fetch")
 
     @unittest.skipUnless(version("bitarray") >= 3, "needs bitarray 3 or later")
     def test_bitarray(self): self.check("bitarray_program.py", "--fetch")

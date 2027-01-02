@@ -53,3 +53,7 @@ x = {"a": 1, "b": [1.5, True, "s\u00e9"], "d": datetime.datetime(2020, 1, 2, 3, 
 print(plistlib.dumps(x).decode()); print(plistlib.loads(plistlib.dumps(x)) == x, plistlib.loads(plistlib.dumps(x, fmt=plistlib.FMT_BINARY)) == x)
 s = xmlrpc.client.dumps((1, "a<b", [1.5, None], {"k": True}), "m", allow_none=True); print(s); print(xmlrpc.client.loads(s)); t(lambda: xmlrpc.client.loads(xmlrpc.client.dumps(xmlrpc.client.Fault(4, "bad"), methodresponse=True)))
 print(expat.ErrorString(4), expat.errors.XML_ERROR_SYNTAX, expat.errors.codes["mismatched tag"], expat.errors.messages[3], expat.model.XML_CTYPE_SEQ, expat.version_info > (2, 0), expat.native_encoding)
+import array
+print(ET.fromstring(array.array("B", b"<a>x</a>")).text, ET.fromstring(memoryview(b"<a>y</a>")).text)
+try: ET.fromstring(5)
+except TypeError as e: print(e)

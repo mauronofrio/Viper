@@ -6,12 +6,16 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 namespace vp::ext {
 std::string text(const V& v, const char* error = "embedded null character");   // as data(), for C functions that stop at a NUL
 std::string data(const V& v);                      // contents of a str or bytes-like value
 V writable(const V& v, const std::string& who);        // the bytes of a writable buffer, as a memoryview; who: for the error
 const V& unwrapped(const V& v);                        // the built-in value inside an instance of a subclass of int, str, dict...
 std::string type_name(const V& v);
+extern V lazy_get;
+const std::string* embedded_file(const std::string& path);      // a data file of a package, or nullptr; the same for the whole run
+extern void (*thread_over)();                     // called at the end of each thread, which still has the global lock
 V*& this_loop();                                  // the asyncio loop that runs in this thread, or nullptr
 V*& this_context();                               // the current context of this thread, nullptr before it is needed (rt_lib.inc)
 int64_t integer(const V& v);
@@ -39,7 +43,7 @@ struct Exclusive { std::mutex& m; explicit Exclusive(std::mutex& x) : m(x) { if 
 // Away gives the global lock away around native code that may call back; Back, in the callback, takes it again.
 inline thread_local bool away = false; inline thread_local int64_t away_depth = 0;
 struct Away { bool was = away; Unlocked u; Away() { away = u.on; away_depth = u.depth; } ~Away() { away = was; } };
-struct Back { bool was = away; std::unique_ptr<Locked> l; Back() { if (was) l.reset(new Locked(away_depth)); away = false; } ~Back() { l.reset(); away = was; } };
+struct Back { bool was = away; std::optional<Locked> l; Back() { if (was) l.emplace(away_depth); away = false; } ~Back() { l.reset(); away = was; } };      // in its own place: nothing may be allocated or freed without the lock
 typedef std::chrono::steady_clock Clock;
 struct Deadline {                                  // built from a Python timeout: None waits forever
     bool forever; Clock::time_point t;

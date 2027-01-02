@@ -73,3 +73,17 @@ class D2(dict):
     def __init_subclass__(cls, **kw): super().__init_subclass__(**kw); print("sub", cls.__name__)
 class D3(D2): pass
 print(D2.make("ab"), D3.make("c"), super(D2, D2).__setitem__)
+
+
+class Own:                              # dir() asks for __dict__, which may be a property
+    def __init__(self): object.__setattr__(self, "hidden", 1)
+    @property
+    def __dict__(self): return {"zz": 1, "aa": 2}
+
+
+class Odd:
+    @property
+    def __dict__(self): return 5
+
+
+print([x for x in dir(Own()) if not x.startswith("__")], vars(Own()), [x for x in dir(Odd()) if not x.startswith("__")])

@@ -61,10 +61,11 @@ void import_wait(const V& m) {
         import_waits[me] = m.o; { Unlocked u; std::unique_lock<std::mutex> l(import_m); import_done.wait_for(l, std::chrono::milliseconds(20)); } import_waits.erase(me);
     }
 }
+namespace ext { void (*thread_over)() = nullptr; }
 static void thread_main(V* f) {
     lock_take(); own = {}; cur_line = 0; Frame::top = nullptr; rec_depth = 0; exc_base = nullptr; cur_exc = V();
     try { callv(*f); } catch (PyExc&) {}
-    delete f; cur_exc = V(); lock_drop();
+    delete f; cur_exc = V(); if (ext::thread_over) ext::thread_over(); lock_drop();
 }
 void helper_thread(void (*f)(void*), void* p) {
     THREADS(); struct Job { void (*f)(void*); void* p; }; auto j = (Job*)std::malloc(sizeof(Job)); *j = {f, p}; bool ok;

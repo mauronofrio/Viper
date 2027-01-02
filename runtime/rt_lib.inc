@@ -291,7 +291,7 @@ std::string from_wide(const wchar_t* w, size_t n) { return pathstr(std::filesyst
 }
 static V dunder_import(const Args& a);
 static V dir_of(const V& v) {                         // object.__dir__()
-    std::vector<std::string> n; auto addm = [&](AttrMap& m) { if (m.has_dict()) for (auto& e : m.d().as<DictObj>()->es) if (e.k.is(K_STR)) n.push_back(S(e.k)); for (auto& e : m) if (e.id() != proxied()) n.push_back(name_str(e.id())); }; if (v.is(K_FUNC)) addm(v.as<FuncObj>()->attrs); if (v.is(K_BOUND) && v.as<BoundObj>()->fn.is(K_FUNC)) addm(v.as<BoundObj>()->fn.as<FuncObj>()->attrs); if (v.is(K_INST)) addm(v.as<InstObj>()->attrs); if (v.is(K_MODULE)) { if (!v.as<ModuleObj>()->ext.count(intern("__name__"))) n.push_back("__name__"); addm(v.as<ModuleObj>()->attrs); for (auto& e : v.as<ModuleObj>()->ext) if (e.second->set()) n.push_back(name_str(e.first)); } else { ClassObj* c = v.is(K_CLASS) ? v.as<ClassObj>() : class_of(v); static const std::vector<const char*> own{"__dict__", "__module__", "__weakref__", "__doc__"}; for (auto k : c->mro) { addm(k->attrs); if (k->builtin) for (int id : builtin_names()[k->name]) n.push_back(name_str(id)); else for (auto x : own) if (x[2] == 'w' ? !k->slotted : x[2] != 'd' || x[3] != 'i' || !k->slotted) n.push_back(x); } } std::sort(n.begin(), n.end()); n.erase(std::unique(n.begin(), n.end()), n.end()); std::vector<V> r; for (auto& s : n) r.push_back(str(s)); return list(r);
+    std::vector<std::string> n; auto addm = [&](AttrMap& m) { if (m.has_dict()) for (auto& e : m.d().as<DictObj>()->es) if (e.k.is(K_STR)) n.push_back(S(e.k)); for (auto& e : m) if (e.id() != proxied()) n.push_back(name_str(e.id())); }; if (v.is(K_FUNC)) addm(v.as<FuncObj>()->attrs); if (v.is(K_BOUND) && v.as<BoundObj>()->fn.is(K_FUNC)) addm(v.as<BoundObj>()->fn.as<FuncObj>()->attrs); if (v.is(K_INST)) { static int dc = intern("__dict__"); if (const V* p = v.as<InstObj>()->c()->lookup(dc)) { V keep = *p, d = getattr(v, dc); if (uw(d).is(K_DICT)) for (auto& e : uw(d).as<DictObj>()->es) if (e.k.is(K_STR)) n.push_back(S(e.k)); } else addm(v.as<InstObj>()->attrs); } if (v.is(K_MODULE)) { if (!v.as<ModuleObj>()->ext.count(intern("__name__"))) n.push_back("__name__"); addm(v.as<ModuleObj>()->attrs); for (auto& e : v.as<ModuleObj>()->ext) if (e.second->set()) n.push_back(name_str(e.first)); } else { ClassObj* c = v.is(K_CLASS) ? v.as<ClassObj>() : class_of(v); static const std::vector<const char*> own{"__dict__", "__module__", "__weakref__", "__doc__"}; for (auto k : c->mro) { addm(k->attrs); if (k->builtin) for (int id : builtin_names()[k->name]) n.push_back(name_str(id)); else for (auto x : own) if (x[2] == 'w' ? !k->slotted : x[2] != 'd' || x[3] != 'i' || !k->slotted) n.push_back(x); } } std::sort(n.begin(), n.end()); n.erase(std::unique(n.begin(), n.end()), n.end()); std::vector<V> r; for (auto& s : n) r.push_back(str(s)); return list(r);
 }
 static void init_builtins() {
     C_object = mkcls("object", {}, K_NONOBJ, FN { if (a.n || (a.kw && !a.kw->v.empty())) raise(E_TypeError, "object() takes no arguments"); auto o = new InstObj; o->cls = V(C_object); return V(o); }); C_object->slotted = true; V O(C_object);
@@ -366,7 +366,7 @@ static void init_builtins() {
     def("breakpoint", FN { V h; if (!try_getattr(native_module("sys"), intern("breakpointhook"), h)) raise(E_RuntimeError, "lost sys.breakpointhook"); return call(h, a); });
     def("callable", FN { a.need(1, 1, "callable"); return V::Bool(callable(a[0])); });
     def("getattr", FN { a.need(2, 3, "getattr"); int id = id_of(a[1]); if (a.n == 2) return getattr(a[0], id); V r; return find_attr(a[0], id, r) ? r : a[2]; });
-    def("hasattr", FN { a.need(2, 2, "hasattr"); V r; return V::Bool(find_attr(a[0], id_of(a[1]), r)); });
+    def("hasattr", FN { a.need(2, 2, "hasattr"); V r; if (static const int dc = intern("__dict__"); a[1].is(K_STR) && dictless(a[0]) && id_of(a[1]) == dc) return V::Bool(true); return V::Bool(find_attr(a[0], id_of(a[1]), r)); });
     def("setattr", FN { a.need(3, 3, "setattr"); setattr(a[0], id_of(a[1]), a[2]); return V::Nil(); }); def("delattr", FN { a.need(2, 2, "delattr"); delattr(a[0], id_of(a[1])); return V::Nil(); });
     def("iter", FN { a.take(1, 2, "iter"); if (a.n == 2) { if (!callable(a[0])) raise(E_TypeError, "iter(v, w): v must be callable"); return V(new CallIter(a[0], a[1])); } V r = iter(a[0]); return a[0].is(K_INST) && r.is(K_ITER) && is_same(r, uw(a[0])) ? V(a[0]) : r; });
     def("aiter", FN { a.need(1, 1, "aiter"); static int ai = intern("__aiter__"), an = intern("__anext__"); if (!a[0].is(K_INST) || !class_lookup(a[0], ai)) raise(E_TypeError, "'" + tname(a[0]) + "' object is not an async iterable"); V r = callm(a[0], ai); if (!r.is(K_INST) || !class_lookup(r, an)) raise(E_TypeError, "aiter() returned not an async iterator of type '" + tname(r) + "'"); return r; });
@@ -541,7 +541,8 @@ static size_t line_break(const std::string& s, size_t p, bool text) {
 static std::string titled(const std::string& s) { std::string o; bool in = false; auto u = cps(s); for (size_t i = 0; i < u.size(); ++i) { put_case(o, u, i, in ? TO_LOWER : TO_TITLE); in = uis(u[i], U_CASED); } return o; }
 // Encodings where ASCII is itself, and arguments that need no look at their errors: there are none.
 static bool same_in_ascii(const Args& a) {
-    auto fine = [](const V& x, bool name) { if (!x.is(K_STR)) return false; const std::string& s = x.as<StrObj>()->s; return name ? s == "utf-8" || s == "latin1" || s == "ascii" || s == "utf8" || s == "UTF-8" || s == "latin-1" : x.as<StrObj>()->ascii() && s.find('\0') == std::string::npos; };
+    static V held[4]; static int turn = 0;             // the names seen last: nearly always the same objects
+    auto fine = [](const V& x, bool name) { if (!x.is(K_STR)) return false; if (name) { for (auto& h : held) if (h.t == OBJ && h.o == x.o) return true; if (!ascii_based(x.as<StrObj>()->s)) return false; held[turn++ & 3] = x; return true; } const std::string& s = x.as<StrObj>()->s; return x.as<StrObj>()->ascii() && s.find('\0') == std::string::npos; };
     if (a.n > 3 || (a.n > 1 && !fine(a[1], true)) || (a.n > 2 && !fine(a[2], false))) return false;
     if (a.kw) { static const int en = intern("encoding"), er = intern("errors"); for (auto& p : a.kw->v) if (!(p.first == en && a.n < 2 ? fine(p.second, true) : p.first == er && a.n < 3 && fine(p.second, false))) return false; }
     return true;
@@ -1039,6 +1040,13 @@ static const V& inner_type(int i) { static V t[3]; if (!t[0].set()) { V O(C_obje
     auto cp = new NativeObj("co_positions", FN { a.need(1, 1, "co_positions"); return iter(list({tuple({first_line(a[0]), V::Nil(), V::Nil(), V::Nil()})})); }); V k3(cp); cp->meth = true; t[0].as<ClassObj>()->attrs.put(intern("co_positions"), k3);
     auto cl = new NativeObj("co_lines", FN { a.need(1, 1, "co_lines"); return iter(list({tuple({V::Int(0), V::Int(2), first_line(a[0])})})); }); V k4(cl); cl->meth = true; t[0].as<ClassObj>()->attrs.put(intern("co_lines"), k4);
     for (auto n : {"co_argcount", "co_posonlyargcount", "co_kwonlyargcount", "co_flags", "co_firstlineno", "co_varnames", "co_filename", "co_name", "co_qualname"}) t[0].as<ClassObj>()->attrs.put(intern(n), V(new NativeObj(n, nullptr)));      // every code has them; unittest.mock asks the class
+    auto nw = new NativeObj("__new__", FN {       // one without instructions to run: what C modules describe their functions with
+        static const std::pair<const char*, char> P[] = {{"co_argcount", 'i'}, {"co_posonlyargcount", 'i'}, {"co_kwonlyargcount", 'i'}, {"co_nlocals", 'i'}, {"co_stacksize", 'i'}, {"co_flags", 'i'}, {"co_code", 'b'}, {"co_consts", 't'}, {"co_names", 't'}, {"co_varnames", 't'}, {"co_filename", 's'},
+            {"co_name", 's'}, {"co_qualname", 's'}, {"co_firstlineno", 'i'}, {"co_linetable", 'b'}, {"co_exceptiontable", 'b'}, {"co_freevars", 't'}, {"co_cellvars", 't'}};
+        int n = a.n - 1; if (a.named()) raise(E_TypeError, "code() takes no keyword arguments"); if (n < 16) raise(E_TypeError, "code() takes at least 16 arguments (" + std::to_string(n) + " given)"); if (n > 18) raise(E_TypeError, "code() takes at most 18 arguments (" + std::to_string(n) + " given)");
+        auto o = new InstObj; V r(o); o->cls = a[0]; for (int i = 0; i < 18; ++i) { V v = i < n ? a[i + 1] : tuple({}); char want = P[i].second;
+            if (want == 'i' && !is_int(v)) raise(E_TypeError, "'" + tname(v) + "' object cannot be interpreted as an integer"); if (want != 'i' && !v.is(want == 'b' ? K_BYTES : want == 't' ? K_TUPLE : K_STR)) raise(E_TypeError, "code() argument " + std::to_string(i + 1) + " must be " + (want == 'b' ? "bytes" : want == 't' ? "tuple" : "str") + ", not " + tname_none(v));
+            o->attrs.put(intern(P[i].first), v); } return r; }); V k0(nw); t[0].as<ClassObj>()->attrs.put(intern("__new__"), V(new WrapObj(K_STATICM, k0)));
     // Two codes that compile() made from the same text are equal
     static const auto same = [](const V& c) { static int id = intern("_viper_same"); const V* k = c.is(K_INST) ? c.as<InstObj>()->attrs.get(id) : nullptr; return k ? *k : V(); };
     auto eqn = new NativeObj("__eq__", FN { a.need(2, 2, "__eq__"); if (a[0].o == a[1].o) return V::Bool(true); if (!a[1].is(K_INST) || a[1].as<InstObj>()->cls.o != a[0].as<InstObj>()->cls.o) return bi("NotImplemented"); V x = same(a[0]), y = same(a[1]); return V::Bool(x.set() && y.set() && eq(x, y)); });
@@ -1307,7 +1315,7 @@ static V mod_viper() {                                                 // hooks 
         int e = (int)(x >> 10 & 31); double f = (double)(x & 1023), d = e == 31 ? (f ? std::nan("") : INFINITY) : e ? std::ldexp(1024 + f, e - 25) : std::ldexp(f, -24); return V::Flt(x & 0x8000 ? -d : d); });
     return m;
 }
-static V mod_builtins() { V m = new_module("builtins", {}); for (auto& p : builtins()) mset(m, p.first.c_str(), p.second); mset(m, "None", V::Nil()); mset(m, "True", V::Bool(true)); mset(m, "False", V::Bool(false));
+static V mod_builtins() { V m = new_module("builtins", {}); for (auto& p : builtins()) mset(m, p.first.c_str(), p.second); mset(m, "None", V::Nil()); mset(m, "True", V::Bool(true)); mset(m, "False", V::Bool(false)); mset(m, "__debug__", V::Bool(true));
 #define NO(nm) mfn(m, nm, FN { raise(E_NotImplementedError, "builtin '" nm "' is not supported by Viper"); return V(); });
     NO("eval") NO("exec") NO("compile") NO("globals") NO("locals")
 #undef NO
@@ -1364,6 +1372,7 @@ static std::string resource_key(std::string p) {      // "" if the path is somew
     if (p.find("/.") != std::string::npos || p.find("//") != std::string::npos) p = std::filesystem::path(std::u8string((const char8_t*)p.c_str())).lexically_normal().generic_string(); const auto& r = virtual_root(); if (p.size() + 1 < r.size() || p.compare(0, r.size() - 1, r, 0, r.size() - 1)) return ""; p.erase(0, std::min(p.size(), r.size())); while (!p.empty() && p.back() == '/') p.pop_back(); return p;
 }
 static const std::string* resource_at(const std::string& path) { std::string k = resource_key(path); if (k.empty()) return nullptr; auto i = resources().find(k); return i == resources().end() ? nullptr : &i->second; }
+namespace ext { const std::string* embedded_file(const std::string& path); const std::string* embedded_file(const std::string& path) { return resource_at(path); } }
 static std::vector<std::string> resource_dir(const std::string& path) {      // the names in an embedded folder
     std::string k = resource_key(path); std::set<std::string> n; if (k.empty()) return {}; k += '/'; for (auto& e : resources()) if (e.first.compare(0, k.size(), k) == 0) n.insert(e.first.substr(k.size(), e.first.find('/', k.size()) - k.size())); return {n.begin(), n.end()};
 }

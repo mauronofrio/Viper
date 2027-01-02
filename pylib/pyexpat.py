@@ -88,7 +88,10 @@ class XMLParserType:
 
     def Parse(self, data, isfinal=False, /):
         if not isinstance(data, (str, bytes, bytearray, memoryview)):
-            raise TypeError(f"a bytes-like object is required, not '{type(data).__name__}'")
+            try:
+                data = bytes(memoryview(data))
+            except TypeError:
+                raise TypeError(f"a bytes-like object is required, not '{type(data).__name__}'") from None
         code = _xml.parse(self._p, data, isfinal)
         if code:
             line, column, _ = _xml.where(self._p)

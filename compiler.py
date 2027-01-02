@@ -1017,10 +1017,11 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
                               "    return numberformat.format(value, three[0], decimal_pos, three[1], three[2], force_grouping, use_l10n)\n")],
     "django.utils.numberformat": [("    # Make the common case fast\n", "    if type(number) is str and not use_grouping:\n        text = _accel.number_text(number, decimal_sep, decimal_pos)\n        if text is not None:\n            return text\n    # Make the common case fast\n"), ("from decimal import Decimal\n", "from decimal import Decimal\nimport _accel\n")],
     "django.utils.safestring": [("    if hasattr(s, \"__html__\"):\n        return s\n", "    if type(s) is str:\n        return _accel.text_of(SafeString, s)\n    if hasattr(s, \"__html__\"):\n        return s\n"), ("from functools import wraps\n", "from functools import wraps\nimport _accel\n")],
-    "django.utils.functional": [("        value = super().__getattribute__(name)\n        # If attribute is a proxy method, raise an AttributeError to call\n", "        value = _accel.plain_value(self, name, _accel)\n        if value is not _accel and type(value) in _plain:\n            return value\n        value = super().__getattribute__(name)\n        # If attribute is a proxy method, raise an AttributeError to call\n"),
-                                ("class LazyObject:\n", "_plain = frozenset((str, int, bool, list, dict, tuple, float, type(None)))      # they have no _mask_wrapped\n\n\nclass LazyObject:\n"), ("import copy\n", "import copy\nimport _accel\n"),
+    "django.utils.functional": [("    def __getattribute__(self, name):\n        if name == \"_wrapped\":\n            # Avoid recursion", "    @_accel.lazy_get\n    def __getattribute__(self, name):\n        if name == \"_wrapped\":\n            # Avoid recursion"),
+                                ("import copy\n", "import copy\nimport _accel\n"),
                                 ("            if any(\n                isinstance(arg, Promise)\n                for arg in itertools.chain(args, kwargs.values())\n            ):\n                return lazy_func(*args, **kwargs)\n",
                                  "            for arg in args:\n                if isinstance(arg, Promise):\n                    return lazy_func(*args, **kwargs)\n            if kwargs:\n                for arg in kwargs.values():\n                    if isinstance(arg, Promise):\n                        return lazy_func(*args, **kwargs)\n")],
+    "django.core.handlers.wsgi": [("            content_length = int(environ.get(\"CONTENT_LENGTH\"))\n", "            content_length = environ.get(\"CONTENT_LENGTH\")\n            content_length = 0 if content_length is None else int(content_length)\n")],
     "django.template.defaultfilters": [("    try:\n        input_val = str(text)\n        d = Decimal(input_val)\n", "    number = _dec.half_up(text, arg)\n    if number is not None:\n        return mark_safe(formats.number_format(number, abs(arg) if \".\" in number else 0, use_l10n=use_l10n, force_grouping=force_grouping))\n    try:\n        input_val = str(text)\n        d = Decimal(input_val)\n"),
                                        ("import re\n", "import re\nimport _dec\n")],
     "asgiref.local": [("        try:\n            return self._storage().data[key]\n", "        storage = self._data.get(None)\n        try:\n            return ({} if storage is None or storage.thread_id != threading.get_ident() else storage.data)[key]\n"),
@@ -1860,7 +1861,10 @@ class Compiler:
             if version and int(version.split(".")[0]) >= oldest:
                 folder = cmodules.folder_of(dist, version)
                 if folder.is_dir():
-                    self.in_c[top] = describe(folder, version)
+                    try:
+                        self.in_c[top] = describe(folder, version)
+                    except cmodules.SourceError as e:
+                        self.warnings.append(str(e))
                 else:
                     self.sourceless.add((dist, version))
         return self.in_c[top].get(name)
@@ -2707,6 +2711,12 @@ class Compiler:
                 self.c_words.add(sub)
                 for x in c.imports:
                     self.require(x)
+                for x in c.maybe:
+                    if x in NATIVE_MODULES or self.cmodule(x) or self.find(x):
+                        try:
+                            self.require(x)
+                        except CompileError:
+                            pass         # importing it fails when the program runs, as if it were not there
                 for x in c.needs:
                     if x not in self.preload:
                         self.preload.append(x)
@@ -3091,7 +3101,15 @@ class Compiler:
             return f"{'!' if t is ast.IsNot else ''}is_({a}, {b})"
         return f"{'!' if t is ast.NotIn else ''}contains({b}, {a})"
 
+    def in_dict(self, n):
+        """k in x.__dict__, as a C++ bool, or None if n is something else."""
+        if len(n.ops) == 1 and isinstance(n.ops[0], (ast.In, ast.NotIn)) and (x := self.of_dict(n.comparators[0])) is not None:
+            k, x = self.operands([n.left, x])
+            return f"{'!' * isinstance(n.ops[0], ast.NotIn)}own_has({x}, {k})"
+
     def x_Compare(self, n):
+        if b := self.in_dict(n):
+            return self.tmp(f"V::Bool({b})")
         if len(n.ops) == 1:
             a, b = self.operands([n.left, n.comparators[0]])
             if type(n.ops[0]) in CMP:
@@ -3137,6 +3155,8 @@ class Compiler:
         if isinstance(n, ast.Compare):
             if len(n.ops) > 1:
                 return self.chain(n)
+            if b := self.in_dict(n):
+                return b
             a, b = self.operands([n.left, n.comparators[0]])
             return self.cmp1(n.ops[0], a, b)
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
@@ -3262,8 +3282,24 @@ class Compiler:
     def x_Attribute(self, n):
         return self.tmp(f"getattr({self.expr(n.value)}, {self.nid(self.mg(n.attr))}, {self.site()})")
 
+    @staticmethod
+    def of_dict(n):
+        """x if n is x.__dict__: the runtime answers most questions about it without making a dict."""
+        return n.value if isinstance(n, ast.Attribute) and n.attr == "__dict__" else None
+
     def x_Subscript(self, n):
-        a, b = self.operands([n.value, n.slice])
+        if (x := self.of_dict(n.value)) is not None and not isinstance(n.slice, ast.Slice):
+            a, b = self.operands([x, n.slice])
+            t, d = f"t{self.uid()}", f"t{self.uid()}"
+            self.emit(f"V {t}, {d}; if (!own_find({a}, {b}, {t}, {d})) {{")
+            self.f.ind += 1
+            self.emit(f"{t} = {self.item(d, b)};")
+            self.f.ind -= 1
+            self.emit("}")
+            return t
+        return self.item(*self.operands([n.value, n.slice]))
+
+    def item(self, a, b):
         if self.f.near:                                 # a key that is not there goes straight to the handlers
             t = f"t{self.uid()}"
             self.emit(f"V {t}; if (!item_near({a}, {b}, {t}, {self.near_place()};")
@@ -3422,6 +3458,10 @@ class Compiler:
                 return self.eat(args[0], fn.id)
             args = [Ready(self.eat(args[0], "list"))]
         plain = not n.keywords and not any(isinstance(a, ast.Starred) for a in args)
+        if plain and isinstance(fn, ast.Attribute) and (x := self.of_dict(fn.value)) is not None and all(map(self.simple, args)) and len(args) in {"get": (1, 2), "pop": (1, 2), "update": (1,), "copy": (0,), "clear": (0,)}.get(fn.attr, ()) \
+                and not (fn.attr == "pop" and len(args) == 1 and n is self.f.near_call and self.f.near):
+            a = self.operands([x] + args)
+            return self.tmp(f"own_{fn.attr}({', '.join(a + ['V()'] * (fn.attr in ('get', 'pop') and len(args) == 1))})")
         if n is self.f.near_call and plain and self.f.near and (t := self.call_near(fn, args)):
             return t
         if isinstance(fn, ast.Name):
@@ -3934,6 +3974,11 @@ class Compiler:
             for e, v in zip(t.elts, vals):
                 self.assign(e, v)
             return
+        if len(n.targets) == 1 and (a := self.of_dict(t)) is not None and isinstance(n.value, ast.Call) and not n.value.args and not n.value.keywords and isinstance(n.value.func, ast.Attribute) \
+                and n.value.func.attr == "copy" and (b := self.of_dict(n.value.func.value)) is not None and self.simple(a) and self.simple(b):
+            b, a = self.operands([b, a])
+            self.emit(f"own_same({a}, {b});")
+            return
         v = self.expr(n.value)
         if len(n.targets) > 1 or not isinstance(t, ast.Name):
             v = self.tmp(v)
@@ -3946,8 +3991,9 @@ class Compiler:
         elif isinstance(t, ast.Attribute):
             self.emit(f"setattr({self.expr(t.value)}, {self.nid(self.mg(t.attr))}, {v}, {self.site()});")
         elif isinstance(t, ast.Subscript):
-            a, b = self.operands([t.value, t.slice])
-            self.emit(f"setitem({a}, {b}, {v});")
+            x = self.of_dict(t.value)
+            a, b = self.operands([x or t.value, t.slice])
+            self.emit(f"{'own_set' if x else 'setitem'}({a}, {b}, {v});")
         elif isinstance(t, (ast.Tuple, ast.List)):
             star = [i for i, e in enumerate(t.elts) if isinstance(e, ast.Starred)]
             if t.elts and all(isinstance(e, ast.Name) and self.lvalue(self.mg(e.id)) for e in t.elts):
@@ -4025,8 +4071,9 @@ class Compiler:
             elif isinstance(t, ast.Attribute):
                 self.emit(f"delattr({self.expr(t.value)}, {self.nid(self.mg(t.attr))});")
             elif isinstance(t, ast.Subscript):
-                a, b = self.operands([t.value, t.slice])
-                self.emit(f"delitem({a}, {b});")
+                x = self.of_dict(t.value)
+                a, b = self.operands([x or t.value, t.slice])
+                self.emit(f"{'own_del' if x else 'delitem'}({a}, {b});")
             else:
                 for e in t.elts:
                     self.s_Delete(ast.Delete([e]))

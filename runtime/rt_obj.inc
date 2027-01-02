@@ -23,6 +23,7 @@ static V cur_exc;                                  // the exception being handle
 static ExcBase* exc_base = nullptr;                // and by the callers of the running generators
 static const V& handled() { if (cur_exc.t == OBJ) return cur_exc; for (auto b = exc_base; b; b = b->up) if (b->exc.t == OBJ) return b->exc; return cur_exc; }
 V current_exc() { return cur_exc; }
+void set_current_exc(const V& e) { cur_exc = e; }
 ExcScope::ExcScope(const V& e) : prev(cur_exc) { cur_exc = e; }
 ExcScope::~ExcScope() { cur_exc = prev; }
 
@@ -719,6 +720,11 @@ static void add_builtin_names(ClassObj* c, V& d) {
     for (int id : it->second) { V x; if (id != dc && !d.as<DictObj>()->get(name_val(id)) && class_attr(c, V(c), id, x)) d.as<DictObj>()->put(name_val(id), of_vars(c, id, x)); } }
 static std::string class_qual(ClassObj* c) { return c->qual.empty() ? c->name : c->qual; }
 static const V* asks(ClassObj* c, const V& o, int id) { static int ga = intern("__getattr__"); const V* g = c->lookup(ga); return g && bare.o == o.o && bare.id == id ? nullptr : g; }
+namespace ext { V lazy_get; }                       // see _accel.lazy_get
+static int ID_wrapped() { static const int wr = intern("_wrapped"); return wr; }
+static const V* lazy_value(const V& o, int id) {     // what the object holds itself, if its value is of the simplest types
+    const V* p = plain_value(o, id, false); return p && (id == ID_wrapped() || p->t != OBJ || p->is(K_STR) || p->is(K_LIST) || p->is(K_TUPLE) || p->is(K_DICT)) ? p : nullptr;
+}
 static V own_getattr(const V& o, int id); static bool found_attr(const V& o, int id, V& r);
 // The value of a property or descriptor; when it raises AttributeError the class's __getattr__ is asked.
 static V described(const V& f, const V& o, int id) {
@@ -813,9 +819,13 @@ V super_get(const V& o, const V& name) {
     V self = o.as<SuperObj>()->self, r; const int id = id_of(name); plain_get = self.as<InstObj>()->c()->own_get; BareOn b(self.o, id); if (found_attr(self, id, r)) return r;
     if (Soft::here() != s) return getattr(self, id); s->dropped = true; return V();
 }
-static V own_getattr(const V& o, int id) { static int gt = intern("__getattribute__"); ClassObj* c = o.is(K_CLASS) ? o.as<ClassObj>()->meta.as<ClassObj>() : o.as<InstObj>()->c(); V f = *c->lookup(gt); 
+static V own_getattr(const V& o, int id) { static int gt = intern("__getattribute__"); ClassObj* c = o.is(K_CLASS) ? o.as<ClassObj>()->meta.as<ClassObj>() : o.as<InstObj>()->c(); V f = *c->lookup(gt);
+    if (f.o == ext::lazy_get.o) if (const V* p = lazy_value(o, id)) return *p;
     static int ga = intern("__getattr__"); const V* g = c->lookup(ga); if (!g) return call_unbound(f, o, name_val(id));
-    try { Soft s; if (f.is(K_FUNC)) { s.from = s.at; s.drop = true; } V r = call_unbound(f, o, name_val(id)); s.from = nullptr; if (r.set()) return r; if (s.ex.set()) caught(s.ex, 0); }
+    if (f.o == ext::lazy_get.o && o.is(K_INST)) {      // what it says in Python: object's answer, unless that has a _mask_wrapped which is false
+        static const int ma = intern("_mask_wrapped"); V r, m; try { bool there; { plain_get = c->own_get; BareOn b(o.o, id); there = found_attr(o, id, r); plain_get = false; } if (there && (id == ID_wrapped() || !find_attr(r, ma, m) || truth(m))) return r; }
+        catch (PyExc& e) { plain_get = false; if (!exc_match(e.v, E_AttributeError)) throw; }
+    } else try { Soft s; if (f.is(K_FUNC)) { s.from = s.at; s.drop = true; } V r = call_unbound(f, o, name_val(id)); s.from = nullptr; if (r.set()) return r; if (s.ex.set()) caught(s.ex, 0); }
     catch (PyExc& e) { if (!exc_match(e.v, E_AttributeError)) throw; }
     g = c->lookup(ga); if (!g) raise(E_AttributeError, "'" + tname(o) + "' object has no attribute '" + name_str(id) + "'"); f = *g; return call_unbound(f, o, name_val(id));
 }
@@ -878,7 +888,7 @@ bool try_getattr(const V& o, int id, V& out) {
             static int gt = intern("__get__"); if (id == gt) break; return false;
         }
         case K_FUNC: { auto f = o.as<FuncObj>(); if (V* p = f->of(id).get(id)) { out = *p; return true; } static int gt = intern("__get__"); if (id == gt && f->nobind) return false; static int clo = intern("__closure__"); if (id == clo) { out = V::Nil(); return true; } if (id == nm || id == qn) { out = str(id == nm ? f->fi->name : f->fi->qual); return true; } if (id == doc) { out = V::Nil(); return true; } if (id == dc) { out = f->attrs.live(); return true; } if (id == mod) { out = str(f->fi->module); return true; } static int an = intern("__annotations__"), gl = intern("__globals__"), kd = intern("__kwdefaults__"), tp = intern("__type_params__"), co = intern("__code__"); if (id == an) { V d = dict(); f->own.put(id, d); out = d; return true; } if (id == tp) { out = tuple({}); return true; } if (id == gl) { V* m = modules().as<DictObj>()->get(str(f->fi->module)); if (!m) return false; out = module_dict(*m); return true; } if (id == kd) { V d = dict(); for (size_t i = 0; i < f->kwdefs.size(); ++i) if (f->kwdefs[i].set()) d.as<DictObj>()->put(name_val(f->fi->names[f->fi->npos + i]), f->kwdefs[i]); out = len(d) ? d : V::Nil(); if (len(d)) { f->own.put(id, d); f->kwlive = true; } return true; } if (id == co) { static int fv = intern("co_freevars"); V* names = f->own.get(fv); out = code_of(f->fi); code_seen(f, out); out.as<InstObj>()->attrs.put(fv, names ? *names : tuple({})); f->own.put(id, out); return true; } static int bu = intern("__builtins__"); if (id == bu) { out = module_dict(native_module("builtins")); return true; } static int df = intern("__defaults__"); if (id == df) { out = f->defs.empty() ? V::Nil() : tuple(f->defs); return true; } break; }
-        case K_BOUND: { auto b = o.as<BoundObj>(); if (id == sf) { out = b->self; return true; } if (id == fu) { out = b->fn; return true; } static int gt = intern("__get__"), qn = intern("__qualname__"); if (id == gt && b->fn.is(K_NATIVE)) return false; if (id == gt) { out = V(new BoundObj(o, V(new NativeObj("__get__", [](const Args& a) -> V { return a[0]; })))); return true; } if (id == mod && slot_method(o)) return false; if (id == qn && b->fn.is(K_NATIVE)) { out = str((b->self.is(K_CLASS) ? b->self.as<ClassObj>()->name : tname(b->self)) + "." + b->fn.as<NativeObj>()->name); return true; } static int r1 = intern("__reduce_ex__"), r2 = intern("__reduce__"); if (id == r1 || id == r2) { out = V(new BoundObj(o, class_native(C_object, id, object_method(id)))); return true; } return try_getattr(b->fn, id, out); }
+        case K_BOUND: { auto b = o.as<BoundObj>(); if (id == sf) { out = b->self; return true; } if (id == cl) { out = V(class_of(o)); return true; } if (id == fu) { out = b->fn; return true; } static int gt = intern("__get__"), qn = intern("__qualname__"); if (id == gt && b->fn.is(K_NATIVE)) return false; if (id == gt) { out = V(new BoundObj(o, V(new NativeObj("__get__", [](const Args& a) -> V { return a[0]; })))); return true; } if (id == mod && slot_method(o)) return false; if (id == qn && b->fn.is(K_NATIVE)) { out = str((b->self.is(K_CLASS) ? b->self.as<ClassObj>()->name : tname(b->self)) + "." + b->fn.as<NativeObj>()->name); return true; } static int r1 = intern("__reduce_ex__"), r2 = intern("__reduce__"); if (id == r1 || id == r2) { out = V(new BoundObj(o, class_native(C_object, id, object_method(id)))); return true; } return try_getattr(b->fn, id, out); }
         case K_MEM: if (mem_attr(o, id, out)) return true; break;
         case K_VIEW: { static int mp = intern("mapping"); if (id == mp) { out = proxy(o.as<ViewObj>()->d); return true; } break; }
         case K_FILE: { auto& at = file_attrs(o); if (id == dc) { out = at.live(); return true; } if (V* p = at.get(id)) { out = *p; return true; } if (file_attr(o, id, out)) return true; break; }
@@ -999,6 +1009,42 @@ const V* plain_value(const V& o, int id, bool items) {      // what o holds with
     static const int gi = intern("__getitem__"); if (!o.is(K_INST)) return nullptr; auto i = o.as<InstObj>(); if (i->payload.set() || (items && i->c()->lookup(gi)) || !plain_attr(i, id)) return nullptr;
     const V* p = i->c()->lookup(id); return p && p->is(K_MEMBER) ? nullptr : i->attrs.get(id);
 }
+// An object keeps its attributes in a short list until somebody asks for its __dict__. A program that only writes x.__dict__[k], as
+// everything like cached_property does, gets the same without a dict, and the object stays fast.
+static bool dictless(ClassObj* c) { static const int dc = intern("__dict__"), ga = intern("__getattribute__"); return !c->slotted && !c->own_slots && c->slots.empty() && (!c->own_get || (ext::lazy_get.set() && c->lookup(ga)->o == ext::lazy_get.o)) && !c->is_exc && !c->builtin && !c->tp_name && !c->lookup(dc); }
+static InstObj* dictless(const V& o) { if (!o.is(K_INST)) return nullptr; auto i = o.as<InstObj>(); return i->attrs.has_dict() || i->attrs.size() > 48 || i->payload.set() || !dictless(i->c()) ? nullptr : i; }
+static bool own_name(const V& k) { if (!k.is(K_STR)) return false; auto& s = k.as<StrObj>()->s; return s.size() < 2 || s[0] != '_' || s[1] != '_'; }      // __class__ and the like mean something to an object
+static V dict_attr(const V& o) { static const int dc = intern("__dict__"); return getattr(o, dc); }
+bool own_find(const V& o, const V& k, V& out, V& in) {
+    static const V* none = new V(dict()); auto i = dictless(o); if (!i || !own_name(k)) { in = dict_attr(o); return false; }
+    if (V* x = i->attrs.get(id_of(k))) { out = *x; return true; } in = *none; return false;
+}
+static void own_put(InstObj* i, int id, const V& v) { auto& a = i->attrs; auto c = i->c(); if (!a.p && c->nattr) a.reserve(c->nattr); a.put(id, v); if (a.size() > c->nattr) c->nattr = a.size(); }
+void own_set(const V& o, const V& k, const V& v) { auto i = dictless(o); if (!i || !own_name(k)) return setitem(dict_attr(o), k, v); own_put(i, id_of(k), v); }
+void own_del(const V& o, const V& k) { auto i = dictless(o); if (!i || !own_name(k) || !i->attrs.get(id_of(k))) return delitem(i && own_name(k) ? dict() : dict_attr(o), k); i->attrs.erase(id_of(k)); }
+bool own_has(const V& o, const V& k) { auto i = dictless(o); return i && own_name(k) ? i->attrs.get(id_of(k)) != nullptr : contains(dict_attr(o), k); }
+V own_get(const V& o, const V& k, const V& other) {
+    static const int gt = intern("get"); auto i = dictless(o); if (!i || !own_name(k)) return other.set() ? callm(dict_attr(o), gt, k, other) : callm(dict_attr(o), gt, k);
+    V* x = i->attrs.get(id_of(k)); return x ? *x : other.set() ? other : V::Nil();
+}
+V own_pop(const V& o, const V& k, const V& other) {
+    static const int pp = intern("pop"); auto i = dictless(o); V* x = i && own_name(k) ? i->attrs.get(id_of(k)) : nullptr;
+    if (!x) { if (i && own_name(k) && other.set()) return other; V d = i && own_name(k) ? dict() : dict_attr(o); return other.set() ? callm(d, pp, k, other) : callm(d, pp, k); }
+    V keep = *x; i->attrs.erase(id_of(k)); return keep;
+}
+static bool own_names(const V& d) { if (!d.is(K_DICT) || len(d) > 32) return false; for (auto& e : d.as<DictObj>()->es) if (e.k.set() && !own_name(e.k)) return false; return true; }
+V own_update(const V& o, const V& d) {
+    static const int up = intern("update"); auto i = dictless(o); if (!i || !own_names(d)) return callm(dict_attr(o), up, d);
+    V self(o), from(d); auto& es = from.as<DictObj>()->es; for (size_t n = 0; n < es.size(); ++n) if (es[n].k.set()) { V v = es[n].v; own_put(i, id_of(es[n].k), v); } return V::Nil();
+}
+V own_clear(const V& o) { static const int cl = intern("clear"); auto i = dictless(o); if (!i) return callm(dict_attr(o), cl); AttrMap m; std::swap(m.p, i->attrs.p); return V::Nil(); }
+V own_copy(const V& o) { static const int cp = intern("copy"); auto i = dictless(o); return i ? attrs_dict(i->attrs) : callm(dict_attr(o), cp); }
+void own_same(const V& a, const V& b) {
+    static const int dc = intern("__dict__"), cp = intern("copy"); auto from = dictless(b); V d; if (!from) d = callm(dict_attr(b), cp);
+    if (!a.is(K_INST) || a.as<InstObj>()->payload.set() || !dictless(a.as<InstObj>()->c()) || a.as<InstObj>()->c()->core().seta || (!from && !own_names(d))) return setattr(a, dc, from ? own_copy(b) : d);
+    AttrMap m; if (from) m = from->attrs; else { m.reserve((size_t)len(d) + 1); for (auto& e : d.as<DictObj>()->es) if (e.k.set()) m.add(id_of(e.k), e.v); }
+    auto i = a.as<InstObj>(); std::swap(i->attrs.p, m.p); if (i->attrs.size() > i->c()->nattr) i->c()->nattr = i->attrs.size();
+}
 static const size_t IN_DICT = size_t(1) << 40;      // in a Site: the place is one of the entries of the object's __dict__
 __attribute__((always_inline)) static inline V* site_dict(const V& o, const Site& s) {
     if (!(s.slot & IN_DICT) || !o.is(K_INST)) return nullptr; auto i = o.as<InstObj>(); if (i->cls.o != s.cls || s.ver != class_ver || !i->attrs.has_dict() || !i->attrs.d().is(K_DICT)) return nullptr;
@@ -1012,9 +1058,18 @@ static V* site_fill(InstObj* i, int id, Site& s) {
 static bool iter_own(const V& o, int id, V& out) {
     if (!o.is(K_ITER) || o.as<IterObj>()->role) return false; const V* p = class_of(o)->attrs.get(id); if (!p || !p->is(K_NATIVE) || !p->as<NativeObj>()->meth || p->as<NativeObj>()->owner) return false; out = V(new BoundObj(o, *p)); return true;
 }
+// C.x, when it is an ordinary value of the class or of its bases: the place keeps where the value is, until some class changes.
+static const V* class_value(ClassObj* c, int id, Site& s) {
+    static const int ge = intern("__get__"); if (c->builtin || name_str(id).rfind("__", 0) == 0 || (c->meta.set() && (c->meta.as<ClassObj>()->own_get || c->meta.as<ClassObj>()->lookup(id)))) return nullptr;
+    const V* p = c->lookup(id); if (!p || !(p->t != OBJ || p->is(K_STR) || p->is(K_LIST) || p->is(K_TUPLE) || p->is(K_DICT) || p->is(K_SET) || p->is(K_FUNC) || p->is(K_CLASS) || (p->is(K_INST) && !p->as<InstObj>()->payload.set() && !class_lookup(*p, ge)))) return nullptr;
+    s.cls = c; s.ver = class_ver; s.slot = reinterpret_cast<size_t>(p); return p;
+}
 V getattr_miss(const V& o, int id, Site& s) {
+    if (o.is(K_CLASS)) { if (s.cls == o.o && s.ver == class_ver) return *reinterpret_cast<const V*>(s.slot); if (const V* p = class_value(o.as<ClassObj>(), id, s)) return *p; return getattr(o, id); }
     if (V* x = site_dict(o, s)) return *x; if (o.is(K_MODULE)) if (const V* x = module_attr(o, id)) return *x;
-    if (o.is(K_INST) && !o.as<InstObj>()->c()->own_get) {
+    if (o.is(K_INST)) if (auto c = o.as<InstObj>()->c(); c->own_get) {
+        static const int gt = intern("__getattribute__"); if (ext::lazy_get.set()) if (const V* f = c->lookup(gt); f && f->o == ext::lazy_get.o) if (const V* p = lazy_value(o, id)) return *p;
+    } else {
         auto i = o.as<InstObj>(); const V* p = i->c()->lookup(id); if (p && p->is(K_PROP)) { V f = *p; return described(f, o, id); }
         if (!p || !(sets(*p) || (p->is(K_MEMBER) && i->attrs.has_dict()))) {
             if (V* x = site_fill(i, id, s)) return *x;

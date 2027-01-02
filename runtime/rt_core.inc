@@ -555,7 +555,7 @@ void DictObj::put(const V& k, const V& v, int64_t h) {
     if (j >= 0) { V keep = v; std::swap(es[j].v, keep); return; }
     add(k, v, h);
 }
-void DictObj::add(const V& k, const V& v, int64_t h) { if (full()) rebuild(); es.emplace_back(k, v, h); ++live; name(es.size() - 1); }
+void DictObj::add(const V& k, const V& v, int64_t h) { if (full()) rebuild(); if (__builtin_expect(!es.capacity(), 0)) es.reserve(4); es.emplace_back(k, v, h); ++live; name(es.size() - 1); }
 bool DictObj::erase(const V& k, V* old) {
     int64_t h = hash(k), j = find(k, h); if (j < 0) return false;
     V kk = es[j].k, vv = es[j].v; es[j].k = V(); es[j].v = V(); --live; if (old) *old = vv;

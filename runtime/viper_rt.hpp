@@ -382,7 +382,7 @@ bool getattr_near(const V& o, int id, V& out, V& ex, int& line, int fn);      //
 bool bare_raise(const V& e);                       // e comes from a bare `raise`
 [[noreturn]] void reraise();                       // bare `raise`
 bool exc_match(const V& exc, const V& spec);
-V current_exc();                                   // the exception being handled, or an unset value
+void set_current_exc(const V& e); void add_context(const V& e);      /* what is being handled becomes its __context__ */ V current_exc();                                   // the exception being handled, or an unset value
 // memoryview: a window on a bytes or bytearray
 struct MemObj : Obj {
     V base, snap, hashed /* the bytes that gave the hash: it stays after release() */; int64_t off, n, step; bool ro, open = true, native = false, counted;     // n: number of items, step: bytes from one to the next, native: the format was written with @
@@ -603,6 +603,10 @@ inline V getattr(const V& o, int id, Site& s) { if (V* p = site_hit(o, id, s)) r
 inline V getattr(V&& o, int id, Site& s) { V h = std::move(o); return getattr((const V&)h, id, s); }
 inline void setattr(const V& o, int id, const V& v, Site& s) { if (V* p = site_hit(o, id, s)) { V old = v; std::swap(*p, old); return; } setattr_miss(o, id, v, s); }
 bool try_getattr(const V& o, int id, V& out);
+// o.__dict__ in the forms that need no dict: o.__dict__[k], k in o.__dict__, .get(), .pop(), .update(), .copy() and a.__dict__ = b.__dict__.copy()
+bool own_find(const V& o, const V& k, V& out, V& in);      // false: k has to be asked of `in`
+void own_set(const V& o, const V& k, const V& v); void own_del(const V& o, const V& k); bool own_has(const V& o, const V& k);
+V own_get(const V& o, const V& k, const V& other); V own_pop(const V& o, const V& k, const V& other); V own_update(const V& o, const V& d); V own_copy(const V& o); V own_clear(const V& o); void own_same(const V& a, const V& b);
 int name_id(const V& s);                          // of the name of an attribute; TypeError if it is not a str
 void delattr(const V& o, int id);
 
