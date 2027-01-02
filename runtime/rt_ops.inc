@@ -604,6 +604,13 @@ V text_from(const V* v, size_t n) { std::string s; for (size_t i = 0; i < n; ++i
 V fstr(std::initializer_list<V> parts) { std::string s; for (auto& p : parts) s += S(p); return str(std::move(s)); }
 static V pct_format(const std::string& f, const V& args, bool by) {
     if (f == "%s" && !by) { if (!args.is(K_TUPLE)) { if (args.is(K_INST) && !uw(args).is(K_DICT)) return str_v(args); } else if (T(args).size() == 1) return str_v(T(args)[0]); }
+    if (!by && (args.is(K_TUPLE) || args.is(K_STR) || args.t == INT)) {      // nothing but %s, %d, strings and numbers: no code of the program runs
+        const V* v = args.is(K_TUPLE) ? T(args).data() : &args; const size_t n = args.is(K_TUPLE) ? T(args).size() : 1; size_t k = 0; while (k < n && (v[k].t == INT || v[k].is(K_STR))) ++k; const bool simple = k == n; const char *p = f.data(), *z = p + f.size(); std::string o; k = 0; if (simple) o.reserve(f.size() + 16 * n);
+        while (simple) {
+            auto q = (const char*)std::memchr(p, '%', (size_t)(z - p)); if (!q) { o.append(p, (size_t)(z - p)); if (k == n) return str(std::move(o)); break; } o.append(p, (size_t)(q - p)); if (q + 1 == z) break; p = q + 2;
+            if (q[1] == '%') o += '%'; else if (k == n || (q[1] != 's' && q[1] != 'd')) break; else if (v[k].t == INT) { char t[24]; o.append(t, (size_t)(std::to_chars(t, t + 24, v[k++].i).ptr - t)); } else if (q[1] == 's') o += S(v[k++]); else break;
+        }
+    }
     std::string o; size_t ai = 0; auto next = [&]() -> V { if (args.is(K_TUPLE)) { if (ai >= T(args).size()) raise(E_TypeError, "not enough arguments for format string"); return T(args)[ai++]; } if (ai++) raise(E_TypeError, "not enough arguments for format string"); return args; };
     static int gi = intern("__getitem__"); const V& ua = uw(args); bool map = !args.is(K_TUPLE) && (ua.is(K_DICT) || ua.is(K_LIST) || ua.is(K_RANGE) || args.is(K_MEM) || (ua.is(K_BYTES) && !by) || (args.is(K_INST) && class_lookup(args, gi)));
     auto star = [&]() { V n = next(); if (!is_int(uw(n))) raise(E_TypeError, "* wants int"); return index_of(n); };

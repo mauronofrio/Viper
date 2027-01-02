@@ -48,9 +48,10 @@ V str(std::string s) { return V(new StrObj(std::move(s))); }
 V bytes(std::string s) { return V(new BytesObj(std::move(s))); }
 static V bytes_like(const V& v, std::string s) { return V(new BytesObj(std::move(s), v.as<BytesObj>()->mut)); }   // bytearray in, bytearray out
 V list(std::vector<V> v) { auto l = new ListObj; l->v = std::move(v); return V(l); }
-V tuple(std::vector<V> v) { auto t = TupleObj::make(v.size()); std::swap_ranges(v.begin(), v.end(), t->v.begin()); return V(t); }
-V tuple(std::initializer_list<V> v) { auto t = TupleObj::make(v.size()); V* q = t->v.begin(); for (auto& x : v) *q++ = std::move(const_cast<V&>(x)); return V(t); }      // the list is always one made for this call
-V tuple_from(V* v, size_t n) { auto t = TupleObj::make(n); std::swap_ranges(v, v + n, t->v.begin()); return V(t); }
+static const V& no_items() { static const V e(TupleObj::make(0)); return e; }      // (), which is always the same object
+V tuple(std::vector<V> v) { if (v.empty()) return no_items(); auto t = TupleObj::make(v.size()); std::swap_ranges(v.begin(), v.end(), t->v.begin()); return V(t); }
+V tuple(std::initializer_list<V> v) { if (!v.size()) return no_items(); auto t = TupleObj::make(v.size()); V* q = t->v.begin(); for (auto& x : v) *q++ = std::move(const_cast<V&>(x)); return V(t); }      // the list is always one made for this call
+V tuple_from(V* v, size_t n) { if (!n) return no_items(); auto t = TupleObj::make(n); for (size_t i = 0; i < n; ++i) { V& x = t->v[i]; x.t = v[i].t; x.i = v[i].i; v[i].t = UNDEF; } return V(t); }
 V list_from(V* v, size_t n) { auto l = new ListObj; V r(l); l->v.reserve(n); for (size_t i = 0; i < n; ++i) l->v.push_back(std::move(v[i])); return r; }
 V dict_from(V* v, size_t n) { V r = dict(); auto d = r.as<DictObj>(); d->es.reserve(n / 2); for (size_t i = 0; i < n; i += 2) d->put(v[i], v[i + 1]); return r; }
 V dict() { return V(new DictObj); }

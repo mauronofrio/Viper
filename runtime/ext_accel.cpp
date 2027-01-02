@@ -438,6 +438,7 @@ V mod_accel() {
     def(m, "url_quote", FN { return url_quote(a[0], a[1]); }); def(m, "url_unquote", FN { return url_unquote(a[0]); });
     def(m, "unseen", FN { return V::Bool(unseen()); });
     def(m, "plain_value", FN { const V* p = a[1].is(K_STR) ? plain_value(a[0], name_id(a[1]), false) : nullptr; return p ? *p : a[2]; });      // (object, name, what to give back when Python has to look)
+    def(m, "lazy_ask", FN { lazy_ask = a[0]; lazy_empty = a[1]; return a[0]; });      // its __getattr__, which asks the wrapped object, and what it holds before there is one
     def(m, "lazy_get", FN { lazy_get = a[0]; return a[0]; });      // decorates the __getattribute__ of LazyObject, which leaves alone the values without a _mask_wrapped: for those it need not run
     def(m, "field_value", FN { const V* p = a[1].is(K_STR) ? plain_value(a[0], name_id(a[1]), true) : nullptr; return p ? *p : a[2]; });      // the same, but nothing for objects with o[k]
     def(m, "from_dicts", FN {                      // (list of dicts, key, none): the value in the last one that has it; none: nobody has it, or one is no simple dict

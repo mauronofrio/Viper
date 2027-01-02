@@ -1017,7 +1017,8 @@ PATCHES = {     # source changes for standard modules that rely on interpreter i
                               "    return numberformat.format(value, three[0], decimal_pos, three[1], three[2], force_grouping, use_l10n)\n")],
     "django.utils.numberformat": [("    # Make the common case fast\n", "    if type(number) is str and not use_grouping:\n        text = _accel.number_text(number, decimal_sep, decimal_pos)\n        if text is not None:\n            return text\n    # Make the common case fast\n"), ("from decimal import Decimal\n", "from decimal import Decimal\nimport _accel\n")],
     "django.utils.safestring": [("    if hasattr(s, \"__html__\"):\n        return s\n", "    if type(s) is str:\n        return _accel.text_of(SafeString, s)\n    if hasattr(s, \"__html__\"):\n        return s\n"), ("from functools import wraps\n", "from functools import wraps\nimport _accel\n")],
-    "django.utils.functional": [("    def __getattribute__(self, name):\n        if name == \"_wrapped\":\n            # Avoid recursion", "    @_accel.lazy_get\n    def __getattribute__(self, name):\n        if name == \"_wrapped\":\n            # Avoid recursion"),
+    "django.utils.functional": [("    __getattr__ = new_method_proxy(getattr)", "    __getattr__ = _accel.lazy_ask(new_method_proxy(getattr), empty)"),
+                                ("    def __getattribute__(self, name):\n        if name == \"_wrapped\":\n            # Avoid recursion", "    @_accel.lazy_get\n    def __getattribute__(self, name):\n        if name == \"_wrapped\":\n            # Avoid recursion"),
                                 ("import copy\n", "import copy\nimport _accel\n"),
                                 ("            if any(\n                isinstance(arg, Promise)\n                for arg in itertools.chain(args, kwargs.values())\n            ):\n                return lazy_func(*args, **kwargs)\n",
                                  "            for arg in args:\n                if isinstance(arg, Promise):\n                    return lazy_func(*args, **kwargs)\n            if kwargs:\n                for arg in kwargs.values():\n                    if isinstance(arg, Promise):\n                        return lazy_func(*args, **kwargs)\n")],
@@ -3846,7 +3847,8 @@ class Compiler:
         f = self.tmp(f"mkfunc(&{info}, {fn}, {code}" + (f", {{{', '.join(cells)}}}, {{{', '.join(defs)}}}, {{{', '.join(kwd)}}})" if cells or defs or kwd else ")"))
         if s.free and not self.mentioned.isdisjoint(("__closure__", "co_freevars")):
             by_name = sorted(zip([x for _, x in s.free], cells))
-            self.emit(f"set_closure({f}, {{{', '.join(self.const(x) for x, _ in by_name)}}}, {{{', '.join(c for _, c in by_name)}}});")
+            self.infos.append(f"static const int free_{s.uid}[] = {{{len(by_name)}{''.join(f', {self.nid(x)}, {cells.index(c)}' for x, c in by_name)}}};")
+            self.emit(f"set_closure({f}, free_{s.uid});")
         return f
 
     def s_FunctionDef(self, n):

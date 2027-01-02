@@ -13,7 +13,7 @@ std::string data(const V& v);                      // contents of a str or bytes
 V writable(const V& v, const std::string& who);        // the bytes of a writable buffer, as a memoryview; who: for the error
 const V& unwrapped(const V& v);                        // the built-in value inside an instance of a subclass of int, str, dict...
 std::string type_name(const V& v);
-extern V lazy_get;
+extern V lazy_get, lazy_ask, lazy_empty;
 const std::string* embedded_file(const std::string& path);      // a data file of a package, or nullptr; the same for the whole run
 extern void (*thread_over)();                     // called at the end of each thread, which still has the global lock
 V*& this_loop();                                  // the asyncio loop that runs in this thread, or nullptr

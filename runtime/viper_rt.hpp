@@ -269,12 +269,14 @@ struct FuncInfo {
 typedef std::function<V(const V*)> Body;
 typedef V (*FnCode)(const Cell* cells, const V* args);
 struct FuncObj : Obj {
-    const FuncInfo* fi; FnCode code = nullptr; int fn = 0; std::vector<Cell> cells; Body body;      // code with its cells and its number (add_functions): from Python; body: native
+    const FuncInfo* fi; FnCode code = nullptr; int fn = 0, plain = -1; std::vector<Cell> cells; Body body;      // code with its cells and its number (add_functions): from Python; body: native
     inline V run(const V* a);                      // a: every parameter, in an array that stays as it is until the end
     void gc_visit(const Visitor& g) override { for (auto& c : cells) g(c); g(defs); g(kwdefs); g(attrs); g(own); }
     void gc_clear() override { own.drop(); std::vector<Cell> c; c.swap(cells); std::vector<V> d, k; d.swap(defs); k.swap(kwdefs); attrs.drop(); }
     std::vector<V> defs, kwdefs; AttrMap attrs, own; bool nobind = false, kwlive = false;   // kwlive: the keyword defaults are in the dictionary own["__kwdefaults__"]
       // nobind: stands in for a C function
+    void of_python() { if (!fi->gen && !fi->nkw && !fi->vararg && !fi->kwarg) plain = fi->npos; }      // plain: with exactly that many arguments the call goes straight to code
+    const int* free = nullptr; void closure();        // free: how many names of outer functions it uses, then each with its place in cells; closure() makes __closure__ and co_freevars of them, when somebody asks
     AttrMap& of(int id);                                              // where the attribute is: own has those that every function has, which are not in its __dict__
     FuncObj() : Obj(K_FUNC) { gc_track(this); }
 };
@@ -301,7 +303,7 @@ struct ClassObj : Obj {
     ~ClassObj() override { auto& v = all(); for (size_t i = v.size(); i--;) if (v[i] == this) { v.erase(v.begin() + i); break; } }
     __attribute__((always_inline)) const V* lookup(int id) { Fast& q = fast[id & 63]; return __builtin_expect(q.id == id && cache_ver == class_ver, 1) ? q.p : lookup_slow(id); }
     const V* lookup_slow(int id);
-    struct Core { int64_t ver = -1; const V *init, *neu, *del, *seta, *hash; bool abs; char hashed; } core_;   // what creating, dropping and hashing instances needs; hashed: see fill_core
+    struct Core { int64_t ver = -1; const V *init, *neu, *del, *seta, *hash; bool abs, simple; char hashed; } core_;   // what creating, dropping and hashing instances needs; hashed: see fill_core
     struct Miss { int id = -1; int64_t ver = -1; } miss[32], lacks[8];       // names that neither the class nor __getattr__ nor object know: see try_getattr
     const Core& core() { if (__builtin_expect(core_.ver != class_ver, 0)) fill_core(); return core_; }
     void fill_core();
@@ -480,7 +482,7 @@ V dict();
 V set_(bool frozen = false);
 V set_const(std::vector<V> v);                     // literal made only of constants
 V slice(const V& a, const V& b, const V& s);
-void set_closure(const V& f, std::initializer_list<V> names, std::initializer_list<Cell> cells);
+void set_closure(const V& f, const int* free);
 V mkfunc(const FuncInfo* fi, Body b, std::vector<V> defs = {}, std::vector<V> kwdefs = {});
 V mkfunc(const FuncInfo* fi, int fn, FnCode c); V mkfunc(const FuncInfo* fi, int fn, FnCode c, std::initializer_list<Cell> cells, std::vector<V> defs, std::vector<V> kwdefs);
 V bi(const char* name, V* at = nullptr);           // at: a variable that follows the builtin when the program replaces it
@@ -594,14 +596,23 @@ void setattr(const V& o, int id, const V& v);
 struct Site { const Obj* cls = nullptr; int64_t ver = -1; size_t slot = 0; const Obj* key = nullptr; };      // key: the name, when slot is a place in __dict__ (IN_DICT)
 V getattr_miss(const V& o, int id, Site& s); const V* plain_value(const V& o, int id, bool items);
 void setattr_miss(const V& o, int id, const V& v, Site& s);
-inline V* site_hit(const V& o, int id, const Site& s) {
+__attribute__((always_inline)) inline V* site_hit(const V& o, int id, const Site& s) {
     if (!o.is(K_INST)) return nullptr;
     auto i = o.as<InstObj>(); if (i->cls.o != s.cls || s.ver != class_ver || !i->attrs.p || s.slot >= i->attrs.p->n) return nullptr;
     auto& e = i->attrs.p->at()[s.slot]; return e.id() == id ? &e.v : nullptr;
 }
+#ifdef __OPTIMIZE_SIZE__                           // in the code of libraries: one copy, made for speed
+V getattr_at(const V& o, int id, Site& s); void setattr_at(const V& o, int id, const V& v, Site& s);
+__attribute__((always_inline)) inline V getattr(const V& o, int id, Site& s) { return getattr_at(o, id, s); }
+#else
 inline V getattr(const V& o, int id, Site& s) { if (V* p = site_hit(o, id, s)) return *p; return getattr_miss(o, id, s); }
+#endif
 inline V getattr(V&& o, int id, Site& s) { V h = std::move(o); return getattr((const V&)h, id, s); }
-inline void setattr(const V& o, int id, const V& v, Site& s) { if (V* p = site_hit(o, id, s)) { V old = v; std::swap(*p, old); return; } setattr_miss(o, id, v, s); }
+#ifdef __OPTIMIZE_SIZE__
+__attribute__((always_inline)) inline void setattr(const V& o, int id, const V& v, Site& s) { setattr_at(o, id, v, s); }
+#else
+inline void setattr(const V& o, int id, const V& v, Site& s) { if (V* p = site_hit(o, id, s)) { *p = v; return; } setattr_miss(o, id, v, s); }
+#endif
 bool try_getattr(const V& o, int id, V& out);
 // o.__dict__ in the forms that need no dict: o.__dict__[k], k in o.__dict__, .get(), .pop(), .update(), .copy() and a.__dict__ = b.__dict__.copy()
 bool own_find(const V& o, const V& k, V& out, V& in);      // false: k has to be asked of `in`

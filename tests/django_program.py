@@ -312,3 +312,43 @@ for n in (None, "", "5", "x", "-1"):
     e = {"REQUEST_METHOD": "POST", "wsgi.input": io.BytesIO(b"abcdefgh"), "SERVER_NAME": "h", "SERVER_PORT": "80"}
     if n is not None: e["CONTENT_LENGTH"] = n
     print(n, WSGIRequest(e).body)
+# --- what a LazyObject does not have itself is asked of the object inside it
+from django.utils.regex_helper import _lazy_re_compile
+import traceback
+class Within:
+    at = "class"; _private = "p"
+    def __init__(self): self.own = 1; self.n = 0
+    def count(self, by=1, *, more=0): self.n += by + more; return self.n
+    @classmethod
+    def cm(cls): return cls.__name__
+    @staticmethod
+    def sm(a): return a
+    @property
+    def pr(self): return "pr", self.n
+    @property
+    def bad(self): raise AttributeError("bad")
+    def fails(self): raise ValueError("inside")
+    def __getattr__(self, n): return "asked " + n if n != "nothing" else object.__getattribute__(self, n)
+class Sub(SimpleLazyObject):
+    here = "of the proxy"
+    def count(self): return "count of the proxy"
+class Asks(SimpleLazyObject):
+    def __getattr__(self, n): return "its own " + n
+def sure(f):
+    try: return f()
+    except Exception as e: return type(e).__name__, str(e)
+made = []
+for T in SimpleLazyObject, Sub, Asks:
+    z = T(lambda: made.append(1) or Within())
+    for turn in range(3):
+        print(T.__name__, [sure(f) for f in (lambda: z.count(), lambda: z.count(2), lambda: z.count(by=3, more=1), lambda: z.count(1, 2), lambda: z.cm(), lambda: z.sm(4), lambda: z.pr, lambda: z.bad, lambda: z.at, lambda: z.own, lambda: z._private, lambda: z.other, lambda: z.nothing, lambda: z.fails(), lambda: z.here, lambda: z.__class__.__name__)], len(made))
+        if turn == 0 and T is not Asks: z.own = 2; z.late = "late"; z._wrapped.sm = lambda a: ("own sm", a); print(z.late, z.own)
+        if turn == 1: m = z.count; z._wrapped = Within(); print(sure(m), z.own)
+    Within.count = lambda self, by=1, *, more=0: "changed"; print(sure(lambda: z.count())); del Within.count; print(type(z.count).__name__)
+    def count(self, by=1, *, more=0): self.n += by + more; return self.n
+    Within.count = count
+z = SimpleLazyObject(Within); z.own
+try: z.fails()
+except ValueError as e: print([f.name for f in traceback.extract_tb(e.__traceback__)])
+r = _lazy_re_compile(r"(\w)(\d)"); print(r.match("a1").groups(), r.search("  b2").group(), r.sub("x", "c3d4"), r.pattern, r.groups, sure(lambda: r.nothing), sure(lambda: r.match()), list(r.finditer("a1b2"))[1].span())
+print(SimpleLazyObject(lambda: [3, 1]).count(3), SimpleLazyObject(lambda: "text").upper(), SimpleLazyObject(lambda: SimpleLazyObject(Within)).count(5), sure(lambda: SimpleLazyObject(lambda: 5).nothing), sure(lambda: SimpleLazyObject(lambda: None).x))

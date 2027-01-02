@@ -14,3 +14,25 @@ c.create_function("boom", 1, lambda x: 1 // (x - 5)); k = c.execute("select boom
 k = c.execute("select 1 as a union all select 2 union all select cast(x'ff' as text)"); show(k.fetchmany, 2); show(k.fetchall); show(c.execute("select 1 as a union all select cast(x'ff' as text)").fetchall)
 show(lambda: c.execute("insert into t(a) values ('q'), ('r') returning id, a").fetchall()); k = c.execute("insert into t(a) values ('q'), ('r') returning id"); print(k.fetchone(), k.rowcount, k.fetchall(), k.rowcount)
 k = c.execute(Q); k.fetchone(); k.close(); show(k.fetchall); show(k.fetchmany, 2); k = c.execute(Q); k2 = c.execute(Q); print(k.fetchone()[0], k2.fetchmany(3)[-1][0], k.fetchmany(2)[-1][0], sum(x[0] for x in k2)); c.close(); show(k.fetchall); show(k.fetchmany, 1)
+
+# One connection for several threads at once, each with its own statement: every row comes whole.
+import sqlite3, threading
+c = sqlite3.connect(":memory:", check_same_thread=False); c.execute("create table many(a integer, b text, c blob, d real, e)")
+c.executemany("insert into many values (?, ?, ?, ?, ?)", [(i, "tèxt %d" % i, b"\0b%d" % i, i / 4, None) for i in range(400)])
+wrong, done = [], []
+
+
+def read(part):
+    for _ in range(15):
+        rows = c.execute("select a, b, c, d, e, b || a, a * 2 from many where a %% 4 = %d order by a" % part).fetchall()
+        if rows != [(i, "tèxt %d" % i, b"\0b%d" % i, i / 4, None, "tèxt %d%d" % (i, i), i * 2) for i in range(part, 400, 4)]: wrong.append(part)
+    done.append(part)
+
+
+ts = [threading.Thread(target=read, args=(k,)) for k in range(4)]
+for t in ts: t.start()
+for t in ts: t.join()
+print(wrong, sorted(done)); c.execute("insert into many(a, b) values (-1, cast(x'ff' as text))")
+try: print(c.execute("select b from many where a = -1").fetchall())
+except sqlite3.OperationalError as e: print(e)
+print(c.execute("select a from many where a = 3").fetchall())

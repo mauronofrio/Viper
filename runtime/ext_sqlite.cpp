@@ -8,7 +8,7 @@
 namespace vp {
 using namespace ext;
 #define FN [](const Args& a) -> V
-struct sqlite3; struct sqlite3_stmt; struct sqlite3_context; struct sqlite3_value; struct sqlite3_backup; struct sqlite3_blob;
+struct sqlite3; struct sqlite3_stmt; struct sqlite3_context; struct sqlite3_value; struct sqlite3_mutex; struct sqlite3_backup; struct sqlite3_blob;
 typedef long long i64;
 #define API(X) \
     X(libversion, const char*, ()) X(open_v2, int, (const char*, sqlite3**, int, const char*)) X(close_v2, int, (sqlite3*)) X(errmsg, const char*, (sqlite3*)) X(errstr, const char*, (int)) X(extended_errcode, int, (sqlite3*)) \
@@ -20,7 +20,7 @@ typedef long long i64;
     X(changes, int, (sqlite3*)) X(total_changes, int, (sqlite3*)) X(last_insert_rowid, i64, (sqlite3*)) X(get_autocommit, int, (sqlite3*)) X(interrupt, void, (sqlite3*)) X(complete, int, (const char*)) X(limit, int, (sqlite3*, int, int)) \
     X(create_function_v2, int, (sqlite3*, const char*, int, int, void*, void (*)(sqlite3_context*, int, sqlite3_value**), void (*)(sqlite3_context*, int, sqlite3_value**), void (*)(sqlite3_context*), void (*)(void*))) \
     X(create_collation_v2, int, (sqlite3*, const char*, int, void*, int (*)(void*, int, const void*, int, const void*), void (*)(void*))) X(user_data, void*, (sqlite3_context*)) X(aggregate_context, void*, (sqlite3_context*, int)) \
-    X(value_type, int, (sqlite3_value*)) X(value_int64, i64, (sqlite3_value*)) X(value_double, double, (sqlite3_value*)) X(value_text, const unsigned char*, (sqlite3_value*)) X(value_blob, const void*, (sqlite3_value*)) X(value_bytes, int, (sqlite3_value*)) \
+    X(column_value, sqlite3_value*, (sqlite3_stmt*, int)) X(db_handle, sqlite3*, (sqlite3_stmt*)) X(db_mutex, sqlite3_mutex*, (sqlite3*)) X(mutex_enter, void, (sqlite3_mutex*)) X(mutex_leave, void, (sqlite3_mutex*)) X(value_type, int, (sqlite3_value*)) X(value_int64, i64, (sqlite3_value*)) X(value_double, double, (sqlite3_value*)) X(value_text, const unsigned char*, (sqlite3_value*)) X(value_blob, const void*, (sqlite3_value*)) X(value_bytes, int, (sqlite3_value*)) \
     X(result_int64, void, (sqlite3_context*, i64)) X(result_double, void, (sqlite3_context*, double)) X(result_null, void, (sqlite3_context*)) X(result_text, void, (sqlite3_context*, const char*, int, void (*)(void*))) \
     X(result_blob, void, (sqlite3_context*, const void*, int, void (*)(void*))) X(result_error, void, (sqlite3_context*, const char*, int)) X(result_error_toobig, void, (sqlite3_context*)) X(result_error_nomem, void, (sqlite3_context*)) \
     X(backup_init, sqlite3_backup*, (sqlite3*, const char*, sqlite3*, const char*)) X(backup_step, int, (sqlite3_backup*, int)) X(backup_finish, int, (sqlite3_backup*)) X(backup_remaining, int, (sqlite3_backup*)) X(backup_pagecount, int, (sqlite3_backup*))
@@ -131,10 +131,12 @@ V mod_sqlite() {
     def(m, "rows", FN {                            // (statement at a row, list, how many or 0) -> what the last step said
         auto s = st(a[0]); V keep = a[0], out = a[1]; int64_t limit = integer(a[2]); int n = q_column_count(s), code = 100;
         for (int64_t k = 0; code == 100 && (!limit || k < limit); ++k) {
-            std::vector<V> r; r.reserve(n);
-            for (int i = 0; i < n; ++i) switch (q_column_type(s, i)) { case 1: r.push_back(V::Int(q_column_int64(s, i))); break; case 2: r.push_back(V::Flt(q_column_double(s, i))); break;
-                case 3: { auto p = (const char*)q_column_text(s, i); std::string t(p, q_column_bytes(s, i)); if (!utf8_ok(t)) return V::Int(100); r.push_back(str(std::move(t))); break; } case 4: { auto p = q_column_blob(s, i); r.push_back(blob(p, q_column_bytes(s, i))); break; } default: r.push_back(V::Nil()); }
-            out.as<ListObj>()->v.push_back(tuple(std::move(r))); { Away w; code = q_step(s); }
+            auto r = TupleObj::make((size_t)n); V row(r);
+            { struct Hold { sqlite3_mutex* m; ~Hold() { q_mutex_leave(m); } } hold{q_db_mutex(q_db_handle(s))}; q_mutex_enter(hold.m);      // once for the whole row: sqlite3_column_int64() and the like would each take it again; in here only strings and numbers are made, so no code of the program runs
+            for (int i = 0; i < n; ++i) { V& to = r->v[i]; auto c = q_column_value(s, i);
+                switch (q_value_type(c)) { case 1: to = V::Int(q_value_int64(c)); break; case 2: to = V::Flt(q_value_double(c)); break;
+                case 3: { auto p = (const char*)q_value_text(c); std::string t(p, q_value_bytes(c)); if (!utf8_ok(t)) return V::Int(100); to = str(std::move(t)); break; } case 4: { auto p = q_value_blob(c); to = blob(p, q_value_bytes(c)); break; } default: to = V::Nil(); } } }
+            out.as<ListObj>()->v.push_back(std::move(row)); { Away w; code = q_step(s); }
         }
         return V::Int(code); });
     def(m, "row", FN { auto s = st(a[0]); bool rawtext = truth(a[1]); int n = q_column_count(s); std::vector<V> r; r.reserve(n);
