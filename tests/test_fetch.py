@@ -39,7 +39,7 @@ class Base(unittest.TestCase):
         wheel(w, "vipertest_dep", "1.0", {"vipertest_dep.py": "def up(s): return s.upper()\n"})
         wheel(w, "pyusb", "9.0", {"usb/__init__.py": "name = 'fake usb'\n"})
 
-    def viper(self, code, *options, requirements=None, before=""):
+    def viper(self, code, *options, requirements=None, before="", alone=False):
         app = self.dir / "app" / "main.py"
         app.write_text(code, encoding="utf-8")
         if requirements is not None:
@@ -47,7 +47,7 @@ class Base(unittest.TestCase):
         env = dict(os.environ, PIP_NO_INDEX="1", PIP_FIND_LINKS=str(self.dir / "wheels"), PIP_CONFIG_FILE=os.devnull,
                    VIPER_FETCH_DIR=str(self.dir / "fetched"))
         start = [ROOT / "viper.py"] if not before else ["-c", f"import sys; sys.path.insert(0, {str(ROOT)!r}); sys.argv[0] = 'viper.py'; {before}; import viper; sys.exit(viper.main())"]
-        return subprocess.run([sys.executable, *start, app, *options, "--run"], capture_output=True, text=True, env=env)
+        return subprocess.run([sys.executable, *(["-S"] if alone else []), *start, app, *options, "--run"], capture_output=True, text=True, env=env)
 
 
 class Fetch(Base):
@@ -225,7 +225,7 @@ class Gaps(Base):
         self.package(__init__="import importlib\nTABLE = {'fast': 'vipertest_gap.fast:Loop'}\ndef load(k):\n    m, _, n = TABLE[k].partition(':')\n    return getattr(importlib.import_module(m), n)\n"
                               "try:\n    from tokenizers import dumps\n    has = True\nexcept ModuleNotFoundError as e:\n    has = e.name\n",
                      fast="class Loop:\n    kind = 'fast loop'\n")
-        r = self.viper("import vipertest_gap as g\nprint(g.load('fast').kind, g.has)\n", "--fetch")
+        r = self.viper("import vipertest_gap as g\nprint(g.load('fast').kind, g.has)\n", "--fetch", alone=True)      # without the packages installed here, of which tokenizers may be one
         self.assertEqual(r.stdout, "fast loop tokenizers\n", r.stderr)
 
     def test_folder_of_installed_packages(self):

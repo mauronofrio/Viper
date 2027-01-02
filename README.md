@@ -41,19 +41,19 @@ Some of what CPython has in C is slower here: arithmetic with `Decimal` and `dat
 
 Requests per second, higher is better.
 
-**Trained** is the same program, built with `--train`: Viper builds it, runs it once with the arguments you give, and builds it again for what that run did most, so that the C++ compiler makes the busiest code faster. It answers the same; here it is 4 to 18 percent faster and a fifth bigger. It takes longer to build, needs `g++`, and helps only if the run resembles real use: `python viper.py app.py --train "a b"`.
+**Trained** is the same program, built with `--train`: Viper builds it, runs it once with the arguments you give, and builds it again for what that run did most, so that the C++ compiler makes the busiest code faster. It answers the same; here it is 5 to 16 percent faster and a fifth bigger. It takes longer to build, needs `g++`, and helps only if the run resembles real use: `python viper.py app.py --train "a b"`.
 
 | | Flask, CPython | **Viper** | **trained** | Django, CPython | **Viper** | **trained** |
 |---|---:|---:|---:|---:|---:|---:|
-| HTML page with 50 rows, no network | 4496 | **8531** | **10043** | 1109 | **2479** | **2787** |
-| JSON with 20 rows, no network | 10097 | **13322** | **15577** | 4837 | **6166** | **6748** |
-| HTML page, waitress | 3464 | **5159** | **5517** | 837 | **1644** | **1756** |
-| JSON, waitress | 6145 | **6543** | **6813** | 2183 | **2861** | **2988** |
-| Start, first two answers, exit | 0.19 s | **0.05 s** | **0.06 s** | 0.34 s | **0.08 s** | **0.08 s** |
-| Memory after 12000 requests | 28 MB | **33 MB** | **33 MB** | 44 MB | **46 MB** | **46 MB** |
-| Size of the executable | | 48 MB | 57 MB | | 72 MB | 87 MB |
+| HTML page with 50 rows, no network | 4440 | **8638** | **10013** | 1102 | **2461** | **2726** |
+| JSON with 20 rows, no network | 10050 | **13622** | **15805** | 4787 | **6034** | **6492** |
+| HTML page, waitress | 3464 | **5200** | **5559** | 832 | **1655** | **1764** |
+| JSON, waitress | 6215 | **6612** | **6925** | 2171 | **2896** | **3032** |
+| Start, first two answers, exit | 0.19 s | **0.05 s** | **0.05 s** | 0.33 s | **0.08 s** | **0.08 s** |
+| Memory after 12000 requests | 28 MB | **33 MB** | **33 MB** | 44 MB | **47 MB** | **47 MB** |
+| Size of the executable | | 48 MB | 58 MB | | 73 MB | 87 MB |
 
-Pages made with templates are 1.5 to 2.5 times as fast. Short JSON answers, where nearly all the time goes into the framework, gain 30 to 55 percent, and with Flask behind a server about 10.
+Pages made with templates are 1.5 to 2.5 times as fast. Short JSON answers, where nearly all the time goes into the framework, gain 25 to 55 percent, and with Flask behind a server 5 to 10.
 Django reads its rows from SQLite; the server, [waitress](https://pypi.org/project/waitress/), has 8 threads and 8 clients. Both were built in an environment with only them and what they need: Django also takes in Pillow and other packages it finds.
 Jinja templates known while building (files in `templates/`, texts in the program) become C++; those made while the program runs are interpreted, several times slower. Repeat with `python benchmarks/web.py`.
 
