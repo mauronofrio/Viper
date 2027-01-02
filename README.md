@@ -43,15 +43,15 @@ Requests per second, higher is better. The last column of each is built with `--
 
 | | Flask, CPython | **Viper** | **trained** | Django, CPython | **Viper** | **trained** |
 |---|---:|---:|---:|---:|---:|---:|
-| HTML page with 50 rows, no network | 4422 | **6268** | **7659** | 1103 | **1669** | **1896** |
-| JSON with 20 rows, no network | 9971 | **10821** | **13084** | 4840 | **5165** | **5600** |
-| HTML page, waitress | 3422 | **4284** | **4732** | 829 | **1242** | **1358** |
-| JSON, waitress | 6153 | **6096** | **6511** | 2168 | **2552** | **2700** |
-| Start, first two answers, exit | 0.19 s | **0.06 s** | **0.05 s** | 0.34 s | **0.08 s** | **0.08 s** |
-| Memory after 12000 requests | 28 MB | **33 MB** | **33 MB** | 44 MB | **48 MB** | **48 MB** |
-| Size of the executable | | 48 MB | 58 MB | | 73 MB | 87 MB |
+| HTML page with 50 rows, no network | 4496 | **8531** | **10043** | 1109 | **2479** | **2787** |
+| JSON with 20 rows, no network | 10097 | **13322** | **15577** | 4837 | **6166** | **6748** |
+| HTML page, waitress | 3464 | **5159** | **5517** | 837 | **1644** | **1756** |
+| JSON, waitress | 6145 | **6543** | **6813** | 2183 | **2861** | **2988** |
+| Start, first two answers, exit | 0.19 s | **0.05 s** | **0.06 s** | 0.34 s | **0.08 s** | **0.08 s** |
+| Memory after 12000 requests | 28 MB | **33 MB** | **33 MB** | 44 MB | **46 MB** | **46 MB** |
+| Size of the executable | | 48 MB | 57 MB | | 72 MB | 87 MB |
 
-Pages made with templates gain 25 to 70 percent; short JSON answers, where nearly all the time goes into the framework, up to 30 percent, or nothing with Flask behind a server.
+Pages made with templates are 1.5 to 2.5 times as fast. Short JSON answers, where nearly all the time goes into the framework, gain 30 to 55 percent, and with Flask behind a server about 10.
 Django reads its rows from SQLite; the server, [waitress](https://pypi.org/project/waitress/), has 8 threads and 8 clients. Both were built in an environment with only them and what they need: Django also takes in Pillow and other packages it finds.
 Jinja templates known while building (files in `templates/`, texts in the program) become C++; those made while the program runs are interpreted, several times slower. Repeat with `python benchmarks/web.py`.
 
