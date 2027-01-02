@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import cmodules  # noqa: E402
-from compiler import CRYPTOGRAPHY, PYDANTIC_CORE  # noqa: E402
+from compiler import CRYPTOGRAPHY, PYDANTIC_CORE, TOKENIZERS  # noqa: E402
 
 SITE = os.environ.get("VIPER_TEST_SITE")
 
@@ -139,6 +139,12 @@ class SameOutput(unittest.TestCase):
 
     @unittest.skipUnless(installed("tiktoken"), "needs tiktoken")
     def test_tiktoken(self): self.check("tiktoken_program.py")
+
+    @unittest.skipUnless(full_version("tokenizers").startswith(TOKENIZERS + "."), f"needs tokenizers {TOKENIZERS}")
+    def test_tokenizers(self): self.check("tokenizers_program.py")
+
+    @unittest.skipUnless(version("watchfiles") and version("anyio"), "needs watchfiles")
+    def test_watchfiles(self): self.check("watchfiles_program.py")
 
     @unittest.skipUnless(all(map(installed, ("msgpack", "rapidfuzz", "protobuf"))), "needs msgpack, rapidfuzz, protobuf")
     def test_halves(self): self.check("halves_program.py")

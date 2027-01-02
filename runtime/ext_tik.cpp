@@ -9,37 +9,12 @@ using namespace ext;
 #define FN [](const Args& a) -> V
 namespace {
 #include "tik_tables.inc"
+#include "ext_regex.hpp"
 typedef uint32_t Rank; const Rank NO_RANK = UINT32_MAX;
-// ---------- sets of characters ----------
-typedef std::vector<std::pair<uint32_t, uint32_t>> Spans;      // sorted, apart from each other
-const uint32_t LAST = 0x10FFFF;
-Spans tidy(Spans s) { std::sort(s.begin(), s.end()); Spans r; for (auto& x : s) if (!r.empty() && x.first <= r.back().second + 1) r.back().second = std::max(r.back().second, x.second); else r.push_back(x); return r; }
-Spans invert(const Spans& s) { Spans r; uint32_t at = 0; for (auto& x : s) { if (x.first > at) r.push_back({at, x.first - 1}); at = x.second + 1; } if (at <= LAST) r.push_back({at, LAST}); return r; }
-Spans both(Spans a, const Spans& b) { a = invert(a); for (auto& x : invert(b)) a.push_back(x); return invert(tidy(a)); }
-Spans either(Spans a, const Spans& b) { a.insert(a.end(), b.begin(), b.end()); return tidy(a); }
-template <size_t N> Spans listed(const uint32_t (&t)[N]) { Spans r; for (size_t i = 0; i < N; i += 2) r.push_back({t[i], t[i + 1]}); return r; }
-Spans of_groups(const std::string& names) {        // " Lu Ll "
-    std::vector<bool> in; size_t b = 0; const std::string all = GROUPS; while (b < all.size()) { size_t e = std::min(all.find(' ', b), all.size()); in.push_back(names.find(" " + all.substr(b, e - b) + " ") != std::string::npos); b = e + 1; }
-    Spans r; const size_t n = sizeof RUNS / sizeof *RUNS; for (size_t i = 0; i < n; ++i) if (in[RUNS[i] & 31]) r.push_back({RUNS[i] >> 5, i + 1 < n ? (RUNS[i + 1] >> 5) - 1 : LAST}); return tidy(r);
-}
 const Spans& digits() { static const Spans s = of_groups(" Nd "); return s; }
 const Spans& words() { static const Spans s = either(of_groups(" Lu Ll Lt Lm Lo Mn Mc Me Nd Nl Pc "), listed(WORD_TOO)); return s; }
 const Spans& spaces() { static const Spans s = {{9, 13}, {32, 32}, {0x85, 0x85}, {0xA0, 0xA0}, {0x1680, 0x1680}, {0x2000, 0x200A}, {0x2028, 0x2029}, {0x202F, 0x202F}, {0x205F, 0x205F}, {0x3000, 0x3000}}; return s; }
-struct Set {
-    std::array<uint16_t, 0x1100> page{}; std::vector<std::array<uint64_t, 4>> bits;
-    explicit Set(const Spans& s) {
-        std::map<std::array<uint64_t, 4>, uint16_t> known; size_t at = 0;
-        for (uint32_t p = 0; p < 0x1100; ++p) {
-            std::array<uint64_t, 4> b{}; while (at < s.size() && s[at].second < p << 8) ++at;
-            for (size_t k = at; k < s.size() && s[k].first < (p + 1) << 8; ++k) for (uint32_t c = std::max(s[k].first, p << 8), z = std::min(s[k].second, (p << 8) + 255); c <= z; ++c) b[(c & 255) >> 6] |= 1ull << (c & 63);
-            auto [i, fresh] = known.emplace(b, (uint16_t)bits.size()); if (fresh) bits.push_back(b); page[p] = i->second; }
-    }
-    bool has(uint32_t c) const { return bits[page[c >> 8]][(c & 255) >> 6] >> (c & 63) & 1; }
-};
-// ---------- regular expressions ----------
-struct Bad { bool unknown; std::string what; };      // unknown: right for tiktoken, but not known here
-enum Kind_ { EMPTY, SET, SEQ, ALT, REP, LOOK, BEHIND, ATOM, START, END, LINE_START, LINE_END, EDGE, NO_EDGE };
-struct Node { Kind_ k = EMPTY; std::vector<Node> in; Spans set; int min = 0, max = 0; char mode = 0; bool no = false; };      // mode: 0 greedy, '?' lazy, '+' keeps what it took
+// ---------- the patterns of fancy_regex ----------
 struct Flags { bool i = false, m = false, s = false; };
 struct Parser {
     const std::string& p; size_t i = 0; int deep = 0; explicit Parser(const std::string& x) : p(x) {}
@@ -115,14 +90,8 @@ struct Parser {
                     if (!more()) bad(at + 1, "Opening parenthesis without closing parenthesis"); const char c = p[i];
                     if (c == 'i') g.i = on; else if (c == 'm') g.m = on; else if (c == 's') g.s = on; else if (c == '-' && on) on = false; else if (c == ':') { ++i; break; } else if (c == ')') { ++i; f = g; done = true; break; } else unknown("(?" + std::string(1, c)); } }
         }
-        if (!done) { Node x = alternatives(g); if (!eat(")")) bad(at + 1, "Opening parenthesis without closing parenthesis"); if (r.k == EMPTY) r = std::move(x); else r.in.push_back(std::move(x)); if (r.k == BEHIND) width(r.in[0]); }
+        if (!done) { Node x = alternatives(g); if (!eat(")")) bad(at + 1, "Opening parenthesis without closing parenthesis"); if (r.k == EMPTY) r = std::move(x); else r.in.push_back(std::move(x)); if (r.k == BEHIND) if (Width w = width(r.in[0]); w.min != w.max) unknown("a text of any length after (?<="); }
         --deep; return r;
-    }
-    int width(const Node& n) {                         // how many characters it takes, always the same
-        switch (n.k) {
-            case SET: return 1; case SEQ: { int w = 0; for (auto& x : n.in) w += width(x); return w; } case ALT: { int w = width(n.in[0]); for (auto& x : n.in) if (width(x) != w) break; else if (&x == &n.in.back()) return w; break; }
-            case REP: if (n.min == n.max) return n.min * width(n.in[0]); break; case ATOM: return width(n.in[0]); default: return 0; }
-        unknown("a text of any length after (?<=");
     }
     static bool number(const std::string& s, int& n) { if (s.empty() || s.size() > 5 || s.find_first_not_of("0123456789") != std::string::npos) return false; n = std::stoi(s); return true; }
     bool times(Node& r) {                              // a quantifier
@@ -151,71 +120,6 @@ struct Parser {
     }
     Node alternatives(Flags f) { Node r; r.k = ALT; do r.in.push_back(sequence(f)); while (eat("|")); if (r.in.size() == 1) { Node x = std::move(r.in[0]); return x; } return r; }
     Node all() { Node r = alternatives({}); if (more()) bad(i, "General parsing error: end of string not reached"); return r; }
-};
-struct Regex {
-    enum { ONE, MANY, SPLIT, GO, FOUND, SUB_LOOK, SUB_BEHIND, SUB_ATOM, AT_START, AT_END, AT_LINE, AT_LINE_END, AT_EDGE, MARK, MOVED };
-    struct Step { int op, a = 0, b = 0, min = 0, max = 0; char mode = 0; bool no = false; int only = -1; };      // only: the ASCII characters with which a can start
-    std::vector<Step> code; std::vector<Set> sets; std::vector<std::bitset<128>> starts; std::map<Spans, int> known; int marks = 0, word = -1;
-    explicit Regex(const std::string& p) { Node n = Parser(p).all(); put(n); code.push_back({FOUND}); }
-    int set(const Spans& s) { auto [i, fresh] = known.emplace(s, (int)sets.size()); if (fresh) sets.emplace_back(s); return i->second; }
-    int add(Step s) { if (code.size() > 200000) throw Bad{true, "such a long pattern"}; code.push_back(s); return (int)code.size() - 1; }
-    bool first(const Node& n, std::bitset<128>& b) {  // whether it can also take nothing
-        switch (n.k) {
-            case SET: for (auto& x : n.set) for (uint32_t c = x.first; c <= std::min(x.second, 127u); ++c) b.set(c); return false; case SEQ: for (auto& x : n.in) if (!first(x, b)) return false; return true;
-            case ALT: { bool e = false; for (auto& x : n.in) e = first(x, b) || e; return e; } case REP: return first(n.in[0], b) || !n.min; case ATOM: return first(n.in[0], b); default: return true; }
-    }
-    int filter(const Node& n) { std::bitset<128> b; if (first(n, b)) return -1; starts.push_back(b); return (int)starts.size() - 1; }
-    void put(const Node& n) {
-        switch (n.k) {
-            case EMPTY: break; case SET: add({ONE, set(n.set)}); break; case SEQ: for (auto& x : n.in) put(x); break;
-            case ALT: { std::vector<int> ends; for (size_t k = 0; k < n.in.size(); ++k) { if (k + 1 == n.in.size()) { put(n.in[k]); break; } int s = add({SPLIT}); code[s].only = filter(n.in[k]); code[s].a = s + 1; put(n.in[k]); ends.push_back(add({GO})); code[s].b = (int)code.size(); } for (int e : ends) code[e].a = (int)code.size(); break; }
-            case LOOK: case BEHIND: case ATOM: { Step s{n.k == LOOK ? SUB_LOOK : n.k == BEHIND ? SUB_BEHIND : SUB_ATOM}; s.no = n.no; if (n.k == BEHIND) s.min = Parser(std::string()).width(n.in[0]); int k = add(s); put(n.in[0]); add({FOUND}); code[k].a = (int)code.size(); break; }
-            case START: add({AT_START}); break; case END: add({AT_END}); break; case LINE_START: add({AT_LINE}); break; case LINE_END: add({AT_LINE_END}); break; case EDGE: case NO_EDGE: { word = set(words()); Step s{AT_EDGE}; s.no = n.k == NO_EDGE; add(s); break; }
-            case REP: {
-                const Node& x = n.in[0]; if (x.k == SET) { Step s{MANY, set(x.set)}; s.min = n.min; s.max = n.max; s.mode = n.mode; add(s); break; }
-                if (n.mode == '+') { Node a, g = n; a.k = ATOM; g.mode = 0; a.in.push_back(std::move(g)); put(a); break; }
-                for (int k = 0; k < n.min; ++k) put(x); const bool lazy = n.mode == '?'; auto split = [&] { int s = add({SPLIT}); if (!lazy) code[s].only = filter(x); return s; }; auto aim = [&](int s) { int in = s + 1, out = (int)code.size(); code[s].a = lazy ? out : in; code[s].b = lazy ? in : out; };
-                if (n.max < 0) { int s = split(), m = marks++; add({MARK, m}); put(x); add({MOVED, m}); add({GO, s}); aim(s); }
-                else { std::vector<int> all; for (int k = n.min; k < n.max; ++k) { all.push_back(split()); put(x); } for (int s : all) aim(s); }
-                break; }
-        }
-    }
-};
-inline uint32_t decode(const char* s, size_t& i) { unsigned char c = s[i++]; if (c < 0x80) return c; int n = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1; uint32_t r = c & (0x3F >> n); while (n--) r = r << 6 | (s[i++] & 63); return r; }
-inline size_t before(const char* s, size_t i) { do --i; while ((s[i] & 0xC0) == 0x80); return i; }
-struct Matcher {
-    const Regex& r; const char* s; size_t n; struct Choice { int kind, pc; size_t at, low; }; std::vector<Choice> todo; std::vector<size_t> mark;      // kind 0: go on at pc from `at`; 1: give back one more character; 2: take one more; 3: mark pc was `at`
-    Matcher(const Regex& x, const char* t, size_t k) : r(x), s(t), n(k), mark((size_t)x.marks, SIZE_MAX) {}
-    bool word(size_t i, bool ahead) const { if (ahead ? i >= n : !i) return false; size_t k = ahead ? i : before(s, i); return r.sets[r.word].has(decode(s, k)); }
-    bool run(int pc, size_t i, size_t& end) {
-        const size_t base = todo.size();
-        for (;;) {
-            const Regex::Step& c = r.code[pc]; bool ok = true;
-            switch (c.op) {
-                case Regex::ONE: if (ok = i < n; ok) ok = r.sets[c.a].has(decode(s, i)); ++pc; break;
-                case Regex::MANY: {
-                    const Set& set = r.sets[c.a]; int64_t k = 0; const int64_t want = c.mode == '?' ? c.min : c.max < 0 ? INT64_MAX : c.max; size_t low = i;
-                    while (k < want && i < n) { size_t j = i; if (!set.has(decode(s, j))) break; i = j; if (++k == c.min) low = i; }
-                    ok = k >= c.min; if (ok && !c.mode && i > low) todo.push_back({1, pc + 1, i, low}); if (ok && c.mode == '?' && c.max != c.min) todo.push_back({2, pc, i, (size_t)c.min}); ++pc; break; }
-                case Regex::SPLIT: if (c.only >= 0 && (i >= n || ((unsigned char)s[i] < 128 && !r.starts[c.only][(unsigned char)s[i]]))) { pc = c.b; break; } todo.push_back({0, c.b, i, 0}); pc = c.a; break;
-                case Regex::GO: pc = c.a; break;
-                case Regex::FOUND: end = i; todo.resize(base); return true;
-                case Regex::SUB_LOOK: { size_t e; std::vector<size_t> was = mark; bool y = run(pc + 1, i, e); mark = std::move(was); ok = y != c.no; pc = c.a; break; }
-                case Regex::SUB_BEHIND: { size_t from = i, e; int k = c.min; while (k && from) { from = before(s, from); --k; } bool y = !k && run(pc + 1, from, e) && e == i; ok = y != c.no; pc = c.a; break; }
-                case Regex::SUB_ATOM: { size_t e; ok = run(pc + 1, i, e); if (ok) i = e; pc = c.a; break; }
-                case Regex::AT_START: ok = !i; ++pc; break; case Regex::AT_END: ok = i == n; ++pc; break; case Regex::AT_LINE: ok = !i || s[i - 1] == '\n'; ++pc; break; case Regex::AT_LINE_END: ok = i == n || s[i] == '\n'; ++pc; break;
-                case Regex::AT_EDGE: ok = (word(i, false) != word(i, true)) != c.no; ++pc; break;
-                case Regex::MARK: todo.push_back({3, c.a, mark[c.a], 0}); mark[c.a] = i; ++pc; break; case Regex::MOVED: if (mark[c.a] == i) pc += 2; else ++pc; break;      // a turn that took nothing is the last
-            }
-            while (!ok) {
-                if (todo.size() == base) return false; Choice x = todo.back(); todo.pop_back();
-                if (x.kind == 0) { pc = x.pc; i = x.at; ok = true; } else if (x.kind == 3) mark[x.pc] = x.at;
-                else if (x.kind == 1) { i = before(s, x.at); pc = x.pc; if (i > x.low) todo.push_back({1, x.pc, i, x.low}); ok = true; }
-                else { const Regex::Step& m = r.code[x.pc]; size_t j = x.at; if (j < n && r.sets[m.a].has(decode(s, j))) { i = j; if (m.max < 0 || (int64_t)x.low + 1 < m.max) todo.push_back({2, x.pc, i, x.low + 1}); pc = x.pc + 1; ok = true; } }
-            }
-        }
-    }
-    bool find(size_t from, size_t& b, size_t& e) { for (b = from;; decode(s, b)) { if (run(0, b, e)) return true; if (b >= n) return false; } }
 };
 // ---------- byte pair encoding ----------
 struct Table {                                     // bytes -> rank
@@ -308,7 +212,7 @@ V mod_tik() {
         auto c = std::make_unique<Core>(); auto& es = unwrapped(a[0]).as<DictObj>()->es; std::vector<std::pair<const std::string*, Rank>> all; Rank r;
         for (auto& e : es) if (e.k.set()) { const V& k = unwrapped(e.k); if (!k.is(K_BYTES) || !rank_of(e.v, r)) return V::Nil(); all.push_back({&k.as<BytesObj>()->s, r}); }
         for (auto& e : unwrapped(a[1]).as<DictObj>()->es) if (e.k.set()) { const V& k = unwrapped(e.k); if (!k.is(K_STR) || !rank_of(e.v, r) || valid(data(k)) != data(k).size()) return V::Nil(); c->special.emplace(data(k), r); }
-        const std::string pattern = data(a[2]); try { c->regex = std::make_unique<Regex>(pattern); } catch (Bad& b) { if (b.unknown) raise(E_NotImplementedError, "Viper's tiktoken does not know " + b.what + " in a pattern"); raise(E_ValueError, b.what); }
+        const std::string pattern = data(a[2]); try { c->regex = std::make_unique<Regex>(Parser(pattern).all()); } catch (Bad& b) { if (b.unknown) raise(E_NotImplementedError, "Viper's tiktoken does not know " + b.what + " in a pattern"); raise(E_ValueError, b.what); }
         c->ranks.room(all.size()); c->decoder.reserve(all.size()); c->sorted.reserve(all.size()); for (auto& [k, x] : all) { c->ranks.put(*k, x); c->decoder[x] = *k; c->sorted.push_back(*k); }
         if (all.size() != c->decoder.size()) return str("Encoder and decoder must be of equal length. Encoder length: " + std::to_string(all.size()) + ", decoder length: " + std::to_string(c->decoder.size()) + ".\nMaybe you had duplicate token indices in your encoder?");
         std::sort(c->sorted.begin(), c->sorted.end()); for (auto& [k, x] : c->special) { c->special_decoder[x] = k; c->by_length.push_back(k); if (!k.empty()) c->special_start.set((unsigned char)k[0]); } std::sort(c->by_length.begin(), c->by_length.end(), [](auto& x, auto& y) { return x.size() != y.size() ? x.size() > y.size() : x < y; });

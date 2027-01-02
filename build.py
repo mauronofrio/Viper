@@ -58,6 +58,8 @@ EXTENSIONS = {
     "_fiber": ("ext_fiber.cpp", [], []),
     "_orj": ("ext_orjson.cpp", [], []),
     "_tik": ("ext_tik.cpp", [], []),
+    "_tok": ("ext_tok.cpp", [], []),
+    "_watch": ("ext_watch.cpp", [], ["-pthread"]),
     "_lock": ("ext_thread.cpp", [], ["-pthread"]),
     "_unix": ("ext_unix.cpp", [], ["-lutil"]),
     "_mp": ("ext_mp.cpp", [], ["-pthread", "-lrt"]),
@@ -449,7 +451,8 @@ def standalone(units):
                 f = table_dir() / m[1]
             if f in done:
                 return ""
-            done.add(f)
+            if m[1] != "ext_regex.hpp":              # each extension that has it needs it in its own namespace
+                done.add(f)
             return expand(f)
         text = path.read_text(encoding="utf-8").replace("#pragma once\n", "")
         return re.sub(r'^#include "([^"]+)".*\n', include, text, flags=re.M)

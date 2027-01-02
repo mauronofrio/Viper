@@ -37,9 +37,10 @@ NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builti
 C_HALVES = {"_asyncio": "asyncio", "_contextvars": "contextvars", "_datetime": "datetime", "_decimal": "decimal", "_elementtree": "xml.etree.ElementTree", "_io": "io", "_pickle": "pickle", "_queue": "queue",
             "_signal": "signal", "_statistics": "statistics", "_uuid": "uuid", "_warnings": "warnings", "_zoneinfo": "zoneinfo"}      # what a program that imports one of these gets
 OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem", "fcntl", "grp", "pwd", "resource", "syslog", "termios"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
-EXTENSIONS = {"_capi", "_tik", "_fiber", "_orj", "_rawcall", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_aio", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
+EXTENSIONS = {"_capi", "_tik", "_tok", "_watch", "_fiber", "_orj", "_rawcall", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_aio", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 # Packages that do nothing without their compiled half: those who import them "if there are" go on without.
+TOKENIZERS = "0.23"          # the versions whose Rust half pylib/tokenizers stands for
 CRYPTOGRAPHY = 51            # the oldest version whose Rust half pylib/cryptography stands for
 MAKE_MODELS = {"TypeAdapter", "create_model", "model_rebuild", "rebuild", "rebuild_dataclass", "validate_call"}      # of pydantic: names_types
 PYWIN32 = {"pywintypes", "win32api", "win32job"}      # what pylib has of pywin32, for programs that have pywin32
@@ -1889,6 +1890,8 @@ class Compiler:
             return None if v.startswith(PYDANTIC_CORE + ".") else f"Viper has its own version of the compiled half of 'pydantic_core' {PYDANTIC_CORE}, and {v} is installed"
         if top == "orjson" and self.orjson():
             return None
+        if top == "tokenizers" and (v := self.version_of("tokenizers")):
+            return None if v.startswith(TOKENIZERS + ".") else f"Viper has its own version of the compiled half of 'tokenizers' {TOKENIZERS}, and {v} is installed"
         return f"'{top}' is a compiled library ({COMPILED[top]})"
 
     def orjson(self):
@@ -1953,7 +1956,7 @@ class Compiler:
                 src = (PYLIB / "_pycryptodome.py").read_text(encoding="utf-8")
             if name == "meteorjson.meteorjson":
                 src = src.replace("orjson", "meteorjson")
-            if name in ("orjson.orjson", "meteorjson.meteorjson", "jiter.jiter", "uuid_utils._uuid_utils"):
+            if name in ("orjson.orjson", "meteorjson.meteorjson", "jiter.jiter", "tokenizers.tokenizers", "uuid_utils._uuid_utils", "watchfiles._rust_notify"):
                 src = src.replace('__version__ = "0"', f"__version__ = {self.version_of(name.split('.')[0])!r}")
             if name == "bcrypt._bcrypt":
                 src = src.replace('__version_ex__ = "0"', f"__version_ex__ = {self.bcrypt()!r}")
