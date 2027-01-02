@@ -1,0 +1,1 @@
+HELLO = "pt_BR"

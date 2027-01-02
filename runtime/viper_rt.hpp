@@ -283,7 +283,7 @@ struct FuncObj : Obj {
 struct NativeObj : Obj { const char* name; NF fn; const char* mod = nullptr; Kind kind = K_NONOBJ; bool meth = false, of_class = false;      /* of_class: a class method as vars(cls) shows it */ int8_t lo = -1, hi = 0, most = 0;   /* the counts of arguments it takes, when they are checked before the call: see arity() */ Obj* owner = nullptr;   /* owner: the built-in class of a __new__; methods bind to the instance, builtin functions do not */
     NativeObj(const char* n, NF f) : Obj(K_NATIVE), name(n), fn(f) {} };
 inline void c_function(const V& f) { if (f.is(K_FUNC)) f.as<FuncObj>()->nobind = true; }      // f is written in C in CPython: no method when found in a class
-struct BoundObj : Obj { V self, fn; BoundObj(const V& s, const V& f) : Obj(K_BOUND), self(s), fn(f) { gc_track(this); } void gc_visit(const Visitor& g) override { g(self); g(fn); } };
+struct BoundObj : Obj { V self, fn; bool made; BoundObj(const V& s, const V& f, bool made = false) : Obj(K_BOUND), self(s), fn(f), made(made) { gc_track(this); } void gc_visit(const Visitor& g) override { g(self); g(fn); } bool c_method() const { return fn.is(K_NATIVE) && !made; } };      // made: types.MethodType(len, x)
 struct ClassObj : Obj {
     std::string name, qual; std::vector<V> bases; std::vector<ClassObj*> mro;
     AttrMap attrs; std::unordered_map<int, V> cache; int64_t cache_ver = -1;
@@ -774,7 +774,7 @@ void forget_module(const V& m); void add_module(const V& m, int file, bool in_c)
 void bind_submodule(const V& m);                       // a.b becomes the attribute b of a, once loaded
 void star_rest(const V& m, const V& to);               // the names that m gave itself while it ran
 bool star_has(const V& m, int id);                     // whether __all__ has that name
-V imported(const V& m); bool from_replaced(const V& m, int id, V& out);        // `from m import x` when the module put something else in sys.modules
+void halt(int id); V imported(const V& m); bool from_replaced(const V& m, int id, V& out);        // `from m import x` when the module put something else in sys.modules
 V virtual_path(const char* rel);                       // the path a source or data file would have next to the executable
 extern bool shows_docs;                                // may something in the program show docstrings?
 void python_version(int major, int minor, int micro);   // version whose standard library was translated

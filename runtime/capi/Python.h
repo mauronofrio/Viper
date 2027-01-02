@@ -18,6 +18,7 @@
 #include <wchar.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <sched.h>
 #define STDC_HEADERS 1
 #define HAVE_PROTOTYPES 1
 #define HAVE_STDLIB_H 1
@@ -241,7 +242,7 @@ static inline void PyMem_Free(void* p) { free(p); }
 /* ---- modules ---- */
 struct PyModuleDef; typedef struct PyModuleDef_Base { PyObject ob_base; } PyModuleDef_Base;
 #define PyModuleDef_HEAD_INIT {{1, NULL, 0, 0}}
-typedef struct { int slot; void* value; } PyModuleDef_Slot;
+typedef struct PyModuleDef_Slot { int slot; void* value; } PyModuleDef_Slot;
 typedef struct PyModuleDef { PyModuleDef_Base m_base; const char *m_name, *m_doc; Py_ssize_t m_size; PyMethodDef* m_methods; PyModuleDef_Slot* m_slots; traverseproc m_traverse; inquiry m_clear; freefunc m_free; } PyModuleDef;
 #define Py_mod_create 1
 #define Py_mod_exec 2
@@ -409,7 +410,7 @@ int PyArg_ParseTuple(PyObject* a, const char* format, ...); int PyArg_VaParse(Py
 PyObject* Py_BuildValue(const char* format, ...); PyObject* Py_VaBuildValue(const char* format, va_list v);
 
 /* ---- threads: SaveThread gives the lock of the runtime away, RestoreThread takes it back ---- */
-typedef struct _ts PyThreadState; typedef int PyGILState_STATE; typedef struct { char unused; } PyMutex;
+typedef struct _ts PyThreadState; typedef int PyGILState_STATE; typedef struct { unsigned char _bits; } PyMutex;
 PyThreadState* PyEval_SaveThread(void); void PyEval_RestoreThread(PyThreadState* t); PyThreadState* PyThreadState_Get(void); PyThreadState* PyThreadState_Swap(PyThreadState* t); PyGILState_STATE PyGILState_Ensure(void); void PyGILState_Release(PyGILState_STATE s);
 #define Py_BEGIN_ALLOW_THREADS { PyThreadState* _save = PyEval_SaveThread();
 #define Py_END_ALLOW_THREADS PyEval_RestoreThread(_save); }
@@ -422,8 +423,11 @@ typedef void* PyThread_type_lock; PyThread_type_lock PyThread_allocate_lock(void
 #define TIME_UTC 1
 static inline int timespec_get(struct timespec* t, int base) { return base == TIME_UTC && !clock_gettime(CLOCK_REALTIME, t) ? base : 0; }
 #endif
-#define PyMutex_Lock(m) ((void)(m))
-#define PyMutex_Unlock(m) ((void)(m))
+/* who waits lets the others go on: the global lock guards the bit itself */
+static inline void PyMutex_Lock(PyMutex* m) { while (m->_bits & 1) { PyThreadState* s = PyEval_SaveThread(); sched_yield(); PyEval_RestoreThread(s); } m->_bits = 1; }
+static inline void PyMutex_Unlock(PyMutex* m) { m->_bits = 0; }
+#define _Py_LOCKED 1
+#define _Py_atomic_load_uint8(p) (*(const volatile unsigned char*)(p))
 #define Py_BEGIN_CRITICAL_SECTION(o) {
 #define Py_END_CRITICAL_SECTION() }
 #define Py_BEGIN_CRITICAL_SECTION2(a, b) {
@@ -475,7 +479,7 @@ typedef PyObject PyBaseExceptionObject; typedef PyObject PyCodeObject; typedef s
 enum { Py_am_await = 77, Py_am_aiter, Py_am_anext, Py_am_send = 81, Py_tp_vectorcall = 82 };
 extern PyTypeObject PyCFunction_Type, PyMethodDescr_Type, PyComplex_Type, PySet_Type, PyFrozenSet_Type, PyModule_Type, PyMemoryView_Type, PyProperty_Type, PySuper_Type, PyEnum_Type, PyRange_Type;
 int PyType_HasFeature(PyTypeObject* t, unsigned long f); unsigned long PyType_GetFlags(PyTypeObject* t); void* PyType_GetSlot(PyTypeObject* t, int slot); void PyType_Modified(PyTypeObject* t); PyObject* PyType_GetName(PyTypeObject* t); PyObject* PyType_GetQualName(PyTypeObject* t);
-PyObject* PyType_FromMetaclass(PyTypeObject* meta, PyObject* m, PyType_Spec* s, PyObject* bases); int PyType_Freeze(PyTypeObject* t);
+PyObject* PyType_FromMetaclass(PyTypeObject* meta, PyObject* m, PyType_Spec* s, PyObject* bases);
 #define PyType_IS_GC(t) PyType_HasFeature(t, Py_TPFLAGS_HAVE_GC)
 #define PyType_CheckExact(o) (Py_TYPE(o) == &PyType_Type)
 #define Py_SET_REFCNT(o, n) (_PyObject_CAST(o)->ob_refcnt = (n))
@@ -530,6 +534,41 @@ PyObject* PyDescr_NewMethod(PyTypeObject* t, PyMethodDef* m); PyObject* PyDescr_
 int PyGC_Enable(void); int PyGC_Disable(void); int PyGC_IsEnabled(void); Py_ssize_t PyGC_Collect(void); int PyObject_GC_IsTracked(PyObject* o); int PyObject_GC_IsFinalized(PyObject* o); int PyObject_CallFinalizerFromDealloc(PyObject* o); void* PyObject_GetTypeData(PyObject* o, PyTypeObject* t);
 const char* Viper_EmbeddedFile(const char* path, size_t* n);      /* a data file of a package that is in the program, or NULL; it needs no lock */
 extern int Py_OptimizeFlag; extern const unsigned long Py_Version; const char* Py_GetVersion(void);
+/* What the Argument Clinic of Python writes into modules */
+typedef struct _PyArg_Parser { const char* format; const char* const* keywords; const char *fname, *custom_msg; int pos, min, max, initialized; PyObject* kwtuple; struct _PyArg_Parser* next; } _PyArg_Parser;
+void _PyArg_BadArgument(const char* name, const char* what, const char* expected, PyObject* given); int _PyArg_CheckPositional(const char* name, Py_ssize_t n, Py_ssize_t least, Py_ssize_t most); PyObject* _PyNumber_Index(PyObject* o);
+PyObject* const* _PyArg_UnpackKeywords(PyObject* const* args, Py_ssize_t n, PyObject* kw, PyObject* names, struct _PyArg_Parser* p, int least, int most, int least_kw, PyObject** to);
+PyObject** Viper_TupleItems(PyObject* t);      /* good while the arguments of a call are read */
+typedef struct { PyObject** ob_item; } Viper_Tuple; static inline Viper_Tuple Viper_TupleOf(PyObject* t) { Viper_Tuple v; v.ob_item = Viper_TupleItems(t); return v; }
+#define _PyTuple_CAST(o) (&(Viper_Tuple[1]){Viper_TupleOf(_PyObject_CAST(o))}[0])
+#define Py_ARRAY_LENGTH(a) ((Py_ssize_t)(sizeof(a) / sizeof((a)[0])))
+#define Py_CONSTANT_EMPTY_BYTES 8
+#define Py_GetConstant(n) ((n) == Py_CONSTANT_EMPTY_BYTES ? PyBytes_FromStringAndSize("", 0) : (PyErr_SetString(PyExc_SystemError, "this constant is not supported by Viper"), (PyObject*)NULL))
+static inline int PyModule_Add(PyObject* m, const char* n, PyObject* v) { int r = PyModule_AddObjectRef(m, n, v); Py_XDECREF(v); return r; }
+// Of Python 3.15, that pythoncapi_compat.h gives to the older ones (Pillow 13.1)
+typedef struct { PyObject* obj; } PyBytesWriter;
+static inline PyBytesWriter* PyBytesWriter_Create(Py_ssize_t n) {
+    if (n < 0) { PyErr_SetString(PyExc_ValueError, "size must be >= 0"); return NULL; }
+    PyObject* o = PyBytes_FromStringAndSize(NULL, n); if (!o) return NULL;
+    PyBytesWriter* w = (PyBytesWriter*)PyMem_Malloc(sizeof(PyBytesWriter)); if (!w) { Py_DECREF(o); PyErr_NoMemory(); return NULL; }
+    w->obj = o; return w;
+}
+static inline void PyBytesWriter_Discard(PyBytesWriter* w) { if (w) { Py_XDECREF(w->obj); PyMem_Free(w); } }
+static inline void* PyBytesWriter_GetData(PyBytesWriter* w) { return PyBytes_AS_STRING(w->obj); }
+static inline Py_ssize_t PyBytesWriter_GetSize(PyBytesWriter* w) { return PyBytes_GET_SIZE(w->obj); }
+static inline int PyBytesWriter_Resize(PyBytesWriter* w, Py_ssize_t n) { if (n < 0) { PyErr_SetString(PyExc_ValueError, "size must be >= 0"); return -1; } return _PyBytes_Resize(&w->obj, n); }
+static inline int PyBytesWriter_Grow(PyBytesWriter* w, Py_ssize_t n) {
+    Py_ssize_t had = PyBytesWriter_GetSize(w); if (n < 0 && had + n < 0) { PyErr_SetString(PyExc_ValueError, "invalid size"); return -1; }
+    if (n > PY_SSIZE_T_MAX - had) { PyErr_NoMemory(); return -1; } return _PyBytes_Resize(&w->obj, had + n);
+}
+static inline void* PyBytesWriter_GrowAndUpdatePointer(PyBytesWriter* w, Py_ssize_t n, void* at) { Py_ssize_t o = (char*)at - (char*)PyBytesWriter_GetData(w); return PyBytesWriter_Grow(w, n) < 0 ? NULL : (char*)PyBytesWriter_GetData(w) + o; }
+static inline int PyBytesWriter_WriteBytes(PyBytesWriter* w, const void* s, Py_ssize_t n) { Py_ssize_t had = PyBytesWriter_GetSize(w); if (n < 0) n = (Py_ssize_t)strlen((const char*)s); if (PyBytesWriter_Grow(w, n) < 0) return -1; memcpy((char*)PyBytesWriter_GetData(w) + had, s, (size_t)n); return 0; }
+static inline PyObject* PyBytesWriter_FinishWithSize(PyBytesWriter* w, Py_ssize_t n) { PyObject* r = NULL; if (PyBytesWriter_Resize(w, n) == 0) { r = w->obj; w->obj = NULL; } PyBytesWriter_Discard(w); return r; }
+static inline PyObject* PyBytesWriter_Finish(PyBytesWriter* w) { return PyBytesWriter_FinishWithSize(w, PyBytesWriter_GetSize(w)); }
+static inline PyObject* PyBytesWriter_FinishWithPointer(PyBytesWriter* w, void* end) {
+    Py_ssize_t n = (char*)end - (char*)PyBytesWriter_GetData(w); if (n < 0 || n > PyBytesWriter_GetSize(w)) { PyBytesWriter_Discard(w); PyErr_SetString(PyExc_ValueError, "invalid end pointer"); return NULL; }
+    return PyBytesWriter_FinishWithSize(w, n);
+}
 // Pillow 12 makes one only to pass its encoding, that is not known yet, to PyArg_ParseTupleAndKeywords
 typedef struct { wchar_t* filesystem_encoding; } PyConfig;
 static inline void PyConfig_InitPythonConfig(PyConfig* c) { c->filesystem_encoding = 0; }

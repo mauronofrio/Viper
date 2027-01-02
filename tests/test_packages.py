@@ -95,6 +95,21 @@ class SameOutput(unittest.TestCase):
     @unittest.skipUnless(installed("zstandard"), "needs zstandard")
     def test_zstandard(self): self.check("zstandard_program.py", "--fetch")
 
+    @unittest.skipUnless(installed("backports.zstd"), "needs backports.zstd")
+    def test_backports_zstd(self): self.check("backports_zstd_program.py", "--fetch")
+
+    @unittest.skipUnless(version("pyOpenSSL") >= 26 and version("cryptography") >= CRYPTOGRAPHY and sys.platform == "win32", "needs Windows, pyOpenSSL 26 and a recent cryptography")
+    def test_pyopenssl(self): self.check("pyopenssl_program.py")
+
+    @unittest.skipUnless(installed("frostwork") and installed("scrapy") and version("cryptography") >= CRYPTOGRAPHY and cmodules.include_dir("libexslt/exslt.h"), "needs scrapy 2.20 or later and libxslt")
+    def test_scrapy(self):
+        self.check("scrapy_program.py", "--fetch")
+        if sys.platform == "win32":                # the TLS of pyOpenSSL needs callbacks
+            self.check("scrapy_tls_program.py", "--fetch")
+
+    @unittest.skipUnless(version("caldav") >= 3, "needs caldav 3 or later")
+    def test_caldav(self): self.check("caldav_program.py", "--fetch")
+
     @unittest.skipUnless(version("hiredis") >= 3, "needs hiredis 3 or later")
     def test_hiredis(self): self.check("hiredis_program.py", "--fetch")
 

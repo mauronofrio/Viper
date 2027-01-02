@@ -547,6 +547,39 @@ PyObject* PyType_GetModule(PyTypeObject* t) { auto i = modules_of_types().find(t
 PyObject* PyType_GetModuleByDef(PyTypeObject* t, PyModuleDef*) { return PyType_GetModule(t); }
 void* PyType_GetModuleState(PyTypeObject* t) { PyObject* m = PyType_GetModule(t); return m ? PyModule_GetState(m) : nullptr; }
 int PyModule_AddType(PyObject* m, PyTypeObject* t) { if (PyType_Ready(t) < 0) return -1; const char* dot = std::strrchr(t->tp_name, '.'); return PyModule_AddObjectRef(m, dot ? dot + 1 : t->tp_name, (PyObject*)t); }
+void _PyArg_BadArgument(const char* name, const char* what, const char* expected, PyObject* given) { PyErr_Format(PyExc_TypeError, "%.200s() %.200s must be %.50s, not %.50s", name, what, expected, given == Py_None ? "None" : Py_TYPE(given)->tp_name); }
+int _PyArg_CheckPositional(const char* name, Py_ssize_t n, Py_ssize_t least, Py_ssize_t most) {
+    if (n >= least && n <= most) return 1; Py_ssize_t k = n < least ? least : most; const char* how = least == most ? "" : n < least ? "at least " : "at most ";
+    if (name) PyErr_Format(PyExc_TypeError, "%.200s expected %s%zd argument%s, got %zd", name, how, k, k == 1 ? "" : "s", n); else PyErr_Format(PyExc_TypeError, "unpacked tuple should have %s%zd element%s, but has %zd", how, k, k == 1 ? "" : "s", n); return 0;
+}
+PyObject* _PyNumber_Index(PyObject* o) { return PyNumber_Index(o); }
+PyObject** Viper_TupleItems(PyObject* t) {
+    struct Ring { PyObject** p[32] = {}; unsigned at = 0; ~Ring() { for (auto q : p) std::free(q); } }; static thread_local Ring ring;      // from malloc: at the end of the thread it goes without the global lock
+    auto& r = ring.p[ring.at++ % 32]; Py_ssize_t n = PyTuple_Size(t); std::free(r); r = (PyObject**)std::calloc((size_t)n + 1, sizeof(PyObject*)); if (!r) throw std::bad_alloc(); for (Py_ssize_t i = 0; i < n; ++i) r[i] = PyTuple_GetItem(t, i); return r;
+}
+PyObject* const* _PyArg_UnpackKeywords(PyObject* const* args, Py_ssize_t n, PyObject* kw, PyObject* names, _PyArg_Parser* p, int least, int most, int least_kw, PyObject** to) {
+    const char* f = p->fname ? p->fname : "function"; const char* c = p->fname ? "()" : ""; int all = 0, only = 0; while (p->keywords[all]) { if (!*p->keywords[all]) only = all + 1; ++all; }
+    Py_ssize_t nk = kw ? PyDict_Size(kw) : names ? PyTuple_Size(names) : 0, used = 0; if (nk && kw) names = nullptr;
+    if (!nk && !least_kw && n >= least && n <= most && args) return args;
+    if (n + nk > all) { PyErr_Format(PyExc_TypeError, "%.200s%s takes %s %d %sargument%s (%zd given)", f, c, "at most", all, n ? "" : "keyword ", all == 1 ? "" : "s", n + nk); return nullptr; }
+    if (n > most) { if (!most) PyErr_Format(PyExc_TypeError, "%.200s%s takes no positional arguments", f, c); else PyErr_Format(PyExc_TypeError, "%.200s%s takes %s %d positional argument%s (%zd given)", f, c, least < most ? "at most" : "exactly", most, most == 1 ? "" : "s", n); return nullptr; }
+    if (n < std::min(only, least)) { int k = std::min(only, least); PyErr_Format(PyExc_TypeError, "%.200s%s takes %s %d positional argument%s (%zd given)", f, c, k < most ? "at least" : "exactly", k, k == 1 ? "" : "s", n); return nullptr; }
+    auto given = [&](const char* k) -> PyObject* {
+        if (kw) return nk ? PyDict_GetItemString(kw, k) : nullptr;
+        for (Py_ssize_t i = 0; i < nk; ++i) { const char* s = PyUnicode_AsUTF8(PyTuple_GetItem(names, i)); if (s && !std::strcmp(s, k)) return args[n + i]; } return nullptr; };
+    int need = least_kw ? most + least_kw : least;
+    for (int i = 0; i < all; ++i) {
+        PyObject* v = i < n ? args[i] : i < only ? nullptr : given(p->keywords[i]); if (i >= n && v) ++used;
+        if (i >= n && i >= only && !v && i < need) { PyErr_Format(PyExc_TypeError, "%.200s%s missing required argument '%s' (pos %i)", f, c, p->keywords[i], i + 1); return nullptr; }
+        to[i] = v;
+    }
+    if (used == nk) return to;
+    for (int i = only; i < n; ++i) if (given(p->keywords[i])) { PyErr_Format(PyExc_TypeError, "argument for %.200s%s given by name ('%s') and position (%d)", f, c, p->keywords[i], i + 1); return nullptr; }
+    std::vector<V> ks; PyObject *key, *val; Py_ssize_t at = 0; if (kw) while (PyDict_Next(kw, &at, &key, &val)) ks.push_back(value(key)); else for (Py_ssize_t i = 0; i < nk; ++i) ks.push_back(value(PyTuple_GetItem(names, i)));
+    for (auto& k : ks) { if (!k.is(K_STR)) { PyErr_SetString(PyExc_TypeError, "keywords must be strings"); return nullptr; } bool known = false; for (int i = only; i < all; ++i) known |= k.as<StrObj>()->s == p->keywords[i];
+        if (!known) { PyErr_Format(PyExc_TypeError, "%.200s%s got an unexpected keyword argument '%s'", f, c, k.as<StrObj>()->s.c_str()); return nullptr; } }
+    return to;
+}
 int PyType_Check_(PyObject* o) { return o->ob_type == &PyType_Type; }
 int PyModule_Check_(PyObject* o) { return o->kind == VALUE && boxed(o).is(K_MODULE); }
 PyObject* PyCFunction_NewEx(PyMethodDef* m, PyObject* self, PyObject* mod) { OBJECT(std::string name = mod ? to_str(value(mod)) : ""; return box(function(m, self ? value(self) : V(), mod ? strdup(name.c_str()) : nullptr, false));); }

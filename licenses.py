@@ -10,6 +10,7 @@ HERE = Path(__file__).resolve().parent
 # Native extension -> library linked into the executable: (name, folder of its notices in MSYS2, package on Linux, where the terms are)
 LIBRARIES = {
     "_tls": ("OpenSSL", "openssl", "libssl-dev", "https://openssl-library.org/source/license/"),
+    "_ossl": ("OpenSSL", "openssl", "libssl-dev", "https://openssl-library.org/source/license/"),
     "_zlib": ("zlib", "zlib", "zlib1g-dev", "https://zlib.net/zlib_license.html"),
     "_bz2rt": ("bzip2", "bzip2", "libbz2-dev", "https://sourceware.org/bzip2/"),
     "_lzmart": ("liblzma (XZ Utils)", "xz", "liblzma-dev", "https://tukaani.org/xz/"),

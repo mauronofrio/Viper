@@ -1,4 +1,5 @@
 """Data files of packages. They are embedded in the executable, and `open`, `os` and `pathlib` find them next to it."""
+import atexit
 import os
 import pathlib
 import tempfile
@@ -28,16 +29,18 @@ def as_file(path):
     if _viper.resource(str(path)) is None:
         yield path
         return
-    name = tempfile.mktemp("-" + path.name)
+    name = tempfile.mktemp("-" + path.name)        # until the end: where packages are files, their path is good after the `with` too
+    with open(name, "xb") as f:
+        f.write(path.read_bytes())
+    atexit.register(_remove, name)
+    yield pathlib.Path(name)
+
+
+def _remove(name):
     try:
-        with open(name, "xb") as f:
-            f.write(path.read_bytes())
-        yield pathlib.Path(name)
-    finally:
-        try:
-            os.remove(name)
-        except OSError:
-            pass
+        os.remove(name)
+    except OSError:
+        pass
 
 
 def path(anchor, *names): return as_file(files(anchor).joinpath(*names))

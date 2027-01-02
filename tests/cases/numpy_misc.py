@@ -33,3 +33,4 @@ print(np.nonzero(s)[0]); o = np.array([1, "a", [2]], dtype=object); print(o, o[2
 v = a.view(); v[0, 0] = 7; print(a[0, 0], v.base is a, a.astype("f4").dtype.name, a.dtype.kind, a.dtype.char, a.data if False else "", np.frombuffer(np.array([1.0]).tobytes()), np.array([1, 2], "<i2").tobytes(), np.array([1, 256], "i2").view("u1"), np.array([1, 2], "i4").byteswap())
 f = np.array([[1.5, np.nan], [3, 4]]); print(f[~np.isnan(f).any(axis=1)], np.nanmean(f, axis=0), np.where(np.isnan(f), 0, f)); it = iter(a); print(next(it), next(it)); print(np.array([3, 4]).dot([1, 2]), a.T.copy().flags.c_contiguous, np.ascontiguousarray(a.T).ravel())
 t = np.array(["apple", "fig"]); print(t.dtype, np.char.upper(t) if False else "", t[0].upper(), t == "fig", "fig" in t, t.tolist(), np.array(["a", "bbb"]).itemsize, np.concatenate([t, ["kiwis!"]]).dtype); t[1] = "blackberry"; print(t)
+print(issubclass(np.memmap, np.ndarray), isinstance(np.arange(3), (np.memmap, np.matrix)))

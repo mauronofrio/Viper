@@ -184,6 +184,12 @@ def zstandard(folder, version):
     return {"zstandard.backend_c": CModule("zstandard.backend_c", folder, sources(folder, "c-ext/backend_c.c"), flags)}
 
 
+def backports_zstd(folder, version):
+    c = folder / "src" / "c"
+    return {"backports.zstd._zstd": CModule("backports.zstd._zstd", folder, sources(folder, "src/c/compression_zstd/*.c", *(f"src/c/zstd/lib/{x}/*.c" for x in ("common", "compress", "decompress", "dictBuilder"))),
+                                            ["-I" + str(c / x) for x in ("compat", "compression_zstd", "pythoncapi-compat", "zstd/lib")] + ["-DPy_BUILD_CORE", "-DZSTD_MULTITHREAD", "-DZSTD_DISABLE_ASM"])}
+
+
 def brotli(folder, version):
     return {"_brotli": CModule("_brotli", folder, sources(folder, "python/_brotli.c", "c/common/*.c", "c/dec/*.c", "c/enc/*.c"), ["-I" + str(folder / "c" / "include")] + ([] if WINDOWS else ["-DOS_LINUX"]))}
 
@@ -235,8 +241,13 @@ def lxml(folder, version):
 
 # Package -> its name on PyPI, the oldest version that is known to work and what tells its modules
 PACKAGES = {"PIL": ("pillow", 12, pillow), "regex": ("regex", 2025, regex), "psutil": ("psutil", 7, psutil), "lz4": ("lz4", 4, lz4), "xxhash": ("xxhash", 3, xxhash), "mmh3": ("mmh3", 5, mmh3),
-            "ujson": ("ujson", 5, ujson), "zstandard": ("zstandard", 0, zstandard), "_brotli": ("brotli", 1, brotli), "hiredis": ("hiredis", 3, hiredis), "bitarray": ("bitarray", 3, bitarray), "httptools": ("httptools", 0, httptools), "lxml": ("lxml", 6, lxml),
+            "ujson": ("ujson", 5, ujson), "zstandard": ("zstandard", 0, zstandard), "backports.zstd": ("backports_zstd", 1, backports_zstd), "_brotli": ("brotli", 1, brotli), "hiredis": ("hiredis", 3, hiredis), "bitarray": ("bitarray", 3, bitarray), "httptools": ("httptools", 0, httptools), "lxml": ("lxml", 6, lxml),
             "Crypto": ("pycryptodome", 3, pycryptodome), "Cryptodome": ("pycryptodomex", 3, pycryptodome)}
+
+
+def package(name):
+    """What a module belongs to, as PACKAGES names it: backports is a folder that many packages share."""
+    return ".".join(name.split(".")[:2 if name.startswith("backports.") else 1])
 
 
 def folder_of(dist, version):

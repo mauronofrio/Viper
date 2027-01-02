@@ -787,6 +787,10 @@ class matrix(ndarray):                              # a class to derive from or 
     I = property(lambda self: None)                 # its getter() is used by those who derive from it
 
 
+class memmap(ndarray):                              # joblib asks whether an object is one
+    def __init__(self, *args, **kwargs): raise NotImplementedError("Viper's numpy does not have memmap")
+
+
 def seterr(all=None, divide=None, over=None, under=None, invalid=None):
     old = dict(_err)
     for k, v in (("divide", divide), ("over", over), ("under", under), ("invalid", invalid)):

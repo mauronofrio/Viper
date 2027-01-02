@@ -449,6 +449,7 @@ static std::string class_text(ClassObj* c, const char* before = "<class '", cons
 }
 static std::string object_text(ClassObj* c, const V& v) { std::string s = class_text(c, "<", " object at "); s += addr(v); s += '>'; return s; }      // object.__repr__()
 static bool is_getset(const V& m);
+[[noreturn]] static void not_translated(const V& m, const std::string& what);
 std::string repr(const V& v) {
     switch (v.t) { case NONE: return "None"; case BOOL: return v.b ? "True" : "False"; case INT: return std::to_string(v.i); case FLOAT: return float_repr(v.f); case UNDEF: return "<undef>"; default: break; }
     ReprGuard g(v.o); Kind k = v.kind(); Nested deeper(" while getting the repr of an object");
@@ -465,10 +466,10 @@ std::string repr(const V& v) {
         case K_NATIVE: if (int d = descriptor(v.as<NativeObj>())) return std::string(d == 2 ? "<slot wrapper '" : "<method '") + v.as<NativeObj>()->name + "' of '" + static_cast<ClassObj*>(v.as<NativeObj>()->owner)->name + "' objects>"; return std::string("<built-in function ") + v.as<NativeObj>()->name + ">";
         case K_MEM: return (v.as<MemObj>()->open ? "<memory at " : "<released memory at ") + addr(v) + ">";
         case K_MEMBER: return (is_getset(v) ? "<attribute '" : "<member '") + name_str(v.as<MemberObj>()->id) + "' of '" + v.as<MemberObj>()->cls.as<ClassObj>()->name + "' objects>";
-        case K_BOUND: { auto b = v.as<BoundObj>(); if (slot_method(v)) return "<method-wrapper '" + std::string(b->fn.as<NativeObj>()->name) + "' of " + tname(b->self) + " object at " + addr(b->self) + ">"; if (b->fn.is(K_NATIVE)) return "<built-in method " + std::string(b->fn.as<NativeObj>()->name) + " of " + tname(b->self) + " object at " + addr(b->self) + ">"; static int id = intern("__qualname__"); V q; return "<bound method " + (try_getattr(b->fn, id, q) ? to_str(q) : std::string("?")) + " of " + repr(b->self) + ">"; }
+        case K_BOUND: { auto b = v.as<BoundObj>(); if (slot_method(v)) return "<method-wrapper '" + std::string(b->fn.as<NativeObj>()->name) + "' of " + tname(b->self) + " object at " + addr(b->self) + ">"; if (b->c_method()) return "<built-in method " + std::string(b->fn.as<NativeObj>()->name) + " of " + tname(b->self) + " object at " + addr(b->self) + ">"; static int id = intern("__qualname__"); V q; return "<bound method " + (try_getattr(b->fn, id, q) ? to_str(q) : std::string("?")) + " of " + repr(b->self) + ">"; }
         case K_SUPER: { auto s = v.as<SuperObj>(); std::string n; if (!s->self.none()) { auto c = super_kind(s->cls.as<ClassObj>(), s->self); n = c ? c->name : tname(s->self); } return "<super: <class '" + s->cls.as<ClassObj>()->name + "'>, " + (s->self.none() ? "NULL>" : "<" + n + " object>>"); }
         case K_CLASS: { V r; if (user_dunder(v, "__repr__", r)) return to_str(r); return class_text(v.as<ClassObj>()); }
-        case K_NOTIMPL: return "NotImplemented"; case K_ELLIPSIS: return "Ellipsis"; case K_MODULE: { static int fi = intern("__file__"); V f; std::string s = "<module '" + v.as<ModuleObj>()->name + "'"; if (try_getattr(v, fi, f) && f.is(K_STR)) return s + " from " + repr(f) + ">"; const auto& n = v.as<ModuleObj>()->name; return s + (builtin_modules().count(n) ? " (built-in)>" : ">"); }
+        case K_NOTIMPL: return "NotImplemented"; case K_ELLIPSIS: return "Ellipsis"; case K_MODULE: { if (v.as<ModuleObj>()->absent) not_translated(v, ""); static int fi = intern("__file__"); V f; std::string s = "<module '" + v.as<ModuleObj>()->name + "'"; if (try_getattr(v, fi, f) && f.is(K_STR)) return s + " from " + repr(f) + ">"; const auto& n = v.as<ModuleObj>()->name; return s + (builtin_modules().count(n) ? " (built-in)>" : ">"); }
         case K_VIEW: { static const char* N[] = {"dict_keys([", "dict_values([", "dict_items(["}; return g.again ? "..." : (v.as<ViewObj>()->od ? "o" : "") + std::string(N[v.as<ViewObj>()->what]) + join_repr(to_vec(v)) + "])"; }
         case K_INST: {
             V r; if (user_dunder(v, "__repr__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__repr__ returned non-string (type " + tname(r) + ")"); return S(uw(r)); }
@@ -489,6 +490,7 @@ static std::string exc_str(const V& v);
 static bool not_iterable(const PyExc& e, const V& v) { return exc_match(e.v, E_TypeError) && exc_str(e.v) == "'" + tname(v) + "' object is not iterable"; }      // the value itself, not something its iterator does
 std::string to_str(const V& v) {
     if (v.is(K_STR)) return S(v);
+    if (v.is(K_CLASS)) { V r; if (user_dunder(v, "__str__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__str__ returned non-string (type " + tname(r) + ")"); return S(uw(r)); } }      // of the metaclass
     if (v.is(K_INST)) {
         V r; if (user_dunder(v, "__str__", r)) { if (!uw(r).is(K_STR)) raise(E_TypeError, "__str__ returned non-string (type " + tname(r) + ")"); return S(uw(r)); }
         auto o = v.as<InstObj>(); if (o->c()->is_exc) return exc_str(v); if (o->payload.is(K_STR) || (o->payload.is(K_BYTES) && !o->payload.as<BytesObj>()->mut)) return to_str(o->payload);      // these have their own __str__

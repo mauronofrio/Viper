@@ -147,13 +147,19 @@ class Gaps(Base):
     def package(self, **files):
         wheel(self.dir / "wheels", "vipertest_gap", "1.0", {f"vipertest_gap/{k}.py": v for k, v in files.items()})
 
+    def test_data_files_named_by_a_module_in_a_folder(self):
+        wheel(self.dir / "wheels", "vipertest_gap", "1.0", {"vipertest_gap/__init__.py": "", "vipertest_gap/data/v1/a.json": "[1]", "vipertest_gap/sub/__init__.py": "", "vipertest_gap/sub/utils.py":
+              "from importlib.resources import as_file, files\ndef load():\n    with as_file(files('vipertest_gap') / 'data/v1/a.json') as p: pass\n    return open(p).read()\n"})
+        r = self.viper("from vipertest_gap.sub import utils\nprint(utils.load())\n", "--fetch")
+        self.assertEqual(r.stdout, "[1]\n", r.stderr)
+
     def test_module_that_cannot_be_translated_matters_only_if_used(self):
         self.package(__init__="import _tkinter, _symtable\nkept = _tkinter.TclError\nfrom _tkinter import create\n"
-                              "def ok(): return 'fine'\ndef bad(): return _symtable.symtable()\ndef worse(): return create()\n")
-        r = self.viper("import vipertest_gap as g\nprint(g.ok())\nfor f in (g.bad, g.worse):\n    try: f()\n"
+                              "def ok(): return 'fine'\ndef bad(): return _symtable.symtable()\ndef worse(): return create()\ndef shown(): return f'{create}'\n")
+        r = self.viper("import vipertest_gap as g\nprint(g.ok())\nfor f in (g.bad, g.worse, g.shown):\n    try: f()\n"
                        "    except ImportError as e: print(e)\n", "--fetch")
         self.assertEqual(r.stdout, "fine\n'_symtable.symtable' is needed here, but Viper cannot translate that module\n"
-                                   "'_tkinter.create' is needed here, but Viper cannot translate that module\n", r.stderr)
+                                   + "'_tkinter.create' is needed here, but Viper cannot translate that module\n" * 2, r.stderr)
         self.assertIn("_symtable", r.stderr)
 
     def test_missing_compression_modules_fail_at_import(self):

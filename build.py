@@ -70,6 +70,7 @@ EXTENSIONS = {
     "_lzmart": ("ext_lzma.cpp", ["-llzma"], ["-llzma"]),
     "_crypt": ("ext_crypt.cpp", ["-lcrypto", "-lcrypt32", "-lws2_32", "-lgdi32", "-ladvapi32", "-luser32"], ["-lcrypto"]),
     "_ckeys": ("ext_ckeys.cpp", ["-lcrypto", "-lcrypt32", "-lws2_32", "-lgdi32", "-ladvapi32", "-luser32"], ["-lcrypto"]),
+    "_ossl": ("ext_ossl.cpp", [*SSL_LIBS, "-lcrypt32", "-lws2_32", "-lgdi32", "-ladvapi32", "-luser32"], SSL_LIBS),
     "_tls": ("ext_tls.cpp", [*SSL_LIBS, "-lcrypt32", "-lws2_32", "-lgdi32", "-ladvapi32", "-luser32"], SSL_LIBS),
 }
 

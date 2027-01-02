@@ -37,7 +37,7 @@ NATIVE_MODULES = {"math", "sys", "_time", "_os", "_mt", "_re", "_viper", "builti
 C_HALVES = {"_asyncio": "asyncio", "_contextvars": "contextvars", "_datetime": "datetime", "_decimal": "decimal", "_elementtree": "xml.etree.ElementTree", "_io": "io", "_pickle": "pickle", "_queue": "queue",
             "_signal": "signal", "_statistics": "statistics", "_uuid": "uuid", "_warnings": "warnings", "_zoneinfo": "zoneinfo"}      # what a program that imports one of these gets
 OTHER_SYSTEM = {"posix", "_posixsubprocess", "_posixshmem", "fcntl", "grp", "pwd", "resource", "syslog", "termios"} if sys.platform == "win32" else {"nt", "_winapi", "msvcrt", "winreg", "winsound"}      # there is no such module here, and programs ask for it to know
-EXTENSIONS = {"_capi", "_tik", "_tok", "_watch", "_fiber", "_orj", "_rawcall", "_bcryptrt", "_crypt", "_ckeys", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_aio", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
+EXTENSIONS = {"_capi", "_tik", "_tok", "_watch", "_fiber", "_orj", "_rawcall", "_bcryptrt", "_crypt", "_ckeys", "_ossl", "_unix", "_net", "_mp", "_zlib", "_tls", "_cjk", "_ucd", "_nd", "_sqlite", "_proc", "_lock", "_accel", "_xml", "_hash", "_dec", "_dt", "_aio", "_win", "_mmap", "_ctypes_rt", "_csvrt", "_iter", "_membuf", "_picklert", "_bz2rt", "_lzmart", "_array"}      # native modules linked only when used
 NATIVE_MODULES |= EXTENSIONS
 # Packages that do nothing without their compiled half: those who import them "if there are" go on without.
 TOKENIZERS = "0.23"          # the versions whose Rust half pylib/tokenizers stands for
@@ -707,6 +707,11 @@ class Fn:
 
 REPLACED = {    # modules whose source only works with the interpreter's own import machinery
     "requests.packages": "from .compat import chardet\nimport urllib3, idna\nimport urllib3.exceptions, urllib3.util\n",
+    "niquests.packages": "import urllib3_future as urllib3, idna, charset_normalizer\nimport charset_normalizer as chardet\nimport urllib3_future.exceptions, urllib3_future.util\n",
+}
+RENAMED = {     # packages that those modules show under a name of their own
+    "requests.packages.": {"urllib3": "urllib3", "idna": "idna", "chardet": "chardet"},
+    "niquests.packages.": {"urllib3": "urllib3_future", "idna": "idna", "charset_normalizer": "charset_normalizer", "chardet": "charset_normalizer"},
 }
 _sre_codes = importlib.import_module("re._constants")
 def host_definitions(src, names, edits):
@@ -898,6 +903,13 @@ IO_LAYERS = [       # (pattern, text) for io_layers
 
 
 PATCHES = {     # source changes for standard modules that rely on interpreter internals
+    **({"xml.etree.ElementTree": [('"<%s %r at %#x>"', '"<%s %r at 0x%016X>"')]} if sys.platform == "win32" else {}),      # as its half in C writes addresses
+    "scrapy.utils.misc": [("        src = inspect.getsource(func)\n", """        try:                                # it only warns of a generator that returns a value: there is no source to see it in
+            src = inspect.getsource(func)
+        except OSError:
+            return False
+""")],
+    "OpenSSL._util": [("from cryptography.hazmat.bindings.openssl.binding import Binding\n", "from _pyopenssl_ffi import ffi, lib\n"), ("binding = Binding()\nffi = binding.ffi\nlib: Any = binding.lib\n", "")],
     "typeguard._decorators": [("""    module_source = _get_module_source(f)
     if module_source is None:
 """, """    try:                         # its way without the source, there for the tests of pytest
@@ -1852,13 +1864,13 @@ class Compiler:
 
     def cmodule(self, name):
         """A module that a package has in C and that Viper can compile from the sources of that package, or None."""
-        top = name.split(".")[0]
+        top = cmodules.package(name)
         if top not in cmodules.PACKAGES or name == top and self.find(top):
             return None
         if top not in self.in_c:
             self.in_c[top] = {}
             dist, oldest, describe = cmodules.PACKAGES[top]
-            info = next((d for b in self.external if (b / top / "__init__.py").is_file() or next(b.glob(top + ".*.pyd" if sys.platform == "win32" else top + ".*.so"), None) for d in b.glob("*.dist-info") if d.name.lower().startswith(dist + "-")), None)
+            info = next((d for b in self.external if (b / top.replace(".", "/") / "__init__.py").is_file() or next(b.glob(top + ".*.pyd" if sys.platform == "win32" else top + ".*.so"), None) for d in b.glob("*.dist-info") if d.name.lower().startswith(dist + "-")), None)
             version = info and info.name[len(dist) + 1:-10]
             if version and int(version.split(".")[0]) >= oldest:
                 folder = cmodules.folder_of(dist, version)
@@ -1884,6 +1896,8 @@ class Compiler:
         if top == "cryptography" and (base := next((b for b in self.external if (b / top / "__about__.py").is_file()), None)):
             v = re.search(r'^__version__ = "([^"]+)"', (base / top / "__about__.py").read_text(encoding="utf-8"), re.M)[1]
             return None if int(v.split(".")[0]) >= CRYPTOGRAPHY else f"Viper has its own version of the compiled half of 'cryptography' {CRYPTOGRAPHY} and later, and {v} is installed"
+        if top == "OpenSSL" and self.find("cryptography"):
+            return self.closed("cryptography")
         if top == "bcrypt" and self.bcrypt():
             return None
         if top == "pydantic_core" and (v := self.pydantic_core()):
@@ -1952,6 +1966,8 @@ class Compiler:
             for old, new in PATCHES.get("six" if name.endswith(".six") else vendored[1] if vendored and name not in PATCHES else name, ()) if any(path.is_relative_to(b) for b in self.external) else ():
                 src = src.replace(old, new) if isinstance(old, str) else old.sub(new if callable(new) else lambda m: new, src)
             src = REPLACED.get(name, src)
+            if name == "niquests.packages" and not self.find("urllib3_future"):
+                raise CompileError("niquests is supported with urllib3_future beside it")
             if name in ("Crypto.Util._raw_api", "Cryptodome.Util._raw_api"):
                 src = (PYLIB / "_pycryptodome.py").read_text(encoding="utf-8")
             if name == "meteorjson.meteorjson":
@@ -2108,6 +2124,12 @@ class Compiler:
                 if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed", ".po") and not any(x[0] == "." or x == "__pycache__" or x[-1] == "~" for x in f.relative_to(top).parts):
                     self.resources[f"{'/'.join(mod.package.split('.')[:mod.package.count('.') + 1 - len(mod.path.parent.relative_to(top).parts)])}/{f.relative_to(top).as_posix()}"] = f
                     self.template_words(f)
+        for name in re.findall(r"""\bfiles\(\s*["']([\w.]+)["']""", src) if not stdlib and "resources" in src else ():      # files("package"), from a module in a folder of it
+            if self.external_module(mod) and name.split(".")[0] == mod.name.split(".")[0] and name != mod.package and (found := self.find(name)) and found[1]:
+                top = found[0].parent
+                for f in sorted(top.rglob("*")):
+                    if f.is_file() and f.suffix not in (".py", ".pyc", ".pyi", ".pyd", ".so", ".typed", ".po") and not any(x[0] == "." or x == "__pycache__" or x[-1] == "~" for x in f.relative_to(top).parts):
+                        self.resources.setdefault(f"{name.replace('.', '/')}/{f.relative_to(top).as_posix()}", f)
         if not self.external_module(mod) and re.search(r"^\s*(?:from|import)\s+(?:flask|django|jinja2)\b", src, re.M):
             self.site_files(mod, embed=not re.search(r"^\s*(?:from|import)\s+jinja2\b", src, re.M))
         if mod.name == "zoneinfo._common" and importlib.util.find_spec("tzdata"):      # the time zones, as `pip install tzdata` brought them
@@ -2314,6 +2336,9 @@ class Compiler:
         """Modules imported by a name made at run time: loaded once the part of the name that varies, or the key of the table, is mentioned."""
         def wait(word, name, table=None):
             self.wait(mod, word, name, table)
+        if mod.name == "babel.localedata":              # its data are pickles with objects of these
+            self.load_import(mod, ast.copy_location(ast.Import([ast.alias(f"babel.{x}") for x in ("numbers", "dates", "plural")]), mod.tree.body[0]), True)
+            self.mentioned |= {"NumberPattern", "DateTimePattern", "PluralRule", "Alias"}
         if mod.name == "faker.config":
             self.faker_locales(mod)
         if mod.name == "holidays.registry":             # {"italy": ("Italy", "IT", "ITA")}: the countries that the program names
@@ -2336,7 +2361,7 @@ class Compiler:
                 if isinstance(c, ast.Call) and c.args and ast.unparse(c.func).split(".")[-1] in ("import_module", "__import__"):
                     arg = c.args[0]
                     if isinstance(arg, ast.Name):       # path = f"._{name}"; import_module(path)
-                        arg = next((s.value for s in walk(mod.tree) if isinstance(s, ast.Assign) and isinstance(s.value, (ast.JoinedStr, ast.BinOp)) and isinstance(s.targets[0], ast.Name) and s.targets[0].id == arg.id), arg)
+                        arg = next((s.value for s in walk(mod.tree) if isinstance(s, (ast.Assign, ast.AnnAssign)) and isinstance(s.value, (ast.JoinedStr, ast.BinOp)) and isinstance(x := s.targets[0] if isinstance(s, ast.Assign) else s.target, ast.Name) and x.id == arg.id), arg)
                     if isinstance(arg, (ast.Name, ast.Attribute, ast.Subscript)) and not self.is_stdlib(mod):
                         self.importers.add(mod.name.split(".")[0])
                     head = arg.left if isinstance(arg, ast.BinOp) and isinstance(arg.op, (ast.Add, ast.Mod)) else arg.values[0] if isinstance(arg, ast.JoinedStr) and arg.values else None
@@ -2351,6 +2376,12 @@ class Compiler:
                     if isinstance(level, ast.Constant) and isinstance(level.value, int) and level.value > 0 and isinstance(head, ast.Constant) and isinstance(head.value, str) and "." not in head.value:
                         heads.add("." * level.value + head.value.split("%")[0])     # __import__("region_%s" % code, level=1): all of them
                         numbered.add("." * level.value + head.value.split("%")[0])
+                    if isinstance(head, ast.Constant) and isinstance(head.value, str) and head.value.startswith(".") and len(c.args) > 1:      # import_module(f".protocols.http{n}", f"{top}.contrib")
+                        base = c.args[1]
+                        base = base.value if isinstance(base, ast.Constant) else mod.name.split(".")[0] + base.values[1].value if isinstance(base, ast.JoinedStr) and len(base.values) == 2 and isinstance(base.values[1], ast.Constant) else ""
+                        if isinstance(base, str) and re.fullmatch(r"\w+(\.\w+)+", base) and base.split(".")[0] == mod.name.split(".")[0] and base != mod.package:
+                            heads.add(base + head.value)
+                            numbered |= {base + head.value} if head.value[-1] not in "._" else set()
                     if isinstance(head, ast.Constant) and isinstance(head.value, str) and "." in head.value:
                         heads.add(head.value.split("%")[0])
                         given = next((k.value for k in c.keywords if k.arg == "fromlist"), c.args[3] if len(c.args) > 3 else None)
@@ -2367,7 +2398,7 @@ class Compiler:
                 if path and path[1]:
                     for f in sorted(path[0].parent.iterdir()):
                         leaf = f.stem if f.suffix == ".py" else f.name if (f / "__init__.py").is_file() else ""
-                        if leaf.startswith(start) and leaf.isidentifier() and leaf != "__init__":
+                        if leaf.startswith(start) and leaf.replace("-", "_").isidentifier() and leaf != "__init__":      # also zh-Hans.py
                             # a plugin for another package (anyio._backends._trio) is there for programs that name it
                             if "_" in src and "snake" in src:       # import_module(f"._{camel_to_snake(name)}")
                                 wait("".join(x.capitalize() for x in leaf[len(start):].split("_")), f"{pkg}.{leaf}")
@@ -2375,7 +2406,7 @@ class Compiler:
                                 if self.find(f"{pkg}.{leaf}.{x}"):
                                     wait(leaf[len(start):], f"{pkg}.{leaf}.{x}")
                             more = tails.get(head, "")
-                            wait("import" if head in numbered or leaf in listed else leaf[len(start):], f"{pkg}.{leaf}" + (more if more and self.find(f"{pkg}.{leaf}{more}") else ""), self.waiting_for_user if self.wants_others(f if f.suffix == ".py" else f / "__init__.py", leaf) else self.waiting)
+                            wait("import" if head in numbered or leaf in listed or leaf[len(start):].isdigit() else leaf[len(start):], f"{pkg}.{leaf}" + (more if more and self.find(f"{pkg}.{leaf}{more}") else ""), self.waiting_for_user if self.wants_others(f if f.suffix == ".py" else f / "__init__.py", leaf) else self.waiting)
         for c in walk(mod.tree):                    # @preload_module("pkg.module")
             for d in getattr(c, "decorator_list", ()):
                 for x in d.args if isinstance(d, ast.Call) else ():
@@ -2487,6 +2518,8 @@ class Compiler:
                         self.prefixes.add(n.value)
                     if n.value.startswith("_") and len(n.value) > 3 and n.value[1] != "_":      # getattr(h, protocol + "_open")
                         self.suffixes.add(n.value)
+                elif "-" in n.value and len(n.value) < 40 and n.value.replace("-", "_").isidentifier():      # the module zh-Hans.py
+                    self.mention(n.value)
                 elif "{{" in n.value:                   # "{{first_name}} {{last_name}}": looked up in an object
                     for x in re.findall(r"\{\{\s*(\w+)", n.value):
                         self.mention(x)
@@ -2515,6 +2548,10 @@ class Compiler:
                     for c in walk(n.value):
                         if isinstance(c, ast.Constant) and isinstance(c.value, str):
                             self.django_app(mod, c.value)
+            if isinstance(n, ast.Assign) and isinstance(n.value, (ast.Tuple, ast.List)) and isinstance(n.targets[0], ast.Name) and re.search(r"extension|plugin|theme", n.targets[0].id) and self.external_module(mod) and not self.is_stdlib(mod) \
+                    and all(isinstance(x, ast.Constant) and isinstance(x.value, str) and x.value != mod.name and self.find(x.value) for x in n.value.elts):      # a table of modules to import by name (sphinx)
+                for x in n.value.elts:
+                    self.load_import(mod, ast.copy_location(ast.Import([ast.alias(x.value)]), n), True)
             if isinstance(n, (ast.Import, ast.ImportFrom)):
                 if not self.external_module(mod):
                     self.user_words.update(a.name for a in n.names)
@@ -2624,10 +2661,11 @@ class Compiler:
     def load_import(self, mod, n, guarded):
         if isinstance(n, ast.ImportFrom) and n.module == "__future__" and not n.level:
             return
-        if isinstance(n, ast.ImportFrom) and not n.level:      # requests re-exports these under its own name
-            for lib in ("urllib3", "idna", "chardet"):
-                if f"{n.module}.".startswith(f"requests.packages.{lib}."):
-                    n.module = n.module[len("requests.packages."):]
+        if isinstance(n, ast.ImportFrom) and (not n.level or mod.name.startswith("niquests")):      # requests and niquests show other packages under their own name
+            name = self.absname(mod, n)
+            for start, libs in RENAMED.items():
+                if name.startswith(start) and (lib := libs.get((rest := name[len(start):]).split(".")[0])):
+                    n.module, n.level = lib + rest[len(rest.split(".")[0]):], 0
         for name in [a.name for a in n.names] if isinstance(n, ast.Import) else [self.absname(mod, n)]:
             outer, self.in_try, tried = self.in_try, self.in_try or guarded and self.external_module(mod), self.tried
             same = tried is not None and tried.split(".")[0] == mod.name.split(".")[0] == name.split(".")[0]
@@ -2666,7 +2704,7 @@ class Compiler:
                     if "\n" in str(e) or ": " in str(e):
                         raise
                     top = name.split(".")[0]
-                    if not self.external_module(mod) and (not self.installed(name) or cmodules.PACKAGES.get(top, ("",))[0] in {d for d, _ in self.sourceless}):
+                    if not self.external_module(mod) and (not self.installed(name) or cmodules.PACKAGES.get(cmodules.package(name), ("",))[0] in {d for d, _ in self.sourceless}):
                         self.absent.setdefault(top, f"{mod.path}:{n.lineno}: module '{top}' is not installed")
                         n.viper_missing = name
                         continue
@@ -4447,6 +4485,8 @@ class Compiler:
 
     def import_module(self, name):
         parts = name.split(".")
+        if not self.is_stdlib(self.mod) and name in self.modules:
+            self.emit(f"halt({self.nid(name)});")
         top = self.tmp(self.modref(parts[0]))
         cur = top
         for i in range(1, len(parts)):
@@ -4514,7 +4554,8 @@ class Compiler:
         for src, dst in names:
             sub = f"{name}.{src}"
             if self.there(sub):
-                self.emit(f"{{ V o; if (!try_getattr({m}, {self.nid(src)}, o)) {self.modref(sub)}; }}")
+                halt = f"halt({self.nid(sub)}), " if not self.is_stdlib(self.mod) and sub in self.modules else ""
+                self.emit(f"{{ V o; if (!try_getattr({m}, {self.nid(src)}, o)) {halt}{self.modref(sub)}; }}")
             t = f"t{self.uid()}"
             self.emit(f"V {t};")
             fail = f"no_name({m}, {self.nid(src)});"

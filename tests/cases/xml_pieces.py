@@ -38,3 +38,6 @@ names = b" ".join(b'x%d="1"' % i for i in range(N)); decl = b" ".join(b'x%d NMTO
 print(many(b"<a " + names + b"/>"), many(b"<a " + names + b' x5="2"/>')[:20], many(b"<!DOCTYPE a [<!ATTLIST a " + decl + b">]><a " + names + b"/>"))
 for a, b in ((b'<a x="', b'"/>'), (b"<a><!--", b"--></a>"), (b"<a><?p ", b"?></a>"), (b'<!DOCTYPE a [<!ENTITY e "', b'">]><a/>')): print(many(a + big + b, 200))
 print("fast", time.time() - t < 6)
+
+e = ET.Element("a")                      # the address is written as for every other object
+print(len(repr(e)) == len("<Element 'a' at >") + len(object.__repr__(e).partition(" at ")[2]) - 1)
