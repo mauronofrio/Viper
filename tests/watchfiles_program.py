@@ -118,14 +118,14 @@ def generators(root):
     print("-- watch")
     (root / "n.py").unlink(missing_ok=True)
     stop = threading.Event()
-    later(0.2, (root / "n.py").write_text, "1")
+    later(2, (root / "n.py").write_text, "1")
     for changes in watch(root, stop_event=stop, debounce=300, step=50):
         print(sorted((c.raw_str(), type(c).__name__, os.path.basename(p)) for c, p in changes))
         stop.set()
     print([c for c, _ in zip(watch(str(root), rust_timeout=50, yield_on_timeout=True), range(2))])
-    later(0.2, (root / "n.txt").write_text, "1")
-    later(0.5, (root / "n.pyc").write_text, "1")
-    later(0.8, (root / "m.py").write_text, "1")
+    later(2, (root / "n.txt").write_text, "1")
+    later(2.3, (root / "n.pyc").write_text, "1")
+    later(2.6, (root / "m.py").write_text, "1")
     first = next(watch(root, watch_filter=PythonFilter(), debounce=300, force_polling=True, poll_delay_ms=20))
     print(sorted((c.name, os.path.basename(p)) for c, p in first if c == Change.added))
     print(type(shown(next, watch(root / "missing"))).__name__)
@@ -147,7 +147,7 @@ def generators(root):
         stop, seen = asyncio.Event(), []
 
         async def work():
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(2)
             (root / "z").write_text("z")
 
         task = asyncio.create_task(work())
@@ -196,7 +196,7 @@ def processes(root):
 
     def touch():
         until(lambda: lines(out))
-        time.sleep(0.5)
+        time.sleep(2)
         (folder / "a.py").write_text("")
 
     class Enough(Exception):
@@ -228,7 +228,7 @@ def processes(root):
         async def touch():
             while not lines(out):
                 await asyncio.sleep(0.05)
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(2)
             (folder / "b.py").write_text("")
             while len(lines(out)) < 2:
                 await asyncio.sleep(0.05)
@@ -250,6 +250,9 @@ def processes(root):
 
 
 if __name__ == "__main__":
+    guard = threading.Timer(300, lambda: (print("nothing happens any more", flush=True), os._exit(3)))      # a change that came before the watcher would be waited for for ever
+    guard.daemon = True
+    guard.start()
     logging.basicConfig(level=logging.ERROR, stream=sys.stdout)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         for part in (native, generators, processes):

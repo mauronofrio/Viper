@@ -62,3 +62,28 @@
 #undef MaximumWaitReason
 #undef _KWAIT_REASON
 #undef KWAIT_REASON
+/* psutil asks for the name of a handle in a thread of its own and ends that by force after 100 ms, for some handles never answer. On a busy machine the thread may still be starting by then,
+   or leaving: it would die with the lock of the loader, and the program would hang at its exit. So the time counts from when the thread runs psutil's function, and not once that is over. */
+static LPTHREAD_START_ROUTINE viper_begun;
+static volatile LONG viper_state;                 /* 1: in psutil's function, 2: out of it */
+static HANDLE viper_thread;
+__attribute__((unused)) static DWORD WINAPI viper_run(void *p) {
+    InterlockedExchange(&viper_state, 1);
+    DWORD r = viper_begun((LPVOID)p);
+    InterlockedExchange(&viper_state, 2);
+    return r;
+}
+__attribute__((unused)) static HANDLE viper_create(LPSECURITY_ATTRIBUTES s, SIZE_T n, LPTHREAD_START_ROUTINE f, LPVOID p, DWORD how, LPDWORD id) {
+    viper_begun = f; viper_state = 0;
+    return viper_thread = CreateThread(s, n, viper_run, p, how, id);
+}
+__attribute__((unused)) static DWORD viper_wait(HANDLE h, DWORD ms) {
+    if (!viper_thread || h != viper_thread) return WaitForSingleObject(h, ms);
+    for (;;) {
+        LONG before = viper_state;
+        DWORD r = WaitForSingleObject(h, before == 2 ? INFINITE : before == 1 ? ms * 5 : 1);
+        if (r != WAIT_TIMEOUT || (before == 1 && viper_state == 1)) { viper_thread = NULL; return r; }
+    }
+}
+#define CreateThread viper_create
+#define WaitForSingleObject viper_wait

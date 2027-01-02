@@ -57,7 +57,7 @@ class SameOutput(unittest.TestCase):
                 table = functions(exe)
                 self.assertEqual([(a, b) for a, b in zip(table, table[1:]) if b[0] < a[1]], [], "functions that overlap")
             env = dict(os.environ, PYTHONUTF8="1", **({"PYTHONPATH": os.pathsep.join([SITE, *(os.path.join(SITE, d) for d in ("win32", "win32/lib", "pywin32_system32"))])} if SITE else {}))
-            want, got = (subprocess.run(c, capture_output=True, text=True, encoding="utf-8", env=env, timeout=1200) for c in ([sys.executable, program], [exe]))
+            want, got = (subprocess.run(c, capture_output=True, text=True, encoding="utf-8", env=env, timeout=600) for c in ([sys.executable, program], [exe]))
         self.assertEqual(want.returncode, 0, want.stderr[-3000:])
         self.maxDiff = 6000
         got.lines, want.lines = got.stdout.splitlines(), want.stdout.splitlines()
