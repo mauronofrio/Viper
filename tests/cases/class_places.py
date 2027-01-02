@@ -51,6 +51,15 @@ def make(i):
     class T: v = i
     return T
 print(A().f.__class__ is type(A().f), A().f.__class__.__name__, [].append.__class__.__name__, A.c.__class__.__name__, A.f.__class__.__name__)
+# an object of a class and the class itself, in turn at the same place
+class Both:
+    v = "class's"; w = "class's"
+    def __init__(self): self.v = "own"
+def v(o): return o.v
+def setv(o, k): o.v = k; return o.v
+b = Both(); print(v(b), v(b), v(Both), v(Both), v(b), v(Both), [v(o) for o in (b, Both) * 3], [v(o) for o in (Both, b) * 3])
+print([setv(o, k) for k, o in enumerate((b, b, Both, b, Both, Both, b, b))], b.v, Both.v)
+b.__dict__; print([v(o) for o in (b, b, Both, Both, b)], [o.w for o in (b, Both, b, Both)])
 print([make(i).v for i in range(300)][::50], sum(make(i).v for i in range(2000)))
 def enc(s, e): return s.encode(e)
 def dec(s, e): return s.decode(e)

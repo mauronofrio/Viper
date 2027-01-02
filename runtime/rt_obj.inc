@@ -1059,13 +1059,14 @@ static bool iter_own(const V& o, int id, V& out) {
     if (!o.is(K_ITER) || o.as<IterObj>()->role) return false; const V* p = class_of(o)->attrs.get(id); if (!p || !p->is(K_NATIVE) || !p->as<NativeObj>()->meth || p->as<NativeObj>()->owner) return false; out = V(new BoundObj(o, *p)); return true;
 }
 // C.x, when it is an ordinary value of the class or of its bases: the place keeps where the value is, until some class changes.
+static const Obj* as_class(const Obj* c) { return reinterpret_cast<const Obj*>(reinterpret_cast<uintptr_t>(c) | 1); }      // in a Site: the class itself was asked, not an object of it
 static const V* class_value(ClassObj* c, int id, Site& s) {
     static const int ge = intern("__get__"); if (c->builtin || name_str(id).rfind("__", 0) == 0 || (c->meta.set() && (c->meta.as<ClassObj>()->own_get || c->meta.as<ClassObj>()->lookup(id)))) return nullptr;
     const V* p = c->lookup(id); if (!p || !(p->t != OBJ || p->is(K_STR) || p->is(K_LIST) || p->is(K_TUPLE) || p->is(K_DICT) || p->is(K_SET) || p->is(K_FUNC) || p->is(K_CLASS) || (p->is(K_INST) && !p->as<InstObj>()->payload.set() && !class_lookup(*p, ge)))) return nullptr;
-    s.cls = c; s.ver = class_ver; s.slot = reinterpret_cast<size_t>(p); return p;
+    s.cls = as_class(c); s.ver = class_ver; s.slot = reinterpret_cast<size_t>(p); return p;
 }
 V getattr_miss(const V& o, int id, Site& s) {
-    if (o.is(K_CLASS)) { if (s.cls == o.o && s.ver == class_ver) return *reinterpret_cast<const V*>(s.slot); if (const V* p = class_value(o.as<ClassObj>(), id, s)) return *p; return getattr(o, id); }
+    if (o.is(K_CLASS)) { if (s.cls == as_class(o.o) && s.ver == class_ver) return *reinterpret_cast<const V*>(s.slot); if (const V* p = class_value(o.as<ClassObj>(), id, s)) return *p; return getattr(o, id); }
     if (V* x = site_dict(o, s)) return *x; if (o.is(K_MODULE)) if (const V* x = module_attr(o, id)) return *x;
     if (o.is(K_INST)) if (auto c = o.as<InstObj>()->c(); c->own_get) {
         static const int gt = intern("__getattribute__"); if (ext::lazy_get.set()) if (const V* f = c->lookup(gt); f && f->o == ext::lazy_get.o) if (const V* p = lazy_value(o, id)) return *p;

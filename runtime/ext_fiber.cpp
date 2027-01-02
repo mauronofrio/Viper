@@ -44,7 +44,7 @@ Green& of(const V& o) {
     return *static_cast<Green*>(g->o);
 }
 [[noreturn]] void error(const std::string& s) { throw PyExc(callv(*cls_error, str(s))); }
-void thread_over() {                               // this thread ends: what is suspended in it cannot run any more
+void fibers_over() {                               // this thread ends: what is suspended in it cannot run any more
     Home* h = here; if (!h) return; here = nullptr; h->over = true; --homes;
     V a, b, c, d; std::swap(a, h->current); std::swap(b, h->main); std::swap(c, h->trace); std::swap(d, h->origin); std::vector<V> gone; std::swap(gone, h->doomed);
     for (Fiber* f : h->idle) {
@@ -192,7 +192,7 @@ V mod_fiber() {
     def(m, "attach", FN { Green& g = of(a[0]); if (!g.parent.set() && !g.main) g.parent = home()->current; doomed(home()); return V::Nil(); });
     def(m, "homes", FN { return V::Int(homes); });
     def(m, "waiting", FN { return V::Int(here ? (int64_t)here->doomed.size() : 0); });
-    def(m, "over", FN { thread_over(); return V::Nil(); });
+    def(m, "over", FN { fibers_over(); return V::Nil(); });
     def(m, "getcurrent", FN { a.need(0, 0, "getcurrent"); Home* h = home(); doomed(h); return h->current; });
     def(m, "kill", FN {                            // its last reference is gone
         Green& g = of(a[0]); if (g.state != ACTIVE || g.main) return V::Nil(); if (g.home->over) { g.state = DEAD; return V::Nil(); }
