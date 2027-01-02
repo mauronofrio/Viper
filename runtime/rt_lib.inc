@@ -550,7 +550,7 @@ static bool same_in_ascii(const Args& a) {
 static void init_str() {
     init_mem();
     reg(K_STR, "upper", FN { args_none(a, "upper"); return str(casemap(S(a[0]), TO_UPPER)); }); reg(K_STR, "lower", FN { args_none(a, "lower"); return str(casemap(S(a[0]), TO_LOWER)); }); reg(K_STR, "casefold", FN { args_none(a, "casefold"); return str(casemap(S(a[0]), TO_FOLD)); });
-    reg(K_STR, "title", FN { args_none(a, "title"); return str(titled(S(a[0]))); }); reg(K_STR, "capitalize", FN { args_none(a, "capitalize"); std::string o; auto u = cps(S(a[0])); for (size_t i = 0; i < u.size(); ++i) put_case(o, u, i, i ? TO_LOWER : TO_TITLE); return str(o); }); reg(K_STR, "swapcase", FN { args_none(a, "swapcase"); std::string o; auto u = cps(S(a[0])); for (size_t i = 0; i < u.size(); ++i) if (cupper(u[i])) put_case(o, u, i, TO_LOWER); else if (clower(u[i])) put_case(o, u, i, TO_UPPER); else put_u8(o, u[i]); return str(o); });
+    reg(K_STR, "title", FN { args_none(a, "title"); return str(titled(S(a[0]))); }); reg(K_STR, "capitalize", FN { args_none(a, "capitalize"); auto& s = S(a[0]); std::string o; if (a[0].as<StrObj>()->ascii()) { o = s; for (size_t i = 0; i < o.size(); ++i) if (i ? b_up(o[i]) : b_low(o[i])) o[i] ^= 32; return str(std::move(o)); } auto u = cps(s); for (size_t i = 0; i < u.size(); ++i) put_case(o, u, i, i ? TO_LOWER : TO_TITLE); return str(o); }); reg(K_STR, "swapcase", FN { args_none(a, "swapcase"); std::string o; auto u = cps(S(a[0])); for (size_t i = 0; i < u.size(); ++i) if (cupper(u[i])) put_case(o, u, i, TO_LOWER); else if (clower(u[i])) put_case(o, u, i, TO_UPPER); else put_u8(o, u[i]); return str(o); });
     for (Kind k : {K_STR, K_BYTES}) {
         reg(k, "strip", FN { return strip(a, 3, "strip"); }); reg(k, "lstrip", FN { return strip(a, 1, "lstrip"); }); reg(k, "rstrip", FN { return strip(a, 2, "rstrip"); });
         reg(k, "split", FN { return split(a, false); }); reg(k, "rsplit", FN { return split(a, true); }); reg(k, "partition", FN { return part(a, false); }); reg(k, "rpartition", FN { return part(a, true); });
@@ -1001,7 +1001,7 @@ static V tm_tuple(const std::tm& t, std::time_t s, bool local) {
 #else
     char z[64] = "GMT";
 #endif
-    if (local) std::strftime(z, 64, "%Z", &t); std::vector<V> r; for (int x : {t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, (t.tm_wday + 6) % 7, t.tm_yday + 1, t.tm_isdst}) r.push_back(V::Int(x)); r.push_back(str(z)); r.push_back(V::Int(utc_off(t, s))); return tuple(r); }
+    if (local) std::strftime(z, 64, "%Z", &t); auto o = TupleObj::make(11); V r(o); int i = 0; for (int x : {t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, (t.tm_wday + 6) % 7, t.tm_yday + 1, t.tm_isdst}) o->v[i++] = V::Int(x); o->v[9] = str(z); o->v[10] = V::Int(utc_off(t, s)); return r; }
 static std::vector<V> atexit_fns; static V shutdown_fn;     // shutdown_fn waits for the threads
 static std::unordered_map<std::string, V (*)()>& natives();
 static V find_module(const std::string& n) {                            // by name, at run time
@@ -1283,6 +1283,9 @@ static V mod_viper() {                                                 // hooks 
         return str("utf-8"); });
 #endif
     mfn(m, "nt_new", nt_new); mfn(m, "dc_init", dc_init); mfn(m, "dc_repr", dc_repr); mfn(m, "dc_eq", dc_eq); mfn(m, "dc_order", dc_order); mfn(m, "dc_hash", dc_hash); mfn(m, "dc_frozen", dc_frozen);
+    mfn(m, "structseq", FN {                           // (class, tuple, k): an object of the class, a structseq of pylib, with the first k values as items
+        static const int extra[] = {intern("_extra")}; auto& v = T(a[1]); const size_t k = (size_t)a[2].i; auto p = TupleObj::make(k), q = TupleObj::make(v.size() - k); V items(p), more(q); for (size_t i = 0; i < v.size(); ++i) (i < k ? p->v[i] : q->v[i - k]) = v[i];
+        auto o = new InstObj; V r(o); o->cls = a[0]; o->payload = std::move(items); o->attrs.start(extra, {std::move(more)}); return r; });
     mfn(m, "tuplegetter", FN { auto p = new PropObj; V r(p); int64_t i = index_of(a[0]); p->get = mkfunc(new FuncInfo{"<lambda>", new int[1]{intern("self")}, 1, 0, 0, false, false, 0, "<lambda>", "collections", 0}, [i](const V* v) { const V& t = uw(v[0]); if (!t.is(K_TUPLE)) raise(E_TypeError, "descriptor for index '" + std::to_string(i) + "' for tuple subclasses doesn't apply to '" + tname(v[0]) + "' object"); if (i >= (int64_t)T(t).size()) raise(E_IndexError, "tuple index out of range"); return T(t)[i]; }, {}, {}); p->get.as<FuncObj>()->own.put(intern("__doc__"), a[1]); p->set = V(new NativeObj("set", FN { raise(E_AttributeError, "can't set attribute"); return V(); })); return r; });
     mfn(m, "index", FN { a.need(1, 1, "index"); return as_int(a[0]); });
     mfn(m, "buffer", FN {                              // the bytes of a bytes-like object, and of nothing else; the second argument: the message, with %s for the type

@@ -32,7 +32,7 @@ static void sig_install(int sig, bool dfl, bool ign) {
 }
 void run_signals() {
     if (!on_main || !sig_any) return;
-    sig_any = false; lock_wanted = false; rec_limit = user_rec_limit;
+    sig_any = false; lock_wanted = wakes > 0; rec_limit = user_rec_limit;
 #ifdef _WIN32
     ResetEvent(sig_event);
 #endif
@@ -60,7 +60,7 @@ void wait_seconds(double s) {                                           // the w
     }
 }
 static void gc_look() {                                                // at a tick() or Frame
-    if (!sig_any) { lock_wanted = false; rec_limit = user_rec_limit; }
+    if (!sig_any) { lock_wanted = wakes > 0; rec_limit = user_rec_limit; }
     if (gc_on) gc::collect(false); gc_due = false; gc_arm();
 }
 void Frame::deep() {
@@ -79,6 +79,6 @@ static void sig_start() {
 }
 #ifndef _WIN32
 void forked() {                                    // in the child: this is the only thread left, and it holds the lock
-    new (&gl_m) Mutex; new (&gl_free) CondVar; new (&gl_taken) CondVar; gl_held = true; gl_waiting = gl_giving = 0; lock_wanted = false; on_main = true; main_thread = pthread_self();
+    new (&gl_m) Mutex; new (&gl_free) CondVar; new (&gl_taken) CondVar; gl_held = true; gl_waiting = gl_giving = wakes = 0; lock_wanted = lock_asked = false; on_main = true; main_thread = pthread_self();
 }
 #endif

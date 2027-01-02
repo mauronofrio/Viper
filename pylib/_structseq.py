@@ -1,4 +1,5 @@
 """Named tuples written in C in CPython (os.stat_result, time.struct_time): some fields are attributes only."""
+import _viper
 
 
 class structseq(tuple):
@@ -41,9 +42,7 @@ def _late(i): return lambda self: self._extra[i] if i < len(self._extra) else No
 
 def fast(cls, v, k):
     """cls(v) for a tuple known to be right; k: how many fields are items."""
-    self = tuple.__new__(cls, v[:k])
-    self._extra = v[k:]
-    return self
+    return _viper.structseq(cls, v, k)
 
 
 def make(name, module, fields, more="", unnamed=0):

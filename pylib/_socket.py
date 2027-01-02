@@ -71,7 +71,7 @@ class socket:
             self._fd = fileno
             if family == -1:
                 name = _net.getsockname(fileno)
-                family = AF_UNIX if type(name) in (str, bytes) else AF_INET6 if len(name) == 4 else AF_INET
+                family = AF_UNIX if name.__class__ in (str, bytes) else AF_INET6 if len(name) == 4 else AF_INET
             if type == -1:
                 type = _net.getsockopt(fileno, SOL_SOCKET, SO_TYPE, 0)
             proto = 0 if proto == -1 else proto

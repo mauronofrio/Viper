@@ -523,6 +523,7 @@ V call_method(const V* a, int n, int id, const KW* kw) {      // the commonest f
             if (c && binds(*c) && !i->attrs.get(id)) return goes(*c, n, kw) ? go(c->as<FuncObj>(), a) : call_kept(*c, Args{a, n, kw}); break;
         }
         case K_STR: case K_DICT: case K_LIST: case K_TUPLE: if (!kw) { auto& t = mtab[o.o->kind]; if (NF m = id < (int)t.size() ? t[id] : nullptr) return m(Args{a, n, nullptr}); } break;
+        case K_BYTES: if (!kw) if (NF m = native_method_slow(o, id)) return m(Args{a, n, nullptr}); break;
         case K_MODULE: if (const V* x = module_attr(o, id)) { V f = *x; return call(f, Args{a + 1, n - 1, kw}); } break;
         default: break;
     }
@@ -1524,16 +1525,25 @@ void unpack_to(V x, V* const* to, int n) {
     if (x.is(K_TUPLE) && (int)x.as<TupleObj>()->v.size() == n) { auto p = x.as<TupleObj>()->v.data(); bool mine = x.o->rc == 1; for (int i = 0; i < n; ++i) { V e = mine ? std::move(p[i]) : p[i]; *to[i] = std::move(e); } return; }
     auto r = unpack(x, n); for (int i = 0; i < n; ++i) *to[i] = std::move(r[i]);
 }
+// The tuple inside a named tuple and the like, when going through them is going through it.
+static const V* plain_items(const V& v) { static const int it = intern("__iter__"); if (!v.is(K_INST)) return nullptr; auto i = v.as<InstObj>(); return i->payload.is(K_TUPLE) && !i->c()->lookup(it) ? &i->payload : nullptr; }
+static void iter_of(const V& v, ForIter& it) {       // __iter__ is called once
+    static const int id = intern("__iter__"), gi = intern("__getitem__"); try { it.start(v); } catch (PyExc& e) { if ((v.is(K_INST) || v.t != OBJ || v.is(K_CLASS)) && !class_lookup(v, id) && !class_lookup(v, gi) && exc_match(e.v, E_TypeError)) raise(E_TypeError, "cannot unpack non-iterable " + tname(v) + " object"); throw; }
+}
 std::vector<V> unpack(const V& v, int n) {
     if (v.is(K_TUPLE) && (int)T(v).size() == n) return T(v); if (v.is(K_LIST) && (int)L(v).size() == n) return L(v);
-    if (v.is(K_INST) || v.t != OBJ || v.is(K_CLASS)) { try { iter(v); } catch (PyExc& e) { if (exc_match(e.v, E_TypeError)) raise(E_TypeError, "cannot unpack non-iterable " + tname(v) + " object"); throw; } }
-    std::vector<V> r; ForIter it(v); V x; while ((int)r.size() <= n && it.next(x)) r.push_back(x);
+    if (const V* p = plain_items(v)) { if ((int)T(*p).size() == n) return T(*p); }
+    std::vector<V> r; ForIter it; iter_of(v, it); V x; while ((int)r.size() <= n && it.next(x)) r.push_back(x);
     if ((int)r.size() > n) raise(E_ValueError, "too many values to unpack (expected " + std::to_string(n) + ")");
     if ((int)r.size() < n) raise(E_ValueError, "not enough values to unpack (expected " + std::to_string(n) + ", got " + std::to_string(r.size()) + ")");
     return r;
 }
 std::vector<V> unpack_star(const V& v, int b, int a) {
-    auto r = to_vec(v); if ((int)r.size() < a + b) raise(E_ValueError, "not enough values to unpack (expected at least " + std::to_string(a + b) + ", got " + std::to_string(r.size()) + ")");
+    std::vector<V> r; if (v.is(K_TUPLE) || v.is(K_LIST)) r = to_vec(v); else {
+        ForIter it; iter_of(v, it); V x; while ((int)r.size() < b) if (it.next(x)) r.push_back(x); else raise(E_ValueError, "not enough values to unpack (expected at least " + std::to_string(a + b) + ", got " + std::to_string(r.size()) + ")");
+        if (it.mode == 3) for (auto& y : to_vec(it.src)) r.push_back(y); else while (it.next(x)) r.push_back(x);
+    }
+    if ((int)r.size() < a + b) raise(E_ValueError, "not enough values to unpack (expected at least " + std::to_string(a + b) + ", got " + std::to_string(r.size()) + ")");
     std::vector<V> o(r.begin(), r.begin() + b); o.push_back(list(std::vector<V>(r.begin() + b, r.end() - a))); o.insert(o.end(), r.end() - a, r.end()); return o;
 }
 

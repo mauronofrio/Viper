@@ -20,9 +20,19 @@ static sock_t fd_of(const V& v) { int64_t n = integer(v); if (n < 0) os_error(
     EBADF
 #endif
     ); return (sock_t)n; }
+#ifdef _WIN32
+// What ioctlsocket() said last of each socket: BLOCKS or not known, NO_WAIT, or INHERITED, when accept() took it from a listener that does not wait and nobody has asked yet.
+// recv() on a socket that does not wait takes 2 us, less than a change of thread, so it keeps the global lock; send(), accept() and close() take 15 to 30 and give it away. Not once a socket has two numbers: the mode is that of the socket, and could change under the other one.
+enum : char { BLOCKS, NO_WAIT, INHERITED }; static std::vector<char> modes; static bool two_numbers = false;
+static char& mode_of(sock_t s) { static char none; const size_t i = (size_t)s >> 2; if (i >= 1 << 16) return none = BLOCKS; if (i >= modes.size()) modes.resize(i + 64); return modes[i]; }
+static bool no_wait(sock_t s) { return !two_numbers && mode_of(s) != BLOCKS; }
+#else
+static bool no_wait(sock_t) { return false; }
+#endif
 static void set_nonblock(sock_t s, bool on) {
 #ifdef _WIN32
-    u_long m = on; if (ioctlsocket(s, FIONBIO, &m)) os_error(sock_err());
+    char& now = mode_of(s); if (on && now == INHERITED && !two_numbers) { now = NO_WAIT; return; }
+    u_long m = on; if (ioctlsocket(s, FIONBIO, &m)) os_error(sock_err()); now = on ? NO_WAIT : BLOCKS;
 #else
     int f = fcntl(s, F_GETFL); if (f < 0 || fcntl(s, F_SETFL, on ? f | O_NONBLOCK : f & ~O_NONBLOCK) < 0) os_error(errno);
 #endif
@@ -32,6 +42,11 @@ static void not_inherited(sock_t s) {
     SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
 #else
     fcntl(s, F_SETFD, FD_CLOEXEC);
+#endif
+}
+static void fresh([[maybe_unused]] sock_t s) {        // a number that begins or ends
+#ifdef _WIN32
+    mode_of(s) = BLOCKS;
 #endif
 }
 struct Addr { sockaddr_storage s{}; slen_t n = sizeof(sockaddr_storage); sockaddr* p() { return (sockaddr*)&s; } };
@@ -67,9 +82,9 @@ static bool addr_in(int fam, const V& v, Addr& a, int& err) {
     return true;
 }
 // Run op, waiting as long as the timeout allows. With a timeout the descriptor is non-blocking.
-template <class F> static auto retry(sock_t s, bool write, const V& timeout, F op) {
-    Deadline d(timeout); bool wait = !timeout.none() && number(timeout) > 0;
-    for (;;) { if (wait) net_wait(s, write, d); decltype(op()) r; { Unlocked u; r = op(); } if (r != (decltype(r))-1) return r; int e = sock_err(); if (SOCK_INTR(e) || (wait && SOCK_AGAIN(e))) continue; os_error(e); }
+template <bool BRIEF = false, class F> static auto retry(sock_t s, bool write, const V& timeout, F op) {
+    const bool keep = BRIEF && timeout.t == FLOAT && timeout.f == 0 && no_wait(s); Deadline d(timeout); bool wait = !timeout.none() && number(timeout) > 0;
+    for (;;) { if (wait) net_wait(s, write, d); decltype(op()) r; if (keep) r = op(); else { Unlocked u; r = op(); } if (r != (decltype(r))-1) return r; int e = sock_err(); if (SOCK_INTR(e) || (wait && SOCK_AGAIN(e))) continue; os_error(e); }
 }
 #define FN [](const Args& a) -> V
 #ifdef _WIN32
@@ -94,23 +109,23 @@ V mod_net() {
     WSADATA w; WSAStartup(MAKEWORD(2, 2), &w);
 #endif
     V m = new_module("_net", {});
-    def(m, "socket", FN { sock_t s = ::socket((int)integer(a[0]), (int)integer(a[1]), (int)integer(a[2])); if (s == INVALID_SOCKET) os_error(sock_err()); not_inherited(s); return V::Int((int64_t)s); });
+    def(m, "socket", FN { sock_t s = ::socket((int)integer(a[0]), (int)integer(a[1]), (int)integer(a[2])); if (s == INVALID_SOCKET) os_error(sock_err()); not_inherited(s); fresh(s); return V::Int((int64_t)s); });
     def(m, "dup", FN {
 #ifdef _WIN32
-        WSAPROTOCOL_INFOW i; if (WSADuplicateSocketW(fd_of(a[0]), GetCurrentProcessId(), &i)) os_error(sock_err()); sock_t s = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &i, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT); if (s == INVALID_SOCKET) os_error(sock_err());
+        two_numbers = true; WSAPROTOCOL_INFOW i; if (WSADuplicateSocketW(fd_of(a[0]), GetCurrentProcessId(), &i)) os_error(sock_err()); sock_t s = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &i, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT); if (s == INVALID_SOCKET) os_error(sock_err());
 #else
         sock_t s = fcntl(fd_of(a[0]), F_DUPFD_CLOEXEC, 0); if (s < 0) os_error(errno);
 #endif
         not_inherited(s); return V::Int((int64_t)s); });
 #ifdef _WIN32
     def(m, "share", FN {                                                // (fd, process) -> what that process can make the same socket from
-        WSAPROTOCOL_INFOW i; if (WSADuplicateSocketW(fd_of(a[0]), (DWORD)integer(a[1]), &i)) os_error(sock_err()); return bytes(std::string(reinterpret_cast<char*>(&i), sizeof i)); });
+        two_numbers = true; WSAPROTOCOL_INFOW i; if (WSADuplicateSocketW(fd_of(a[0]), (DWORD)integer(a[1]), &i)) os_error(sock_err()); return bytes(std::string(reinterpret_cast<char*>(&i), sizeof i)); });
     def(m, "fromshare", FN {                                            // -> (fd, family, type, protocol)
-        const std::string d = data(a[0]); WSAPROTOCOL_INFOW i; if (d.size() != sizeof i) raise(E_ValueError, "socket descriptor string has wrong size, should be " + std::to_string(sizeof i) + " bytes."); memcpy(&i, d.data(), sizeof i);
+        two_numbers = true; const std::string d = data(a[0]); WSAPROTOCOL_INFOW i; if (d.size() != sizeof i) raise(E_ValueError, "socket descriptor string has wrong size, should be " + std::to_string(sizeof i) + " bytes."); memcpy(&i, d.data(), sizeof i);
         sock_t s = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &i, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT); if (s == INVALID_SOCKET) os_error(sock_err());
         not_inherited(s); return tuple({V::Int((int64_t)s), V::Int(i.iAddressFamily), V::Int(i.iSocketType), V::Int(i.iProtocol)}); });
 #endif
-    def(m, "close", FN { if (closesocket(fd_of(a[0]))) os_error(sock_err()); return V::Nil(); });
+    def(m, "close", FN { const sock_t s = fd_of(a[0]); fresh(s); int r; { Unlocked u; r = closesocket(s); } if (r) os_error(sock_err()); return V::Nil(); });
     def(m, "setblocking", FN { set_nonblock(fd_of(a[0]), !truth(a[1])); return V::Nil(); });
     def(m, "connect", FN {                                              // (fd, family, address, timeout) -> 0, or a lookup error code
         sock_t s = fd_of(a[0]); Addr x; int ge; if (!addr_in((int)integer(a[1]), a[2], x, ge)) return V::Int(ge);
@@ -128,9 +143,13 @@ V mod_net() {
         int err = 0; slen_t n = sizeof err; if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &n)) os_error(sock_err()); if (err) os_error(err); return V::Int(0); });
     def(m, "bind", FN { Addr x; int ge; if (!addr_in((int)integer(a[1]), a[2], x, ge)) return V::Int(ge); if (::bind(fd_of(a[0]), x.p(), x.n)) os_error(sock_err()); return V::Int(0); });
     def(m, "listen", FN { if (::listen(fd_of(a[0]), (int)integer(a[1]))) os_error(sock_err()); return V::Nil(); });
-    def(m, "accept", FN { sock_t s = fd_of(a[0]); Addr x; sock_t c = retry(s, false, a[1], [&] { x.n = sizeof x.s; return ::accept(s, x.p(), &x.n); }); set_nonblock(c, false); not_inherited(c); return tuple({V::Int((int64_t)c), addr_out(x)}); });
+    def(m, "accept", FN { sock_t s = fd_of(a[0]); Addr x; sock_t c = retry(s, false, a[1], [&] { x.n = sizeof x.s; return ::accept(s, x.p(), &x.n); }); not_inherited(c);
+#ifdef _WIN32
+        mode_of(c) = mode_of(s) != BLOCKS ? INHERITED : BLOCKS;      // pylib's or socket.py's settimeout() follows where the listener has a timeout, as in CPython
+#endif
+        return tuple({V::Int((int64_t)c), addr_out(x)}); });
     // The room for what arrives is not cleared: servers ask for 64 KB and get a line.
-    def(m, "recv", FN { sock_t s = fd_of(a[0]); int64_t n = integer(a[1]); if (n < 0) raise(E_ValueError, "negative buffersize in recv"); n = std::min<int64_t>(n, 1 << 24); std::unique_ptr<char[]> b(new char[(size_t)n + 1]); int f = (int)integer(a[2]); auto r = retry(s, false, a[3], [&] { return ::recv(s, b.get(), (int)n, f); }); return bytes(std::string(b.get(), (size_t)r)); });
+    def(m, "recv", FN { sock_t s = fd_of(a[0]); int64_t n = integer(a[1]); if (n < 0) raise(E_ValueError, "negative buffersize in recv"); n = std::min<int64_t>(n, 1 << 24); std::unique_ptr<char[]> b(new char[(size_t)n + 1]); int f = (int)integer(a[2]); auto r = retry<true>(s, false, a[3], [&] { return ::recv(s, b.get(), (int)n, f); }); return bytes(std::string(b.get(), (size_t)r)); });
     def(m, "recvfrom", FN { sock_t s = fd_of(a[0]); const int n = (int)std::min<int64_t>(std::max<int64_t>(integer(a[1]), 0), 1 << 24); std::unique_ptr<char[]> b(new char[(size_t)n + 1]); int f = (int)integer(a[2]); Addr x; auto r = retry(s, false, a[3], [&] { x.n = sizeof x.s; return ::recvfrom(s, b.get(), n, f, x.p(), &x.n); }); return tuple({bytes(std::string(b.get(), (size_t)r)), addr_out(x)}); });
     def(m, "send", FN { sock_t s = fd_of(a[0]); std::string b = data(a[1]); int f = (int)integer(a[2]) | MSG_NOSIGNAL; return V::Int((int64_t)retry(s, true, a[3], [&] { return ::send(s, b.data(), (int)std::min<size_t>(b.size(), 1 << 30), f); })); });
     def(m, "sendall", FN { sock_t s = fd_of(a[0]); std::string b = data(a[1]); int f = (int)integer(a[2]) | MSG_NOSIGNAL; Deadline d(a[3]); size_t at = 0;

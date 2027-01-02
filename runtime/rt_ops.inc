@@ -604,11 +604,13 @@ V text_from(const V* v, size_t n) { std::string s; for (size_t i = 0; i < n; ++i
 V fstr(std::initializer_list<V> parts) { std::string s; for (auto& p : parts) s += S(p); return str(std::move(s)); }
 static V pct_format(const std::string& f, const V& args, bool by) {
     if (f == "%s" && !by) { if (!args.is(K_TUPLE)) { if (args.is(K_INST) && !uw(args).is(K_DICT)) return str_v(args); } else if (T(args).size() == 1) return str_v(T(args)[0]); }
-    if (!by && (args.is(K_TUPLE) || args.is(K_STR) || args.t == INT)) {      // nothing but %s, %d, strings and numbers: no code of the program runs
+    if (!by && (args.is(K_TUPLE) || args.is(K_STR) || args.t == INT)) {      // nothing but %s, %d, %3s, %02d, strings and numbers: no code of the program runs
         const V* v = args.is(K_TUPLE) ? T(args).data() : &args; const size_t n = args.is(K_TUPLE) ? T(args).size() : 1; size_t k = 0; while (k < n && (v[k].t == INT || v[k].is(K_STR))) ++k; const bool simple = k == n; const char *p = f.data(), *z = p + f.size(); std::string o; k = 0; if (simple) o.reserve(f.size() + 16 * n);
         while (simple) {
-            auto q = (const char*)std::memchr(p, '%', (size_t)(z - p)); if (!q) { o.append(p, (size_t)(z - p)); if (k == n) return str(std::move(o)); break; } o.append(p, (size_t)(q - p)); if (q + 1 == z) break; p = q + 2;
-            if (q[1] == '%') o += '%'; else if (k == n || (q[1] != 's' && q[1] != 'd')) break; else if (v[k].t == INT) { char t[24]; o.append(t, (size_t)(std::to_chars(t, t + 24, v[k++].i).ptr - t)); } else if (q[1] == 's') o += S(v[k++]); else break;
+            auto q = (const char*)std::memchr(p, '%', (size_t)(z - p)); if (!q) { o.append(p, (size_t)(z - p)); if (k == n) return str(o.capacity() > o.size() + 15 ? std::string(o) : std::move(o)); break; } o.append(p, (size_t)(q - p)); if (q + 1 == z) break; p = q + 2;
+            if (q[1] == '%') { o += '%'; continue; } if (k == n) break; const bool zero = q[1] == '0'; ++q; if (zero) ++q; int w = 0; if (q < z && *q > '0' && *q <= '9') w = *q++ - '0'; else if (zero) break; if (q == z) break; p = q + 1;      // one figure of width at most
+            if (v[k].t == INT && (*q == 'd' || *q == 's')) { if (zero && (*q == 's' || v[k].i < 0)) break; char t[24]; const size_t m = (size_t)(std::to_chars(t, t + 24, v[k++].i).ptr - t); if ((size_t)w > m) o.append((size_t)w - m, zero ? '0' : ' '); o.append(t, m); }
+            else if (*q == 's' && !zero) { auto x = v[k++].as<StrObj>(); if (w > x->len) o.append((size_t)(w - x->len), ' '); o += x->s; } else break;
         }
     }
     std::string o; size_t ai = 0; auto next = [&]() -> V { if (args.is(K_TUPLE)) { if (ai >= T(args).size()) raise(E_TypeError, "not enough arguments for format string"); return T(args)[ai++]; } if (ai++) raise(E_TypeError, "not enough arguments for format string"); return args; };
@@ -623,8 +625,7 @@ static V pct_format(const std::string& f, const V& args, bool by) {
         bool left = false, zero = false, plus = false, sp = false, alt = false; for (; i < f.size(); ++i) { if (f[i] == '-') left = true; else if (f[i] == '0') zero = true; else if (f[i] == '+') plus = true; else if (f[i] == ' ') sp = true; else if (f[i] == '#') alt = true; else break; }
         int64_t w = 0; int pr = -1; if (f[i] == '*') { w = star(); ++i; } else while (std::isdigit((unsigned char)f[i])) { if (w > INT64_MAX / 11) raise(E_ValueError, "width too big"); w = w * 10 + (f[i++] - '0'); } if (w < 0) { left = true; w = w == INT64_MIN ? INT64_MAX : -w; }
         if (f[i] == '.') { ++i; pr = 0; if (f[i] == '*') { pr = (int)star(); ++i; } else while (std::isdigit((unsigned char)f[i])) { if (pr > INT32_MAX / 11) raise(E_ValueError, "precision too big"); pr = pr * 10 + (f[i++] - '0'); } if (pr < 0) pr = 0; }
-        if (!v.set()) v = next();
-        while (i < f.size() && std::strchr("hlL", f[i])) ++i; if (i >= f.size()) raise(E_ValueError, "incomplete format"); char c = f[i]; std::string b;
+        while (i < f.size() && std::strchr("hlL", f[i])) ++i; if (i >= f.size()) raise(E_ValueError, "incomplete format"); if (!v.set()) v = next(); char c = f[i]; std::string b;
         if (!std::strchr("diouxXeEfFgGcrsa", c)) { size_t p = i; uint32_t u = get_u8(f, p); char t[80]; std::snprintf(t, 80, "' (0x%x) at index %lld", u, (long long)u8len(f.substr(0, i))); raise(E_ValueError, "unsupported format character '" + (u >= 32 && u < 127 ? std::string(1, c) : "?") + t); }
         if (v.t == INT && (c == 'd' || c == 's' || c == 'i') && !w && pr < 0 && !plus && !sp && !alt) { o += std::to_string(v.i); continue; }
         if (v.t == FLOAT && c == 'f' && !w && !zero && !plus && !sp && !alt && plain_fixed(o, v.f, pr < 0 ? 6 : pr)) continue;
