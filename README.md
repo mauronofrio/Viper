@@ -39,7 +39,9 @@ Some of what CPython has in C is slower here: arithmetic with `Decimal` and `dat
 
 ### Flask and Django
 
-Requests per second, higher is better. The last column of each is built with `--train`, which runs the program once while building:
+Requests per second, higher is better.
+
+**Trained** is the same program, built with `--train`: Viper builds it, runs it once with the arguments you give, and builds it again for what that run did most, so that the C++ compiler makes the busiest code faster. It answers the same; here it is 4 to 18 percent faster and a fifth bigger. It takes longer to build, needs `g++`, and helps only if the run resembles real use: `python viper.py app.py --train "a b"`.
 
 | | Flask, CPython | **Viper** | **trained** | Django, CPython | **Viper** | **trained** |
 |---|---:|---:|---:|---:|---:|---:|
